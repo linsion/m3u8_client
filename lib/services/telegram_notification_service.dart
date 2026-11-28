@@ -101,6 +101,7 @@ class TelegramNotificationService extends ChangeNotifier {
   bool get soundEnabled => _soundEnabled;
   bool get systemPermissionGranted => _systemPermissionGranted;
   bool get isRunning => _running;
+  bool get isConnected => _running && _sseLineSub != null;
   String get statusText => _statusText;
 
   List<TelegramNotificationItem> get pendingNotifications {
@@ -905,6 +906,18 @@ class TelegramNotificationService extends ChangeNotifier {
     );
   }
 
+  bool _isPresentingWindowsToast = false;
+  int _lastWindowsToastMs = 0;
+
+  static String _escapeXmlForWindowsToast(String raw) {
+    return raw
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&apos;');
+  }
+
   Future<void> _presentNativeSystemNotification(
     TelegramNotificationItem item,
   ) async {
@@ -920,16 +933,25 @@ class TelegramNotificationService extends ChangeNotifier {
           '--icon=telegram',
           '$headerTitle · ${item.title}',
           item.preview,
-        ]);
+        ]).timeout(const Duration(seconds: 4));
       } catch (_) {}
       return;
     }
 
     if (Platform.isWindows) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (_isPresentingWindowsToast || (nowMs - _lastWindowsToastMs) < 2500) {
+        return;
+      }
+      _isPresentingWindowsToast = true;
+      _lastWindowsToastMs = nowMs;
       try {
-        final safeTitle =
-            '$headerTitle · ${item.title}'.replaceAll("'", "''");
-        final safeBody = item.preview.replaceAll("'", "''");
+        final safeTitle = _escapeXmlForWindowsToast(
+          '$headerTitle · ${item.title}',
+        ).replaceAll("'", "''");
+        final safeBody = _escapeXmlForWindowsToast(
+          item.preview,
+        ).replaceAll("'", "''");
         final psScript = '''
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
@@ -941,10 +963,15 @@ class TelegramNotificationService extends ChangeNotifier {
         await Process.run('powershell', [
           '-NoProfile',
           '-NonInteractive',
+          '-WindowStyle',
+          'Hidden',
           '-Command',
           psScript,
-        ]);
-      } catch (_) {}
+        ]).timeout(const Duration(seconds: 4));
+      } catch (_) {
+      } finally {
+        _isPresentingWindowsToast = false;
+      }
       return;
     }
 

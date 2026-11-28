@@ -675,4 +675,32 @@ void main() {
       );
     },
   );
+
+  test(
+    'ApiClient.normalizeDownloadTaskName strips trailing media extension and deduplicates repeated extensions',
+    () {
+      expect(
+        ApiClient.normalizeDownloadTaskName('母上攻略第二季6.mp4'),
+        '母上攻略第二季6',
+      );
+      expect(
+        ApiClient.normalizeDownloadTaskName('母上攻略第二季6.mp4.mp4'),
+        '母上攻略第二季6',
+      );
+      expect(
+        ApiClient.normalizeDownloadTaskName('电影.S01E01.1080p.mkv'),
+        '电影.S01E01.1080p',
+      );
+      expect(
+        ApiClient.normalizeDownloadTaskName('第01集'),
+        '第01集',
+      );
+      expect(
+        ApiClient.deduplicateRepeatedFileExtension(
+          'downloads/tg_1795883657748098787_母上攻略第二季6.mp4.mp4',
+        ),
+        'downloads/tg_1795883657748098787_母上攻略第二季6.mp4',
+      );
+    },
+  );
 }

@@ -7,6 +7,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
 import '../../models/models.dart';
+import '../../services/api_client.dart';
 import '../../services/tv_platform_service.dart';
 import '../../state/app_state.dart';
 import '../theme.dart';
@@ -879,7 +880,13 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
       fileName = fileName.split('/').last;
     }
     if (fileName.isEmpty) {
-      fileName = '${task.name}.mp4';
+      final cleanTaskName = ApiClient.deduplicateRepeatedFileExtension(
+        task.name,
+      );
+      fileName =
+          cleanTaskName.toLowerCase().endsWith('.mp4')
+              ? cleanTaskName
+              : '$cleanTaskName.mp4';
     }
     return fileName;
   }

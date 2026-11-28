@@ -626,13 +626,13 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
         final resolved = initial115 == null
             ? await _resolveEntryEndpoint(entry)
             : (
-              url: initial115.directCdnUrl.isNotEmpty
-                  ? initial115.directCdnUrl
-                  : initial115.proxyStreamUrl,
-              fallbackUrl: initial115.proxyStreamUrl != initial115.directCdnUrl
+              url: initial115.proxyStreamUrl.isNotEmpty
                   ? initial115.proxyStreamUrl
+                  : initial115.directCdnUrl,
+              fallbackUrl: initial115.directCdnUrl != initial115.proxyStreamUrl
+                  ? initial115.directCdnUrl
                   : '',
-              headers: initial115.headers,
+              headers: initial115.playbackHeaders,
               subtitle: '115 网盘 · ${entry.formattedSize}',
             );
         if (!mounted) return;

@@ -341,6 +341,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     ({List<TelegramMessage> messages, int nextOffset, double? scrollOffset})
   > _cachedMessagesByPeer = {};
   static final Map<String, TelegramChat> _cachedSelectedChatByAccount = {};
+  static final Map<String, double> _cachedChatListScrollOffsetByFolder = {};
 
   List<TelegramAccount> _accounts = [];
   String _activeAccountId = 'default';
@@ -375,6 +376,41 @@ class _TelegramScreenState extends State<TelegramScreen> {
     return isMobilePlatform;
   }
 
+  String _chatListScrollCacheKey([String? accountId, String? folderKey]) =>
+      '${accountId ?? _activeAccountId}|${folderKey ?? _selectedFolderKey}';
+
+  void _recordCurrentChatListScrollOffset({
+    String? accountId,
+    String? folderKey,
+  }) {
+    if (!_chatListScrollController.hasClients) return;
+    final pos = _chatListScrollController.position;
+    _cachedChatListScrollOffsetByFolder[
+        _chatListScrollCacheKey(accountId, folderKey)] = pos.pixels;
+  }
+
+  void _restoreChatListScrollOffsetIfNeeded({
+    String? accountId,
+    String? folderKey,
+  }) {
+    final savedOffset = _cachedChatListScrollOffsetByFolder[
+        _chatListScrollCacheKey(accountId, folderKey)];
+    if (savedOffset == null) return;
+    void applyOffset() {
+      if (!mounted || !_chatListScrollController.hasClients) return;
+      final pos = _chatListScrollController.position;
+      final target = savedOffset.clamp(0.0, pos.maxScrollExtent);
+      if ((pos.pixels - target).abs() > 0.5) {
+        _chatListScrollController.jumpTo(target);
+      }
+    }
+
+    applyOffset();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      applyOffset();
+    });
+  }
+
   void _exitCurrentChatOnMobile() {
     _saveCurrentDraft();
     _stopOutgoingTyping();
@@ -387,6 +423,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     });
     _cachedSelectedChatByAccount.remove(_activeAccountId);
     _syncReadingContext();
+    _restoreChatListScrollOffsetIfNeeded();
   }
   List<TelegramMessage> _messages = [];
   int _nextMessageOffset = 0;
@@ -583,6 +620,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
   void initState() {
     super.initState();
     CloudMusicController.registerExternalAudioStopper(_stopAndCloseAudioPlayer);
+    _chatListScrollController.addListener(_onChatListScroll);
     _messageScrollController.addListener(_onMessageScroll);
     widget.appState.addListener(_onAppStateChanged);
     NativeUtilsChannelHub.addListener(_handleNativeUtilsMethodCall);
@@ -867,8 +905,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
     // while strictly preserving pinned chat order so the list never jumps around
     if (msg != null && event.peer.isNotEmpty) {
       if (msg.id > 0) {
-        _replyMessagesByPeerAndId['$_activeAccountId|${event.peer}|${msg.id}'] =
-            msg;
+        _rememberReplyMessage(
+          '$_activeAccountId|${event.peer}|${msg.id}',
+          msg,
+        );
       }
       if (event.newMessage &&
           !msg.outgoing &&
@@ -1021,13 +1061,18 @@ class _TelegramScreenState extends State<TelegramScreen> {
           msg,
           previous: existingIdx >= 0 ? nextList[existingIdx] : null,
         );
-        _replyMessagesByPeerAndId['$_activeAccountId|${event.peer}|${normalizedMsg.id}'] =
-            normalizedMsg;
+        _rememberReplyMessage(
+          '$_activeAccountId|${event.peer}|${normalizedMsg.id}',
+          normalizedMsg,
+        );
         if (existingIdx >= 0) {
           nextList[existingIdx] = normalizedMsg;
         } else {
           nextList.add(normalizedMsg);
           nextList.sort((a, b) => a.id.compareTo(b.id));
+          if (nextList.length > 100) {
+            nextList.removeRange(0, nextList.length - 80);
+          }
         }
         _cachedMessagesByPeer[peerKey] = (
           messages: nextList,
@@ -1078,8 +1123,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
           msg,
           previous: existingIdx >= 0 ? nextMessages[existingIdx] : null,
         );
-        _replyMessagesByPeerAndId['$_activeAccountId|${activeChat.peer}|${normalizedMsg.id}'] =
-            normalizedMsg;
+        _rememberReplyMessage(
+          '$_activeAccountId|${activeChat.peer}|${normalizedMsg.id}',
+          normalizedMsg,
+        );
         if (!normalizedMsg.hasRenderableContent) {
           if (existingIdx >= 0) {
             nextMessages.removeAt(existingIdx);
@@ -1091,6 +1138,15 @@ class _TelegramScreenState extends State<TelegramScreen> {
         } else {
           nextMessages.add(normalizedMsg);
           nextMessages.sort((a, b) => a.id.compareTo(b.id));
+          if (!_showScrollToBottomBtn && nextMessages.length > 240) {
+            final trimmed = nextMessages.sublist(nextMessages.length - 180);
+            nextMessages
+              ..clear()
+              ..addAll(trimmed);
+            if (trimmed.isNotEmpty && !_isOptimisticMsgId(trimmed.first.id)) {
+              _nextMessageOffset = trimmed.first.id;
+            }
+          }
           changed = true;
           // Auto-play incoming voice/audio messages in real time when in an active Voice Call
           if (_isVoiceCallActive &&
@@ -1156,6 +1212,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       );
       _nextChatCursor = cachedChatData.nextCursor;
       _statusBanner = '${_chats.length} 个会话';
+      _restoreChatListScrollOffsetIfNeeded();
     }
     if (cachedSel != null) {
       _selectedChat = cachedSel;
@@ -1179,6 +1236,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
   }
 
   void _saveCurrentChatToMemoryCache() {
+    if (!_isDialogsSidebarCollapsed &&
+        (!_isMobileLayout || _selectedChat == null)) {
+      _recordCurrentChatListScrollOffset();
+    }
     _cachedAccounts = List<TelegramAccount>.from(_accounts);
     _cachedActiveAccountId = _activeAccountId;
     _cachedAuthStatus = _authStatus;
@@ -1340,9 +1401,45 @@ class _TelegramScreenState extends State<TelegramScreen> {
     } catch (_) {}
   }
 
-  Future<void> _persistReadState() async {
+  Timer? _persistReadStateTimer;
+  bool _readStateDirty = false;
+  int _lastSilentFoldersFetchMs = 0;
+
+  void _rememberReplyMessage(String key, TelegramMessage msg) {
+    _replyMessagesByPeerAndId.remove(key);
+    while (_replyMessagesByPeerAndId.length >= 2000) {
+      _replyMessagesByPeerAndId.remove(_replyMessagesByPeerAndId.keys.first);
+    }
+    _replyMessagesByPeerAndId[key] = msg;
+  }
+
+  Future<void> _persistReadState({bool immediate = false}) async {
+    _readStateDirty = true;
+    if (!immediate && !Platform.environment.containsKey('FLUTTER_TEST')) {
+      _persistReadStateTimer?.cancel();
+      _persistReadStateTimer = Timer(
+        const Duration(seconds: 3),
+        _flushReadStateToPrefs,
+      );
+      return;
+    }
+    await _flushReadStateToPrefs();
+  }
+
+  Future<void> _flushReadStateToPrefs() async {
+    _persistReadStateTimer?.cancel();
+    _persistReadStateTimer = null;
+    if (!_readStateDirty) return;
+    _readStateDirty = false;
     try {
       final prefs = await SharedPreferences.getInstance();
+      if (_readUpToDateByPeer.length > 1800) {
+        final excess = _readUpToDateByPeer.length - 1400;
+        final removeKeys = _readUpToDateByPeer.keys.take(excess).toList();
+        for (final k in removeKeys) {
+          _readUpToDateByPeer.remove(k);
+        }
+      }
       await prefs.setString(
         _prefTgReadStateKey,
         jsonEncode(_readUpToDateByPeer),
@@ -1863,6 +1960,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         final prev = _readUpToDateByPeer[peerKey] ?? 0;
         if (chat.date > prev) {
           _readUpToDateByPeer[peerKey] = chat.date;
+          _readStateDirty = true;
         }
         return chat.unread > 0 ? chat.copyWith(unread: 0) : chat;
       }
@@ -2077,6 +2175,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _loadMessages(loadOlder: true);
   }
 
+  void _onChatListScroll() {
+    if (!_chatListScrollController.hasClients) return;
+    if (_isDialogsSidebarCollapsed) return;
+    if (_isMobileLayout && _selectedChat != null) return;
+    _recordCurrentChatListScrollOffset();
+  }
+
   void _onMessageScroll() {
     if (!_messageScrollController.hasClients) return;
     final pos = _messageScrollController.position;
@@ -2125,6 +2230,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _typingCancelTimer?.cancel();
     _voiceRecordTimer?.cancel();
     _voiceCallTimer?.cancel();
+    _persistReadStateTimer?.cancel();
+    if (_readStateDirty) {
+      unawaited(_flushReadStateToPrefs());
+    }
     if (_isRecordingVoice || _isVoiceCallSegmentRecording) {
       unawaited(NativeUtilsChannelHub.cancelVoiceRecording());
     }
@@ -2571,6 +2680,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
     if (!_isMobileLayout && _isDialogsSidebarCollapsed) {
       setState(() => _isDialogsSidebarCollapsed = false);
+      _restoreChatListScrollOffsetIfNeeded();
       return true;
     }
     if (_selectedChat != null) {
@@ -2607,8 +2717,18 @@ class _TelegramScreenState extends State<TelegramScreen> {
         _isPollingLiveUpdates) {
       return;
     }
-    _isPollingLiveUpdates = true;
+    if (!forceChatListSync && !widget.appState.isTelegramViewActive) {
+      return;
+    }
     final tick = ++_livePollTickCount;
+    // When the desktop window is unfocused/backgrounded for a long time,
+    // throttle background polling by 4x (~9s instead of 2.2s) since SSE is active.
+    if (!forceChatListSync &&
+        !widget.appState.isAppForeground &&
+        tick % 4 != 0) {
+      return;
+    }
+    _isPollingLiveUpdates = true;
     final pollAccountId = _activeAccountId;
     final pollEpoch = _accountSwitchEpoch;
     try {
@@ -2618,13 +2738,15 @@ class _TelegramScreenState extends State<TelegramScreen> {
             widget.appState.isTelegramViewActive &&
             widget.appState.isAppForeground &&
             !_showScrollToBottomBtn;
-        final msgRes = await widget.appState.api.fetchTelegramMessages(
-          accountId: pollAccountId,
-          peer: activeChat.peer,
-          offsetId: 0,
-          limit: 30,
-          markRead: isActivelyReadingActiveChat,
-        );
+        final msgRes = await widget.appState.api
+            .fetchTelegramMessages(
+              accountId: pollAccountId,
+              peer: activeChat.peer,
+              offsetId: 0,
+              limit: 30,
+              markRead: isActivelyReadingActiveChat,
+            )
+            .timeout(const Duration(seconds: 12));
         if (!mounted ||
             _accountSwitchEpoch != pollEpoch ||
             _activeAccountId != pollAccountId ||
@@ -2654,8 +2776,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
               previous: idx != null ? nextMessages[idx] : null,
               messagePool: nextMessages,
             );
-            _replyMessagesByPeerAndId['$pollAccountId|${activeChat.peer}|${m.id}'] =
-                m;
+            _rememberReplyMessage('$pollAccountId|${activeChat.peer}|${m.id}', m);
             if (idx == null) {
               // If an outgoing message was just confirmed, remove matching optimistic placeholder
               if (m.outgoing) {
@@ -2697,6 +2818,15 @@ class _TelegramScreenState extends State<TelegramScreen> {
           }
           if (changed) {
             nextMessages.sort((a, b) => a.id.compareTo(b.id));
+            if (!_showScrollToBottomBtn && nextMessages.length > 240) {
+              final trimmed = nextMessages.sublist(nextMessages.length - 180);
+              nextMessages
+                ..clear()
+                ..addAll(trimmed);
+              if (trimmed.isNotEmpty && !_isOptimisticMsgId(trimmed.first.id)) {
+                _nextMessageOffset = trimmed.first.id;
+              }
+            }
             final stillActivelyReading =
                 widget.appState.isTelegramViewActive &&
                 widget.appState.isAppForeground &&
@@ -2767,7 +2897,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
         return;
       }
       // Refresh chat list metadata (such as new chats, unread counts, and read_outbox_max_id) in background
-      if (forceChatListSync || tick % 2 == 0) {
+      final chatListInterval = widget.appState.isAppForeground ? 2 : 8;
+      if (forceChatListSync || tick % chatListInterval == 0) {
         await _loadFoldersAndChats(loadMore: false, silent: true);
       }
     } catch (_) {
@@ -3182,6 +3313,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
       }
     });
     _syncReadingContext();
+    _restoreChatListScrollOffsetIfNeeded(
+      accountId: cleanTarget,
+      folderKey: '0',
+    );
 
     // Notify backend of active account in parallel without blocking chat list load
     unawaited(
@@ -3384,6 +3519,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         _isLoadingChats = true;
       }
     });
+    _restoreChatListScrollOffsetIfNeeded(folderKey: folderKey);
     _loadFoldersAndChats(
       loadMore: false,
       silent: cachedFolderData != null && cachedFolderData.chats.isNotEmpty,
@@ -3439,19 +3575,30 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
 
     try {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final shouldFetchFolders = !loadMore &&
+          (!silent ||
+              _folders.length <= 1 ||
+              (nowMs - _lastSilentFoldersFetchMs) >= 60000);
+      if (shouldFetchFolders) {
+        _lastSilentFoldersFetchMs = nowMs;
+      }
       // Fetch folders and chats concurrently instead of sequentially
-      final Future<List<TelegramFolder>?> foldersFuture = !loadMore
+      final Future<List<TelegramFolder>?> foldersFuture = shouldFetchFolders
           ? widget.appState.api
               .fetchTelegramFolders(reqAccountId)
+              .timeout(Duration(seconds: silent ? 12 : 30))
               .then<List<TelegramFolder>?>((v) => v)
               .catchError((_) => null)
           : Future<List<TelegramFolder>?>.value(null);
 
-      final chatsFuture = widget.appState.api.fetchTelegramChats(
-        accountId: reqAccountId,
-        folder: reqFolderKey,
-        cursor: loadMore ? _nextChatCursor : '',
-      );
+      final chatsFuture = widget.appState.api
+          .fetchTelegramChats(
+            accountId: reqAccountId,
+            folder: reqFolderKey,
+            cursor: loadMore ? _nextChatCursor : '',
+          )
+          .timeout(Duration(seconds: silent ? 14 : 40));
 
       final res = await chatsFuture;
       final loadedFolders = await foldersFuture;
@@ -3517,7 +3664,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
             }
             return fresh;
           }).toList();
-          if (silent && previousChats.length > mergedRaw.length) {
+          if (silent && previousChats.isNotEmpty) {
             final freshPeers = mergedRaw.map((c) => c.peer).toSet();
             for (final tailChat in previousChats) {
               if (!freshPeers.contains(tailChat.peer)) {
@@ -3590,7 +3737,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
         _statusBanner = '${_chats.length} 个会话';
       });
       _saveCurrentChatToMemoryCache();
-      unawaited(_persistReadState());
+      if (_readStateDirty) {
+        unawaited(_persistReadState());
+      }
     } catch (e) {
       if (!mounted ||
           _accountSwitchEpoch != reqEpoch ||
@@ -3728,7 +3877,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
           .toList();
       for (final m in normalizedIncoming) {
         if (m.id > 0) {
-          _replyMessagesByPeerAndId['$reqAccountId|${chat.peer}|${m.id}'] = m;
+          _rememberReplyMessage('$reqAccountId|${chat.peer}|${m.id}', m);
         }
       }
       setState(() {
@@ -7454,16 +7603,28 @@ class _TelegramScreenState extends State<TelegramScreen> {
             final dialogsWidth = constraints.maxWidth < 1080 ? 256.0 : 320.0;
             return Row(
               children: [
-                if (!_isDialogsSidebarCollapsed) ...[
-                  // 1. Official Telegram Desktop Far-Left Folder Rail (72px)
-                  _buildTelegramFolderRail(tg),
-                  // 2. Official Telegram Dialogs List Column
-                  SizedBox(
-                    width: dialogsWidth,
-                    child: _buildDialogsSidebar(tg, isMobile: false),
+                Offstage(
+                  offstage: _isDialogsSidebarCollapsed,
+                  child: TickerMode(
+                    enabled: !_isDialogsSidebarCollapsed,
+                    child: ExcludeFocus(
+                      excluding: _isDialogsSidebarCollapsed,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          // 1. Official Telegram Desktop Far-Left Folder Rail (72px)
+                          _buildTelegramFolderRail(tg),
+                          // 2. Official Telegram Dialogs List Column
+                          SizedBox(
+                            width: dialogsWidth,
+                            child: _buildDialogsSidebar(tg, isMobile: false),
+                          ),
+                          Container(width: 1, color: tg.borderLine),
+                        ],
+                      ),
+                    ),
                   ),
-                  Container(width: 1, color: tg.borderLine),
-                ],
+                ),
                 // 3. Official Telegram Main Chat Window
                 Expanded(
                   child: _buildConversationPane(tg, isMobile: false),
@@ -7482,12 +7643,48 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
           // Official Telegram Mobile (iOS / Android) Full-Screen Single-Page Stack Navigation:
           // Page 1: Full-screen Chat List -> Tap Chat -> Page 2: Full-screen Conversation -> Tap Header -> Page 3: Full-screen Chat Info
-          if (_selectedChat != null) {
-            return _showRightInfoPanel
-                ? _buildRightChatInfoPanel(tg, _selectedChat!)
-                : _buildConversationPane(tg, isMobile: true);
-          }
-          return _buildDialogsSidebar(tg, isMobile: true);
+          // Keep the chat list mounted via Offstage so returning from a conversation
+          // preserves the exact scroll position and loaded items in 0ms.
+          final activeMobilePage = _selectedChat == null
+              ? 0
+              : (_showRightInfoPanel ? 2 : 1);
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              Offstage(
+                offstage: activeMobilePage != 0,
+                child: TickerMode(
+                  enabled: activeMobilePage == 0,
+                  child: ExcludeFocus(
+                    excluding: activeMobilePage != 0,
+                    child: KeyedSubtree(
+                      key: const ValueKey('tg_mobile_dialogs_sidebar'),
+                      child: _buildDialogsSidebar(tg, isMobile: true),
+                    ),
+                  ),
+                ),
+              ),
+              if (_selectedChat != null)
+                Offstage(
+                  offstage: activeMobilePage != 1,
+                  child: TickerMode(
+                    enabled: activeMobilePage == 1,
+                    child: ExcludeFocus(
+                      excluding: activeMobilePage != 1,
+                      child: KeyedSubtree(
+                        key: const ValueKey('tg_mobile_conversation_pane'),
+                        child: _buildConversationPane(tg, isMobile: true),
+                      ),
+                    ),
+                  ),
+                ),
+              if (_selectedChat != null && _showRightInfoPanel)
+                KeyedSubtree(
+                  key: const ValueKey('tg_mobile_right_info_panel'),
+                  child: _buildRightChatInfoPanel(tg, _selectedChat!),
+                ),
+            ],
+          );
         },
       ),
     );
@@ -8306,11 +8503,11 @@ class _TelegramScreenState extends State<TelegramScreen> {
           }
         }
       });
-      _cachedChatsByAccountFolder['$_activeAccountId:$_selectedFolderKey'] = (
+      _cachedChatsByAccountFolder['$_activeAccountId|$_selectedFolderKey'] = (
         chats: List<TelegramChat>.from(_chats),
         nextCursor: _nextChatCursor,
       );
-      _cachedMessagesByPeer.remove('$_activeAccountId:${chat.peer}');
+      _cachedMessagesByPeer.remove(_peerReadKey(chat.peer));
       if (_selectedChat != null) {
         _loadMessages(loadOlder: false);
       }
@@ -8883,9 +9080,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     tooltip: '收起左侧会话列表',
-                    onPressed: () => setState(
-                      () => _isDialogsSidebarCollapsed = true,
-                    ),
+                    onPressed: () {
+                      _recordCurrentChatListScrollOffset();
+                      setState(
+                        () => _isDialogsSidebarCollapsed = true,
+                      );
+                    },
                     icon: Icon(
                       Icons.chevron_left_rounded,
                       size: 20,
@@ -8979,6 +9179,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
                             canRequestFocus: false,
                             onKeyEvent: _handleChatListKeyEvent,
                             child: ListView.builder(
+                              key: PageStorageKey<String>(
+                                'tg_chat_list_${_activeAccountId}_$_selectedFolderKey',
+                              ),
                               controller: _chatListScrollController,
                               cacheExtent: 350,
                               physics: const AlwaysScrollableScrollPhysics(),
@@ -9436,10 +9639,18 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         ? tg.tgBlueBright
                         : tg.textSecondary,
                   ),
-                  onPressed: () => setState(
-                    () => _isDialogsSidebarCollapsed =
-                        !_isDialogsSidebarCollapsed,
-                  ),
+                  onPressed: () {
+                    if (!_isDialogsSidebarCollapsed) {
+                      _recordCurrentChatListScrollOffset();
+                    }
+                    final nextCollapsed = !_isDialogsSidebarCollapsed;
+                    setState(
+                      () => _isDialogsSidebarCollapsed = nextCollapsed,
+                    );
+                    if (!nextCollapsed) {
+                      _restoreChatListScrollOffsetIfNeeded();
+                    }
+                  },
                 ),
               Expanded(
                 child: StatefulBuilder(
@@ -30061,9 +30272,19 @@ class TelegramBuiltinTgsStickerPreset {
 
 class TelegramBuiltinTgsStickers {
   static List<TelegramBuiltinTgsStickerPreset>? _cachedPresets;
+  static List<TelegramTgsLottieComposition?>? _cachedPresetCompositions;
 
   static List<TelegramBuiltinTgsStickerPreset> get presets {
     return _cachedPresets ??= _buildPresets();
+  }
+
+  static TelegramTgsLottieComposition? defaultPresetComposition(int seed) {
+    final list = presets;
+    if (list.isEmpty) return null;
+    final comps = _cachedPresetCompositions ??= list
+        .map((p) => TelegramTgsLottieComposition.tryParseBytes(p.tgsBytes))
+        .toList(growable: false);
+    return comps[seed.abs() % comps.length];
   }
 
   static Uint8List buildGzipTgsFromLottieJson(Map<String, dynamic> lottieJson) {
@@ -31263,12 +31484,9 @@ class _TelegramAnimatedStickerViewState
     }
 
     // Fallback for WebP static stickers or while `.tgs` is downloading / in test sandbox:
-    // Use Preset animated composition + thumbnail overlay if available
-    final defaultPresetComp = TelegramTgsLottieComposition.tryParseBytes(
-      TelegramBuiltinTgsStickers
-          .presets[widget.messageId.abs() % TelegramBuiltinTgsStickers.presets.length]
-          .tgsBytes,
-    );
+    // Use pre-parsed cached preset animated composition + thumbnail overlay if available
+    final defaultPresetComp =
+        TelegramBuiltinTgsStickers.defaultPresetComposition(widget.messageId);
 
     return AnimatedBuilder(
       animation: _controller,

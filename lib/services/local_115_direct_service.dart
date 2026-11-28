@@ -226,6 +226,12 @@ typedef _ProxyMediaInfo = ({
   int cachedAtMs,
 });
 
+class _ActiveProxyStreamCursor {
+  int currentOffset;
+  bool superseded = false;
+  _ActiveProxyStreamCursor(this.currentOffset);
+}
+
 /// Manages local 115 Cloud Drive QR/Cookie authentication, direct domestic CDN URL resolution,
 /// local loopback HTTP header injection proxy, and the 3-stage "Server Download -> 115 Upload -> Local 115 Direct Play" pipeline.
 class Local115DirectService extends ChangeNotifier {
@@ -298,6 +304,15 @@ class Local115DirectService extends ChangeNotifier {
       _pickcodeInFlight.clear();
       _proxyMetaCache.clear();
       _proxyMetaInFlight.clear();
+      _proxyBlockCache.clear();
+      _proxyBlockInFlight.clear();
+      _activeStreamCursorsByUrl.clear();
+      _hlsSegmentCache.clear();
+      _hlsSegmentInFlight.clear();
+      _nextHlsSegmentsByUrl.clear();
+      _nonInterleavedPickcodeCache.clear();
+      _proxyCacheHits = 0;
+      _proxyCacheMisses = 0;
       _cdnAuthCookiesByUrl.clear();
       _latestCdnAuthCookie = '';
       _latestCdnAuthCookieAtMs = 0;
@@ -933,6 +948,291 @@ class Local115DirectService extends ChangeNotifier {
     return null;
   }
 
+  final Map<String, bool> _nonInterleavedPickcodeCache = <String, bool>{};
+
+  /// Parses an MP4 `moov` box and computes the maximum byte-offset distance `|video_offset(t) - audio_offset(t)|`
+  /// between the video track (`vide`) and audio track (`soun`) at the same playback timestamp `t`.
+  ///
+  /// For normal well-interleaved MP4s, this gap is < 256 KB (typically 1 KB - 110 KB).
+  /// For broken non-interleaved MP4s (such as `mushang5.mp4`, where `stsc` wrote 1 AAC frame (23.22 ms)
+  /// per 1 video frame (33.33 ms) across 16,262 chunks and dumped 161.7s of audio at the end of the file),
+  /// this gap reaches 160.58 MB (`168,379,677` bytes), which forces single-connection `FFmpeg`/`mpv`
+  /// to execute 70+ HTTP Range connection teardowns/reconnects per second.
+  static int computeMaxMp4AudioVideoByteGap(Uint8List moovBytes) {
+    if (moovBytes.length < 16) return 0;
+    final bd = ByteData.sublistView(moovBytes);
+
+    List<({String type, int boxStart, int contentStart, int boxEnd})>
+        iterBoxes(int start, int end) {
+      final out =
+          <({String type, int boxStart, int contentStart, int boxEnd})>[];
+      var pos = start;
+      while (pos + 8 <= end) {
+        var sz = bd.getUint32(pos);
+        final type = String.fromCharCodes(moovBytes.sublist(pos + 4, pos + 8));
+        var hdr = 8;
+        if (sz == 1) {
+          if (pos + 16 > end) break;
+          sz = bd.getUint64(pos + 8);
+          hdr = 16;
+        } else if (sz == 0) {
+          sz = end - pos;
+        }
+        if (sz < hdr || pos + sz > end) break;
+        out.add((
+          type: type,
+          boxStart: pos,
+          contentStart: pos + hdr,
+          boxEnd: pos + sz,
+        ));
+        pos += sz;
+      }
+      return out;
+    }
+
+    var rootStart = 0;
+    final firstType = String.fromCharCodes(moovBytes.sublist(4, 8));
+    if (firstType == 'moov') {
+      rootStart = bd.getUint32(0) == 1 ? 16 : 8;
+    }
+
+    List<({double timeSec, int offset})>? videoTimeline;
+    List<({double timeSec, int offset})>? audioTimeline;
+
+    for (final b in iterBoxes(rootStart, moovBytes.length)) {
+      if (b.type != 'trak') continue;
+      String handler = '';
+      int timescale = 1;
+      List<int> stco = const [];
+      List<({int firstChunk, int samplesPerChunk})> stsc = const [];
+      List<({int sampleCount, int sampleDelta})> stts = const [];
+
+      for (final tb in iterBoxes(b.contentStart, b.boxEnd)) {
+        if (tb.type != 'mdia') continue;
+        for (final mb in iterBoxes(tb.contentStart, tb.boxEnd)) {
+          if (mb.type == 'mdhd') {
+            final ver = moovBytes[mb.contentStart];
+            if (ver == 0 && mb.contentStart + 20 <= mb.boxEnd) {
+              timescale = max(1, bd.getUint32(mb.contentStart + 12));
+            } else if (ver == 1 && mb.contentStart + 32 <= mb.boxEnd) {
+              timescale = max(1, bd.getUint32(mb.contentStart + 20));
+            }
+          } else if (mb.type == 'hdlr') {
+            if (mb.contentStart + 12 <= mb.boxEnd) {
+              handler = String.fromCharCodes(
+                moovBytes.sublist(mb.contentStart + 8, mb.contentStart + 12),
+              );
+            }
+          } else if (mb.type == 'minf') {
+            for (final nb in iterBoxes(mb.contentStart, mb.boxEnd)) {
+              if (nb.type != 'stbl') continue;
+              for (final sb in iterBoxes(nb.contentStart, nb.boxEnd)) {
+                if (sb.type == 'stco' && sb.contentStart + 8 <= sb.boxEnd) {
+                  final cnt = bd.getUint32(sb.contentStart + 4);
+                  final maxCnt = (sb.boxEnd - (sb.contentStart + 8)) ~/ 4;
+                  final n = min(cnt, maxCnt);
+                  stco = List<int>.generate(
+                    n,
+                    (i) => bd.getUint32(sb.contentStart + 8 + i * 4),
+                    growable: false,
+                  );
+                } else if (sb.type == 'co64' &&
+                    sb.contentStart + 8 <= sb.boxEnd) {
+                  final cnt = bd.getUint32(sb.contentStart + 4);
+                  final maxCnt = (sb.boxEnd - (sb.contentStart + 8)) ~/ 8;
+                  final n = min(cnt, maxCnt);
+                  stco = List<int>.generate(
+                    n,
+                    (i) => bd.getUint64(sb.contentStart + 8 + i * 8),
+                    growable: false,
+                  );
+                } else if (sb.type == 'stsc' &&
+                    sb.contentStart + 8 <= sb.boxEnd) {
+                  final cnt = bd.getUint32(sb.contentStart + 4);
+                  final maxCnt = (sb.boxEnd - (sb.contentStart + 8)) ~/ 12;
+                  final n = min(cnt, maxCnt);
+                  stsc = List<({int firstChunk, int samplesPerChunk})>.generate(
+                    n,
+                    (i) => (
+                      firstChunk: bd.getUint32(sb.contentStart + 8 + i * 12),
+                      samplesPerChunk:
+                          bd.getUint32(sb.contentStart + 12 + i * 12),
+                    ),
+                    growable: false,
+                  );
+                } else if (sb.type == 'stts' &&
+                    sb.contentStart + 8 <= sb.boxEnd) {
+                  final cnt = bd.getUint32(sb.contentStart + 4);
+                  final maxCnt = (sb.boxEnd - (sb.contentStart + 8)) ~/ 8;
+                  final n = min(cnt, maxCnt);
+                  stts = List<({int sampleCount, int sampleDelta})>.generate(
+                    n,
+                    (i) => (
+                      sampleCount: bd.getUint32(sb.contentStart + 8 + i * 8),
+                      sampleDelta: bd.getUint32(sb.contentStart + 12 + i * 8),
+                    ),
+                    growable: false,
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if ((handler == 'vide' || handler == 'soun') &&
+          stco.isNotEmpty &&
+          stsc.isNotEmpty &&
+          stts.isNotEmpty) {
+        final tl = <({double timeSec, int offset})>[];
+        var stscIdx = 0;
+        var sttsIdx = 0;
+        var sttsRem = stts[0].sampleCount;
+        var curDelta = stts[0].sampleDelta;
+        var curDts = 0;
+
+        for (var cIdx = 0; cIdx < stco.length; cIdx++) {
+          final chunkNum = cIdx + 1;
+          while (stscIdx + 1 < stsc.length &&
+              stsc[stscIdx + 1].firstChunk <= chunkNum) {
+            stscIdx++;
+          }
+          final spc = stsc[stscIdx].samplesPerChunk;
+          tl.add((timeSec: curDts / timescale, offset: stco[cIdx]));
+          var rem = spc;
+          while (rem > 0 && sttsIdx < stts.length) {
+            final take = rem < sttsRem ? rem : sttsRem;
+            curDts += take * curDelta;
+            rem -= take;
+            sttsRem -= take;
+            if (sttsRem == 0) {
+              sttsIdx++;
+              if (sttsIdx < stts.length) {
+                sttsRem = stts[sttsIdx].sampleCount;
+                curDelta = stts[sttsIdx].sampleDelta;
+              }
+            }
+          }
+        }
+        if (handler == 'vide') {
+          videoTimeline = tl;
+        } else if (handler == 'soun') {
+          audioTimeline = tl;
+        }
+      }
+    }
+
+    if (videoTimeline == null ||
+        audioTimeline == null ||
+        videoTimeline.isEmpty ||
+        audioTimeline.isEmpty) {
+      return 0;
+    }
+
+    var aIdx = 0;
+    var maxGap = 0;
+    for (final v in videoTimeline) {
+      while (aIdx + 1 < audioTimeline.length &&
+          audioTimeline[aIdx + 1].timeSec <= v.timeSec) {
+        aIdx++;
+      }
+      final gap = (v.offset - audioTimeline[aIdx].offset).abs();
+      if (gap > maxGap) {
+        maxGap = gap;
+      }
+    }
+    return maxGap;
+  }
+
+  /// Checks whether an MP4/MOV/M4V stream on 115 CDN has severely non-interleaved audio/video tracks
+  /// (`maxAvByteGap >= 2 MB`, such as `mushang5.mp4` with 160.58 MB A/V separation).
+  Future<bool> _isSeverelyNonInterleavedMp4({
+    required String pickcode,
+    required Uri uri,
+    required Map<String, String> headers,
+  }) async {
+    final cleanPc = pickcode.trim();
+    if (cleanPc.isNotEmpty && _nonInterleavedPickcodeCache.containsKey(cleanPc)) {
+      return _nonInterleavedPickcodeCache[cleanPc]!;
+    }
+    try {
+      // Walk top-level MP4 boxes (`ftyp`, `free`, `mdat`, `moov`) to locate `moov`
+      final headProbe = await _fetchUpstreamRangeChunk(
+        uri: uri,
+        customHeaders: headers,
+        start: 0,
+        end: 255,
+      );
+      if (headProbe == null || headProbe.totalSize <= 0 || headProbe.bytes.length < 16) {
+        return false;
+      }
+      final totalSize = headProbe.totalSize;
+      var pos = 0;
+      int? moovOffset;
+      int? moovSize;
+
+      Uint8List curBuf = headProbe.bytes;
+      int curBufFileStart = 0;
+
+      for (var boxStep = 0; boxStep < 8 && pos + 8 <= totalSize; boxStep++) {
+        if (pos < curBufFileStart || pos + 16 > curBufFileStart + curBuf.length) {
+          final nextProbe = await _fetchUpstreamRangeChunk(
+            uri: uri,
+            customHeaders: headers,
+            start: pos,
+            end: min(totalSize - 1, pos + 63),
+          );
+          if (nextProbe == null || nextProbe.bytes.length < 8) break;
+          curBuf = nextProbe.bytes;
+          curBufFileStart = pos;
+        }
+        final rel = pos - curBufFileStart;
+        final bd = ByteData.sublistView(curBuf, rel);
+        var sz = bd.getUint32(0);
+        final btype = String.fromCharCodes(curBuf.sublist(rel + 4, rel + 8));
+        if (sz == 1) {
+          if (rel + 16 > curBuf.length) break;
+          sz = bd.getUint64(8);
+        } else if (sz == 0) {
+          sz = totalSize - pos;
+        }
+        if (sz < 8 || pos + sz > totalSize) break;
+        if (btype == 'moov') {
+          moovOffset = pos;
+          moovSize = sz;
+          break;
+        }
+        pos += sz;
+      }
+
+      if (moovOffset == null ||
+          moovSize == null ||
+          moovSize <= 16 ||
+          moovSize > 4 * 1024 * 1024) {
+        return false;
+      }
+
+      final moovChunk = await _fetchUpstreamRangeChunk(
+        uri: uri,
+        customHeaders: headers,
+        start: moovOffset,
+        end: min(totalSize - 1, moovOffset + moovSize - 1),
+      );
+      if (moovChunk == null || moovChunk.bytes.length < 16) return false;
+      final maxGap = computeMaxMp4AudioVideoByteGap(moovChunk.bytes);
+      final isBadlyMuxed = maxGap >= 2 * 1024 * 1024;
+      if (cleanPc.isNotEmpty) {
+        if (_nonInterleavedPickcodeCache.length > 128) {
+          _nonInterleavedPickcodeCache.clear();
+        }
+        _nonInterleavedPickcodeCache[cleanPc] = isBadlyMuxed;
+      }
+      return isBadlyMuxed;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<Resolved115Stream?> resolve115VideoPlayback({
     required String pickcode,
     required String fileName,
@@ -944,7 +1244,7 @@ class Local115DirectService extends ChangeNotifier {
     // 115's cloud transcode API (`webapi.115.com/files/video`) does not transcode huge remux files (> 15 GB)
     // and modern libmpv/ExoPlayer natively demuxes .mkv/.ts/.webm/.mp4/.mov with hardware acceleration.
     final isHugeRemux = fileSize >= 12 * 1024 * 1024 * 1024;
-    final needsHlsTranscode = !isHugeRemux &&
+    var needsHlsTranscode = !isHugeRemux &&
         const {
           '.f4v',
           '.flv',
@@ -953,6 +1253,33 @@ class Local115DirectService extends ChangeNotifier {
           '.wmv',
           '.iso',
         }.contains(extLower);
+
+    // If this is an MP4/MOV/M4V file and the caller hasn't forced a route, inspect its `moov` atom:
+    // When audio and video byte offsets at the same timestamp diverge by >= 2 MB (e.g. `mushang5.mp4`
+    // has a 160.58 MB A/V byte offset gap due to broken `stsc` muxing), single-stream MP4 demuxing in
+    // FFmpeg/mpv triggers 70+ HTTP Range connection resets per second. Prefer 115's official remuxed
+    // Original-Quality (`YH`) HLS M3U8 stream (`resolvePickcodeHlsM3u8Url`), where 115 has already
+    // re-interleaved audio and video into continuous 10s MPEG-TS segments!
+    if (useCloudTranscode == null &&
+        !isHugeRemux &&
+        !needsHlsTranscode &&
+        (extLower == '.mp4' || extLower == '.mov' || extLower == '.m4v')) {
+      final directUrl =
+          await resolvePickcodeStreamUrl(pickcode, allowVideoFallback: false);
+      if (directUrl != null && directUrl.isNotEmpty) {
+        final directUri = Uri.tryParse(directUrl);
+        if (directUri != null) {
+          final directHeaders = requestHeadersForUrl(directUrl);
+          if (await _isSeverelyNonInterleavedMp4(
+            pickcode: pickcode,
+            uri: directUri,
+            headers: directHeaders,
+          )) {
+            needsHlsTranscode = true;
+          }
+        }
+      }
+    }
 
     final routes = useCloudTranscode == null
         ? [needsHlsTranscode, !needsHlsTranscode]
@@ -1271,6 +1598,8 @@ class Local115DirectService extends ChangeNotifier {
     if (forceRefresh) {
       _proxyMetaCache.remove(remoteUrl);
       _proxyMetaInFlight.remove(remoteUrl);
+      _proxyBlockCache.removeWhere((k, _) => k.$1 == remoteUrl);
+      _proxyBlockInFlight.removeWhere((k, _) => k.$1 == remoteUrl);
     }
     await _ensureLocalProxyStarted();
     if (_proxyPort <= 0) return remoteUrl;
@@ -1352,6 +1681,174 @@ class Local115DirectService extends ChangeNotifier {
 
   final _proxyMetaCache = <String, _ProxyMediaInfo>{};
   final _proxyMetaInFlight = <String, Future<_ProxyMediaInfo?>>{};
+
+  /// 115 Multi-Threaded Concurrent Chunk Prefetching & In-Memory Cache Acceleration Engine:
+  /// - 1 MB aligned block size (`_proxyBlockSize = 1 MB`) for fast first-byte delivery.
+  /// - 96-block in-memory LRU cache (`_maxCachedProxyBlocks = 96`, up to 96 MB RAM).
+  /// - 4-thread concurrent sliding-window block prefetcher (`_concurrentBlockPrefetchWindow = 4`)
+  ///   pulling 4 blocks ahead in parallel across pooled keep-alive HTTP connections (capped at
+  ///   `_maxConcurrentInFlightBlocks = 6` to stay safely below 115 CDN's `uc=10` limit).
+  /// - Multi-cursor zone superseding (`_activeStreamCursorsByUrl`) so both Video and Audio
+  ///   cursors in non-interleaved MP4s get concurrent prefetch windows without orphaned loops.
+  static const int _proxyBlockSize = 1024 * 1024;
+  static const int _maxCachedProxyBlocks = 96;
+  static const int _concurrentBlockPrefetchWindow = 4;
+  static const int _maxConcurrentInFlightBlocks = 6;
+  final Map<(String, int), Uint8List> _proxyBlockCache =
+      <(String, int), Uint8List>{};
+  final Map<(String, int), Future<Uint8List?>> _proxyBlockInFlight =
+      <(String, int), Future<Uint8List?>>{};
+  final Map<String, List<_ActiveProxyStreamCursor>> _activeStreamCursorsByUrl =
+      <String, List<_ActiveProxyStreamCursor>>{};
+  int _proxyCacheHits = 0;
+  int _proxyCacheMisses = 0;
+
+  int get proxyBlockSizeBytes => _proxyBlockSize;
+  int get concurrentPrefetchThreadTarget => _concurrentBlockPrefetchWindow;
+  int get activePrefetchWorkerCount =>
+      _proxyBlockInFlight.length + _hlsSegmentInFlight.length;
+  int get cachedBlockCount => _proxyBlockCache.length;
+  int get cachedHlsSegmentCount => _hlsSegmentCache.length;
+  int get proxyCacheHitCount => _proxyCacheHits;
+  int get proxyCacheMissCount => _proxyCacheMisses;
+  int get cachedMemoryBytes {
+    var total = 0;
+    for (final b in _proxyBlockCache.values) {
+      total += b.length;
+    }
+    for (final s in _hlsSegmentCache.values) {
+      total += s.bytes.length;
+    }
+    return total;
+  }
+
+  _ActiveProxyStreamCursor _registerStreamCursor(
+    String targetUrl,
+    int startOffset,
+  ) {
+    final list = _activeStreamCursorsByUrl.putIfAbsent(
+      targetUrl,
+      () => <_ActiveProxyStreamCursor>[],
+    );
+    // Supersede any existing stream cursor on the same track zone (within 3 MB of startOffset),
+    // while preserving independent cursors on another track (e.g. Audio cursor +30..160 MB away).
+    const sameZoneThreshold = 3 * _proxyBlockSize;
+    list.removeWhere((existing) {
+      if ((existing.currentOffset - startOffset).abs() <= sameZoneThreshold) {
+        existing.superseded = true;
+        return true;
+      }
+      return existing.superseded;
+    });
+    while (list.length >= 4) {
+      final oldest = list.removeAt(0);
+      oldest.superseded = true;
+    }
+    final cursor = _ActiveProxyStreamCursor(startOffset);
+    list.add(cursor);
+    return cursor;
+  }
+
+  void _unregisterStreamCursor(
+    String targetUrl,
+    _ActiveProxyStreamCursor cursor,
+  ) {
+    cursor.superseded = true;
+    final list = _activeStreamCursorsByUrl[targetUrl];
+    if (list != null) {
+      list.remove(cursor);
+      if (list.isEmpty) {
+        _activeStreamCursorsByUrl.remove(targetUrl);
+      }
+    }
+  }
+
+  void _putProxyBlockCache((String, int) key, Uint8List bytes) {
+    _proxyBlockCache.remove(key);
+    while (_proxyBlockCache.length >= _maxCachedProxyBlocks) {
+      _proxyBlockCache.remove(_proxyBlockCache.keys.first);
+    }
+    _proxyBlockCache[key] = bytes;
+  }
+
+  Future<Uint8List?> _getOrFetchProxyBlock({
+    required String targetUrl,
+    required Uri uri,
+    required Map<String, String> headers,
+    required int blockIndex,
+    required int rawTotalSize,
+    bool isPrefetch = false,
+  }) async {
+    if (blockIndex < 0) return null;
+    final rawStart = blockIndex * _proxyBlockSize;
+    if (rawStart >= rawTotalSize) return null;
+    final key = (targetUrl, blockIndex);
+    final cached = _proxyBlockCache.remove(key);
+    if (cached != null) {
+      if (!isPrefetch) _proxyCacheHits++;
+      _proxyBlockCache[key] = cached;
+      return cached;
+    }
+    final inflight = _proxyBlockInFlight[key];
+    if (inflight != null) {
+      if (!isPrefetch) _proxyCacheHits++;
+      return await inflight;
+    }
+    if (!isPrefetch) _proxyCacheMisses++;
+    final rawEnd = min(rawTotalSize - 1, rawStart + _proxyBlockSize - 1);
+    final future = _fetchUpstreamRangeChunk(
+      uri: uri,
+      customHeaders: headers,
+      start: rawStart,
+      end: rawEnd,
+    ).then((chunk) {
+      if (chunk == null || chunk.bytes.isEmpty) return null;
+      _putProxyBlockCache(key, chunk.bytes);
+      return chunk.bytes;
+    });
+    _proxyBlockInFlight[key] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_proxyBlockInFlight[key], future)) {
+        _proxyBlockInFlight.remove(key);
+      }
+    }
+  }
+
+  void _scheduleConcurrentBlockPrefetch({
+    required String targetUrl,
+    required Uri uri,
+    required Map<String, String> headers,
+    required int currentBlockIndex,
+    required int rawTotalSize,
+    int windowSize = _concurrentBlockPrefetchWindow,
+  }) {
+    for (var step = 1; step <= windowSize; step++) {
+      final nextIdx = currentBlockIndex + step;
+      if (nextIdx < 0) continue;
+      final rawStart = nextIdx * _proxyBlockSize;
+      if (rawStart >= rawTotalSize) break;
+      final key = (targetUrl, nextIdx);
+      if (_proxyBlockCache.containsKey(key) ||
+          _proxyBlockInFlight.containsKey(key)) {
+        continue;
+      }
+      if (_proxyBlockInFlight.length >= _maxConcurrentInFlightBlocks) {
+        break;
+      }
+      unawaited(
+        _getOrFetchProxyBlock(
+          targetUrl: targetUrl,
+          uri: uri,
+          headers: headers,
+          blockIndex: nextIdx,
+          rawTotalSize: rawTotalSize,
+          isPrefetch: true,
+        ),
+      );
+    }
+  }
 
   Uint8List? getCachedRawHeaderBytes(String remoteUrl) {
     return _proxyMetaCache[remoteUrl]?.rawHeaderChunk;
@@ -1794,16 +2291,138 @@ class Local115DirectService extends ChangeNotifier {
     );
   }
 
+  static const int _maxCachedHlsSegments = 24;
+  static const int _hlsConcurrentPrefetchWindow = 3;
+  final Map<String, ({Uint8List bytes, String contentType})> _hlsSegmentCache =
+      <String, ({Uint8List bytes, String contentType})>{};
+  final Map<String, Future<({Uint8List bytes, String contentType})?>>
+      _hlsSegmentInFlight =
+      <String, Future<({Uint8List bytes, String contentType})?>>{};
+  final Map<String, List<String>> _nextHlsSegmentsByUrl =
+      <String, List<String>>{};
+
+  void _putHlsSegmentCache(
+    String url,
+    ({Uint8List bytes, String contentType}) value,
+  ) {
+    _hlsSegmentCache.remove(url);
+    while (_hlsSegmentCache.length >= _maxCachedHlsSegments) {
+      _hlsSegmentCache.remove(_hlsSegmentCache.keys.first);
+    }
+    _hlsSegmentCache[url] = value;
+  }
+
+  Future<({Uint8List bytes, String contentType})?> _getOrFetchHlsSegment(
+    String targetUrl,
+    Uri uri,
+    Map<String, String> headers, {
+    bool isPrefetch = false,
+  }) async {
+    final cached = _hlsSegmentCache.remove(targetUrl);
+    if (cached != null) {
+      if (!isPrefetch) _proxyCacheHits++;
+      _hlsSegmentCache[targetUrl] = cached;
+      return cached;
+    }
+    final inflight = _hlsSegmentInFlight[targetUrl];
+    if (inflight != null) {
+      if (!isPrefetch) _proxyCacheHits++;
+      return await inflight;
+    }
+    if (!isPrefetch) _proxyCacheMisses++;
+    final future = () async {
+      try {
+        final upstream = await _openProxyUpstream(uri, headers);
+        if (upstream.statusCode != HttpStatus.ok) {
+          await upstream.listen((_) {}).cancel();
+          return null;
+        }
+        final ct =
+            upstream.headers.value(HttpHeaders.contentTypeHeader) ?? 'video/mp2t';
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in upstream.timeout(const Duration(seconds: 18))) {
+          LocalProxyTunnelBridge.recordDownstreamBytes(chunk.length);
+          builder.add(chunk);
+          if (builder.length > 24 * 1024 * 1024) {
+            return null;
+          }
+        }
+        final bytes = builder.takeBytes();
+        if (bytes.isEmpty) return null;
+        final res = (bytes: bytes, contentType: ct);
+        _putHlsSegmentCache(targetUrl, res);
+        return res;
+      } catch (_) {
+        return null;
+      }
+    }();
+    _hlsSegmentInFlight[targetUrl] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_hlsSegmentInFlight[targetUrl], future)) {
+        _hlsSegmentInFlight.remove(targetUrl);
+      }
+    }
+  }
+
+  void _prefetchNextHlsSegments(String currentTargetUrl) {
+    final nextUrls = _nextHlsSegmentsByUrl[currentTargetUrl];
+    if (nextUrls == null || nextUrls.isEmpty) return;
+    for (final nextUrl in nextUrls) {
+      if (_hlsSegmentCache.containsKey(nextUrl) ||
+          _hlsSegmentInFlight.containsKey(nextUrl) ||
+          _hlsSegmentInFlight.length >= _hlsConcurrentPrefetchWindow + 1) {
+        continue;
+      }
+      final nextUri = Uri.tryParse(nextUrl);
+      final nextHeaders = _headersByUrl[nextUrl];
+      if (nextUri == null || nextHeaders == null) continue;
+      unawaited(
+        _getOrFetchHlsSegment(
+          nextUrl,
+          nextUri,
+          nextHeaders,
+          isPrefetch: true,
+        ),
+      );
+    }
+  }
+
   Future<void> _pipeProxyResource(
     HttpRequest request,
     Uri uri,
     Map<String, String> headers,
   ) async {
+    final targetUrl = uri.toString();
+    final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
+    final isPrefetchableSegment =
+        request.method == 'GET' &&
+        rangeHeader == null &&
+        _nextHlsSegmentsByUrl.containsKey(targetUrl);
+
+    if (isPrefetchableSegment) {
+      _prefetchNextHlsSegments(targetUrl);
+      final seg = await _getOrFetchHlsSegment(targetUrl, uri, headers);
+      if (seg != null) {
+        final downstream = request.response;
+        downstream.statusCode = HttpStatus.ok;
+        downstream.bufferOutput = false;
+        downstream.contentLength = seg.bytes.length;
+        downstream.headers.set(HttpHeaders.contentTypeHeader, seg.contentType);
+        downstream.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+        downstream.headers.set('Access-Control-Allow-Origin', '*');
+        downstream.add(seg.bytes);
+        await downstream.close();
+        return;
+      }
+    }
+
     final upstream = await _openProxyUpstream(
       uri,
       headers,
       method: request.method,
-      range: request.headers.value(HttpHeaders.rangeHeader),
+      range: rangeHeader,
     );
     final downstream = request.response;
     downstream.statusCode = upstream.statusCode;
@@ -1924,13 +2543,22 @@ class Local115DirectService extends ChangeNotifier {
       return 'http://127.0.0.1:$_proxyPort/115_stream$ext?u=${Uri.encodeQueryComponent(targetUrl)}';
     }
 
+    final hasAudioMediaTag =
+        playlist.contains('#EXT-X-MEDIA:') && playlist.contains('TYPE=AUDIO');
+    final danglingAudioGroupAttr = RegExp(r',?\s*AUDIO="[^"]*"');
     final uriAttr = RegExp(r'URI="([^"]+)"');
     final output = StringBuffer();
+    final mediaSegmentTargets = <String>[];
     var nextIsPlaylist = false;
     for (final rawLine in const LineSplitter().convert(playlist)) {
-      final line = rawLine.trim();
+      var line = rawLine.trim();
       if (line.startsWith('#')) {
-        if (line.startsWith('#EXT-X-STREAM-INF:')) nextIsPlaylist = true;
+        if (line.startsWith('#EXT-X-STREAM-INF:')) {
+          nextIsPlaylist = true;
+          if (!hasAudioMediaTag) {
+            line = line.replaceAll(danglingAudioGroupAttr, '');
+          }
+        }
         final playlistTag = line.startsWith('#EXT-X-MEDIA:') ||
             line.startsWith('#EXT-X-I-FRAME-STREAM-INF:') ||
             line.startsWith('#EXT-X-IMAGE-STREAM-INF:') ||
@@ -1939,8 +2567,29 @@ class Local115DirectService extends ChangeNotifier {
           return 'URI="${wrapResource(match[1]!, playlist: playlistTag)}"';
         }));
       } else if (line.isNotEmpty) {
+        final target = base.resolve(line);
+        final isChildPlaylist = nextIsPlaylist || _isHlsUrl(target);
+        if (!isChildPlaylist &&
+            (target.scheme == 'http' || target.scheme == 'https')) {
+          mediaSegmentTargets.add(target.toString());
+        }
         output.writeln(wrapResource(line, playlist: nextIsPlaylist));
         nextIsPlaylist = false;
+      }
+    }
+
+    if (mediaSegmentTargets.isNotEmpty) {
+      if (_nextHlsSegmentsByUrl.length > 2048) {
+        _nextHlsSegmentsByUrl.clear();
+      }
+      for (var i = 0; i < mediaSegmentTargets.length; i++) {
+        final next = <String>[];
+        for (var k = 1; k <= _hlsConcurrentPrefetchWindow; k++) {
+          if (i + k < mediaSegmentTargets.length) {
+            next.add(mediaSegmentTargets[i + k]);
+          }
+        }
+        _nextHlsSegmentsByUrl[mediaSegmentTargets[i]] = next;
       }
     }
 
@@ -2090,31 +2739,90 @@ class Local115DirectService extends ChangeNotifier {
           isCancelled: () => disconnected,
         );
       } else if (cursor <= range.end && isLargeStreamVideo && !disconnected) {
-        // Stream large video range requests (> 16 MB) continuously over a single upstream
-        // HTTP 206 Range connection (just like ExoPlayer / IJKPlayer HttpDataSource)
-        // instead of slicing into 25,000+ separate 2 MB HTTP requests for a 50 GB file!
-        final upstream = await _openProxyUpstream(
-          uri,
-          headers,
-          range: 'bytes=$cursor-${range.end}',
-        );
-        if (upstream.statusCode == HttpStatus.partialContent ||
-            (cursor == 0 && upstream.statusCode == HttpStatus.ok)) {
-          await for (final chunk in upstream) {
-            if (disconnected) {
-              try {
-                final sock = await upstream.detachSocket();
-                sock.destroy();
-              } catch (_) {}
+        // 115 Multi-Threaded Concurrent Chunk Prefetching & 96 MB In-Memory LRU Cache Engine:
+        // - Splits upstream file reads into 1 MB aligned blocks cached in a 96 MB LRU RAM cache.
+        // - Concurrently prefetches up to 4 blocks ahead (`_concurrentBlockPrefetchWindow = 4`)
+        //   across pooled keep-alive HTTP connections.
+        // - Uses multi-cursor zone superseding (`_registerStreamCursor`) so both Video and Audio
+        //   cursors in non-interleaved MP4s coexist in RAM without spawning orphaned stream loops.
+        final rawTotalSize = meta.totalSize + meta.stripPrefixBytes;
+        final isLongOpenRange = (range.end - cursor + 1) > 2 * _proxyBlockSize;
+        final streamCursor = isLongOpenRange
+            ? _registerStreamCursor(targetUrl, cursor)
+            : null;
+        const downstreamSubSliceSize = 64 * 1024;
+        const initialFastBurstBytes = 256 * 1024;
+        var totalSentOnRequest = 0;
+        var bytesSinceLastYield = 0;
+        try {
+          while (cursor <= range.end &&
+              !disconnected &&
+              !(streamCursor?.superseded ?? false)) {
+            streamCursor?.currentOffset = cursor;
+            final rawOffset = cursor + meta.stripPrefixBytes;
+            final blockIndex = rawOffset ~/ _proxyBlockSize;
+            final offsetInBlock = rawOffset % _proxyBlockSize;
+
+            // Fire 4-thread concurrent background block prefetchers ahead of cursor!
+            _scheduleConcurrentBlockPrefetch(
+              targetUrl: targetUrl,
+              uri: uri,
+              headers: headers,
+              currentBlockIndex: blockIndex,
+              rawTotalSize: rawTotalSize,
+            );
+
+            final blockBytes = await _getOrFetchProxyBlock(
+              targetUrl: targetUrl,
+              uri: uri,
+              headers: headers,
+              blockIndex: blockIndex,
+              rawTotalSize: rawTotalSize,
+            );
+            if (blockBytes == null ||
+                offsetInBlock >= blockBytes.length ||
+                disconnected ||
+                (streamCursor?.superseded ?? false)) {
               break;
             }
-            LocalProxyTunnelBridge.recordDownstreamBytes(chunk.length);
-            response.add(chunk);
+            final maxFromBlock = min(
+              blockBytes.length - offsetInBlock,
+              range.end - cursor + 1,
+            );
+            if (maxFromBlock <= 0) break;
+            var blockWritten = 0;
+            while (blockWritten < maxFromBlock &&
+                !disconnected &&
+                !(streamCursor?.superseded ?? false)) {
+              final step =
+                  min(downstreamSubSliceSize, maxFromBlock - blockWritten);
+              final subView = Uint8List.sublistView(
+                blockBytes,
+                offsetInBlock + blockWritten,
+                offsetInBlock + blockWritten + step,
+              );
+              LocalProxyTunnelBridge.recordDownstreamBytes(step);
+              response.add(subView);
+              await response.flush();
+              blockWritten += step;
+              cursor += step;
+              totalSentOnRequest += step;
+              bytesSinceLastYield += step;
+              streamCursor?.currentOffset = cursor;
+              if (isLongOpenRange &&
+                  totalSentOnRequest >= initialFastBurstBytes &&
+                  bytesSinceLastYield >= 128 * 1024) {
+                bytesSinceLastYield = 0;
+                await Future<void>.delayed(const Duration(milliseconds: 1));
+              }
+            }
           }
-        } else {
-          await upstream.listen((_) {}).cancel();
+        } finally {
+          if (streamCursor != null) {
+            _unregisterStreamCursor(targetUrl, streamCursor);
+          }
         }
-      } else {
+      } else if (cursor <= range.end && !disconnected) {
         const chunkSize = 2 * 1024 * 1024;
         while (cursor <= range.end && !disconnected) {
           final rawStart = cursor + meta.stripPrefixBytes;
@@ -2616,7 +3324,9 @@ class Local115DirectService extends ChangeNotifier {
     if (!hasLocalCookie) {
       await syncCookieFromServerIfNeeded(api);
     }
-    final cleanName = fileName.replaceAll(RegExp(r'[/\\:]'), '_').trim();
+    final cleanName = ApiClient.deduplicateRepeatedFileExtension(
+      fileName.replaceAll(RegExp(r'[/\\:]'), '_').trim(),
+    );
     final effectiveName = cleanName.isEmpty
         ? '115云下载_${DateTime.now().millisecondsSinceEpoch ~/ 1000}'
         : cleanName;
@@ -2776,6 +3486,9 @@ class Local115DirectService extends ChangeNotifier {
     required String accelCid,
     String? telegramByteStreamUrl,
   }) async {
+    final normalizedEffectiveName = ApiClient.normalizeDownloadTaskName(
+      effectiveName,
+    );
     final isTestEnv =
         !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
     final maxPolls = isTestEnv ? 1 : 240;
@@ -2787,7 +3500,12 @@ class Local115DirectService extends ChangeNotifier {
           matched = tasks.where((t) => t.id == taskId).firstOrNull;
         }
         matched ??= tasks
-            .where((t) => t.url == cleanUrl || t.name == effectiveName)
+            .where(
+              (t) =>
+                  t.url == cleanUrl ||
+                  t.name == effectiveName ||
+                  t.name == normalizedEffectiveName,
+            )
             .firstOrNull;
         if (matched != null) {
           if (matched.uploaded115 || matched.uploading115) {
@@ -2852,7 +3570,9 @@ class Local115DirectService extends ChangeNotifier {
   }) async {
     await ensureInitialized();
     final pipelineId = ++_activePipelineId;
-    final cleanName = videoName.replaceAll(RegExp(r'[/\\:]'), '_').trim();
+    final cleanName = ApiClient.normalizeDownloadTaskName(
+      videoName.replaceAll(RegExp(r'[/\\:]'), '_').trim(),
+    );
     final taskTitle = cleanName.isEmpty
         ? '115加速_${DateTime.now().millisecondsSinceEpoch}'
         : cleanName;
@@ -3371,9 +4091,14 @@ class Local115DirectService extends ChangeNotifier {
     String rawOutputFile, {
     required String fallbackTaskName,
   }) {
-    final clean = rawOutputFile.trim();
+    final clean = ApiClient.deduplicateRepeatedFileExtension(
+      rawOutputFile.trim(),
+    );
     if (clean.isEmpty) {
-      return 'downloads/$fallbackTaskName.mp4';
+      final cleanFallback = ApiClient.normalizeDownloadTaskName(
+        fallbackTaskName,
+      );
+      return 'downloads/$cleanFallback.mp4';
     }
     if (clean.toLowerCase().endsWith('.mp4')) return clean;
     final normalized = clean.replaceAll('\\', '/');

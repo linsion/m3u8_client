@@ -419,7 +419,8 @@ class AppState extends ChangeNotifier {
       _activeReadingAtBottom = atBottom;
     }
     telegramNotifications.reconcileReadingState();
-    if (becameForeground || becameViewActive) {
+    if ((becameForeground || becameViewActive) &&
+        !telegramNotifications.isConnected) {
       unawaited(telegramNotifications.refreshAccountsAndConnect());
     }
   }
@@ -438,19 +439,31 @@ class AppState extends ChangeNotifier {
 
     final bgAt = _lastBackgroundedAt;
     _lastBackgroundedAt = null;
+    updateTelegramReadingContext(isAppForeground: true);
+
+    // On desktop (Windows / macOS / Linux), clicking back into an unfocused window
+    // transitions `AppLifecycleState.inactive -> resumed` without ever entering `paused`/`hidden`
+    // (`bgAt == null`). Do NOT tear down active HTTP connections or rebuild the entire app tree
+    // on mere window-focus clicks!
+    if (bgAt == null &&
+        (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
+      return;
+    }
+
     final bgDuration =
         bgAt != null ? DateTime.now().difference(bgAt) : Duration.zero;
+    final isLongBackground = bgAt == null || bgDuration.inSeconds >= 10;
 
-    api.resetHttpClientPool(forceClose: true, clearTransientCaches: true);
-    Local115DirectService.instance.resetAfterBackground(
-      clearCaches: bgDuration.inSeconds >= 25,
-    );
-    unawaited(SmbClientService.instance.resetAllSessions());
-    await proxyService.handleAppResumed(backgroundDuration: bgDuration);
-    api.resetHttpClientPool(forceClose: false);
+    if (isLongBackground) {
+      api.resetHttpClientPool(forceClose: false, clearTransientCaches: true);
+      Local115DirectService.instance.resetAfterBackground(
+        clearCaches: bgDuration.inSeconds >= 25,
+      );
+      unawaited(SmbClientService.instance.resetAllSessions());
+      await proxyService.handleAppResumed(backgroundDuration: bgDuration);
+      _networkResumeEpoch++;
+    }
 
-    _networkResumeEpoch++;
-    updateTelegramReadingContext(isAppForeground: true);
     notifyListeners();
 
     if (!_isAuthenticated || _disposed) return;

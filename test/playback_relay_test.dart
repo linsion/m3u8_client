@@ -327,11 +327,16 @@ void main() {
           if (start == 0) {
             response.add(List<int>.filled(length, 0));
           } else {
-            const prefix = 16 * 1024;
-            response.add(List<int>.generate(prefix, (i) => (start + i) % 251));
+            const prefix = 64 * 1024;
+            final sendLen = prefix < length ? prefix : length;
+            response.add(
+              List<int>.generate(sendLen, (i) => (start + i) % 251),
+            );
             await response.flush();
-            await finish.future;
-            response.add(List<int>.filled(length - prefix, 0));
+            if (sendLen < length) {
+              await finish.future;
+              response.add(List<int>.filled(length - sendLen, 0));
+            }
           }
           await response.close();
         } catch (_) {
@@ -368,6 +373,26 @@ void main() {
         }
       }
       expect(requestedOffsets, [0, audioStart, videoStart]);
+
+      // When the ahead track advances into its next 2MB block at an unaligned
+      // offset (+38KB), it aligns the upstream fetch to the block boundary (0)
+      // so the trailing track's cross-block frame reading from byte 0 of that
+      // same block hits the cache without cancelling and re-fetching.
+      const nextBlockStart = blockSize * 3;
+      const audioInBlock3 = nextBlockStart + 38215;
+      const videoAtBlock3Start = nextBlockStart;
+      for (final position in [audioInBlock3, videoAtBlock3Start]) {
+        final client = HttpClient();
+        try {
+          final response = await request(client, url, range: 'bytes=$position-');
+          expect(response.statusCode, HttpStatus.partialContent);
+          final first = await response.first.timeout(const Duration(seconds: 3));
+          expect(first.first, position % 251);
+        } finally {
+          client.close(force: true);
+        }
+      }
+      expect(requestedOffsets, [0, audioStart, videoStart, nextBlockStart]);
     },
   );
 

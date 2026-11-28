@@ -115,14 +115,37 @@ class ApiClient {
         error is TimeoutException;
   }
 
+  Future<void>? _networkPoolRecoveryInFlight;
+  int _lastNetworkPoolRecoveryMs = 0;
+
   Future<void> _recoverNetworkPoolBeforeRetry() async {
-    resetHttpClientPool(forceClose: true, clearTransientCaches: true);
-    final svc = _proxyService;
-    if (svc != null) {
-      try {
-        await svc.ensureLocalBridgesHealthy(resetHttpClients: true);
-      } catch (_) {}
-      resetHttpClientPool(forceClose: false);
+    final inflight = _networkPoolRecoveryInFlight;
+    if (inflight != null) {
+      await inflight;
+      return;
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (nowMs - _lastNetworkPoolRecoveryMs < 3000) {
+      return;
+    }
+    _lastNetworkPoolRecoveryMs = nowMs;
+    final fut = () async {
+      // Swap to a fresh HttpClient pool without force-aborting other concurrent in-flight requests
+      resetHttpClientPool(forceClose: false, clearTransientCaches: true);
+      final svc = _proxyService;
+      if (svc != null && svc.proxyEnabled) {
+        try {
+          await svc.ensureLocalBridgesHealthy(resetHttpClients: false);
+        } catch (_) {}
+      }
+    }();
+    _networkPoolRecoveryInFlight = fut;
+    try {
+      await fut;
+    } finally {
+      if (identical(_networkPoolRecoveryInFlight, fut)) {
+        _networkPoolRecoveryInFlight = null;
+      }
     }
   }
 
@@ -2697,6 +2720,46 @@ class ApiClient {
     return tasks;
   }
 
+  static final RegExp _duplicateMediaExtensionRegex = RegExp(
+    r'(\.(?:mp4|mkv|ts|m3u8|mov|flv|webm|avi|rmvb|rm|wmv|m4v|3gp|mpg|mpeg|vob|ogv|iso|mp3|m4a|flac|wav|wave|aac|ogg|oga|opus|wma|ape|alac|aiff|aif|dsf|dff|wv|tta|tak|ac3|dts|mka|amr|mid|midi|jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|ico|tif|tiff|zip|rar|7z|tar|gz|bz2|xz|pdf|txt|srt|ass|ssa|vtt|lrc|apk|dmg|exe|msi))(?:\1)+$',
+    caseSensitive: false,
+  );
+
+  static final RegExp _knownDownloadTitleExtensionRegex = RegExp(
+    r'\.(?:mp4|mkv|ts|m3u8|mov|flv|webm|avi|rmvb|rm|wmv|m4v|3gp|mpg|mpeg|vob|ogv|iso|mp3|m4a|flac|wav|wave|aac|ogg|oga|opus|wma|ape|alac|aiff|aif|dsf|dff|wv|tta|tak|ac3|dts|mka|amr|mid|midi|jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|ico|tif|tiff|zip|rar|7z|tar|gz|bz2|xz|pdf|txt|srt|ass|ssa|vtt|lrc|apk|dmg|exe|msi)$',
+    caseSensitive: false,
+  );
+
+  /// Deduplicates repeated trailing file extensions (e.g. `xxx.mp4.mp4` -> `xxx.mp4`).
+  static String deduplicateRepeatedFileExtension(String rawName) {
+    var result = rawName.trim();
+    while (true) {
+      final next = result.replaceFirstMapped(
+        _duplicateMediaExtensionRegex,
+        (m) => m.group(1)!,
+      );
+      if (next == result) break;
+      result = next;
+    }
+    return result;
+  }
+
+  /// Normalizes a task name before sending to `/api/download` so the backend server
+  /// (which automatically appends the media file extension like `.mp4` to `name`)
+  /// never produces duplicate extensions such as `xxx.mp4.mp4`.
+  static String normalizeDownloadTaskName(String rawName) {
+    final deduped = deduplicateRepeatedFileExtension(rawName);
+    if (deduped.isEmpty) return deduped;
+    final match = _knownDownloadTitleExtensionRegex.firstMatch(deduped);
+    if (match != null && match.start > 0) {
+      final stripped = deduped.substring(0, match.start).trim();
+      if (stripped.isNotEmpty) {
+        return stripped;
+      }
+    }
+    return deduped;
+  }
+
   /// Create a download task and return its task ID (or `duplicate_of_task_id` if deduplicated)
   Future<String?> createDownloadTask({
     required String url,
@@ -2706,11 +2769,12 @@ class ApiClient {
     String? telegramAccountId,
     bool forceDuplicate = false,
   }) async {
+    final normalizedName = normalizeDownloadTaskName(name);
     final data = await _postJson(
       '/api/download',
       body: {
         'url': url.trim(),
-        'name': name.trim(),
+        'name': normalizedName,
         if (headers != null && headers.isNotEmpty) 'headers': headers,
         if (videoContext != null) 'video_context': videoContext,
         if (telegramAccountId != null && telegramAccountId.isNotEmpty)

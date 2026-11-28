@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -264,6 +265,209 @@ void main() {
       expect(resp2.statusCode, HttpStatus.partialContent);
       expect(await collect(resp2), payload.sublist(0, 32));
       expect(probeCount, 2);
+    },
+  );
+
+  test(
+    'Local115DirectService multi-cursor 2MB block cache eliminates upstream Range ping-pong for non-interleaved MP4s like mushang5.mp4',
+    () async {
+      const totalSize = 20 * 1024 * 1024; // 20 MB synthetic MP4
+      int upstreamDataBlockHits = 0;
+
+      final upstreamServer = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(() async {
+        await upstreamServer.close(force: true);
+      });
+
+      upstreamServer.listen((req) async {
+        final rangeHdr = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+        final match = RegExp(r'^bytes=(\d+)-(\d*)$').firstMatch(rangeHdr);
+        int start = 0;
+        int end = totalSize - 1;
+        if (match != null) {
+          start = int.parse(match[1]!);
+          if (match[2]!.isNotEmpty) {
+            end = min(totalSize - 1, int.parse(match[2]!));
+          }
+        }
+        if (start >= 2 * 1024 * 1024) {
+          upstreamDataBlockHits++;
+        }
+        final len = end - start + 1;
+        final buf = Uint8List(len);
+        for (int i = 0; i < len; i++) {
+          buf[i] = ((start + i) ~/ 1024) & 0xFF;
+        }
+        req.response.statusCode = HttpStatus.partialContent;
+        req.response.contentLength = len;
+        req.response.headers.set(HttpHeaders.contentTypeHeader, 'video/mp4');
+        req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+        req.response.headers.set(
+          HttpHeaders.contentRangeHeader,
+          'bytes $start-$end/$totalSize',
+        );
+        req.response.add(buf);
+        await req.response.close();
+      });
+
+      final remoteUrl =
+          'http://127.0.0.1:${upstreamServer.port}/mushang5_non_interleaved.mp4';
+      final proxyUrl = await service.wrapWithLocal115HeaderProxy(
+        remoteUrl,
+        const {'User-Agent': '115Browser/27.0.5.7'},
+        extHint: '.mp4',
+        forceRefresh: true,
+      );
+
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+
+      Future<Uint8List> readProxyRange(int start, int length) async {
+        final resp = await fetch(
+          client,
+          proxyUrl,
+          range: 'bytes=$start-${start + length - 1}',
+        );
+        expect(resp.statusCode, HttpStatus.partialContent);
+        return Uint8List.fromList(await collect(resp));
+      }
+
+      // Simulate 16 alternating Video (around 4.2 MB, Block #2) and Audio (around 14.5 MB, Block #7) reads
+      var videoPos = 4 * 1024 * 1024 + 131072; // inside 2MB Block #2
+      var audioPos = 14 * 1024 * 1024 + 262144; // inside 2MB Block #7
+      for (int i = 0; i < 8; i++) {
+        final vBytes = await readProxyRange(videoPos, 16384);
+        expect(vBytes.length, 16384);
+        expect(vBytes[0], (videoPos ~/ 1024) & 0xFF);
+        videoPos += 16384;
+
+        final aBytes = await readProxyRange(audioPos, 1024);
+        expect(aBytes.length, 1024);
+        expect(aBytes[0], (audioPos ~/ 1024) & 0xFF);
+        audioPos += 1024;
+      }
+
+      // 16 alternating Video/Audio Range requests across a 10+ MB gap only fetch
+      // the active Video/Audio 1 MB blocks plus the 4-thread concurrent prefetch window,
+      // while all 14 subsequent alternating frame reads hit RAM cache directly!
+      expect(upstreamDataBlockHits, lessThanOrEqualTo(10));
+      expect(service.cachedBlockCount, greaterThanOrEqualTo(2));
+      expect(service.cachedMemoryBytes, greaterThanOrEqualTo(2 * 1024 * 1024));
+      expect(service.proxyCacheHitCount, greaterThanOrEqualTo(14));
+    },
+  );
+
+  test(
+    'Local115DirectService.computeMaxMp4AudioVideoByteGap detects broken stsc non-interleaved MP4s like mushang5.mp4',
+    () {
+      Uint8List box(String type, List<int> payload) {
+        final total = 8 + payload.length;
+        final out = Uint8List(total);
+        final bd = ByteData.sublistView(out);
+        bd.setUint32(0, total);
+        out.setRange(4, 8, ascii.encode(type));
+        out.setRange(8, total, payload);
+        return out;
+      }
+
+      Uint8List buildTrak({
+        required String handler,
+        required int timescale,
+        required int sampleDelta,
+        required int sampleCount,
+        required List<int> stcoOffsets,
+        required int samplesPerChunk,
+      }) {
+        final mdhdPayload = Uint8List(24);
+        ByteData.sublistView(mdhdPayload).setUint32(12, timescale);
+
+        final hdlrPayload = Uint8List(24);
+        hdlrPayload.setRange(8, 12, ascii.encode(handler));
+
+        final stcoPayload = Uint8List(8 + stcoOffsets.length * 4);
+        final stcoBd = ByteData.sublistView(stcoPayload);
+        stcoBd.setUint32(4, stcoOffsets.length);
+        for (int i = 0; i < stcoOffsets.length; i++) {
+          stcoBd.setUint32(8 + i * 4, stcoOffsets[i]);
+        }
+
+        final stscPayload = Uint8List(20);
+        final stscBd = ByteData.sublistView(stscPayload);
+        stscBd.setUint32(4, 1);
+        stscBd.setUint32(8, 1);
+        stscBd.setUint32(12, samplesPerChunk);
+        stscBd.setUint32(16, 1);
+
+        final sttsPayload = Uint8List(16);
+        final sttsBd = ByteData.sublistView(sttsPayload);
+        sttsBd.setUint32(4, 1);
+        sttsBd.setUint32(8, sampleCount);
+        sttsBd.setUint32(12, sampleDelta);
+
+        final stbl = box('stbl', [
+          ...box('stco', stcoPayload),
+          ...box('stsc', stscPayload),
+          ...box('stts', sttsPayload),
+        ]);
+        final minf = box('minf', stbl);
+        final mdia = box('mdia', [
+          ...box('mdhd', mdhdPayload),
+          ...box('hdlr', hdlrPayload),
+          ...minf,
+        ]);
+        return box('trak', mdia);
+      }
+
+      // 1) Normal well-interleaved MP4: video and audio offsets at the same timestamp are 32 KB apart
+      final normalMoov = box('moov', [
+        ...buildTrak(
+          handler: 'vide',
+          timescale: 1000,
+          sampleDelta: 1000,
+          sampleCount: 3,
+          stcoOffsets: [1000, 1000000, 2000000],
+          samplesPerChunk: 1,
+        ),
+        ...buildTrak(
+          handler: 'soun',
+          timescale: 1000,
+          sampleDelta: 1000,
+          sampleCount: 3,
+          stcoOffsets: [33000, 1032000, 2032000],
+          samplesPerChunk: 1,
+        ),
+      ]);
+      expect(
+        Local115DirectService.computeMaxMp4AudioVideoByteGap(normalMoov),
+        32000,
+      );
+
+      // 2) Broken non-interleaved MP4 (like mushang5.mp4): audio offset for t=2s is 160 MB ahead of video!
+      final brokenMoov = box('moov', [
+        ...buildTrak(
+          handler: 'vide',
+          timescale: 1000,
+          sampleDelta: 1000,
+          sampleCount: 3,
+          stcoOffsets: [1000, 1000000, 2000000],
+          samplesPerChunk: 1,
+        ),
+        ...buildTrak(
+          handler: 'soun',
+          timescale: 1000,
+          sampleDelta: 1000,
+          sampleCount: 3,
+          stcoOffsets: [33000, 45000000, 162000000],
+          samplesPerChunk: 1,
+        ),
+      ]);
+      expect(
+        Local115DirectService.computeMaxMp4AudioVideoByteGap(brokenMoov),
+        160000000,
+      );
     },
   );
 }

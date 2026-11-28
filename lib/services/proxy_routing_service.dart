@@ -2353,9 +2353,9 @@ class LocalProxyTunnelBridge {
   static const int _tgLookaheadBlocks = 10;
   static const int _tgMaxBehindBlocks = 2;
   // Bound reusable data per playback session, including blocks from both tracks.
-  static const int _tgRetainedBlocks = 16;
-  static const int _tgDetachedReadLimit = 2;
-  static const int _tgForwardReadSlack = 64 * 1024;
+  static const int _tgRetainedBlocks = 18;
+  static const int _tgDetachedReadLimit = 3;
+  static const int _tgForwardReadSlack = 512 * 1024;
   static const Duration _tgLookaheadSettle = Duration(milliseconds: 200);
   static final _contentRangePattern = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$');
   final _tgStitchSessions = <_TelegramSessionKey, _TelegramParallelStitchSession>{};
@@ -4522,15 +4522,30 @@ class LocalProxyTunnelBridge {
           final blockStart = index * _tgBlockSize;
           final startOffset = cursor - blockStart;
           if (session.playheadReader == client) {
-            if (cursor == range.start &&
-                (index - session.playhead).abs() > _tgLookaheadBlocks) {
-              // Returning to an already used region often means the demuxer is
-              // alternating between tracks, rather than seeking to a new time.
+            if (cursor == range.start && index != session.playhead) {
+              // Returning to an already used region or advancing a second track
+              // into its next block means the demuxer is alternating between
+              // non-interleaved tracks rather than seeking to a new time.
               final cached = session.blocks[index];
-              session.alternatePlayhead =
-                  cached != null && cached.requestedByPlayer && !cached.failed
-                      ? session.playhead
-                      : null;
+              final prevBlock = session.blocks[index - 1];
+              final isTrackAlternation =
+                  (cached != null &&
+                      cached.requestedByPlayer &&
+                      !cached.failed) ||
+                  (prevBlock != null &&
+                      prevBlock.requestedByPlayer &&
+                      !prevBlock.failed);
+              if ((index - session.playhead).abs() > _tgLookaheadBlocks) {
+                session.alternatePlayhead =
+                    isTrackAlternation ? session.playhead : null;
+              } else if (isTrackAlternation) {
+                final previousPlayheadBlock = session.blocks[session.playhead];
+                if (previousPlayheadBlock != null &&
+                    previousPlayheadBlock.requestedByPlayer &&
+                    !previousPlayheadBlock.failed) {
+                  session.alternatePlayhead = session.playhead;
+                }
+              }
             } else if (index - range.start ~/ _tgBlockSize >= 2) {
               session.alternatePlayhead = null;
             }
@@ -4538,12 +4553,22 @@ class LocalProxyTunnelBridge {
             session.playheadOffset = startOffset;
             if (cursor == range.start) _trimTelegramStitchBlocks(session);
           }
+          final prevRequestedBlock = session.blocks[index - 1];
+          final alignToBlockStart =
+              followsPlayback &&
+              prevRequestedBlock != null &&
+              prevRequestedBlock.requestedByPlayer &&
+              !prevRequestedBlock.failed;
+          final effectiveStartOffset = alignToBlockStart ? 0 : startOffset;
           final block = _ensureTelegramStitchBlock(
             session,
             index,
-            startOffset: startOffset,
+            startOffset: effectiveStartOffset,
+            readOffset: startOffset,
             prioritizeOffset:
-                followsPlayback && cursor == range.start && startOffset > 0,
+                followsPlayback &&
+                cursor == range.start &&
+                effectiveStartOffset > 0,
             preserveLaterBlock: !followsPlayback,
           );
           block.readers++;
@@ -4649,18 +4674,21 @@ class LocalProxyTunnelBridge {
     _TelegramParallelStitchSession session,
     int index, {
     int startOffset = 0,
+    int? readOffset,
     bool prioritizeOffset = false,
     bool preserveLaterBlock = false,
   }) {
+    final targetReadOffset = readOffset ?? startOffset;
     final existing = session.blocks[index];
     if (existing != null &&
         !existing.failed &&
-        startOffset >= existing.startOffset &&
+        targetReadOffset >= existing.startOffset &&
         (!prioritizeOffset ||
-            existing.startOffset == startOffset ||
-            existing.availableEnd > startOffset ||
+            existing.startOffset == targetReadOffset ||
+            existing.availableEnd > targetReadOffset ||
             (existing.requestedByPlayer &&
-                startOffset - existing.availableEnd <= _tgForwardReadSlack))) {
+                targetReadOffset - existing.availableEnd <=
+                    _tgForwardReadSlack))) {
       session.blocks.remove(index);
       session.blocks[index] = existing;
       return existing;
@@ -4697,7 +4725,8 @@ class LocalProxyTunnelBridge {
       if (block.readers > 0 ||
           index == session.playhead ||
           (index > session.playhead && index <= maxAhead) ||
-          (alternate != null && index == alternate + 1) ||
+          (alternate != null &&
+              (index == alternate || index == alternate + 1)) ||
           (block.requestedByPlayer && !block.failed) ||
           (block.complete &&
               (index == 0 ||
@@ -4727,10 +4756,12 @@ class LocalProxyTunnelBridge {
     var excess = session.blocks.length - _tgRetainedBlocks;
     if (excess <= 0) return;
     final last = (session.totalSize - 1) ~/ _tgBlockSize;
+    final alternate = session.alternatePlayhead;
     session.blocks.removeWhere((index, block) {
       if (excess == 0 ||
           block.readers > 0 ||
           index == session.playhead ||
+          index == alternate ||
           (block.complete && (index == 0 || index == last))) {
         return false;
       }
@@ -4742,7 +4773,7 @@ class LocalProxyTunnelBridge {
 
   void _limitTelegramDetachedReads(_TelegramParallelStitchSession session) {
     // Demuxers close and reopen HTTP ranges when alternating between tracks.
-    // Keep the two most recent demanded blocks filling across these switches.
+    // Keep the most recent demanded blocks filling across these switches.
     var remaining = _tgDetachedReadLimit;
     for (final block in session.blocks.values.toList().reversed) {
       if (block.readers > 0 ||
@@ -4780,6 +4811,18 @@ class LocalProxyTunnelBridge {
       if (block == null ||
           (block.complete && !block.requestedByPlayer && block.startOffset > 0)) {
         _ensureTelegramStitchBlock(session, index);
+      }
+    }
+    final alternate = session.alternatePlayhead;
+    if (alternate != null &&
+        alternate + 1 <= session.playheadEnd &&
+        session.transfers.length < _tgMaxWorkersPerSession) {
+      final altNext = session.blocks[alternate + 1];
+      if (altNext == null ||
+          (altNext.complete &&
+              !altNext.requestedByPlayer &&
+              altNext.startOffset > 0)) {
+        _ensureTelegramStitchBlock(session, alternate + 1);
       }
     }
     _evictTelegramBlocks(session);

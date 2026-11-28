@@ -271,11 +271,25 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
   Future<void> _sniffClipboardOnResume() async {
     try {
-      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      final data = await Clipboard.getData(
+        Clipboard.kTextPlain,
+      ).timeout(const Duration(milliseconds: 350));
       final raw = data?.text?.trim() ?? '';
-      if (raw.isEmpty || raw == _lastSniffedClipboardUrl) return;
+      // Avoid scanning huge clipboard payloads (e.g. logs, base64, code, tables)
+      // that could stall the main UI isolate on window focus click.
+      if (raw.isEmpty ||
+          raw.length > 2048 ||
+          raw == _lastSniffedClipboardUrl) {
+        return;
+      }
+      final lower = raw.toLowerCase();
+      if (!lower.contains('http://') &&
+          !lower.contains('https://') &&
+          !lower.contains('magnet:?xt=')) {
+        return;
+      }
       final match = RegExp(
-        r'(https?://[^\s"<>]+?\.(?:m3u8|mp4|mkv|flv|mov)(?:\?[^\s"<>]*)?|magnet:\?xt=urn:btih:[^\s"<>]+)',
+        r'(https?://[^\s"<>]{3,512}\.(?:m3u8|mp4|mkv|flv|mov)(?:\?[^\s"<>]{0,512})?|magnet:\?xt=urn:btih:[^\s"<>]{8,256})',
         caseSensitive: false,
       ).firstMatch(raw);
       if (match == null || !mounted) return;
