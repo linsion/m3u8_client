@@ -362,17 +362,21 @@ class _TelegramScreenState extends State<TelegramScreen> {
   TelegramChat? _selectedChat;
   bool _userExitedChat = false;
 
+  bool _isDisposing = false;
+
   bool get _isMobileLayout {
     final isMobilePlatform =
         (Platform.isAndroid || Platform.isIOS) && !widget.appState.isHardwareTv;
-    if (!mounted) return isMobilePlatform;
-    final mq = MediaQuery.maybeSizeOf(context);
-    if (mq != null) {
-      if (isMobilePlatform && mq.shortestSide < 600) {
-        return true;
+    if (!mounted || _isDisposing) return isMobilePlatform;
+    try {
+      final mq = MediaQuery.maybeSizeOf(context);
+      if (mq != null) {
+        if (isMobilePlatform && mq.shortestSide < 600) {
+          return true;
+        }
+        return mq.width < 860 && !(widget.appState.tvMode && mq.width >= 760);
       }
-      return mq.width < 860 && !(widget.appState.tvMode && mq.width >= 760);
-    }
+    } catch (_) {}
     return isMobilePlatform;
   }
 
@@ -2213,6 +2217,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
   @override
   void dispose() {
+    _isDisposing = true;
     NativeUtilsChannelHub.removeListener(_handleNativeUtilsMethodCall);
     CloudMusicController.unregisterExternalAudioStopper(
       _stopAndCloseAudioPlayer,
