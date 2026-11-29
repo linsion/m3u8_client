@@ -6391,13 +6391,6 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
   }
 
   Widget _buildInteractiveVideoStage({required bool isMobileDialog}) {
-    final showCenterTransport = _controlsVisible &&
-        !_isScreenLocked &&
-        !_isResolvingInitial &&
-        !_isBuffering &&
-        !_isHorizontalSeeking &&
-        !_isVerticalAdjusting;
-
     return LayoutBuilder(
       builder: (context, stageConstraints) {
         final stageW = stageConstraints.maxWidth.clamp(220.0, 1920.0);
@@ -6702,86 +6695,6 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
                         ],
                       ),
                     ),
-                  ),
-                )
-              // VidHub Center Transport Buttons (⏪ 10s   ▶/⏸   ⏩ 10s)
-              else if (showCenterTransport)
-                Center(
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      // -10s circle button
-                      GestureDetector(
-                        onTap: () => _seekRelativeSeconds(-10),
-                        child: Container(
-                          width: 48,
-                          height: 48,
-                          decoration: BoxDecoration(
-                            color: const Color(0xA60B111E),
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: Colors.white.withValues(alpha: 0.22),
-                            ),
-                          ),
-                          alignment: Alignment.center,
-                          child: const Icon(
-                            Icons.replay_10_rounded,
-                            color: Colors.white,
-                            size: 26,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 36),
-                      // Center Play/Pause circle button
-                      GestureDetector(
-                        onTap: () {
-                          _player.playOrPause();
-                          _wakeControls();
-                        },
-                        child: Container(
-                          width: 66,
-                          height: 66,
-                          decoration: BoxDecoration(
-                            color: const Color(0xBF0B111E),
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: Colors.white.withValues(alpha: 0.35),
-                              width: 1.5,
-                            ),
-                          ),
-                          alignment: Alignment.center,
-                          child: Icon(
-                            _isPlaying
-                                ? Icons.pause_rounded
-                                : Icons.play_arrow_rounded,
-                            color: Colors.white,
-                            size: 40,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 36),
-                      // +10s circle button
-                      GestureDetector(
-                        onTap: () => _seekRelativeSeconds(10),
-                        child: Container(
-                          width: 48,
-                          height: 48,
-                          decoration: BoxDecoration(
-                            color: const Color(0xA60B111E),
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: Colors.white.withValues(alpha: 0.22),
-                            ),
-                          ),
-                          alignment: Alignment.center,
-                          child: const Icon(
-                            Icons.forward_10_rounded,
-                            color: Colors.white,
-                            size: 26,
-                          ),
-                        ),
-                      ),
-                    ],
                   ),
                 ),
             ],

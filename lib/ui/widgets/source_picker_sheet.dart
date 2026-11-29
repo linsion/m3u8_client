@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../models/models.dart';
 import '../../state/app_state.dart';
@@ -56,6 +57,25 @@ class _SourcePickerDialogState extends State<SourcePickerDialog> {
   final Set<String> _localPinnedIds = {};
   bool _localBatchTesting = false;
 
+  final Map<String, FocusNode> _tileFocusNodes = {};
+  final Map<String, FocusNode> _testBtnFocusNodes = {};
+  final Map<String, FocusNode> _pinBtnFocusNodes = {};
+
+  FocusNode _getTileFocusNode(String id) => _tileFocusNodes.putIfAbsent(
+    id,
+    () => FocusNode(debugLabel: 'SourceTile_$id'),
+  );
+
+  FocusNode _getTestBtnFocusNode(String id) => _testBtnFocusNodes.putIfAbsent(
+    id,
+    () => FocusNode(debugLabel: 'SourceTestBtn_$id'),
+  );
+
+  FocusNode _getPinBtnFocusNode(String id) => _pinBtnFocusNodes.putIfAbsent(
+    id,
+    () => FocusNode(debugLabel: 'SourcePinBtn_$id'),
+  );
+
   @override
   void initState() {
     super.initState();
@@ -64,6 +84,15 @@ class _SourcePickerDialogState extends State<SourcePickerDialog> {
 
   @override
   void dispose() {
+    for (final n in _tileFocusNodes.values) {
+      n.dispose();
+    }
+    for (final n in _testBtnFocusNodes.values) {
+      n.dispose();
+    }
+    for (final n in _pinBtnFocusNodes.values) {
+      n.dispose();
+    }
     _scrollController.dispose();
     _searchController.dispose();
     super.dispose();
@@ -955,307 +984,398 @@ class _SourcePickerDialogState extends State<SourcePickerDialog> {
     final hostLabel = _extractCleanApiLabel(src);
     final isTv = widget.appState?.tvMode ?? false;
     final isCompact = MediaQuery.sizeOf(context).width < 640;
+    final tileFocusNode = _getTileFocusNode(src.id);
+    final testFocusNode = _getTestBtnFocusNode(src.id);
+    final pinFocusNode = _getPinBtnFocusNode(src.id);
 
     return StatefulBuilder(
       builder: (tileCtx, setTileState) {
+        final isFocused = tileFocusNode.hasPrimaryFocus;
+        final isTestFocused = testFocusNode.hasPrimaryFocus;
+        final isPinFocused = pinFocusNode.hasPrimaryFocus;
         return Material(
           color: Colors.transparent,
-          child: InkWell(
-            autofocus: autofocus,
-            borderRadius: BorderRadius.circular(10),
-            onFocusChange: (_) {
-              if (tileCtx.mounted) {
-                setTileState(() {});
-              }
-            },
-            onTap: () {
-              Navigator.of(context).pop();
-              widget.onSelect(src);
-            },
-            child: Builder(
-              builder: (ctx) {
-                final isFocused = Focus.of(ctx).hasPrimaryFocus;
-                return AnimatedContainer(
-                  duration: const Duration(milliseconds: 140),
-                  padding: EdgeInsets.symmetric(
-                    horizontal: isCompact ? 10 : 13,
-                    vertical: isCompact ? 9 : 11,
-                  ),
-                  decoration: BoxDecoration(
-                    color: isFocused
-                        ? VideoPlatformTheme.accent.withValues(alpha: 0.22)
-                        : (isSelected
-                            ? VideoPlatformTheme.accent.withValues(alpha: 0.12)
-                            : VideoPlatformTheme.bgCard),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                      color: isFocused
-                          ? (isTv ? Colors.white : VideoPlatformTheme.accent)
-                          : (isSelected
-                              ? VideoPlatformTheme.accent.withValues(alpha: 0.65)
-                              : VideoPlatformTheme.borderSubtle),
-                      width: isFocused ? (isTv ? 2.2 : 1.6) : (isSelected ? 1.6 : 1.0),
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      // Leading Source Avatar / Type Badge
-                      Container(
-                        width: isCompact ? 34 : 38,
-                        height: isCompact ? 34 : 38,
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: isSelected
-                                ? [
-                                    VideoPlatformTheme.accent,
-                                    VideoPlatformTheme.accent
-                                        .withValues(alpha: 0.72),
-                                  ]
-                                : (src.isTvBox
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            padding: EdgeInsets.symmetric(
+              horizontal: isCompact ? 10 : 13,
+              vertical: isCompact ? 9 : 11,
+            ),
+            decoration: BoxDecoration(
+              color: isFocused
+                  ? VideoPlatformTheme.accent.withValues(alpha: 0.22)
+                  : (isSelected
+                      ? VideoPlatformTheme.accent.withValues(alpha: 0.12)
+                      : VideoPlatformTheme.bgCard),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: isFocused
+                    ? (isTv ? Colors.white : VideoPlatformTheme.accent)
+                    : (isSelected
+                        ? VideoPlatformTheme.accent.withValues(alpha: 0.65)
+                        : VideoPlatformTheme.borderSubtle),
+                width: isFocused ? (isTv ? 2.2 : 1.6) : (isSelected ? 1.6 : 1.0),
+              ),
+            ),
+            child: Row(
+              children: [
+                // Left + Center: Select Source Focusable Area
+                Expanded(
+                  child: Focus(
+                    onKeyEvent: (node, event) {
+                      if (event is KeyDownEvent &&
+                          event.logicalKey == LogicalKeyboardKey.arrowRight) {
+                        testFocusNode.requestFocus();
+                        return KeyEventResult.handled;
+                      }
+                      return KeyEventResult.ignored;
+                    },
+                    child: InkWell(
+                      focusNode: tileFocusNode,
+                      autofocus: autofocus,
+                      borderRadius: BorderRadius.circular(8),
+                      onFocusChange: (_) {
+                        if (tileCtx.mounted) {
+                          setTileState(() {});
+                        }
+                      },
+                      onTap: () {
+                        Navigator.of(context).pop();
+                        widget.onSelect(src);
+                      },
+                      child: Row(
+                        children: [
+                          // Leading Source Avatar / Type Badge
+                          Container(
+                            width: isCompact ? 34 : 38,
+                            height: isCompact ? 34 : 38,
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: isSelected
                                     ? [
-                                        const Color(0xFF6366F1)
-                                            .withValues(alpha: 0.22),
-                                        const Color(0xFF4F46E5)
-                                            .withValues(alpha: 0.12),
+                                        VideoPlatformTheme.accent,
+                                        VideoPlatformTheme.accent
+                                            .withValues(alpha: 0.72),
                                       ]
-                                    : [
-                                        VideoPlatformTheme.accent
-                                            .withValues(alpha: 0.20),
-                                        VideoPlatformTheme.accent
-                                            .withValues(alpha: 0.08),
-                                      ]),
-                          ),
-                          borderRadius: BorderRadius.circular(9),
-                          border: Border.all(
-                            color: isSelected
-                                ? VideoPlatformTheme.accent
-                                : (src.isTvBox
-                                    ? const Color(0xFF6366F1)
-                                        .withValues(alpha: 0.4)
-                                    : VideoPlatformTheme.accent
-                                        .withValues(alpha: 0.35)),
-                          ),
-                        ),
-                        alignment: Alignment.center,
-                        child: isSelected
-                            ? Icon(
-                                Icons.play_arrow_rounded,
-                                color: Colors.white,
-                                size: isCompact ? 19 : 21,
-                              )
-                            : Text(
-                                src.name.trim().isNotEmpty
-                                    ? src.name.trim().characters.first
-                                    : '${index + 1}',
-                                style: TextStyle(
-                                  fontSize: isCompact ? 13 : 14,
-                                  fontWeight: FontWeight.w800,
-                                  color: src.isTvBox
-                                      ? const Color(0xFF818CF8)
-                                      : VideoPlatformTheme.accent,
-                                ),
+                                    : (src.isTvBox
+                                        ? [
+                                            const Color(0xFF6366F1)
+                                                .withValues(alpha: 0.22),
+                                            const Color(0xFF4F46E5)
+                                                .withValues(alpha: 0.12),
+                                          ]
+                                        : [
+                                            VideoPlatformTheme.accent
+                                                .withValues(alpha: 0.20),
+                                            VideoPlatformTheme.accent
+                                                .withValues(alpha: 0.08),
+                                          ]),
                               ),
-                      ),
-                      SizedBox(width: isCompact ? 10 : 12),
-
-                      // Center: Source Name + Tags + Host Info
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                if (isPinned) ...[
-                                  Icon(
-                                    Icons.push_pin_rounded,
-                                    size: 13.5,
-                                    color: VideoPlatformTheme.warning,
-                                  ),
-                                  const SizedBox(width: 4),
-                                ],
-                                Flexible(
-                                  child: Text(
-                                    src.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
+                              borderRadius: BorderRadius.circular(9),
+                              border: Border.all(
+                                color: isSelected
+                                    ? VideoPlatformTheme.accent
+                                    : (src.isTvBox
+                                        ? const Color(0xFF6366F1)
+                                            .withValues(alpha: 0.4)
+                                        : VideoPlatformTheme.accent
+                                            .withValues(alpha: 0.35)),
+                              ),
+                            ),
+                            alignment: Alignment.center,
+                            child: isSelected
+                                ? Icon(
+                                    Icons.play_arrow_rounded,
+                                    color: Colors.white,
+                                    size: isCompact ? 19 : 21,
+                                  )
+                                : Text(
+                                    src.name.trim().isNotEmpty
+                                        ? src.name.trim().characters.first
+                                        : '${index + 1}',
                                     style: TextStyle(
-                                      color: (isSelected || isFocused)
-                                          ? VideoPlatformTheme.accent
-                                          : VideoPlatformTheme.textPrimary,
-                                      fontSize: isCompact ? 13.5 : 14,
-                                      fontWeight: (isSelected || isFocused)
-                                          ? FontWeight.w700
-                                          : FontWeight.w600,
+                                      fontSize: isCompact ? 13 : 14,
+                                      fontWeight: FontWeight.w800,
+                                      color: src.isTvBox
+                                          ? const Color(0xFF818CF8)
+                                          : VideoPlatformTheme.accent,
                                     ),
                                   ),
-                                ),
-                                if (isSelected) ...[
-                                  const SizedBox(width: 6),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 6,
-                                      vertical: 1.5,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: VideoPlatformTheme.accent
-                                          .withValues(alpha: 0.18),
-                                      borderRadius: BorderRadius.circular(4),
-                                      border: Border.all(
-                                        color: VideoPlatformTheme.accent
-                                            .withValues(alpha: 0.6),
-                                      ),
-                                    ),
-                                    child: Text(
-                                      '当前使用',
-                                      style: TextStyle(
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w700,
-                                        color: VideoPlatformTheme.accent,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                            const SizedBox(height: 5),
-                            Wrap(
-                              spacing: 6,
-                              runSpacing: 4,
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              children: [
-                                _buildMiniMetaBadge(
-                                  label: src.groupLabel,
-                                  color: src.isTvBox
-                                      ? const Color(0xFF818CF8)
-                                      : VideoPlatformTheme.accent,
-                                ),
-                                _buildMiniMetaBadge(
-                                  label: protoTag,
-                                  color: VideoPlatformTheme.textSecondary,
-                                ),
-                                if (src.searchable && !isCompact)
-                                  _buildMiniMetaBadge(
-                                    label: '支持聚合搜',
-                                    color: const Color(0xFF10B981),
-                                  ),
-                                Text(
-                                  hostLabel,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: VideoPlatformTheme.textMuted,
-                                    fontSize: 11,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 6),
+                          ),
+                          SizedBox(width: isCompact ? 10 : 12),
 
-                      // Right: Interactive Latency / Speed Test Pill + Pin Button
-                      ExcludeFocus(
-                        excluding: isTv,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Tooltip(
-                              message: '点击单独测试「${src.name}」连接响应速度',
-                              child: InkWell(
-                                borderRadius: BorderRadius.circular(8),
-                                onTap: isTesting
-                                    ? null
-                                    : () => _triggerSingleTest(src),
-                                child: Container(
-                                  padding: EdgeInsets.symmetric(
-                                    horizontal: isCompact ? 7 : 9,
-                                    vertical: isCompact ? 5 : 6,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: latencyInfo.color
-                                        .withValues(alpha: 0.12),
-                                    borderRadius: BorderRadius.circular(8),
-                                    border: Border.all(
-                                      color: latencyInfo.color
-                                          .withValues(alpha: 0.42),
-                                    ),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      if (isTesting)
-                                        SizedBox(
-                                          width: 12,
-                                          height: 12,
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 1.8,
-                                            color: latencyInfo.color,
-                                          ),
-                                        )
-                                      else
-                                        _buildSignalBars(
-                                          latencyInfo.bars,
-                                          latencyInfo.color,
+                          // Center: Source Name + Tags + Host Info
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    if (isPinned) ...[
+                                      Icon(
+                                        Icons.push_pin_rounded,
+                                        size: 13.5,
+                                        color: VideoPlatformTheme.warning,
+                                      ),
+                                      const SizedBox(width: 4),
+                                    ],
+                                    Flexible(
+                                      child: Text(
+                                        src.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: (isSelected || isFocused)
+                                              ? VideoPlatformTheme.accent
+                                              : VideoPlatformTheme.textPrimary,
+                                          fontSize: isCompact ? 13.5 : 14,
+                                          fontWeight: (isSelected || isFocused)
+                                              ? FontWeight.w700
+                                              : FontWeight.w600,
                                         ),
-                                      const SizedBox(width: 5),
-                                      Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.end,
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Text(
-                                            latencyInfo.label,
-                                            style: TextStyle(
-                                              fontSize: isCompact ? 11 : 11.5,
-                                              fontWeight: FontWeight.w700,
-                                              color: latencyInfo.color,
-                                            ),
+                                      ),
+                                    ),
+                                    if (isSelected) ...[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 1.5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: VideoPlatformTheme.accent
+                                              .withValues(alpha: 0.18),
+                                          borderRadius:
+                                              BorderRadius.circular(4),
+                                          border: Border.all(
+                                            color: VideoPlatformTheme.accent
+                                                .withValues(alpha: 0.6),
                                           ),
-                                          Text(
-                                            latencyInfo.grade,
-                                            style: TextStyle(
-                                              fontSize: 9.5,
-                                              color: latencyInfo.color
-                                                  .withValues(alpha: 0.85),
-                                            ),
+                                        ),
+                                        child: Text(
+                                          '当前使用',
+                                          style: TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.w700,
+                                            color: VideoPlatformTheme.accent,
                                           ),
-                                        ],
+                                        ),
                                       ),
                                     ],
-                                  ),
+                                  ],
                                 ),
+                                const SizedBox(height: 5),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    _buildMiniMetaBadge(
+                                      label: src.groupLabel,
+                                      color: src.isTvBox
+                                          ? const Color(0xFF818CF8)
+                                          : VideoPlatformTheme.accent,
+                                    ),
+                                    _buildMiniMetaBadge(
+                                      label: protoTag,
+                                      color: VideoPlatformTheme.textSecondary,
+                                    ),
+                                    if (src.searchable && !isCompact)
+                                      _buildMiniMetaBadge(
+                                        label: '支持聚合搜',
+                                        color: const Color(0xFF10B981),
+                                      ),
+                                    Text(
+                                      hostLabel,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: VideoPlatformTheme.textMuted,
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+
+                // Right: Interactive Latency / Speed Test Pill + Pin Button
+                // Both controls are D-Pad focusable on Android TV / tvMode (Right arrow from the row selects Speed Test -> Pin).
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Tooltip(
+                      message: '点击单独测试「${src.name}」连接响应速度',
+                      child: Focus(
+                        onKeyEvent: (node, event) {
+                          if (event is KeyDownEvent) {
+                            if (event.logicalKey ==
+                                LogicalKeyboardKey.arrowLeft) {
+                              tileFocusNode.requestFocus();
+                              return KeyEventResult.handled;
+                            }
+                            if (event.logicalKey ==
+                                LogicalKeyboardKey.arrowRight) {
+                              pinFocusNode.requestFocus();
+                              return KeyEventResult.handled;
+                            }
+                          }
+                          return KeyEventResult.ignored;
+                        },
+                        child: InkWell(
+                          key: ValueKey('source_picker_test_btn_${src.id}'),
+                          focusNode: testFocusNode,
+                          borderRadius: BorderRadius.circular(8),
+                          onFocusChange: (_) {
+                            if (tileCtx.mounted) {
+                              setTileState(() {});
+                            }
+                          },
+                          onTap: isTesting
+                              ? null
+                              : () => _triggerSingleTest(src),
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 120),
+                            padding: EdgeInsets.symmetric(
+                              horizontal: isCompact ? 7 : 9,
+                              vertical: isCompact ? 5 : 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: isTestFocused
+                                  ? latencyInfo.color.withValues(alpha: 0.28)
+                                  : latencyInfo.color.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: isTestFocused
+                                    ? Colors.white
+                                    : latencyInfo.color.withValues(alpha: 0.42),
+                                width: isTestFocused ? 2.0 : 1.0,
                               ),
                             ),
-                            const SizedBox(width: 2),
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              padding: EdgeInsets.zero,
-                              constraints: const BoxConstraints(
-                                minWidth: 30,
-                                minHeight: 30,
-                              ),
-                              tooltip: isPinned ? '取消置顶此站点' : '置顶此常用站点',
-                              onPressed: () => _togglePin(src),
-                              icon: Icon(
-                                isPinned
-                                    ? Icons.push_pin_rounded
-                                    : Icons.push_pin_outlined,
-                                size: 15.5,
-                                color: isPinned
-                                    ? VideoPlatformTheme.warning
-                                    : VideoPlatformTheme.textMuted,
-                              ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (isTesting)
+                                  SizedBox(
+                                    width: 12,
+                                    height: 12,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 1.8,
+                                      color: latencyInfo.color,
+                                    ),
+                                  )
+                                else
+                                  _buildSignalBars(
+                                    latencyInfo.bars,
+                                    latencyInfo.color,
+                                  ),
+                                const SizedBox(width: 5),
+                                Column(
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      latencyInfo.label,
+                                      style: TextStyle(
+                                        fontSize: isCompact ? 11 : 11.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: isTestFocused
+                                            ? Colors.white
+                                            : latencyInfo.color,
+                                      ),
+                                    ),
+                                    Text(
+                                      latencyInfo.grade,
+                                      style: TextStyle(
+                                        fontSize: 9.5,
+                                        color: isTestFocused
+                                            ? Colors.white70
+                                            : latencyInfo.color
+                                                .withValues(alpha: 0.85),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
                             ),
-                          ],
+                          ),
                         ),
                       ),
-                    ],
-                  ),
-                );
-              },
+                    ),
+                    const SizedBox(width: 4),
+                    Tooltip(
+                      message: isPinned ? '取消置顶此站点' : '置顶此常用站点',
+                      child: Focus(
+                        onKeyEvent: (node, event) {
+                          if (event is KeyDownEvent &&
+                              event.logicalKey ==
+                                  LogicalKeyboardKey.arrowLeft) {
+                            testFocusNode.requestFocus();
+                            return KeyEventResult.handled;
+                          }
+                          return KeyEventResult.ignored;
+                        },
+                        child: InkWell(
+                          key: ValueKey('source_picker_pin_btn_${src.id}'),
+                          focusNode: pinFocusNode,
+                          borderRadius: BorderRadius.circular(8),
+                          onFocusChange: (_) {
+                            if (tileCtx.mounted) {
+                              setTileState(() {});
+                            }
+                          },
+                          onTap: () => _togglePin(src),
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 120),
+                            width: 32,
+                            height: 32,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: isPinFocused
+                                  ? VideoPlatformTheme.warning
+                                      .withValues(alpha: 0.28)
+                                  : (isPinned
+                                      ? VideoPlatformTheme.warning
+                                          .withValues(alpha: 0.14)
+                                      : Colors.transparent),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: isPinFocused
+                                    ? Colors.white
+                                    : (isPinned
+                                        ? VideoPlatformTheme.warning
+                                            .withValues(alpha: 0.45)
+                                        : Colors.transparent),
+                                width: isPinFocused ? 2.0 : 1.0,
+                              ),
+                            ),
+                            child: Icon(
+                              isPinned
+                                  ? Icons.push_pin_rounded
+                                  : Icons.push_pin_outlined,
+                              size: 16,
+                              color: isPinFocused
+                                  ? Colors.white
+                                  : (isPinned
+                                      ? VideoPlatformTheme.warning
+                                      : VideoPlatformTheme.textMuted),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ),
           ),
         );

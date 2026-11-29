@@ -346,7 +346,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     _lastBackHandledAt = now;
 
     if (_isFullscreenMode) {
-      if (_fullscreenControlsVisible) {
+      if (widget.appState.tvMode && _fullscreenControlsVisible) {
         _fullscreenControlsTimer?.cancel();
         setState(() => _fullscreenControlsVisible = false);
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -375,7 +375,6 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
           SystemChrome.setPreferredOrientations(const []);
         }
       });
-      return;
     }
     if (Navigator.of(context).canPop()) {
       Navigator.of(context).pop();
@@ -1428,16 +1427,19 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         }
       });
     }
-    if (_isFullscreenMode) {
+    if (_isFullscreenMode ||
+        ((Platform.isAndroid || Platform.isIOS) && !widget.appState.tvMode)) {
       _fullscreenControlsTimer =
           Timer(const Duration(milliseconds: 3800), () {
-        if (mounted && _isFullscreenMode && !_isSliderDragging) {
+        if (mounted && !_isSliderDragging) {
           setState(() => _fullscreenControlsVisible = false);
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted && _isFullscreenMode && !_fullscreenControlsVisible) {
-              _fullscreenStageFocusNode.requestFocus();
-            }
-          });
+          if (_isFullscreenMode) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && _isFullscreenMode && !_fullscreenControlsVisible) {
+                _fullscreenStageFocusNode.requestFocus();
+              }
+            });
+          }
         }
       });
     }
@@ -5533,15 +5535,17 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       child: GestureDetector(
         behavior: HitTestBehavior.translucent,
         onTap: isFullscreen
-            ? null
-            : () {
-                if (isMobilePortrait) {
-                  _toggleMobileStageOsd();
-                } else if (!widget.appState.tvMode &&
-                    _currentEpisode != null &&
-                    !_isResolvingPlay) {
-                  _player.playOrPause();
+            ? () {
+                if (_fullscreenControlsVisible) {
+                  _fullscreenControlsTimer?.cancel();
+                  setState(() => _fullscreenControlsVisible = false);
+                  _fullscreenStageFocusNode.requestFocus();
+                } else {
+                  _pokeFullscreenControls(focusBar: true);
                 }
+              }
+            : () {
+                _toggleMobileStageOsd();
               },
         onDoubleTap: () {
           if (isFullscreen && _isFullscreenLocked) return;
@@ -5826,101 +5830,6 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                       ),
                     ),
                   ),
-                ),
-              // VidHub Center Transport Buttons (⏪ 15s, ▶/⏸, ⏩ 15s)
-              if (!_isHorizontalSeeking &&
-                  !_isVerticalVolumeDragging &&
-                  !_isLoadingDetail &&
-                  !_isResolvingPlay &&
-                  _hasRenderedFirstFrame &&
-                  !_player.state.buffering &&
-                  _playError == null &&
-                  _currentEpisode != null &&
-                  !(isFullscreen && _isFullscreenLocked))
-                StreamBuilder<bool>(
-                  stream: _player.stream.playing,
-                  initialData: _player.state.playing,
-                  builder: (_, playSnap) {
-                    final isPlaying = playSnap.data ?? false;
-                    if (isPlaying && !showStageOsd) {
-                      return const SizedBox.shrink();
-                    }
-                    return Center(
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (showStageOsd) ...[
-                            GestureDetector(
-                              onTap: () => _rewindSeconds(15),
-                              child: Container(
-                                width: 46,
-                                height: 46,
-                                decoration: BoxDecoration(
-                                  color: const Color(0x99090E14),
-                                  shape: BoxShape.circle,
-                                  border: Border.all(color: Colors.white24),
-                                ),
-                                alignment: Alignment.center,
-                                child: const Icon(
-                                  Icons.replay_10_rounded,
-                                  color: Colors.white,
-                                  size: 25,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 28),
-                          ],
-                          GestureDetector(
-                            onTap: () => _player.playOrPause(),
-                            child: Container(
-                              width: 62,
-                              height: 62,
-                              decoration: BoxDecoration(
-                                color: const Color(0xB8090E14),
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: VideoPlatformTheme.accent,
-                                  width: 2.0,
-                                ),
-                              ),
-                              alignment: Alignment.center,
-                              child: Icon(
-                                isPlaying
-                                    ? Icons.pause_rounded
-                                    : Icons.play_arrow_rounded,
-                                color: Colors.white,
-                                size: 36,
-                              ),
-                            ),
-                          ),
-                          if (showStageOsd) ...[
-                            const SizedBox(width: 28),
-                            GestureDetector(
-                              onTap: () => _skipForwardSeconds(
-                                15,
-                                customReason: '已快进 15s',
-                              ),
-                              child: Container(
-                                width: 46,
-                                height: 46,
-                                decoration: BoxDecoration(
-                                  color: const Color(0x99090E14),
-                                  shape: BoxShape.circle,
-                                  border: Border.all(color: Colors.white24),
-                                ),
-                                alignment: Alignment.center,
-                                child: const Icon(
-                                  Icons.forward_10_rounded,
-                                  color: Colors.white,
-                                  size: 25,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    );
-                  },
                 ),
               if (_isLongPressFastForward)
                 Positioned(

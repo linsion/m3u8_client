@@ -1311,67 +1311,108 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             final isSelected =
                                 state.selectedSource?.id == src.id;
                             final ms = state.sourceLatencyMs[src.id];
+                            final isTestingSingle =
+                                state.testingSourceIds.contains(src.id);
 
-                            return ListTile(
-                              dense: true,
-                              title: Row(
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 4,
+                              ),
+                              child: Row(
                                 children: [
                                   Expanded(
-                                    child: Text(
-                                      src.displayName,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 12.5,
-                                        decoration: isHidden
-                                            ? TextDecoration.lineThrough
-                                            : null,
-                                        fontWeight: isSelected || isPinned
-                                            ? FontWeight.w600
-                                            : FontWeight.w400,
-                                        color: isHidden
-                                            ? VideoPlatformTheme.textMuted
-                                            : (isSelected
-                                                ? VideoPlatformTheme.accent
-                                                : VideoPlatformTheme
-                                                    .textPrimary),
-                                      ),
-                                    ),
-                                  ),
-                                  if (ms != null)
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 7,
-                                        vertical: 2,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: (ms > 0 && ms < 800
-                                                ? VideoPlatformTheme.success
-                                                : (ms > 0
-                                                    ? VideoPlatformTheme.warning
+                                    child: InkWell(
+                                      borderRadius: BorderRadius.circular(6),
+                                      onTap: () => state.selectVodSource(src),
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 8,
+                                        ),
+                                        child: Text(
+                                          src.displayName,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12.5,
+                                            decoration: isHidden
+                                                ? TextDecoration.lineThrough
+                                                : null,
+                                            fontWeight: isSelected || isPinned
+                                                ? FontWeight.w600
+                                                : FontWeight.w400,
+                                            color: isHidden
+                                                ? VideoPlatformTheme.textMuted
+                                                : (isSelected
+                                                    ? VideoPlatformTheme.accent
                                                     : VideoPlatformTheme
-                                                        .danger))
-                                            .withValues(alpha: 0.15),
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                      child: Text(
-                                        ms > 0 ? '${ms}ms' : '超时',
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w600,
-                                          color: ms > 0 && ms < 800
-                                              ? VideoPlatformTheme.success
-                                              : (ms > 0
-                                                  ? VideoPlatformTheme.warning
-                                                  : VideoPlatformTheme.danger),
+                                                        .textPrimary),
+                                          ),
                                         ),
                                       ),
                                     ),
-                                ],
-                              ),
-                              trailing: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Tooltip(
+                                    message: '单独测速「${src.displayName}」',
+                                    child: InkWell(
+                                      borderRadius: BorderRadius.circular(4),
+                                      onTap: isTestingSingle
+                                          ? null
+                                          : () => state.testSingleVodSource(src),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 7,
+                                          vertical: 3,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: (ms == null
+                                                  ? VideoPlatformTheme.bgElevated
+                                                  : (ms > 0 && ms < 800
+                                                      ? VideoPlatformTheme.success
+                                                      : (ms > 0
+                                                          ? VideoPlatformTheme
+                                                              .warning
+                                                          : VideoPlatformTheme
+                                                              .danger)))
+                                              .withValues(
+                                                alpha: ms == null ? 1.0 : 0.15,
+                                              ),
+                                          borderRadius:
+                                              BorderRadius.circular(4),
+                                          border: Border.all(
+                                            color: VideoPlatformTheme
+                                                .borderSubtle,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          isTestingSingle
+                                              ? '测速中...'
+                                              : (ms == null
+                                                  ? '测速'
+                                                  : (ms > 0
+                                                      ? '${ms}ms'
+                                                      : '超时')),
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                            color: ms == null
+                                                ? VideoPlatformTheme
+                                                    .textSecondary
+                                                : (ms > 0 && ms < 800
+                                                    ? VideoPlatformTheme.success
+                                                    : (ms > 0
+                                                        ? VideoPlatformTheme
+                                                            .warning
+                                                        : VideoPlatformTheme
+                                                            .danger)),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
                                   IconButton(
                                     tooltip: isPinned ? '取消置顶' : '置顶此片源',
                                     visualDensity: VisualDensity.compact,
@@ -1404,7 +1445,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   ),
                                 ],
                               ),
-                              onTap: () => state.selectVodSource(src),
                             );
                           },
                         ),

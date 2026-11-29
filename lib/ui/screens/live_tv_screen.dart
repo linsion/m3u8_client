@@ -929,7 +929,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
       return true;
     }
     if (_isLiveFullscreen) {
-      if (_liveOsdVisible) {
+      if (widget.appState.tvMode && _liveOsdVisible) {
         _liveOsdTimer?.cancel();
         setState(() => _liveOsdVisible = false);
         WidgetsBinding.instance.addPostFrameCallback((_) {

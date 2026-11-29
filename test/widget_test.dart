@@ -3191,6 +3191,22 @@ proxies:
         ),
       ];
       fakeApi.serverMessagesByPeer['channel:9001'] = [
+        // Older message (#450) outside the initial 50-message window (454..503)
+        TelegramMessage(
+          id: 450,
+          date: nowSec - 600,
+          sender: '老群主陈哥',
+          text: '建群第一天历史消息',
+          outgoing: false,
+        ),
+        for (int id = 454; id <= 500; id++)
+          TelegramMessage(
+            id: id,
+            date: nowSec - (510 - id),
+            sender: '阿杰',
+            text: '日常讨论 #$id',
+            outgoing: false,
+          ),
         TelegramMessage(
           id: 501,
           date: nowSec - 60,
@@ -3236,19 +3252,23 @@ proxies:
       await tester.pump(const Duration(milliseconds: 50));
       await tester.pump(const Duration(milliseconds: 50));
 
-      // Header subtitle and action button show 3 group members (阿杰, 林夕, 测试账号/我)
+      // Header subtitle and action button initially show 3 group members from the latest 50 messages (阿杰, 林夕, 测试账号/我)
       expect(find.textContaining('3 位成员'), findsWidgets);
       expect(find.text('成员 (3)'), findsOneWidget);
 
       // Click the '成员 (3)' button in the top header to open the official Group Info & Members panel
+      // Opening the members panel automatically deep-scans older message pages and discovers '老群主陈哥' (#450)!
       await tester.tap(find.text('成员 (3)'));
       await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
       await tester.pump(const Duration(milliseconds: 200));
 
       expect(find.text('群组资料与成员'), findsOneWidget);
       expect(find.text('共享媒体 (0)'), findsOneWidget);
       expect(find.text('阿杰'), findsWidgets);
       expect(find.text('林夕'), findsWidgets);
+      expect(find.text('老群主陈哥'), findsWidgets);
+      expect(find.textContaining('4 位成员'), findsWidgets);
     },
   );
 
@@ -3512,6 +3532,11 @@ proxies:
       expect(
         find.text('这是很早之前发送的一条原消息内容_301'),
         findsWidgets,
+      );
+      // Verify the "正在定位原消息 #301..." loading HUD banner is automatically dismissed once located
+      expect(
+        find.textContaining('正在定位原消息'),
+        findsNothing,
       );
 
       // 5. Simulate window losing focus (`isAppForeground: false`) while 'channel:7003' is open:
@@ -4737,6 +4762,80 @@ proxies:
         await tester.pump(const Duration(milliseconds: 50));
       }
       expect(fakeApi.sendCompleted, isTrue);
+    },
+  );
+
+  testWidgets(
+    'SourcePickerDialog in Android TV mode allows D-Pad Right navigation from source tile to speed test and pin buttons',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      const src1 = VodSource(
+        id: 'src_1',
+        name: '量子资源',
+        api: 'https://cj.lziapi.com/api.php/provide/vod/',
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SourcePickerDialog(
+              sources: const [src1],
+              selectedSource: src1,
+              onSelect: (_) {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Initial focus is on the selected source tile; press D-Pad Right to focus the speed test button
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      final testBtnFinder = find.byKey(
+        const ValueKey('source_picker_test_btn_src_1'),
+      );
+      expect(testBtnFinder, findsOneWidget);
+
+      // Press D-Pad Right again to move focus from speed test button to the pin button
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      final pinBtnFinder = find.byKey(
+        const ValueKey('source_picker_pin_btn_src_1'),
+      );
+      expect(pinBtnFinder, findsOneWidget);
+
+      // Press Enter / Select on the pin button to pin the source
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(find.byIcon(Icons.push_pin_rounded), findsWidgets);
+    },
+  );
+
+  testWidgets(
+    'MobileEdgeSwipeBack triggers onBack on left-edge horizontal swipe gesture across screen widths',
+    (tester) async {
+      bool didTriggerBack = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MobileEdgeSwipeBack(
+            onBack: () {
+              didTriggerBack = true;
+            },
+            child: const Scaffold(
+              body: SizedBox.expand(),
+            ),
+          ),
+        ),
+      );
+
+      // Start touch inside the left edge zone (x = 12) and swipe right by 90px
+      await tester.timedDragFrom(
+        const Offset(12, 300),
+        const Offset(90, 0),
+        const Duration(milliseconds: 120),
+      );
+      await tester.pumpAndSettle();
+
+      expect(didTriggerBack, isTrue);
     },
   );
 }

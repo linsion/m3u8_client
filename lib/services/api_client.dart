@@ -3388,6 +3388,63 @@ class ApiClient {
     return (messages: messages, nextOffset: nextOffset);
   }
 
+  /// Fetch group / supergroup members (`/api/telegram/members` or `/api/telegram/participants`)
+  /// if supported by the backend server. Returns an empty list if the endpoint is unavailable.
+  Future<({List<TelegramGroupParticipant> members, int totalCount})>
+      fetchTelegramGroupMembers({
+    required String accountId,
+    required String peer,
+    int limit = 200,
+    int offset = 0,
+  }) async {
+    for (final endpoint in const [
+      '/api/telegram/members',
+      '/api/telegram/participants',
+      '/api/telegram/chat-members',
+    ]) {
+      try {
+        final data = await _getJson(
+          endpoint,
+          query: {
+            'account_id': accountId,
+            'peer': peer,
+            'limit': limit.toString(),
+            if (offset > 0) 'offset': offset.toString(),
+          },
+          timeout: const Duration(seconds: 8),
+        );
+        if (data is Map<String, dynamic>) {
+          final rawList =
+              data['members'] ?? data['participants'] ?? data['users'];
+          if (rawList is List) {
+            final members = <TelegramGroupParticipant>[];
+            for (final item in rawList) {
+              if (item is Map<String, dynamic>) {
+                members.add(TelegramGroupParticipant.fromJson(item));
+              } else if (item is Map) {
+                members.add(
+                  TelegramGroupParticipant.fromJson(
+                    Map<String, dynamic>.from(item),
+                  ),
+                );
+              }
+            }
+            final total = int.tryParse(
+                  (data['total'] ??
+                          data['count'] ??
+                          data['participants_count'] ??
+                          members.length)
+                      .toString(),
+                ) ??
+                members.length;
+            return (members: members, totalCount: total);
+          }
+        }
+      } catch (_) {}
+    }
+    return (members: const <TelegramGroupParticipant>[], totalCount: 0);
+  }
+
   /// Acknowledge / mark a Telegram chat as read on the server if supported.
   Future<void> markTelegramChatRead({
     required String accountId,

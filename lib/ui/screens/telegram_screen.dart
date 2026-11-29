@@ -342,6 +342,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
   > _cachedMessagesByPeer = {};
   static final Map<String, TelegramChat> _cachedSelectedChatByAccount = {};
   static final Map<String, double> _cachedChatListScrollOffsetByFolder = {};
+  static final Map<String, Map<String, _TelegramGroupMember>>
+      _cachedDiscoveredGroupMembersByPeer = {};
+  static final Map<String, Set<int>> _recordedGroupMemberMsgIdsByPeer = {};
+  static final Set<String> _fetchingGroupMembersPeers = {};
 
   List<TelegramAccount> _accounts = [];
   String _activeAccountId = 'default';
@@ -1591,15 +1595,194 @@ class _TelegramScreenState extends State<TelegramScreen> {
     return false;
   }
 
-  /// Aggregates all known participants for a group [chat] from loaded messages,
-  /// current account info, and known user peers, sorted in official Telegram order:
-  /// online / self / admins first, then by most recent activity timestamp.
+  void _upsertGroupMemberEntry(
+    Map<String, _TelegramGroupMember> map, {
+    required String name,
+    String peer = '',
+    String avatar = '',
+    int date = 0,
+    int messageCountDelta = 0,
+    bool isCreatorOrAdmin = false,
+    String customTitle = '',
+    String? accountId,
+  }) {
+    final cleanName = name.trim();
+    if (cleanName.isEmpty ||
+        cleanName == '我' ||
+        cleanName == '收藏夹' ||
+        TelegramChat.isRawPeerIdentifier(cleanName)) {
+      return;
+    }
+    final memberKey = cleanName.toLowerCase();
+    final accId = accountId ?? _activeAccountId;
+    var resolvedPeer = peer.trim();
+    var resolvedAvatar = avatar.trim();
+    if (resolvedPeer.isEmpty) {
+      resolvedPeer = widget.appState.resolveTelegramUserPeerByTitle(
+        accId,
+        cleanName,
+      );
+    }
+    if (resolvedPeer.isEmpty || resolvedAvatar.isEmpty) {
+      for (final c in _chats) {
+        if (c.peer.startsWith('user:') &&
+            _resolveDisplayChatTitle(c).toLowerCase() == memberKey) {
+          if (resolvedPeer.isEmpty) {
+            resolvedPeer = TelegramChat.normalizePeerIdentifier(c.peer);
+          }
+          if (resolvedAvatar.isEmpty && c.avatar.isNotEmpty) {
+            resolvedAvatar = c.avatar;
+          }
+          break;
+        }
+      }
+    }
+
+    final existing = map[memberKey];
+    if (existing == null) {
+      map[memberKey] = _TelegramGroupMember(
+        key: memberKey,
+        name: cleanName,
+        peer: resolvedPeer,
+        avatar: resolvedAvatar,
+        lastActiveDate: date,
+        messageCount: messageCountDelta,
+        isSelf: false,
+        isCreatorOrAdmin: isCreatorOrAdmin,
+        customTitle: customTitle,
+      );
+    } else {
+      map[memberKey] = _TelegramGroupMember(
+        key: memberKey,
+        name: existing.name,
+        peer: existing.peer.isNotEmpty ? existing.peer : resolvedPeer,
+        avatar: existing.avatar.isNotEmpty ? existing.avatar : resolvedAvatar,
+        lastActiveDate:
+            date > existing.lastActiveDate ? date : existing.lastActiveDate,
+        messageCount: existing.messageCount + messageCountDelta,
+        isSelf: false,
+        isCreatorOrAdmin: existing.isCreatorOrAdmin || isCreatorOrAdmin,
+        customTitle: existing.customTitle.isNotEmpty
+            ? existing.customTitle
+            : customTitle,
+      );
+    }
+  }
+
+  /// Records all discovered senders, replied-to senders, and service-message participants
+  /// from [messages] into the persistent per-group member registry so members are never lost
+  /// when `_messages` is trimmed or paginated.
+  void _recordDiscoveredGroupMembers(
+    TelegramChat chat,
+    Iterable<TelegramMessage> messages, {
+    String? accountId,
+  }) {
+    if (!_isGroupConversation(chat)) return;
+    final accId = accountId ?? _activeAccountId;
+    final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
+    final peerKey = '$accId|$normPeer';
+    final map = _cachedDiscoveredGroupMembersByPeer.putIfAbsent(
+      peerKey,
+      () => <String, _TelegramGroupMember>{},
+    );
+    final recordedMsgIds = _recordedGroupMemberMsgIdsByPeer.putIfAbsent(
+      peerKey,
+      () => <int>{},
+    );
+    final chatTitle = _resolveDisplayChatTitle(chat);
+    final poolList = messages.toList();
+
+    for (final m in poolList) {
+      final isNewMsg = m.id > 0 && recordedMsgIds.add(m.id);
+      if (!(m.outgoing && !chat.broadcast) &&
+          !(m.isServiceMessage && m.sender.trim().isEmpty)) {
+        final resolvedName =
+            _resolveDisplaySenderName(chat, m, messagePool: poolList).trim();
+        if (resolvedName.isNotEmpty) {
+          final isGroupAdminAnon = resolvedName == chatTitle;
+          String senderPeer = '';
+          final rawSender = m.sender.trim();
+          if (TelegramChat.isRawPeerIdentifier(rawSender)) {
+            senderPeer = TelegramChat.normalizePeerIdentifier(rawSender);
+          }
+          String senderAvatar = m.senderAvatar;
+          if (senderAvatar.isEmpty &&
+              isGroupAdminAnon &&
+              chat.avatar.isNotEmpty) {
+            senderAvatar = chat.avatar;
+          }
+          _upsertGroupMemberEntry(
+            map,
+            name: resolvedName,
+            peer: senderPeer,
+            avatar: senderAvatar,
+            date: m.date,
+            messageCountDelta: isNewMsg ? 1 : 0,
+            isCreatorOrAdmin: isGroupAdminAnon,
+            customTitle: isGroupAdminAnon ? '匿名管理员' : '',
+            accountId: accId,
+          );
+        }
+      }
+
+      // Also extract replied-to sender (`replyToSender`) if present
+      final rawReplySender = m.replyToSender.trim();
+      if (rawReplySender.isNotEmpty) {
+        String replyName = rawReplySender;
+        String replyPeer = '';
+        if (TelegramChat.isRawPeerIdentifier(rawReplySender)) {
+          replyPeer = TelegramChat.normalizePeerIdentifier(rawReplySender);
+          final resolved = widget.appState
+              .resolveTelegramChatTitle(accId, replyPeer)
+              .trim();
+          replyName = resolved;
+        }
+        if (replyName.isNotEmpty &&
+            !TelegramChat.isRawPeerIdentifier(replyName)) {
+          _upsertGroupMemberEntry(
+            map,
+            name: replyName,
+            peer: replyPeer,
+            date: m.date > 0 ? m.date - 1 : 0,
+            messageCountDelta: 0,
+            accountId: accId,
+          );
+        }
+      }
+
+      // Also extract member name from service messages such as "👤 XXX 加入了群组"
+      if (m.isServiceMessage && m.text.trim().isNotEmpty) {
+        final joinMatch = RegExp(
+          r'^(?:👤\s*)?(.+?)\s+(?:加入了群组|通过邀请链接加入了群组|退出了群组|置顶了一条消息)',
+        ).firstMatch(m.text.trim());
+        final joinedName = joinMatch?.group(1)?.trim() ?? '';
+        if (joinedName.isNotEmpty && joinedName.length <= 40) {
+          _upsertGroupMemberEntry(
+            map,
+            name: joinedName,
+            date: m.date,
+            messageCountDelta: 0,
+            accountId: accId,
+          );
+        }
+      }
+    }
+  }
+
+  /// Aggregates all known participants for a group [chat] from the persistent per-group
+  /// member registry, loaded messages, current account info, and known user peers,
+  /// sorted in official Telegram order: online / self / admins first, then by recent activity.
   List<_TelegramGroupMember> _collectGroupMembers(
     TelegramChat chat, {
     List<TelegramMessage>? messagePool,
   }) {
     final pool = messagePool ?? _messages;
-    final byKey = <String, _TelegramGroupMember>{};
+    _recordDiscoveredGroupMembers(chat, pool);
+    final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
+    final peerKey = '$_activeAccountId|$normPeer';
+    final byKey = <String, _TelegramGroupMember>{
+      ...?_cachedDiscoveredGroupMembersByPeer[peerKey],
+    };
     final chatTitle = _resolveDisplayChatTitle(chat);
 
     // 1. Always include current logged-in user ('我') as a group member
@@ -1632,7 +1815,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     int selfLastDate = 0;
     int selfMsgCount = 0;
 
-    // 2. Scan all loaded messages in the group to discover members, avatars, and activity
+    // 2. Scan all loaded messages in the group to ensure up-to-date self stats and any unrecorded pool items
     for (final m in pool) {
       if (m.outgoing && !chat.broadcast) {
         selfMsgCount++;
@@ -1649,6 +1832,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
       final isGroupAdminAnon = resolvedName == chatTitle;
       final memberKey = resolvedName.toLowerCase();
+      if (byKey.containsKey(memberKey)) continue;
 
       String peer = '';
       String avatar = m.senderAvatar;
@@ -1679,37 +1863,21 @@ class _TelegramScreenState extends State<TelegramScreen> {
         avatar = chat.avatar;
       }
 
-      final existing = byKey[memberKey];
-      if (existing == null) {
-        byKey[memberKey] = _TelegramGroupMember(
-          key: memberKey,
-          name: resolvedName,
-          peer: peer,
-          avatar: avatar,
-          lastActiveDate: m.date,
-          messageCount: 1,
-          isSelf: false,
-          isCreatorOrAdmin: isGroupAdminAnon,
-          customTitle: isGroupAdminAnon ? '匿名管理员' : '',
-        );
-      } else {
-        byKey[memberKey] = _TelegramGroupMember(
-          key: memberKey,
-          name: existing.name,
-          peer: existing.peer.isNotEmpty ? existing.peer : peer,
-          avatar: existing.avatar.isNotEmpty ? existing.avatar : avatar,
-          lastActiveDate:
-              m.date > existing.lastActiveDate ? m.date : existing.lastActiveDate,
-          messageCount: existing.messageCount + 1,
-          isSelf: false,
-          isCreatorOrAdmin: existing.isCreatorOrAdmin || isGroupAdminAnon,
-          customTitle: existing.customTitle.isNotEmpty
-              ? existing.customTitle
-              : (isGroupAdminAnon ? '匿名管理员' : ''),
-        );
-      }
+      byKey[memberKey] = _TelegramGroupMember(
+        key: memberKey,
+        name: resolvedName,
+        peer: peer,
+        avatar: avatar,
+        lastActiveDate: m.date,
+        messageCount: 1,
+        isSelf: false,
+        isCreatorOrAdmin: isGroupAdminAnon,
+        customTitle: isGroupAdminAnon ? '匿名管理员' : '',
+      );
     }
 
+    // Remove any duplicate entry that matches selfName
+    byKey.remove(selfName.toLowerCase());
     byKey['__self__'] = _TelegramGroupMember(
       key: '__self__',
       name: selfName,
@@ -1740,17 +1908,80 @@ class _TelegramScreenState extends State<TelegramScreen> {
     return list;
   }
 
+  /// Fetches official group participants from the backend (if supported) and
+  /// automatically scans history pages in the background to discover all group members.
+  Future<void> _ensureGroupMembersPopulated(
+    TelegramChat chat, {
+    int maxHistoryPages = 8,
+  }) async {
+    if (!_isGroupConversation(chat)) return;
+    final reqAccountId = _activeAccountId;
+    final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
+    final peerKey = '$reqAccountId|$normPeer';
+    if (_fetchingGroupMembersPeers.contains(peerKey)) return;
+    _fetchingGroupMembersPeers.add(peerKey);
+
+    try {
+      // 1. Try native backend participants endpoint first
+      final apiRes = await widget.appState.api.fetchTelegramGroupMembers(
+        accountId: reqAccountId,
+        peer: chat.peer,
+        limit: 200,
+      );
+      if (apiRes.members.isNotEmpty) {
+        final map = _cachedDiscoveredGroupMembersByPeer.putIfAbsent(
+          peerKey,
+          () => <String, _TelegramGroupMember>{},
+        );
+        for (final p in apiRes.members) {
+          if (p.isSelf) continue;
+          if (p.peer.isNotEmpty && p.name.isNotEmpty) {
+            widget.appState.registerTelegramChatTitle(
+              reqAccountId,
+              p.peer,
+              p.name,
+            );
+          }
+          _upsertGroupMemberEntry(
+            map,
+            name: p.name,
+            peer: p.peer,
+            avatar: p.avatar,
+            date: p.isOnline
+                ? (DateTime.now().millisecondsSinceEpoch ~/ 1000)
+                : p.lastActiveDate,
+            isCreatorOrAdmin: p.isCreatorOrAdmin,
+            customTitle: p.customTitle,
+            accountId: reqAccountId,
+          );
+        }
+        if (mounted) setState(() {});
+        return;
+      }
+
+      // 2. Fallback: deep-scan message history pages in the background without mutating
+      // the active scroll view if the user has switched chats, accumulating all members.
+      await _scanMoreGroupMembers(maxPages: maxHistoryPages);
+    } finally {
+      _fetchingGroupMembersPeers.remove(peerKey);
+    }
+  }
+
   /// Background-loads additional message history pages to discover more group members
-  /// when the user clicks "加载更多群成员" in the Group Members panel.
-  Future<void> _scanMoreGroupMembers() async {
-    if (_isScanningMoreMembers || _nextMessageOffset <= 0 || _selectedChat == null) {
+  /// when the user opens the Group Members panel or clicks "加载更多群成员".
+  Future<void> _scanMoreGroupMembers({int maxPages = 10}) async {
+    if (_isScanningMoreMembers ||
+        _nextMessageOffset <= 0 ||
+        _selectedChat == null) {
       return;
     }
     setState(() => _isScanningMoreMembers = true);
     try {
-      for (int i = 0; i < 3; i++) {
+      for (int i = 0; i < maxPages; i++) {
         if (!mounted || _nextMessageOffset <= 0 || _selectedChat == null) break;
+        final prevOffset = _nextMessageOffset;
         await _loadMessages(loadOlder: true, silent: true);
+        if (_nextMessageOffset == prevOffset) break;
       }
     } finally {
       if (mounted) {
@@ -2822,6 +3053,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
             }
           }
           if (changed) {
+            _recordDiscoveredGroupMembers(activeChat, nextMessages);
             nextMessages.sort((a, b) => a.id.compareTo(b.id));
             if (!_showScrollToBottomBtn && nextMessages.length > 240) {
               final trimmed = nextMessages.sublist(nextMessages.length - 180);
@@ -3196,6 +3428,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
     });
     _saveCurrentDraft();
     _composeFocusNode.requestFocus();
+    if (_selectedChat != null && _isGroupConversation(_selectedChat!)) {
+      unawaited(_ensureGroupMembersPopulated(_selectedChat!));
+    }
   }
 
   void _onComposeTextChanged(String value) {
@@ -3816,6 +4051,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
           (chat.date > cachedLastDate)) {
         unawaited(_loadMessages(loadOlder: false, silent: true));
       }
+      if (_showRightInfoPanel && _isGroupConversation(cleanChat)) {
+        unawaited(_ensureGroupMembersPopulated(cleanChat));
+      }
       return;
     }
 
@@ -3831,6 +4069,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _cachedSelectedChatByAccount[_activeAccountId] = cleanChat;
     _syncReadingContext();
     await _loadMessages(loadOlder: false);
+    if (mounted && _showRightInfoPanel && _isGroupConversation(cleanChat)) {
+      unawaited(_ensureGroupMembersPopulated(cleanChat));
+    }
   }
 
   Future<void> _loadMessages({
@@ -3885,6 +4126,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
           _rememberReplyMessage('$reqAccountId|${chat.peer}|${m.id}', m);
         }
       }
+      _recordDiscoveredGroupMembers(chat, normalizedIncoming);
       setState(() {
         if (loadOlder) {
           final prevOffset = _nextMessageOffset;
@@ -5210,7 +5452,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
   void _showDownloadHud(
     String text, {
     required String state,
-    Duration duration = const Duration(milliseconds: 2800),
+    Duration? duration,
   }) {
     _downloadHudTimer?.cancel();
     if (!mounted) return;
@@ -5218,16 +5460,29 @@ class _TelegramScreenState extends State<TelegramScreen> {
       _downloadHudText = text;
       _downloadHudState = state;
     });
-    if (state != 'loading') {
-      _downloadHudTimer = Timer(duration, () {
-        if (mounted) {
-          setState(() {
-            _downloadHudText = '';
-            _downloadHudState = '';
-          });
-        }
-      });
+    final effectiveDuration = duration ??
+        (state == 'loading'
+            ? const Duration(seconds: 6)
+            : const Duration(milliseconds: 2800));
+    _downloadHudTimer = Timer(effectiveDuration, () {
+      if (mounted) {
+        setState(() {
+          _downloadHudText = '';
+          _downloadHudState = '';
+        });
+      }
+    });
+  }
+
+  void _clearDownloadHud() {
+    _downloadHudTimer?.cancel();
+    if (!mounted || (_downloadHudText.isEmpty && _downloadHudState.isEmpty)) {
+      return;
     }
+    setState(() {
+      _downloadHudText = '';
+      _downloadHudState = '';
+    });
   }
 
   /// Save any Telegram attachment or photo directly to local `~/Downloads` folder
@@ -5764,7 +6019,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
             res = fallbackRes;
           }
         }
-        if (!mounted || _selectedChat?.peer != chat.peer) return;
+        if (!mounted || _selectedChat?.peer != chat.peer) {
+          _clearDownloadHud();
+          return;
+        }
         if (res.messages.isNotEmpty) {
           final byId = <int, TelegramMessage>{
             for (final m in _messages) m.id: m,
@@ -5791,6 +6049,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
             }
           });
           _saveCurrentChatToMemoryCache();
+          _recordDiscoveredGroupMembers(chat, merged);
           hasTarget = _messages.any((m) => m.id == targetMessageId);
         }
       } catch (_) {}
@@ -5802,6 +6061,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       return;
     }
 
+    _clearDownloadHud();
     _highlightMessageTimer?.cancel();
     setState(() {
       _highlightedMessageId = targetMessageId;
@@ -6318,7 +6578,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
           _scrollToBottom(animated: false);
           _showDownloadHud(
             '已跳转至「${_resolveDisplayChatTitle(cleanResolvedChat)}」并自动发送启动参数...',
-            state: 'loading',
+            state: 'success',
           );
           unawaited(
             _sendMessage(
@@ -8640,7 +8900,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
         break;
       case 'info':
         await _selectChat(chat);
-        if (mounted) setState(() => _showRightInfoPanel = true);
+        if (mounted) {
+          setState(() => _showRightInfoPanel = true);
+          if (_isGroupConversation(chat)) {
+            unawaited(_ensureGroupMembersPopulated(chat));
+          }
+        }
         break;
       case 'leave_or_delete':
         await _confirmAndPerformConversationAction(tg, chat);
@@ -8749,6 +9014,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     await _selectChat(chat);
                     if (mounted) {
                       setState(() => _showRightInfoPanel = true);
+                      if (_isGroupConversation(chat)) {
+                        unawaited(_ensureGroupMembersPopulated(chat));
+                      }
                     }
                   },
                 ),
@@ -9673,9 +9941,11 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 event.logicalKey == LogicalKeyboardKey.space ||
                                 event.logicalKey ==
                                     LogicalKeyboardKey.gameButtonA)) {
-                          setState(
-                            () => _showRightInfoPanel = !_showRightInfoPanel,
-                          );
+                          final nextShow = !_showRightInfoPanel;
+                          setState(() => _showRightInfoPanel = nextShow);
+                          if (nextShow && isGroupChat) {
+                            unawaited(_ensureGroupMembersPopulated(chat));
+                          }
                           return KeyEventResult.handled;
                         }
                         return KeyEventResult.ignored;
@@ -9686,9 +9956,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
                               Focus.of(innerHdrCtx).hasPrimaryFocus;
                           return GestureDetector(
                             behavior: HitTestBehavior.opaque,
-                            onTap: () => setState(
-                              () => _showRightInfoPanel = !_showRightInfoPanel,
-                            ),
+                            onTap: () {
+                              final nextShow = !_showRightInfoPanel;
+                              setState(() => _showRightInfoPanel = nextShow);
+                              if (nextShow && isGroupChat) {
+                                unawaited(_ensureGroupMembersPopulated(chat));
+                              }
+                            },
                             child: Container(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 6,
@@ -9840,6 +10114,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                   _rightInfoTab = 'members';
                                   _showRightInfoPanel = true;
                                 });
+                                unawaited(_ensureGroupMembersPopulated(chat));
                                 break;
                               case 'info':
                                 setState(() {
@@ -10119,15 +10394,19 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 : tg.tgBlueBright.withValues(alpha: 0.14),
                             compact: true,
                             onTap: () {
+                              final willOpen = !(_showRightInfoPanel &&
+                                  _rightInfoTab != 'media');
                               setState(() {
-                                if (_showRightInfoPanel &&
-                                    _rightInfoTab != 'media') {
+                                if (!willOpen) {
                                   _showRightInfoPanel = false;
                                 } else {
                                   _rightInfoTab = 'members';
                                   _showRightInfoPanel = true;
                                 }
                               });
+                              if (willOpen) {
+                                unawaited(_ensureGroupMembersPopulated(chat));
+                              }
                             },
                           ),
                         ],
@@ -10781,10 +11060,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
                       ),
                       child: _downloadHudText.isEmpty
                           ? const SizedBox.shrink()
-                          : Container(
-                              key: ValueKey(
-                                '$_downloadHudState:$_downloadHudText',
-                              ),
+                          : GestureDetector(
+                              onTap: _clearDownloadHud,
+                              child: Container(
+                                key: ValueKey(
+                                  '$_downloadHudState:$_downloadHudText',
+                                ),
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 14,
                                 vertical: 8,
@@ -10848,6 +11129,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                   ),
                                 ],
                               ),
+                            ),
                             ),
                     ),
                   ),
@@ -17482,7 +17764,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 if (_isGroupConversation(chat) && _nextMessageOffset > 0)
                   InkWell(
                     borderRadius: BorderRadius.circular(6),
-                    onTap: _isScanningMoreMembers ? null : _scanMoreGroupMembers,
+                    onTap: _isScanningMoreMembers
+                        ? null
+                        : () => _scanMoreGroupMembers(maxPages: 10),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 6,
@@ -19859,7 +20143,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 children: [
                   Expanded(
                     child: InkWell(
-                      onTap: () => setState(() => _rightInfoTab = 'members'),
+                      onTap: () {
+                        setState(() => _rightInfoTab = 'members');
+                        unawaited(_ensureGroupMembersPopulated(chat));
+                      },
                       child: Container(
                         padding: const EdgeInsets.symmetric(vertical: 10),
                         decoration: BoxDecoration(
@@ -20042,7 +20329,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                               borderRadius: BorderRadius.circular(10),
                               onTap: _isScanningMoreMembers
                                   ? null
-                                  : _scanMoreGroupMembers,
+                                  : () => _scanMoreGroupMembers(maxPages: 10),
                               child: Container(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 12,
@@ -25617,16 +25904,6 @@ class _TelegramPhotoGalleryDialogState
       return;
     }
 
-    if (!_controlsHidden) {
-      _galleryAutoHideTimer?.cancel();
-      setState(() => _controlsHidden = true);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _controlsHidden) {
-          _restoreControlsFocusNode.requestFocus();
-        }
-      });
-      return;
-    }
     Navigator.of(context).pop();
   }
   late bool _albumScopeOnly;
@@ -27218,7 +27495,7 @@ class _TelegramPhotoGalleryDialogState
     final bufMs = _videoBuffer.inMilliseconds.clamp(posMs, totalMs);
 
     final topFocusChain = <FocusNode>[
-      _topTitleFocusNode,
+      if (!isVideo) _topTitleFocusNode,
       if (isVideo && _videoPlayer != null) _topProxyFocusNode,
       if (hasAlbumGroup) _topScopeFocusNode,
       if (isVideo && widget.onOpenMiniPlayer != null) _topMiniFocusNode,
@@ -27230,7 +27507,6 @@ class _TelegramPhotoGalleryDialogState
     ];
 
     final barHeaderFocusChain = <FocusNode>[
-      if (msg.text.trim().isNotEmpty) _barToggleCaptionFocusNode,
       _barMovePosFocusNode,
       _barHideControlsFocusNode,
     ];
@@ -27245,7 +27521,6 @@ class _TelegramPhotoGalleryDialogState
       ],
       _speedFocusNode,
       _aspectModeFocusNode,
-      if (msg.text.trim().isNotEmpty) _bottomToggleCaptionFocusNode,
       _bottomMovePosFocusNode,
       _bottomHideBarFocusNode,
       if (_videoPlayer != null) _bottomProxyFocusNode,
@@ -27290,12 +27565,20 @@ class _TelegramPhotoGalleryDialogState
         },
         child: Listener(
           behavior: HitTestBehavior.translucent,
-          onPointerDown: (_) => _pokeGalleryControls(),
-          onPointerMove: (_) => _pokeGalleryControls(),
+          onPointerDown: (e) {
+            if (e.kind == ui.PointerDeviceKind.mouse) {
+              _pokeGalleryControls();
+            }
+          },
+          onPointerMove: (e) {
+            if (e.kind == ui.PointerDeviceKind.mouse) {
+              _pokeGalleryControls();
+            }
+          },
           onPointerHover: (_) => _pokeGalleryControls(),
           child: MobileEdgeSwipeBack(
           enabled: !widget.appState.tvMode,
-          onBack: () => Navigator.of(context).pop(),
+          onBack: _handleGalleryBackPress,
           child: Dialog(
         backgroundColor: isMobileDialog ? Colors.black : Colors.transparent,
         insetPadding:
@@ -27377,10 +27660,15 @@ class _TelegramPhotoGalleryDialogState
                         behavior: HitTestBehavior.opaque,
                         onTap: () {
                           if (_controlsHidden) {
-                            setState(() => _controlsHidden = false);
-                            _scrollActiveThumbnailIntoView(animated: false);
+                            _pokeGalleryControls();
                           } else {
-                            _toggleGalleryPlayback();
+                            _galleryAutoHideTimer?.cancel();
+                            setState(() => _controlsHidden = true);
+                            WidgetsBinding.instance.addPostFrameCallback((_) {
+                              if (mounted && _controlsHidden) {
+                                _restoreControlsFocusNode.requestFocus();
+                              }
+                            });
                           }
                         },
                         onDoubleTap: () => _toggleGalleryPlayback(),
@@ -27774,29 +28062,6 @@ class _TelegramPhotoGalleryDialogState
                                   ],
                                 ),
                               ),
-                            )
-                          else if (!_isVideoPlaying)
-                            Container(
-                              width: 68,
-                              height: 68,
-                              decoration: BoxDecoration(
-                                color: _focusNode.hasPrimaryFocus
-                                    ? const Color(0xFF3E99EE)
-                                    : const Color(0xA6000000),
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: _focusNode.hasPrimaryFocus
-                                      ? const Color(0xFFFFE066)
-                                      : Colors.white38,
-                                  width: _focusNode.hasPrimaryFocus ? 2.2 : 1.5,
-                                ),
-                              ),
-                              alignment: Alignment.center,
-                              child: const Icon(
-                                Icons.play_arrow_rounded,
-                                color: Colors.white,
-                                size: 42,
-                              ),
                             ),
                           ],
                         ),
@@ -27836,69 +28101,67 @@ class _TelegramPhotoGalleryDialogState
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          if (!_topTitleHidden)
-                            Transform.translate(
-                              offset: _topTitleDragOffset,
-                              child: GestureDetector(
-                                onPanUpdate: (details) {
-                                  setState(() {
-                                    _topTitleDragOffset += details.delta;
-                                  });
-                                },
-                                onDoubleTap: () {
-                                  setState(() {
-                                    _topTitleDragOffset = Offset.zero;
-                                  });
-                                },
-                                child: _buildGalleryTvButton(
-                                  focusNode: _topTitleFocusNode,
-                                  icon: isVideo
-                                      ? Icons.videocam_rounded
-                                      : Icons.photo_outlined,
-                                  iconColor: const Color(0xFF5EB5F7),
-                                  bgColor: const Color(0xCC0F1720),
-                                  label: [
-                                    '${_currentIndex + 1}/${list.length}',
-                                    (att?.displayName ??
-                                            (isVideo ? '视频' : '图片'))
-                                        .characters
-                                        .take(isMobileDialog ? 10 : 22)
-                                        .toString(),
-                                    if (att != null &&
-                                        att.formattedSize.isNotEmpty)
-                                      att.formattedSize,
-                                    '✕',
-                                  ].join(' · '),
-                                  onTap: () => setState(
-                                    () => _topTitleHidden = true,
+                          if (!isVideo) ...[
+                            if (!_topTitleHidden)
+                              Transform.translate(
+                                offset: _topTitleDragOffset,
+                                child: GestureDetector(
+                                  onPanUpdate: (details) {
+                                    setState(() {
+                                      _topTitleDragOffset += details.delta;
+                                    });
+                                  },
+                                  onDoubleTap: () {
+                                    setState(() {
+                                      _topTitleDragOffset = Offset.zero;
+                                    });
+                                  },
+                                  child: _buildGalleryTvButton(
+                                    focusNode: _topTitleFocusNode,
+                                    icon: Icons.photo_outlined,
+                                    iconColor: const Color(0xFF5EB5F7),
+                                    bgColor: const Color(0xCC0F1720),
+                                    label: [
+                                      '${_currentIndex + 1}/${list.length}',
+                                      (att?.displayName ?? '图片')
+                                          .characters
+                                          .take(isMobileDialog ? 10 : 22)
+                                          .toString(),
+                                      if (att != null &&
+                                          att.formattedSize.isNotEmpty)
+                                        att.formattedSize,
+                                      '✕',
+                                    ].join(' · '),
+                                    onTap: () => setState(
+                                      () => _topTitleHidden = true,
+                                    ),
+                                    rightFocusNode: _neighborInChain(
+                                      topFocusChain,
+                                      _topTitleFocusNode,
+                                      1,
+                                    ),
+                                    downFocusNode: topDownDefault,
                                   ),
-                                  rightFocusNode: _neighborInChain(
-                                    topFocusChain,
-                                    _topTitleFocusNode,
-                                    1,
-                                  ),
-                                  downFocusNode: topDownDefault,
                                 ),
+                              )
+                            else
+                              _buildGalleryTvButton(
+                                focusNode: _topTitleFocusNode,
+                                icon: Icons.title_rounded,
+                                label: '显示文件名',
+                                onTap: () => setState(() {
+                                  _topTitleHidden = false;
+                                  _topTitleDragOffset = Offset.zero;
+                                }),
+                                rightFocusNode: _neighborInChain(
+                                  topFocusChain,
+                                  _topTitleFocusNode,
+                                  1,
+                                ),
+                                downFocusNode: topDownDefault,
                               ),
-                            )
-                          else
-                            _buildGalleryTvButton(
-                              focusNode: _topTitleFocusNode,
-                              icon: Icons.title_rounded,
-                              label: '显示文件名',
-                              onTap: () => setState(() {
-                                _topTitleHidden = false;
-                                _topTitleDragOffset = Offset.zero;
-                              }),
-                              rightFocusNode: _neighborInChain(
-                                topFocusChain,
-                                _topTitleFocusNode,
-                                1,
-                              ),
-                              downFocusNode: topDownDefault,
-                            ),
+                          ],
                           if (isVideo && _videoPlayer != null) ...[
-                            const SizedBox(width: 6),
                             Video115AccelerateButton(
                               api: widget.appState.api,
                               downloadUrlBuilder: _resolveGallery115DownloadUrl,
@@ -28318,10 +28581,13 @@ class _TelegramPhotoGalleryDialogState
               ),
             ],
 
-            // 4a. Draggable & Hideable Video Title / Caption Small Window (`视频标题/简介小窗`)
-            if (!_controlsHidden && msg.text.trim().isNotEmpty && !_captionHidden)
+            // 4a. Draggable & Hideable Photo Caption Small Window (removed for video playback)
+            if (!isVideo &&
+                !_controlsHidden &&
+                msg.text.trim().isNotEmpty &&
+                !_captionHidden)
               Positioned(
-                bottom: isVideo ? (list.length > 1 ? 182 : 112) : 82,
+                bottom: 82,
                 child: Transform.translate(
                   offset: _captionDragOffset,
                   child: GestureDetector(
@@ -28467,37 +28733,6 @@ class _TelegramPhotoGalleryDialogState
                                       ),
                                     ),
                                     const SizedBox(width: 6),
-                                    if (msg.text.trim().isNotEmpty) ...[
-                                      _buildGalleryTvButton(
-                                        focusNode: _barToggleCaptionFocusNode,
-                                        icon: _captionHidden
-                                            ? Icons.subtitles_outlined
-                                            : Icons.subtitles_off_outlined,
-                                        iconColor: const Color(0xFF5EB5F7),
-                                        label: _captionHidden
-                                            ? '显示标题窗'
-                                            : '隐藏标题窗',
-                                        onTap: () => setState(
-                                          () =>
-                                              _captionHidden = !_captionHidden,
-                                        ),
-                                        upFocusNode: list.length > 1
-                                            ? _prevItemFocusNode
-                                            : _topSaveFocusNode,
-                                        downFocusNode: _scrubberFocusNode,
-                                        leftFocusNode: _neighborInChain(
-                                          barHeaderFocusChain,
-                                          _barToggleCaptionFocusNode,
-                                          -1,
-                                        ),
-                                        rightFocusNode: _neighborInChain(
-                                          barHeaderFocusChain,
-                                          _barToggleCaptionFocusNode,
-                                          1,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 6),
-                                    ],
                                     _buildGalleryTvButton(
                                       focusNode: _barMovePosFocusNode,
                                       icon: Icons.open_with_rounded,
@@ -28899,35 +29134,6 @@ class _TelegramPhotoGalleryDialogState
                                           1,
                                         ),
                                       ),
-                                      if (msg.text.trim().isNotEmpty) ...[
-                                        const SizedBox(width: 6),
-                                        _buildGalleryTvIconButton(
-                                          focusNode:
-                                              _bottomToggleCaptionFocusNode,
-                                          icon: _captionHidden
-                                              ? Icons.subtitles_outlined
-                                              : Icons.subtitles_off_outlined,
-                                          label: _captionHidden
-                                              ? '显示标题'
-                                              : '隐藏标题',
-                                          onTap: () => setState(
-                                            () => _captionHidden =
-                                                !_captionHidden,
-                                          ),
-                                          upFocusNode: _scrubberFocusNode,
-                                          downFocusNode: activeThumbNode,
-                                          leftFocusNode: _neighborInChain(
-                                            bottomFocusChain,
-                                            _bottomToggleCaptionFocusNode,
-                                            -1,
-                                          ),
-                                          rightFocusNode: _neighborInChain(
-                                            bottomFocusChain,
-                                            _bottomToggleCaptionFocusNode,
-                                            1,
-                                          ),
-                                        ),
-                                      ],
                                       const SizedBox(width: 6),
                                       _buildGalleryTvIconButton(
                                         focusNode: _bottomMovePosFocusNode,

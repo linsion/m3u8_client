@@ -27,9 +27,9 @@ class MobileEdgeSwipeBack extends StatefulWidget {
 }
 
 class _MobileEdgeSwipeBackState extends State<MobileEdgeSwipeBack> {
-  static const double _triggerDistance = 64.0;
-  static const double _minFastSwipeDistance = 28.0;
-  static const double _fastSwipeVelocity = 420.0;
+  static const double _triggerDistance = 56.0;
+  static const double _minFastSwipeDistance = 24.0;
+  static const double _fastSwipeVelocity = 380.0;
 
   int? _activePointer;
   Offset _startPos = Offset.zero;
@@ -66,8 +66,6 @@ class _MobileEdgeSwipeBackState extends State<MobileEdgeSwipeBack> {
         event.kind != PointerDeviceKind.unknown) {
       return false;
     }
-    final screenW = MediaQuery.maybeSizeOf(context)?.width ?? 1024.0;
-    if (screenW >= 960) return false;
     return event.position.dx <= widget.edgeZoneWidth;
   }
 

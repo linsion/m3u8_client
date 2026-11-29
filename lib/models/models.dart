@@ -1741,6 +1741,93 @@ class TelegramFolder {
   }
 }
 
+class TelegramGroupParticipant {
+  final String peer;
+  final String name;
+  final String username;
+  final String avatar;
+  final String avatarPhotoId;
+  final int avatarDcId;
+  final int lastActiveDate;
+  final bool isOnline;
+  final bool isSelf;
+  final bool isCreatorOrAdmin;
+  final String customTitle;
+
+  const TelegramGroupParticipant({
+    required this.peer,
+    required this.name,
+    this.username = '',
+    this.avatar = '',
+    this.avatarPhotoId = '',
+    this.avatarDcId = 0,
+    this.lastActiveDate = 0,
+    this.isOnline = false,
+    this.isSelf = false,
+    this.isCreatorOrAdmin = false,
+    this.customTitle = '',
+  });
+
+  factory TelegramGroupParticipant.fromJson(Map<String, dynamic> json) {
+    final rawPeer = (json['peer'] ??
+            json['user_peer'] ??
+            (json['user_id'] != null ? 'user:${json['user_id']}' : '') ??
+            (json['id'] != null ? 'user:${json['id']}' : ''))
+        .toString()
+        .trim();
+    final normPeer = TelegramChat.normalizePeerIdentifier(rawPeer);
+    final firstName = (json['first_name'] ?? '').toString().trim();
+    final lastName = (json['last_name'] ?? '').toString().trim();
+    final fullName = [if (firstName.isNotEmpty) firstName, if (lastName.isNotEmpty) lastName]
+        .join(' ')
+        .trim();
+    final rawName = (json['name'] ??
+            json['title'] ??
+            json['display_name'] ??
+            (fullName.isNotEmpty ? fullName : json['username']) ??
+            '')
+        .toString()
+        .trim();
+    final role = (json['role'] ?? json['rank'] ?? '').toString().trim().toLowerCase();
+    final isAdmin = json['is_admin'] == true ||
+        json['is_creator'] == true ||
+        json['admin'] == true ||
+        json['creator'] == true ||
+        role == 'creator' ||
+        role == 'owner' ||
+        role == 'admin' ||
+        role == 'administrator';
+    final rawTitle = (json['custom_title'] ?? json['rank_title'] ?? '').toString().trim();
+    return TelegramGroupParticipant(
+      peer: normPeer,
+      name: rawName.isNotEmpty ? rawName : normPeer,
+      username: (json['username'] ?? '').toString().trim(),
+      avatar: (json['avatar'] ?? json['photo'] ?? json['avatar_url'] ?? '')
+          .toString()
+          .trim(),
+      avatarPhotoId: (json['avatar_photo_id'] ?? '').toString().trim(),
+      avatarDcId: int.tryParse((json['avatar_dc_id'] ?? 0).toString()) ?? 0,
+      lastActiveDate: int.tryParse(
+            (json['last_active_date'] ??
+                    json['last_seen'] ??
+                    json['was_online'] ??
+                    json['date'] ??
+                    0)
+                .toString(),
+          ) ??
+          0,
+      isOnline: json['online'] == true || json['is_online'] == true,
+      isSelf: json['self'] == true || json['is_self'] == true,
+      isCreatorOrAdmin: isAdmin,
+      customTitle: rawTitle.isNotEmpty
+          ? rawTitle
+          : ((role == 'creator' || role == 'owner' || json['is_creator'] == true)
+              ? '群主'
+              : (isAdmin ? '管理员' : '')),
+    );
+  }
+}
+
 class TelegramChat {
   static final RegExp _positiveIntRegex = RegExp(r'^[1-9][0-9]*$');
   static final RegExp _rawPeerIdentifierRegex = RegExp(
