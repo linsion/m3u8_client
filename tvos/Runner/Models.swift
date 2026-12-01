@@ -241,6 +241,14 @@ struct TvVodDetail: Identifiable, Hashable {
   let typeName: String
   let playGroups: [TvPlayGroup]
 
+  static func normalizeTvboxEpisodeUrl(_ raw: String) -> String {
+    var u = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "&amp;", with: "&")
+    if u.hasPrefix("//") && u.count > 4 {
+      u = "https:\(u)"
+    }
+    return u
+  }
+
   static func parsePlayGroups(playFrom: String, playUrl: String, fallbackVodId: String = "") -> [TvPlayGroup] {
     let trimmedPlayUrl = playUrl.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmedPlayUrl.isEmpty {
@@ -260,36 +268,46 @@ struct TvVodDetail: Identifiable, Hashable {
       return []
     }
 
-    let fromParts = playFrom.isEmpty
-      ? ["默认线路"]
-      : playFrom
-          .components(separatedBy: "$$$")
-          .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
     let urlGroups = trimmedPlayUrl
       .components(separatedBy: "$$$")
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    let fromParts: [String]
+    if playFrom.isEmpty {
+      fromParts = ["默认线路"]
+    } else if playFrom.contains("$$$") {
+      fromParts = playFrom.components(separatedBy: "$$$").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    } else if urlGroups.count > 1 && playFrom.contains(",") {
+      fromParts = playFrom.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    } else if urlGroups.count > 1 && playFrom.contains("|") {
+      fromParts = playFrom.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    } else {
+      fromParts = [playFrom.trimmingCharacters(in: .whitespacesAndNewlines)]
+    }
 
     var groups: [TvPlayGroup] = []
     for (gIdx, rawGroupUrl) in urlGroups.enumerated() where !rawGroupUrl.isEmpty {
       let groupName = (gIdx < fromParts.count && !fromParts[gIdx].isEmpty)
         ? fromParts[gIdx]
         : "线路 \(gIdx + 1)"
-      let rawEps = rawGroupUrl
-        .components(separatedBy: "#")
+      let rawLines = rawGroupUrl.contains("#")
+        ? rawGroupUrl.components(separatedBy: "#")
+        : rawGroupUrl.components(separatedBy: .newlines)
+      let rawEps = rawLines
+        .flatMap { $0.components(separatedBy: .newlines) }
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
       var episodes: [TvEpisode] = []
       for entry in rawEps {
         let dollarRange = entry.range(of: "$")
-        let schemeRange = entry.range(of: "://")
+        let schemeRange = entry.range(of: "://") ?? entry.range(of: "//")
         var title: String
         var url: String
         if let dRange = dollarRange, (schemeRange == nil || dRange.lowerBound < schemeRange!.lowerBound) {
           title = String(entry[..<dRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-          url = String(entry[dRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+          url = normalizeTvboxEpisodeUrl(String(entry[dRange.upperBound...]))
         } else {
           title = "第 \(episodes.count + 1) 集"
-          url = entry
+          url = normalizeTvboxEpisodeUrl(entry)
         }
         if title.isEmpty {
           title = "第 \(episodes.count + 1) 集"
@@ -312,13 +330,21 @@ struct TvVodDetail: Identifiable, Hashable {
 
     func playGroupScore(_ g: TvPlayGroup) -> Int {
       let firstUrl = g.episodes.first?.rawUrl.lowercased() ?? ""
+      let nameLower = g.name.lowercased()
+      let isHtmlOrShare = firstUrl.contains("/share/")
+        || firstUrl.hasSuffix(".html")
+        || firstUrl.hasSuffix(".htm")
+        || firstUrl.hasSuffix(".shtml")
       if firstUrl.contains(".m3u8") || firstUrl.contains(".mp4") || firstUrl.contains(".flv") {
+        return 4
+      }
+      if nameLower.contains("m3u8") && !isHtmlOrShare {
         return 3
       }
-      if g.name.lowercased().contains("m3u8") && !firstUrl.contains("/share/") {
+      if !isHtmlOrShare {
         return 2
       }
-      if !firstUrl.contains("/share/") {
+      if nameLower.contains("m3u8") {
         return 1
       }
       return 0

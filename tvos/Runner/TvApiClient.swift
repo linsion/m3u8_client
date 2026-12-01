@@ -9529,12 +9529,71 @@ final class TvLocalHlsProxyServer: @unchecked Sendable {
     }
   }
 
+  private func unwrapPlaylistResponseIfNeeded(
+    data: Data,
+    responseUrl: URL,
+    headers: [String: String],
+    session: URLSession
+  ) async -> (text: String, finalUrl: URL)? {
+    guard let text = String(data: data, encoding: .utf8)?.replacingOccurrences(of: "\u{FEFF}", with: "") else {
+      return nil
+    }
+    if text.contains("#EXTM3U") {
+      return (text, responseUrl)
+    }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    var extractedNextUrl: String? = nil
+    var nextHeaders = headers
+    if trimmed.hasPrefix("{"),
+       let jsonData = trimmed.data(using: .utf8),
+       let dict = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+      let rawU = (dict["direct_url"] as? String)
+        ?? (dict["url"] as? String)
+        ?? ((dict["data"] as? [String: Any])?["url"] as? String)
+        ?? ""
+      if !rawU.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let split = TvApiClient.splitUrlAndInlineHeaders(rawU)
+        for (k, v) in split.headers { nextHeaders[k] = v }
+        extractedNextUrl = URL(string: split.cleanUrl, relativeTo: responseUrl)?.absoluteURL.absoluteString ?? split.cleanUrl
+      }
+    } else if let htmlExtracted = TvApiClient.tryDecryptMacCmsPlayerAaaaUrl(html: trimmed, baseUrl: responseUrl) {
+      let unwrapped = TvApiClient.unwrapEmbeddedDirectStreamUrl(htmlExtracted, baseHeaders: nextHeaders)
+      nextHeaders = unwrapped.headers
+      if nextHeaders["Referer"] == nil, let scheme = responseUrl.scheme, let host = responseUrl.host {
+        nextHeaders["Referer"] = "\(scheme)://\(host)/"
+      }
+      extractedNextUrl = URL(string: unwrapped.url, relativeTo: responseUrl)?.absoluteURL.absoluteString ?? unwrapped.url
+    }
+
+    if let nextUrlStr = extractedNextUrl,
+       let nextUrl = URL(string: nextUrlStr),
+       nextUrl != responseUrl {
+      var req = URLRequest(url: nextUrl)
+      req.httpMethod = "GET"
+      req.timeoutInterval = 7.5
+      for (k, v) in nextHeaders where !v.isEmpty {
+        req.setValue(v, forHTTPHeaderField: k)
+      }
+      if let (nextData, nextResp) = try? await session.data(for: req),
+         let http = nextResp as? HTTPURLResponse,
+         (200..<300).contains(http.statusCode),
+         let nextText = String(data: nextData, encoding: .utf8),
+         nextText.contains("#EXTM3U") {
+        TvNetworkSpeedMonitor.shared.recordDownstreamBytes(nextData.count)
+        return (nextText, nextResp.url ?? nextUrl)
+      }
+    }
+    return nil
+  }
+
   private func fetchRawPlaylist(urlStr: String, headers: [String: String]) async -> (text: String, finalUrl: URL)? {
-    var effectiveUrlStr = urlStr
-    var logicalFinalUrl = URL(string: urlStr)
+    let unwrappedInput = TvApiClient.unwrapEmbeddedDirectStreamUrl(urlStr, baseHeaders: headers)
+    var effectiveUrlStr = unwrappedInput.url
+    let effectiveHeaders = unwrappedInput.headers
+    var logicalFinalUrl = URL(string: effectiveUrlStr)
     var preferServerProxyFirst = false
-    if urlStr.contains("/api/vod/proxy"),
-       let comp = URLComponents(string: urlStr),
+    if effectiveUrlStr.contains("/api/vod/proxy"),
+       let comp = URLComponents(string: effectiveUrlStr),
        let inner = comp.queryItems?.first(where: { $0.name == "url" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
        let innerUrl = URL(string: inner),
        inner.hasPrefix("http") {
@@ -9547,57 +9606,52 @@ final class TvLocalHlsProxyServer: @unchecked Sendable {
 
     // ONLY use server proxy if the URL was explicitly a `/api/vod/proxy` server relay URL chosen by the user!
     if preferServerProxyFirst {
-      if let srvReq = Self.buildServerProxyFallbackRequest(targetUrl: effectiveUrlStr, headers: headers, timeout: 8.5),
+      if let srvReq = Self.buildServerProxyFallbackRequest(targetUrl: effectiveUrlStr, headers: effectiveHeaders, timeout: 8.5),
          let (data, resp) = try? await directUrlSession.data(for: srvReq),
          let http = resp as? HTTPURLResponse,
          (200..<300).contains(http.statusCode),
-         let text = String(data: data, encoding: .utf8),
-         text.contains("#EXTM3U") {
+         let resolved = await unwrapPlaylistResponseIfNeeded(data: data, responseUrl: logicalBase, headers: effectiveHeaders, session: directUrlSession) {
         TvNetworkSpeedMonitor.shared.recordDownstreamBytes(data.count)
-        return (text, logicalBase)
+        return resolved
       }
     }
 
     var req = URLRequest(url: u)
     req.httpMethod = "GET"
     req.timeoutInterval = 8.0
-    for (k, v) in headers where !v.isEmpty {
+    for (k, v) in effectiveHeaders where !v.isEmpty {
       req.setValue(v, forHTTPHeaderField: k)
     }
     let sess = preferredSession(for: effectiveUrlStr)
     if sess === directUrlSession {
       if let data = await TvContinuousStreamSessionDelegate.shared.fetchSegmentData(request: req, session: directStreamSession),
-         let text = String(data: data, encoding: .utf8),
-         text.contains("#EXTM3U") {
-        return (text, logicalBase)
+         let resolved = await unwrapPlaylistResponseIfNeeded(data: data, responseUrl: logicalBase, headers: effectiveHeaders, session: directUrlSession) {
+        return resolved
       }
     }
     if let (data, resp) = try? await sess.data(for: req),
        let http = resp as? HTTPURLResponse,
        (200..<300).contains(http.statusCode),
        let finalUrl = resp.url,
-       let text = String(data: data, encoding: .utf8),
-       text.contains("#EXTM3U") {
+       let resolved = await unwrapPlaylistResponseIfNeeded(data: data, responseUrl: finalUrl, headers: effectiveHeaders, session: sess) {
       TvNetworkSpeedMonitor.shared.recordDownstreamBytes(data.count)
-      return (text, finalUrl)
+      return resolved
     }
     // If proxy node failed or blocked the VOD CDN, immediately fall back to directStreamSession / directUrlSession
     if sess !== directUrlSession {
       var directReq = req
       directReq.timeoutInterval = 8.0
       if let data = await TvContinuousStreamSessionDelegate.shared.fetchSegmentData(request: directReq, session: directStreamSession),
-         let text = String(data: data, encoding: .utf8),
-         text.contains("#EXTM3U") {
-        return (text, logicalBase)
+         let resolved = await unwrapPlaylistResponseIfNeeded(data: data, responseUrl: logicalBase, headers: effectiveHeaders, session: directUrlSession) {
+        return resolved
       }
       if let (data, resp) = try? await directUrlSession.data(for: directReq),
          let http = resp as? HTTPURLResponse,
          (200..<300).contains(http.statusCode),
          let finalUrl = resp.url,
-         let text = String(data: data, encoding: .utf8),
-         text.contains("#EXTM3U") {
+         let resolved = await unwrapPlaylistResponseIfNeeded(data: data, responseUrl: finalUrl, headers: effectiveHeaders, session: directUrlSession) {
         TvNetworkSpeedMonitor.shared.recordDownstreamBytes(data.count)
-        return (text, finalUrl)
+        return resolved
       }
     }
     return nil
@@ -10209,12 +10263,13 @@ final class TvApiClient {
   }
 
   private func canDirectCms(_ source: TvVodSource) -> Bool {
-    guard preferDirectPlayback, !source.isTvBox else { return false }
+    guard preferDirectPlayback else { return false }
+    if source.isTvBox && source.tvboxType != 1 { return false }
     let api = source.api.trimmingCharacters(in: .whitespacesAndNewlines)
     guard api.hasPrefix("http://") || api.hasPrefix("https://") else { return false }
     if api.contains("://127.0.0.1") || api.contains("://localhost") { return false }
     let lower = api.lowercased()
-    if lower.hasSuffix(".js") || lower.hasSuffix(".py") || lower.contains("/xml") {
+    if lower.hasSuffix(".js") || lower.hasSuffix(".py") || lower.contains("/xml") || lower.contains("/vod/at/xml") {
       return false
     }
     return true
@@ -10246,7 +10301,7 @@ final class TvApiClient {
         detailParams.append(URLQueryItem(name: "t", value: cleanTypeId))
       }
       if let directUrl = makeDirectCmsUrl(source.api, params: detailParams),
-         let dict = try? await requestJson(url: directUrl, includeAuth: false, timeout: 6) as? [String: Any],
+         let dict = try? await requestJson(url: directUrl, includeAuth: false, timeout: 5.5) as? [String: Any],
          let rawList = dict["list"] as? [[String: Any]],
          !rawList.isEmpty {
         var rawClasses = (dict["class"] as? [[String: Any]]) ?? []
@@ -10255,7 +10310,7 @@ final class TvApiClient {
              source.api,
              params: [URLQueryItem(name: "ac", value: "list"), URLQueryItem(name: "pg", value: "1")]
            ),
-           let classDict = try? await requestJson(url: listUrl, includeAuth: false, timeout: 5) as? [String: Any],
+           let classDict = try? await requestJson(url: listUrl, includeAuth: false, timeout: 4.5) as? [String: Any],
            let fetchedClasses = classDict["class"] as? [[String: Any]] {
           rawClasses = fetchedClasses
         }
@@ -10274,7 +10329,7 @@ final class TvApiClient {
       return TvVodListResponse(categories: [], items: [], pageCount: 1, resolvedTypeId: nil)
     }
 
-    if let dict = try? await requestJson(url: url, timeout: source.isTvBox ? 28 : 20) as? [String: Any] {
+    if let dict = try? await requestJson(url: url, timeout: source.isTvBox ? 16 : 14) as? [String: Any] {
       var parsed = Self.parseVodListDict(dict, overrideClasses: nil, source: source, page: page)
       // Auto-fetch first category if TVBox spider returns empty home list but non-empty categories
       if cleanTypeId.isEmpty && page == 1 && parsed.items.isEmpty && !parsed.categories.isEmpty {
@@ -10285,7 +10340,7 @@ final class TvApiClient {
             URLQueryItem(name: "t", value: firstCatId),
           ]
           if let catUrl = makeEndpointUrl("/api/vod/list", queryItems: catQuery),
-             let catDict = try? await requestJson(url: catUrl, timeout: 25) as? [String: Any] {
+             let catDict = try? await requestJson(url: catUrl, timeout: 16) as? [String: Any] {
             let catParsed = Self.parseVodListDict(catDict, overrideClasses: nil, source: source, page: 1)
             if !catParsed.items.isEmpty {
               parsed = TvVodListResponse(
@@ -10313,7 +10368,7 @@ final class TvApiClient {
         detailParams.append(URLQueryItem(name: "t", value: cleanTypeId))
       }
       if let directUrl = makeDirectCmsUrl(source.api, params: detailParams),
-         let dict = try? await requestJson(url: directUrl, includeAuth: false, timeout: 7) as? [String: Any] {
+         let dict = try? await requestJson(url: directUrl, includeAuth: false, timeout: 6) as? [String: Any] {
         return Self.parseVodListDict(dict, overrideClasses: nil, source: source, page: page)
       }
     }
@@ -10333,7 +10388,7 @@ final class TvApiClient {
            URLQueryItem(name: "wd", value: trimmed),
          ]
        ),
-       let dict = try? await requestJson(url: directUrl, includeAuth: false, timeout: 6) as? [String: Any],
+       let dict = try? await requestJson(url: directUrl, includeAuth: false, timeout: 5.5) as? [String: Any],
        let rawList = dict["list"] as? [[String: Any]],
        !rawList.isEmpty {
       return rawList.compactMap { Self.parseVodItem($0, source: source) }
@@ -10341,7 +10396,7 @@ final class TvApiClient {
 
     let query = source.queryItems + [URLQueryItem(name: "wd", value: trimmed)]
     if let url = makeEndpointUrl("/api/vod/search", queryItems: query),
-       let dict = try? await requestJson(url: url, timeout: source.isTvBox ? 22 : 15) as? [String: Any],
+       let dict = try? await requestJson(url: url, timeout: source.isTvBox ? 15 : 12) as? [String: Any],
        let rawList = dict["list"] as? [[String: Any]],
        !rawList.isEmpty {
       return rawList.compactMap { Self.parseVodItem($0, source: source) }
@@ -10372,7 +10427,7 @@ final class TvApiClient {
            URLQueryItem(name: "ids", value: vodId),
          ]
        ),
-       let dict = try? await requestJson(url: directUrl, includeAuth: false, timeout: 5) as? [String: Any],
+       let dict = try? await requestJson(url: directUrl, includeAuth: false, timeout: 4.5) as? [String: Any],
        let rawList = dict["list"] as? [[String: Any]],
        let first = rawList.first {
       let detail = Self.parseVodDetail(first)
@@ -10383,7 +10438,7 @@ final class TvApiClient {
 
     let query = source.queryItems + [URLQueryItem(name: "ids", value: vodId)]
     if let url = makeEndpointUrl("/api/vod/detail", queryItems: query),
-       let dict = try? await requestJson(url: url, timeout: source.isTvBox ? 28 : 20) as? [String: Any],
+       let dict = try? await requestJson(url: url, timeout: source.isTvBox ? 16 : 14) as? [String: Any],
        let rawList = dict["list"] as? [[String: Any]],
        let first = rawList.first {
       return Self.parseVodDetail(first)
@@ -10408,11 +10463,8 @@ final class TvApiClient {
 
   // MARK: - 2. Playback URL Resolution & M3U8 Ad Stripping
 
-  static func isDirectPlayableUrl(_ rawUrl: String) -> Bool {
-    let split = splitUrlAndInlineHeaders(rawUrl)
-    guard let uri = URL(string: split.cleanUrl),
-          let scheme = uri.scheme?.lowercased(),
-          scheme == "http" || scheme == "https" else {
+  private nonisolated static func isLikelyDirectMediaUri(_ uri: URL) -> Bool {
+    guard let scheme = uri.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
       return false
     }
     let pathLower = uri.path.lowercased()
@@ -10424,8 +10476,355 @@ final class TvApiClient {
       || pathLower.hasSuffix(".flv")
       || pathLower.hasSuffix(".ts")
       || pathLower.hasSuffix(".mkv")
+      || pathLower.hasSuffix(".webm")
+      || pathLower.hasSuffix(".m4v")
       || pathLower.contains(".m3u8/")
-      || (uri.query?.lowercased().contains(".m3u8") ?? false)
+  }
+
+  nonisolated static func unwrapEmbeddedDirectStreamUrl(
+    _ rawUrl: String,
+    baseHeaders: [String: String] = [:]
+  ) -> (url: String, headers: [String: String]) {
+    var currentRaw = rawUrl
+    var mergedHeaders = baseHeaders
+    let queryKeys = ["url", "v", "src", "play", "video", "u", "vid", "m3u8", "target", "id"]
+
+    for depth in 0..<2 {
+      let split = splitUrlAndInlineHeaders(currentRaw)
+      for (k, v) in split.headers { mergedHeaders[k] = v }
+      guard let uri = URL(string: split.cleanUrl),
+            let scheme = uri.scheme?.lowercased(),
+            scheme == "http" || scheme == "https" else {
+        return (split.cleanUrl, mergedHeaders)
+      }
+      if isLikelyDirectMediaUri(uri) {
+        return (split.cleanUrl, mergedHeaders)
+      }
+
+      var candidates: [String] = []
+      if let comp = URLComponents(url: uri, resolvingAgainstBaseURL: false) {
+        if let qItems = comp.queryItems {
+          for k in queryKeys {
+            if let val = qItems.first(where: { $0.name.lowercased() == k })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !val.isEmpty {
+              candidates.append(val)
+            }
+          }
+        }
+        if let frag = comp.fragment?.trimmingCharacters(in: .whitespacesAndNewlines), !frag.isEmpty {
+          if frag.hasPrefix("http://") || frag.hasPrefix("https://") || frag.lowercased().hasPrefix("http%3a") || frag.lowercased().hasPrefix("https%3a") {
+            candidates.append(frag)
+          } else if frag.contains("="),
+                    let fragComp = URLComponents(string: "http://localhost/?\(frag)"),
+                    let fItems = fragComp.queryItems {
+            for k in queryKeys {
+              if let val = fItems.first(where: { $0.name.lowercased() == k })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                 !val.isEmpty {
+                candidates.append(val)
+              }
+            }
+          }
+        }
+      }
+
+      var unwrappedInner: String? = nil
+      for var candidate in candidates {
+        for _ in 0..<2 {
+          if candidate.lowercased().hasPrefix("http%3a") || candidate.lowercased().hasPrefix("https%3a") {
+            if let dec = candidate.removingPercentEncoding {
+              candidate = dec.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+          }
+        }
+        if !candidate.hasPrefix("http://") && !candidate.hasPrefix("https://") && !candidate.hasPrefix("//") && candidate.hasPrefix("aHR0c") {
+          var padded = candidate
+          let rem = padded.count % 4
+          if rem > 0 { padded += String(repeating: "=", count: 4 - rem) }
+          if let b64Data = Data(base64Encoded: padded),
+             let decoded = String(data: b64Data, encoding: .utf8),
+             (decoded.hasPrefix("http://") || decoded.hasPrefix("https://")) {
+            candidate = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+          }
+        }
+        if candidate.hasPrefix("//") && candidate.count > 4 {
+          candidate = "\(scheme):\(candidate)"
+        }
+        let innerSplit = splitUrlAndInlineHeaders(candidate)
+        guard let innerUri = URL(string: innerSplit.cleanUrl),
+              let innerScheme = innerUri.scheme?.lowercased(),
+              innerScheme == "http" || innerScheme == "https" else {
+          continue
+        }
+        if isLikelyDirectMediaUri(innerUri) {
+          for (k, v) in innerSplit.headers { mergedHeaders[k] = v }
+          if mergedHeaders["Referer"] == nil, let host = uri.host {
+            mergedHeaders["Referer"] = "\(scheme)://\(host)/"
+          }
+          return (innerSplit.cleanUrl, mergedHeaders)
+        }
+        if depth == 0 && (innerUri.query != nil || innerUri.fragment != nil) {
+          for (k, v) in innerSplit.headers { mergedHeaders[k] = v }
+          if mergedHeaders["Referer"] == nil, let host = uri.host {
+            mergedHeaders["Referer"] = "\(scheme)://\(host)/"
+          }
+          unwrappedInner = innerSplit.cleanUrl
+          break
+        }
+      }
+      if let next = unwrappedInner {
+        currentRaw = next
+        continue
+      }
+      return (split.cleanUrl, mergedHeaders)
+    }
+    let finalSplit = splitUrlAndInlineHeaders(currentRaw)
+    for (k, v) in finalSplit.headers { mergedHeaders[k] = v }
+    return (finalSplit.cleanUrl, mergedHeaders)
+  }
+
+  static func isDirectPlayableUrl(_ rawUrl: String) -> Bool {
+    let unwrapped = unwrapEmbeddedDirectStreamUrl(rawUrl)
+    guard let uri = URL(string: unwrapped.url) else { return false }
+    return isLikelyDirectMediaUri(uri)
+  }
+
+  private nonisolated static func normalizeExtractedCandidateUrl(_ rawCandidate: String, baseUrl: URL?) -> String? {
+    var candidate = rawCandidate
+      .replacingOccurrences(of: "\\/", with: "/")
+      .replacingOccurrences(of: "&amp;", with: "&")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !candidate.isEmpty else { return nil }
+
+    if !candidate.contains("/") && !candidate.contains(":") && candidate.hasPrefix("aHR0c") {
+      var padded = candidate
+      let rem = padded.count % 4
+      if rem > 0 { padded += String(repeating: "=", count: 4 - rem) }
+      if let b64Data = Data(base64Encoded: padded),
+         let decoded = String(data: b64Data, encoding: .utf8) {
+        candidate = (decoded.removingPercentEncoding ?? decoded)
+          .replacingOccurrences(of: "\\/", with: "/")
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+    }
+    if candidate.lowercased().hasPrefix("http%3a")
+        || candidate.lowercased().hasPrefix("https%3a")
+        || candidate.lowercased().hasPrefix("%2f") {
+      if let dec = candidate.removingPercentEncoding {
+        candidate = dec.trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+    }
+    if candidate.hasPrefix("http://") || candidate.hasPrefix("https://") || candidate.hasPrefix("//") {
+      if candidate.hasPrefix("//"), let scheme = baseUrl?.scheme {
+        return "\(scheme):\(candidate)"
+      }
+      return TvVodDetail.normalizeTvboxEpisodeUrl(candidate)
+    }
+    if let base = baseUrl,
+       (candidate.hasPrefix("/") || candidate.contains(".m3u8") || candidate.contains(".mp4") || candidate.contains(".flv")),
+       let resolved = URL(string: candidate, relativeTo: base)?.absoluteURL.absoluteString {
+      return resolved
+    }
+    return nil
+  }
+
+  nonisolated static func tryDecryptMacCmsPlayerAaaaUrl(html: String, baseUrl: URL?) -> String? {
+    let nsHtml = html as NSString
+    let fullRange = NSRange(location: 0, length: nsHtml.length)
+
+    // 1. Check `player_aaaa = {...}` / `player_data = {...}`
+    if let playerRegex = try? NSRegularExpression(
+      pattern: "player_(?:aaaa|data|xxxx|config)\\s*=\\s*(\\{[\\s\\S]*?\\})\\s*(?:;|</script>|\\r|\\n)",
+      options: [.caseInsensitive]
+    ) {
+      for match in playerRegex.matches(in: html, range: fullRange) where match.numberOfRanges > 1 {
+        let jsonStr = nsHtml.substring(with: match.range(at: 1))
+        if let jsonData = jsonStr.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+          var rawUrl = stringValue(obj["url"]).trimmingCharacters(in: .whitespacesAndNewlines)
+          let encrypt = intValue(obj["encrypt"], fallback: 0)
+          if !rawUrl.isEmpty {
+            if encrypt == 1 {
+              rawUrl = rawUrl.removingPercentEncoding ?? rawUrl
+            } else if encrypt == 2 {
+              var padded = rawUrl
+              let rem = padded.count % 4
+              if rem > 0 { padded += String(repeating: "=", count: 4 - rem) }
+              if let b64Data = Data(base64Encoded: padded),
+                 let decodedB64 = String(data: b64Data, encoding: .utf8) {
+                rawUrl = decodedB64.removingPercentEncoding ?? decodedB64
+              }
+            }
+            if let normalized = normalizeExtractedCandidateUrl(rawUrl, baseUrl: baseUrl), !normalized.isEmpty {
+              return normalized
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Check `atob("...")`
+    if let atobRegex = try? NSRegularExpression(
+      pattern: "atob\\(\\s*[\"']([A-Za-z0-9+/=]{16,})[\"']\\s*\\)",
+      options: [.caseInsensitive]
+    ) {
+      for match in atobRegex.matches(in: html, range: fullRange) where match.numberOfRanges > 1 {
+        var b64 = nsHtml.substring(with: match.range(at: 1))
+        let rem = b64.count % 4
+        if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
+        if let b64Data = Data(base64Encoded: b64),
+           let decoded = String(data: b64Data, encoding: .utf8),
+           (decoded.contains(".m3u8") || decoded.contains(".mp4") || decoded.contains(".flv")),
+           let normalized = normalizeExtractedCandidateUrl(decoded, baseUrl: baseUrl),
+           !normalized.isEmpty {
+          return normalized
+        }
+      }
+    }
+
+    let normalizedHtml = html.replacingOccurrences(of: "\\/", with: "/")
+    let nsNorm = normalizedHtml as NSString
+    let normRange = NSRange(location: 0, length: nsNorm.length)
+
+    // 3. Check `/share/` JS variables (`var main = "/.../index.m3u8"`, `var url = "..."`, `MacPlayer.PlayUrl = "..."`)
+    if let jsVarRegex = try? NSRegularExpression(
+      pattern: "(?:(?:var|let|const)\\s+(?:main|url|playUrl|vurl|videoUrl|m3u8|purl|vid)\\s*=|MacPlayer\\.PlayUrl\\s*=|[\"']?(?:url|videoUrl|m3u8|src)[\"']?\\s*:)\\s*[\"']([^\"'<>]+?\\.(?:m3u8|mp4|flv)(?:\\?[^\"'<>]*)?)[\"']",
+      options: [.caseInsensitive]
+    ), let m = jsVarRegex.firstMatch(in: normalizedHtml, range: normRange), m.numberOfRanges > 1 {
+      let candidate = nsNorm.substring(with: m.range(at: 1))
+      if let normalized = normalizeExtractedCandidateUrl(candidate, baseUrl: baseUrl), !normalized.isEmpty {
+        return normalized
+      }
+    }
+
+    // 4. Direct absolute `http(s)://...(.m3u8|.mp4|.flv)`
+    if let directRegex = try? NSRegularExpression(
+      pattern: "(https?://[^\\s\"'<>\\\\]+?\\.(?:m3u8|mp4|flv)(?:\\?[^\\s\"'<>\\\\]*)?)",
+      options: [.caseInsensitive]
+    ), let m = directRegex.firstMatch(in: normalizedHtml, range: normRange), m.numberOfRanges > 1 {
+      return TvVodDetail.normalizeTvboxEpisodeUrl(nsNorm.substring(with: m.range(at: 1)))
+    }
+
+    // 5. Root-relative or protocol-relative `"/.../index.m3u8"`
+    if baseUrl != nil,
+       let relRegex = try? NSRegularExpression(
+         pattern: "[\"']((?://|/)[^\\s\"'<>\\\\]+?\\.(?:m3u8|mp4|flv)(?:\\?[^\\s\"'<>\\\\]*)?)[\"']",
+         options: [.caseInsensitive]
+       ),
+       let m = relRegex.firstMatch(in: normalizedHtml, range: normRange),
+       m.numberOfRanges > 1 {
+      let candidate = nsNorm.substring(with: m.range(at: 1))
+      if let normalized = normalizeExtractedCandidateUrl(candidate, baseUrl: baseUrl), !normalized.isEmpty {
+        return normalized
+      }
+    }
+
+    return nil
+  }
+
+  func tryClientSideResolveTvboxStream(
+    rawUrl: String,
+    baseHeaders: [String: String],
+    timeout: TimeInterval = 5.0
+  ) async -> (url: String, headers: [String: String])? {
+    let unwrapped = Self.unwrapEmbeddedDirectStreamUrl(rawUrl, baseHeaders: baseHeaders)
+    var currentUrlStr = unwrapped.url
+    var headers: [String: String] = [
+      "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ]
+    for (k, v) in unwrapped.headers where !v.isEmpty {
+      headers[k] = v
+    }
+    if Self.isDirectPlayableUrl(currentUrlStr) {
+      return (currentUrlStr, headers)
+    }
+    guard var currentUrl = URL(string: currentUrlStr),
+          let scheme = currentUrl.scheme?.lowercased(),
+          scheme == "http" || scheme == "https" else {
+      return nil
+    }
+
+    for hop in 0..<3 {
+      var req = URLRequest(url: currentUrl)
+      req.httpMethod = "GET"
+      req.timeoutInterval = timeout
+      for (k, v) in headers where !v.isEmpty {
+        req.setValue(v, forHTTPHeaderField: k)
+      }
+      guard let (data, resp) = try? await noRedirectSession.data(for: req),
+            let http = resp as? HTTPURLResponse else {
+        return nil
+      }
+      if let sc = http.value(forHTTPHeaderField: "Set-Cookie") ?? http.value(forHTTPHeaderField: "set-cookie"),
+         let firstPair = sc.components(separatedBy: ";").first?.trimmingCharacters(in: .whitespacesAndNewlines),
+         firstPair.contains("=") {
+        let existing = headers["Cookie"] ?? ""
+        if !existing.contains(firstPair) {
+          headers["Cookie"] = existing.isEmpty ? firstPair : "\(existing); \(firstPair)"
+        }
+      }
+      let code = http.statusCode
+      if [301, 302, 303, 307, 308].contains(code),
+         let loc = http.value(forHTTPHeaderField: "Location") ?? http.value(forHTTPHeaderField: "location"),
+         !loc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+         let nextUrl = URL(string: loc.trimmingCharacters(in: .whitespacesAndNewlines), relativeTo: currentUrl)?.absoluteURL {
+        let nextUnwrapped = Self.unwrapEmbeddedDirectStreamUrl(nextUrl.absoluteString, baseHeaders: headers)
+        currentUrlStr = nextUnwrapped.url
+        headers = nextUnwrapped.headers
+        if Self.isDirectPlayableUrl(currentUrlStr) {
+          return (currentUrlStr, headers)
+        }
+        guard let nextParsed = URL(string: currentUrlStr) else { return nil }
+        currentUrl = nextParsed
+        continue
+      }
+      guard (200..<400).contains(code) else { return nil }
+
+      let mime = (http.mimeType ?? "").lowercased()
+      if mime.contains("video/") || mime.contains("mpegurl") || mime.contains("m3u") {
+        return (currentUrl.absoluteString, headers)
+      }
+      guard !data.isEmpty else { return nil }
+      if let text = String(data: data, encoding: .utf8)?.replacingOccurrences(of: "\u{FEFF}", with: "").trimmingCharacters(in: .whitespacesAndNewlines) {
+        if text.hasPrefix("#EXTM3U") || text.hasPrefix("#EXT") {
+          return (currentUrl.absoluteString, headers)
+        }
+        if text.hasPrefix("{"),
+           let jsonData = text.data(using: .utf8),
+           let dict = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+          let rawU = Self.stringValue(dict["direct_url"], fallback: Self.stringValue(dict["url"], fallback: Self.stringValue((dict["data"] as? [String: Any])?["url"])))
+          if !rawU.isEmpty {
+            let split = Self.splitUrlAndInlineHeaders(rawU)
+            for (k, v) in split.headers { headers[k] = v }
+            let resolvedStr = URL(string: split.cleanUrl, relativeTo: currentUrl)?.absoluteURL.absoluteString ?? split.cleanUrl
+            if Self.isDirectPlayableUrl(resolvedStr) || hop >= 2 {
+              return (resolvedStr, headers)
+            }
+            if let nextParsed = URL(string: resolvedStr) {
+              currentUrl = nextParsed
+              continue
+            }
+          }
+        }
+        if let extracted = Self.tryDecryptMacCmsPlayerAaaaUrl(html: text, baseUrl: currentUrl), !extracted.isEmpty {
+          var nextHeaders = headers
+          if let s = currentUrl.scheme, let h = currentUrl.host {
+            nextHeaders["Referer"] = "\(s)://\(h)/"
+          }
+          let unwrappedExtracted = Self.unwrapEmbeddedDirectStreamUrl(extracted, baseHeaders: nextHeaders)
+          if Self.isDirectPlayableUrl(unwrappedExtracted.url) || hop >= 2 {
+            return (unwrappedExtracted.url, unwrappedExtracted.headers)
+          }
+          if let nextParsed = URL(string: unwrappedExtracted.url), nextParsed != currentUrl {
+            headers = unwrappedExtracted.headers
+            currentUrl = nextParsed
+            continue
+          }
+          return (unwrappedExtracted.url, unwrappedExtracted.headers)
+        }
+      }
+      break
+    }
+    return nil
   }
 
   func buildServerProxyUrl(targetUrl: String, headers: [String: String] = [:]) -> String {
@@ -10449,15 +10848,15 @@ final class TvApiClient {
     rawUrl: String,
     forceServerRelay: Bool = false
   ) async -> TvResolvedPlayback {
-    let extracted = Self.splitUrlAndInlineHeaders(rawUrl)
-    if !forceServerRelay && preferDirectPlayback && Self.isDirectPlayableUrl(rawUrl) {
+    let unwrappedEpisode = Self.unwrapEmbeddedDirectStreamUrl(rawUrl)
+    if !forceServerRelay && preferDirectPlayback && Self.isDirectPlayableUrl(unwrappedEpisode.url) {
       var headers: [String: String] = [
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
       ]
-      for (k, v) in extracted.headers { headers[k] = v }
-      let proxy = buildServerProxyUrl(targetUrl: extracted.cleanUrl, headers: headers)
+      for (k, v) in unwrappedEpisode.headers { headers[k] = v }
+      let proxy = buildServerProxyUrl(targetUrl: unwrappedEpisode.url, headers: headers)
       return TvResolvedPlayback(
-        directUrl: extracted.cleanUrl,
+        directUrl: unwrappedEpisode.url,
         serverProxyUrl: proxy,
         headers: headers,
         parseVia: "客户端零延迟直连",
@@ -10465,13 +10864,20 @@ final class TvApiClient {
       )
     }
 
+    let isHttpEpisode = unwrappedEpisode.url.hasPrefix("http://") || unwrappedEpisode.url.hasPrefix("https://")
+    // If `preferDirectPlayback` is enabled and the episode is an HTTP(S) share/wrapper URL,
+    // try fast client-side resolution first (up to 3.8s) or fall back to backend `/api/vod/play`.
+    async let parallelClientSniff: (url: String, headers: [String: String])? = (!forceServerRelay && isHttpEpisode)
+      ? await tryClientSideResolveTvboxStream(rawUrl: unwrappedEpisode.url, baseHeaders: unwrappedEpisode.headers, timeout: 4.5)
+      : nil
+
     let query = source.queryItems + [
       URLQueryItem(name: "flag", value: playFrom),
       URLQueryItem(name: "id", value: rawUrl),
     ]
     if let url = makeEndpointUrl("/api/vod/play", queryItems: query),
-       let dict = try? await requestJson(url: url, timeout: source.isTvBox ? 14 : 10) as? [String: Any] {
-      var headers: [String: String] = extracted.headers
+       let dict = try? await requestJson(url: url, timeout: source.isTvBox ? 12 : 9) as? [String: Any] {
+      var headers: [String: String] = unwrappedEpisode.headers
       let rawHeaderMap = (dict["header"] as? [String: Any]) ?? (dict["headers"] as? [String: Any]) ?? [:]
       for (k, v) in rawHeaderMap {
         let sv = Self.stringValue(v)
@@ -10479,16 +10885,34 @@ final class TvApiClient {
       }
 
       let rawDirect = Self.stringValue(dict["direct_url"], fallback: Self.stringValue(dict["url"]))
-      let splitDirect = Self.splitUrlAndInlineHeaders(rawDirect)
-      for (k, v) in splitDirect.headers { headers[k] = v }
-      var direct = splitDirect.cleanUrl
+      let unwrappedDirect = Self.unwrapEmbeddedDirectStreamUrl(rawDirect, baseHeaders: headers)
+      headers = unwrappedDirect.headers
+      var direct = unwrappedDirect.url
       var serverProxy = Self.stringValue(dict["server_proxy_url"], fallback: Self.stringValue(dict["proxy_url"]))
+
+      let needSniffOrParse = Self.intValue(dict["parse"], fallback: 0) == 1
+        || Self.intValue(dict["jx"], fallback: 0) == 1
+        || (!direct.isEmpty && !Self.isDirectPlayableUrl(direct))
+
+      if needSniffOrParse && direct.hasPrefix("http") && !direct.contains("/api/vod/proxy") {
+        if let sniffed = await parallelClientSniff, !sniffed.url.isEmpty {
+          direct = sniffed.url
+          for (k, v) in sniffed.headers { headers[k] = v }
+          serverProxy = buildServerProxyUrl(targetUrl: direct, headers: headers)
+        } else if direct != unwrappedEpisode.url,
+                  let sniffed2 = await tryClientSideResolveTvboxStream(rawUrl: direct, baseHeaders: headers, timeout: 4.5),
+                  !sniffed2.url.isEmpty {
+          direct = sniffed2.url
+          for (k, v) in sniffed2.headers { headers[k] = v }
+          serverProxy = buildServerProxyUrl(targetUrl: direct, headers: headers)
+        }
+      }
 
       if serverProxy.hasPrefix("/") {
         serverProxy = "\(baseUrl)\(serverProxy)"
       }
       if direct.isEmpty {
-        direct = !serverProxy.isEmpty ? serverProxy : extracted.cleanUrl
+        direct = !serverProxy.isEmpty ? serverProxy : unwrappedEpisode.url
       }
       if serverProxy.isEmpty {
         serverProxy = buildServerProxyUrl(targetUrl: direct, headers: headers)
@@ -10513,11 +10937,22 @@ final class TvApiClient {
       )
     }
 
-    let fallbackProxy = buildServerProxyUrl(targetUrl: extracted.cleanUrl, headers: extracted.headers)
+    if let sniffed = await parallelClientSniff, !sniffed.url.isEmpty {
+      let sniffedProxy = buildServerProxyUrl(targetUrl: sniffed.url, headers: sniffed.headers)
+      return TvResolvedPlayback(
+        directUrl: forceServerRelay ? sniffedProxy : sniffed.url,
+        serverProxyUrl: sniffedProxy,
+        headers: sniffed.headers,
+        parseVia: "客户端智能嗅探解析",
+        backendProxyPlayback: forceServerRelay
+      )
+    }
+
+    let fallbackProxy = buildServerProxyUrl(targetUrl: unwrappedEpisode.url, headers: unwrappedEpisode.headers)
     return TvResolvedPlayback(
-      directUrl: forceServerRelay ? fallbackProxy : extracted.cleanUrl,
+      directUrl: forceServerRelay ? fallbackProxy : unwrappedEpisode.url,
       serverProxyUrl: fallbackProxy,
-      headers: extracted.headers,
+      headers: unwrappedEpisode.headers,
       parseVia: "直连回退",
       backendProxyPlayback: forceServerRelay
     )

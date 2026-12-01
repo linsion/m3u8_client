@@ -595,10 +595,68 @@ class ApiClient {
         route != ScenarioRouteMode.proxyNode) {
       return false;
     }
-    // Always route TVBox sites through backend `/api/vod/*` first so server-side
-    // TVBox site configs (jar, ext, playUrl, categories, spider bridge) work properly.
     if (source.isTvBox) return false;
     return _isStandardHttpCmsApi(source.api);
+  }
+
+  bool _canRaceDirectCmsForTvbox(VodSource source) {
+    if (!source.isTvBox || source.tvboxType != 1) return false;
+    if (!_isStandardHttpCmsApi(source.api)) return false;
+    final route = _proxyService?.resolveEffectiveRoute(
+      RequestScenario.vodApi,
+      targetUri: Uri.tryParse(source.api.trim()),
+    );
+    if (route == ScenarioRouteMode.serverRelay) return false;
+    return _config.preferDirectPlayback ||
+        route == ScenarioRouteMode.direct ||
+        route == ScenarioRouteMode.proxyNode;
+  }
+
+  /// Races multiple futures in parallel and resolves with the first result that satisfies [isValid].
+  /// If all futures fail or none satisfy [isValid], returns the last completed value or throws the primary error.
+  Future<T?> _raceFirstValid<T>(
+    List<Future<T?>> futures,
+    bool Function(T value) isValid,
+  ) async {
+    if (futures.isEmpty) return null;
+    final completer = Completer<T?>();
+    var remaining = futures.length;
+    T? fallbackValue;
+    Object? firstError;
+
+    for (final f in futures) {
+      f.then((val) {
+        if (completer.isCompleted) return;
+        if (val != null && isValid(val)) {
+          completer.complete(val);
+          return;
+        }
+        if (val != null && fallbackValue == null) {
+          fallbackValue = val;
+        }
+        remaining--;
+        if (remaining <= 0 && !completer.isCompleted) {
+          if (fallbackValue != null) {
+            completer.complete(fallbackValue);
+          } else if (firstError != null) {
+            completer.completeError(firstError!);
+          } else {
+            completer.complete(null);
+          }
+        }
+      }).catchError((Object e) {
+        firstError ??= e;
+        remaining--;
+        if (remaining <= 0 && !completer.isCompleted) {
+          if (fallbackValue != null) {
+            completer.complete(fallbackValue);
+          } else {
+            completer.completeError(firstError!);
+          }
+        }
+      });
+    }
+    return completer.future;
   }
 
   bool _isStandardHttpCmsApi(String rawApi) {
@@ -669,6 +727,124 @@ class ApiClient {
     return null;
   }
 
+  Future<VodListResponse?> _tryDirectCmsVodList(
+    VodSource source, {
+    required String typeId,
+    required int page,
+  }) async {
+    final detailParams = <String, String>{
+      'ac': 'detail',
+      'pg': page.toString(),
+      if (typeId.isNotEmpty) 't': typeId,
+    };
+    if (typeId.isEmpty && page == 1) {
+      final results = await Future.wait([
+        _fetchDirectCmsJson(source.api, detailParams),
+        _fetchDirectCmsJson(
+          source.api,
+          const {'ac': 'list', 'pg': '1'},
+          timeout: const Duration(milliseconds: 5500),
+        ).catchError((_) => null),
+      ]);
+      final detailJson = results[0];
+      var listJson = results[1];
+      if ((listJson == null || listJson['class'] is! List) &&
+          detailJson != null &&
+          !source.isTvBox) {
+        try {
+          final backendData = await _getJson(
+            '/api/vod/list',
+            query: {
+              ...source.toQueryParameters(),
+              'pg': '1',
+            },
+            timeout: const Duration(milliseconds: 4500),
+          );
+          if (backendData is Map<String, dynamic> &&
+              backendData['class'] is List) {
+            listJson = backendData;
+          }
+        } catch (_) {}
+      }
+      if (detailJson != null && detailJson['list'] is List) {
+        final merged = <String, dynamic>{
+          ...detailJson,
+          if (listJson != null && listJson['class'] is List)
+            'class': listJson['class'],
+        };
+        final parsed = VodListResponse.fromJson(merged, source: source);
+        if (parsed.items.isNotEmpty) {
+          return parsed;
+        }
+      }
+    } else {
+      final detailJson = await _fetchDirectCmsJson(source.api, detailParams);
+      if (detailJson != null && detailJson['list'] is List) {
+        final parsed = VodListResponse.fromJson(detailJson, source: source);
+        if (parsed.items.isNotEmpty) {
+          return parsed;
+        }
+      }
+    }
+    return null;
+  }
+
+  Future<VodListResponse?> _tryBackendVodList(
+    VodSource source, {
+    required String typeId,
+    required int page,
+    Duration? timeout,
+  }) async {
+    final query = <String, String>{
+      ...source.toQueryParameters(),
+      'pg': page.toString(),
+      if (typeId.isNotEmpty) 't': typeId,
+    };
+    final data = await _getJson(
+      '/api/vod/list',
+      query: query,
+      timeout: timeout ?? Duration(seconds: source.isTvBox ? 16 : 14),
+    );
+    if (data is! Map<String, dynamic>) return null;
+    var parsed = VodListResponse.fromJson(data, source: source);
+
+    // Many TVBox spider sources (e.g. `csp_*`) return `list: []` on home (`t=""`)
+    // while providing `class` categories. Auto-fetch the first category so the
+    // user immediately sees content instead of an empty screen.
+    if (typeId.isEmpty &&
+        page == 1 &&
+        parsed.items.isEmpty &&
+        parsed.categories.isNotEmpty) {
+      final firstCatId = parsed.categories.first.typeId;
+      if (firstCatId.isNotEmpty) {
+        try {
+          final catData = await _getJson(
+            '/api/vod/list',
+            query: {
+              ...source.toQueryParameters(),
+              'pg': '1',
+              't': firstCatId,
+            },
+            timeout: Duration(seconds: source.isTvBox ? 16 : 14),
+          );
+          if (catData is Map<String, dynamic>) {
+            final catParsed = VodListResponse.fromJson(
+              catData,
+              source: source,
+            );
+            if (catParsed.items.isNotEmpty) {
+              parsed = catParsed.copyWith(
+                categories: parsed.categories,
+                resolvedTypeId: firstCatId,
+              );
+            }
+          }
+        } catch (_) {}
+      }
+    }
+    return parsed;
+  }
+
   /// Fetch VOD list for a source, category (`t`), and page (`pg`).
   /// Uses direct client-side CMS requests + memory cache when `preferDirectPlayback`
   /// is enabled to eliminate cross-border server proxy latency.
@@ -689,138 +865,68 @@ class ApiClient {
 
     if (_canDirectQueryCms(source)) {
       try {
-        final detailParams = <String, String>{
-          'ac': 'detail',
-          'pg': page.toString(),
-          if (typeId.isNotEmpty) 't': typeId,
-        };
-        if (typeId.isEmpty && page == 1) {
-          final results = await Future.wait([
-            _fetchDirectCmsJson(source.api, detailParams),
-            _fetchDirectCmsJson(
-              source.api,
-              const {'ac': 'list', 'pg': '1'},
-              timeout: const Duration(milliseconds: 6000),
-            ).catchError((_) => null),
-          ]);
-          final detailJson = results[0];
-          var listJson = results[1];
-          if ((listJson == null || listJson['class'] is! List) &&
-              detailJson != null) {
-            // Secondary quick fallback via backend `/api/vod/list` if direct `ac=list` timed out
-            try {
-              final backendData = await _getJson(
-                '/api/vod/list',
-                query: {
-                  ...source.toQueryParameters(),
-                  'pg': '1',
-                },
-                timeout: const Duration(milliseconds: 4500),
-              );
-              if (backendData is Map<String, dynamic> &&
-                  backendData['class'] is List) {
-                listJson = backendData;
-              }
-            } catch (_) {}
-          }
-          if (detailJson != null && detailJson['list'] is List) {
-            final merged = <String, dynamic>{
-              ...detailJson,
-              if (listJson != null && listJson['class'] is List)
-                'class': listJson['class'],
-            };
-            final parsed = VodListResponse.fromJson(merged, source: source);
-            if (parsed.items.isNotEmpty) {
-              _vodListCache[cacheKey] = (
-                data: parsed,
-                expiresAt: now.add(const Duration(minutes: 3)),
-              );
-              return parsed;
-            }
-          }
-        } else {
-          final detailJson = await _fetchDirectCmsJson(source.api, detailParams);
-          if (detailJson != null && detailJson['list'] is List) {
-            final parsed = VodListResponse.fromJson(detailJson, source: source);
-            if (parsed.items.isNotEmpty) {
-              _vodListCache[cacheKey] = (
-                data: parsed,
-                expiresAt: now.add(const Duration(minutes: 3)),
-              );
-              return parsed;
-            }
-          }
+        final directParsed = await _tryDirectCmsVodList(
+          source,
+          typeId: typeId,
+          page: page,
+        );
+        if (directParsed != null && directParsed.items.isNotEmpty) {
+          _vodListCache[cacheKey] = (
+            data: directParsed,
+            expiresAt: now.add(const Duration(minutes: 3)),
+          );
+          return directParsed;
         }
       } catch (_) {
         // Fallback to server `/api/vod/list` below
       }
     }
 
-    final query = <String, String>{
-      ...source.toQueryParameters(),
-      'pg': page.toString(),
-    };
-    if (typeId.isNotEmpty) {
-      query['t'] = typeId;
+    // For TVBox type==1 (standard HTTP MacCMS JSON API), race direct CMS query in parallel
+    // with backend `/api/vod/list` so geo-blocked/throttled overseas backends never block for 20+ seconds!
+    if (_canRaceDirectCmsForTvbox(source)) {
+      try {
+        final raced = await _raceFirstValid<VodListResponse>(
+          [
+            _tryDirectCmsVodList(source, typeId: typeId, page: page),
+            _tryBackendVodList(source, typeId: typeId, page: page),
+          ],
+          (resp) => resp.items.isNotEmpty,
+        );
+        if (raced != null &&
+            (raced.items.isNotEmpty || raced.categories.isNotEmpty)) {
+          _vodListCache[cacheKey] = (
+            data: raced,
+            expiresAt: now.add(const Duration(minutes: 3)),
+          );
+          return raced;
+        }
+        if (raced != null) return raced;
+      } catch (e) {
+        if (e is ApiException) rethrow;
+        throw ApiException('加载站点失败：$e');
+      }
     }
 
-    dynamic data;
     Object? backendErr;
+    VodListResponse? parsed;
     try {
-      data = await _getJson(
-        '/api/vod/list',
-        query: query,
-        timeout: Duration(seconds: source.isTvBox ? 28 : 20),
+      parsed = await _tryBackendVodList(
+        source,
+        typeId: typeId,
+        page: page,
       );
     } catch (e) {
       backendErr = e;
     }
 
-    if (data is Map<String, dynamic>) {
-      var parsed = VodListResponse.fromJson(data, source: source);
-
-      // Many TVBox spider sources (e.g. `csp_*`) return `list: []` on home (`t=""`)
-      // while providing `class` categories. Auto-fetch the first category so the
-      // user immediately sees content instead of an empty screen.
-      if (typeId.isEmpty &&
-          page == 1 &&
-          parsed.items.isEmpty &&
-          parsed.categories.isNotEmpty) {
-        final firstCatId = parsed.categories.first.typeId;
-        if (firstCatId.isNotEmpty) {
-          try {
-            final catData = await _getJson(
-              '/api/vod/list',
-              query: {
-                ...source.toQueryParameters(),
-                'pg': '1',
-                't': firstCatId,
-              },
-              timeout: Duration(seconds: source.isTvBox ? 28 : 20),
-            );
-            if (catData is Map<String, dynamic>) {
-              final catParsed = VodListResponse.fromJson(
-                catData,
-                source: source,
-              );
-              if (catParsed.items.isNotEmpty) {
-                parsed = catParsed.copyWith(
-                  categories: parsed.categories,
-                  resolvedTypeId: firstCatId,
-                );
-              }
-            }
-          } catch (_) {}
-        }
-      }
-
-      if (parsed.items.isNotEmpty || parsed.categories.isNotEmpty) {
-        _vodListCache[cacheKey] = (
-          data: parsed,
-          expiresAt: now.add(const Duration(minutes: 3)),
-        );
-        return parsed;
-      }
+    if (parsed != null &&
+        (parsed.items.isNotEmpty || parsed.categories.isNotEmpty)) {
+      _vodListCache[cacheKey] = (
+        data: parsed,
+        expiresAt: now.add(const Duration(minutes: 3)),
+      );
+      return parsed;
     }
 
     // Fallback for TVBox type==1 (standard CMS JSON API) if backend failed or returned empty
@@ -828,36 +934,19 @@ class ApiClient {
         source.tvboxType == 1 &&
         _isStandardHttpCmsApi(source.api)) {
       try {
-        final detailParams = <String, String>{
-          'ac': 'detail',
-          'pg': page.toString(),
-          if (typeId.isNotEmpty) 't': typeId,
-        };
-        final results = await Future.wait([
-          _fetchDirectCmsJson(source.api, detailParams),
-          if (typeId.isEmpty && page == 1)
-            _fetchDirectCmsJson(
-              source.api,
-              const {'ac': 'list', 'pg': '1'},
-              timeout: const Duration(milliseconds: 5000),
-            ).catchError((_) => null),
-        ]);
-        final detailJson = results[0];
-        final listJson = results.length > 1 ? results[1] : null;
-        if (detailJson != null && detailJson['list'] is List) {
-          final merged = <String, dynamic>{
-            ...detailJson,
-            if (listJson != null && listJson['class'] is List)
-              'class': listJson['class'],
-          };
-          final parsed = VodListResponse.fromJson(merged, source: source);
-          if (parsed.items.isNotEmpty || parsed.categories.isNotEmpty) {
-            _vodListCache[cacheKey] = (
-              data: parsed,
-              expiresAt: now.add(const Duration(minutes: 3)),
-            );
-            return parsed;
-          }
+        final fallbackDirect = await _tryDirectCmsVodList(
+          source,
+          typeId: typeId,
+          page: page,
+        );
+        if (fallbackDirect != null &&
+            (fallbackDirect.items.isNotEmpty ||
+                fallbackDirect.categories.isNotEmpty)) {
+          _vodListCache[cacheKey] = (
+            data: fallbackDirect,
+            expiresAt: now.add(const Duration(minutes: 3)),
+          );
+          return fallbackDirect;
         }
       } catch (_) {}
     }
@@ -866,8 +955,8 @@ class ApiClient {
       if (backendErr is ApiException) throw backendErr;
       throw ApiException('加载站点失败：$backendErr');
     }
-    if (data is Map<String, dynamic>) {
-      return VodListResponse.fromJson(data, source: source);
+    if (parsed != null) {
+      return parsed;
     }
     throw const ApiException('数据源返回格式异常');
   }
@@ -895,11 +984,45 @@ class ApiClient {
       ...source.toQueryParameters(),
       'wd': kw,
     };
+
+    if (_canRaceDirectCmsForTvbox(source)) {
+      try {
+        final raced = await _raceFirstValid<List<VodItem>>(
+          [
+            _fetchDirectCmsJson(
+              source.api,
+              {'ac': 'detail', 'wd': kw},
+              timeout: const Duration(seconds: 6),
+            ).then((json) {
+              if (json != null && json['list'] is List) {
+                return VodListResponse.fromJson(json, source: source).items;
+              }
+              return null;
+            }),
+            _getJson(
+              '/api/vod/search',
+              query: query,
+              timeout: const Duration(seconds: 14),
+            ).then((data) {
+              if (data is Map<String, dynamic>) {
+                return VodListResponse.fromJson(data, source: source).items;
+              }
+              return null;
+            }),
+          ],
+          (items) => items.isNotEmpty,
+        );
+        return raced ?? const [];
+      } catch (_) {
+        return const [];
+      }
+    }
+
     try {
       final data = await _getJson(
         '/api/vod/search',
         query: query,
-        timeout: Duration(seconds: source.isTvBox ? 22 : 15),
+        timeout: Duration(seconds: source.isTvBox ? 15 : 12),
       );
       if (data is Map<String, dynamic>) {
         final resp = VodListResponse.fromJson(data, source: source);
@@ -940,23 +1063,15 @@ class ApiClient {
       return cached.data;
     }
 
-    final canDirectDetail = _canDirectQueryCms(source) ||
-        (_config.preferDirectPlayback &&
-            source.isTvBox &&
-            source.tvboxType == 1 &&
-            _isStandardHttpCmsApi(source.api) &&
-            _proxyService?.resolveEffectiveRoute(
-                  RequestScenario.vodApi,
-                  targetUri: Uri.tryParse(source.api.trim()),
-                ) !=
-                ScenarioRouteMode.serverRelay);
+    final canDirectDetail =
+        _canDirectQueryCms(source) || _canRaceDirectCmsForTvbox(source);
 
     if (canDirectDetail) {
       try {
         final json = await _fetchDirectCmsJson(
           source.api,
           {'ac': 'detail', 'ids': vodId},
-          timeout: const Duration(milliseconds: 3500),
+          timeout: const Duration(milliseconds: 3800),
         );
         if (json != null) {
           final list = json['list'];
@@ -965,14 +1080,9 @@ class ApiClient {
               list.first is Map<String, dynamic>) {
             final detail =
                 VodDetail.fromJson(list.first as Map<String, dynamic>);
-            final hasDirectEpisodes = detail.playGroups.isNotEmpty &&
-                detail.playGroups.any(
-                  (g) =>
-                      g.episodes.isNotEmpty &&
-                      (!source.isTvBox ||
-                          _isDirectPlayableVodUrl(g.episodes.first.rawUrl)),
-                );
-            if (hasDirectEpisodes) {
+            final hasValidEpisodes = detail.playGroups.isNotEmpty &&
+                detail.playGroups.any((g) => g.episodes.isNotEmpty);
+            if (hasValidEpisodes) {
               _vodDetailCache[cacheKey] = (
                 data: detail,
                 expiresAt: now.add(const Duration(minutes: 5)),
@@ -993,7 +1103,7 @@ class ApiClient {
       final data = await _getJson(
         '/api/vod/detail',
         query: query,
-        timeout: Duration(seconds: source.isTvBox ? 28 : 20),
+        timeout: Duration(seconds: source.isTvBox ? 16 : 14),
       );
       if (data is Map<String, dynamic>) {
         final list = data['list'];
@@ -1042,90 +1152,233 @@ class ApiClient {
     throw const ApiException('未找到该视频的详情信息');
   }
 
+  static bool _isLikelyDirectMediaUri(Uri u) {
+    if (u.scheme != 'http' && u.scheme != 'https') return false;
+    final p = u.path.toLowerCase();
+    if (p.endsWith('.html') || p.endsWith('.htm') || p.endsWith('.shtml')) {
+      return false;
+    }
+    if (p.endsWith('.m3u8') ||
+        p.endsWith('.mp4') ||
+        p.endsWith('.flv') ||
+        p.endsWith('.ts') ||
+        p.endsWith('.mkv') ||
+        p.endsWith('.webm') ||
+        p.endsWith('.m4v') ||
+        p.contains('.m3u8/')) {
+      return true;
+    }
+    return false;
+  }
+
   /// Unwraps player wrapper URLs such as `https://player.example.com/dp/?url=https://cdn.example.com/1.m3u8`
-  /// when the outer URL is an HTML/PHP wrapper and its query parameter holds a direct media stream URL.
-  ({String url, Map<String, String> headers}) _unwrapEmbeddedDirectStreamUrl(
+  /// when the outer URL is an HTML/PHP wrapper and its query parameter or fragment holds a direct media stream URL.
+  static ({String url, Map<String, String> headers})
+      unwrapEmbeddedDirectStreamUrl(
     String rawUrl,
     Map<String, String> baseHeaders,
   ) {
-    final split = _splitInlineStreamHeaders(rawUrl);
-    final mergedHeaders = <String, String>{
-      ...baseHeaders,
-      ...split.headers,
-    };
-    final uri = Uri.tryParse(split.cleanUrl);
-    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
-      return (url: split.cleanUrl, headers: mergedHeaders);
-    }
-    final pathLower = uri.path.toLowerCase();
-    final outerIsMedia = pathLower.endsWith('.m3u8') ||
-        pathLower.endsWith('.mp4') ||
-        pathLower.endsWith('.flv') ||
-        pathLower.endsWith('.ts') ||
-        pathLower.endsWith('.mkv') ||
-        pathLower.endsWith('.webm') ||
-        pathLower.endsWith('.m4v') ||
-        pathLower.contains('.m3u8/');
-    if (!outerIsMedia && uri.queryParameters.isNotEmpty) {
-      for (final qKey in const ['url', 'v', 'src', 'play', 'video']) {
-        final candidate = (uri.queryParameters[qKey] ?? '').trim();
-        if (candidate.isEmpty) continue;
-        final innerSplit = _splitInlineStreamHeaders(candidate);
+    var currentRaw = rawUrl;
+    final mergedHeaders = <String, String>{...baseHeaders};
+
+    for (var depth = 0; depth < 2; depth++) {
+      final split = splitTvboxUrlAndHeaders(currentRaw);
+      mergedHeaders.addAll(split.headers);
+      final uri = Uri.tryParse(split.cleanUrl);
+      if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+        return (url: split.cleanUrl, headers: mergedHeaders);
+      }
+      if (_isLikelyDirectMediaUri(uri)) {
+        return (url: split.cleanUrl, headers: mergedHeaders);
+      }
+
+      final candidateValues = <String>[];
+      const queryKeys = [
+        'url',
+        'v',
+        'src',
+        'play',
+        'video',
+        'u',
+        'vid',
+        'm3u8',
+        'target',
+        'id',
+      ];
+      if (uri.queryParameters.isNotEmpty) {
+        for (final qKey in queryKeys) {
+          final v = (uri.queryParameters[qKey] ?? '').trim();
+          if (v.isNotEmpty) candidateValues.add(v);
+        }
+      }
+      if (uri.fragment.isNotEmpty) {
+        final frag = uri.fragment.trim();
+        if (frag.startsWith('http://') ||
+            frag.startsWith('https://') ||
+            frag.startsWith('http%3A') ||
+            frag.startsWith('https%3A')) {
+          candidateValues.add(frag);
+        } else if (frag.contains('=')) {
+          try {
+            final fragParams = Uri.splitQueryString(frag);
+            for (final qKey in queryKeys) {
+              final v = (fragParams[qKey] ?? '').trim();
+              if (v.isNotEmpty) candidateValues.add(v);
+            }
+          } catch (_) {}
+        }
+      }
+
+      String? unwrappedInner;
+      for (var candidate in candidateValues) {
+        for (var decAttempt = 0; decAttempt < 2; decAttempt++) {
+          if (candidate.startsWith('http%3A') ||
+              candidate.startsWith('https%3A') ||
+              candidate.startsWith('http%3a') ||
+              candidate.startsWith('https%3a')) {
+            try {
+              candidate = Uri.decodeComponent(candidate).trim();
+            } catch (_) {}
+          }
+        }
+        if (!candidate.startsWith('http://') &&
+            !candidate.startsWith('https://') &&
+            !candidate.startsWith('//') &&
+            candidate.startsWith('aHR0c')) {
+          try {
+            final decodedB64 = utf8.decode(
+              base64.decode(base64.normalize(candidate)),
+              allowMalformed: true,
+            );
+            if (decodedB64.startsWith('http://') ||
+                decodedB64.startsWith('https://')) {
+              candidate = decodedB64.trim();
+            }
+          } catch (_) {}
+        }
+        if (candidate.startsWith('//') && candidate.length > 4) {
+          candidate = '${uri.scheme}:$candidate';
+        }
+        final innerSplit = splitTvboxUrlAndHeaders(candidate);
         final innerUri = Uri.tryParse(innerSplit.cleanUrl);
         if (innerUri == null ||
             (innerUri.scheme != 'http' && innerUri.scheme != 'https')) {
           continue;
         }
-        final innerPath = innerUri.path.toLowerCase();
-        final innerIsMedia = innerPath.endsWith('.m3u8') ||
-            innerPath.endsWith('.mp4') ||
-            innerPath.endsWith('.flv') ||
-            innerPath.endsWith('.ts') ||
-            innerPath.endsWith('.mkv') ||
-            innerPath.endsWith('.webm') ||
-            innerPath.endsWith('.m4v') ||
-            innerPath.contains('.m3u8/');
-        if (innerIsMedia) {
+        if (_isLikelyDirectMediaUri(innerUri)) {
           mergedHeaders.addAll(innerSplit.headers);
           if (!mergedHeaders.containsKey('Referer')) {
             mergedHeaders['Referer'] = '${uri.scheme}://${uri.authority}/';
           }
           return (url: innerSplit.cleanUrl, headers: mergedHeaders);
         }
+        if (depth == 0 &&
+            (innerUri.queryParameters.isNotEmpty ||
+                innerUri.fragment.isNotEmpty)) {
+          mergedHeaders.addAll(innerSplit.headers);
+          if (!mergedHeaders.containsKey('Referer')) {
+            mergedHeaders['Referer'] = '${uri.scheme}://${uri.authority}/';
+          }
+          unwrappedInner = innerSplit.cleanUrl;
+          break;
+        }
       }
+      if (unwrappedInner != null) {
+        currentRaw = unwrappedInner;
+        continue;
+      }
+      return (url: split.cleanUrl, headers: mergedHeaders);
     }
-    return (url: split.cleanUrl, headers: mergedHeaders);
+    final finalSplit = splitTvboxUrlAndHeaders(currentRaw);
+    mergedHeaders.addAll(finalSplit.headers);
+    return (url: finalSplit.cleanUrl, headers: mergedHeaders);
   }
+
+  ({String url, Map<String, String> headers}) _unwrapEmbeddedDirectStreamUrl(
+    String rawUrl,
+    Map<String, String> baseHeaders,
+  ) =>
+      unwrapEmbeddedDirectStreamUrl(rawUrl, baseHeaders);
 
   bool _isDirectPlayableVodUrl(String rawUrl) {
     final unwrapped = _unwrapEmbeddedDirectStreamUrl(rawUrl, const {});
     final uri = Uri.tryParse(unwrapped.url);
-    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
-      return false;
-    }
-    final pathLower = uri.path.toLowerCase();
-    // Exclude HTML pages that require server-side sniffer/parser
-    if (pathLower.endsWith('.html') ||
-        pathLower.endsWith('.htm') ||
-        pathLower.endsWith('.shtml')) {
-      return false;
-    }
-    return pathLower.endsWith('.m3u8') ||
-        pathLower.endsWith('.mp4') ||
-        pathLower.endsWith('.flv') ||
-        pathLower.endsWith('.ts') ||
-        pathLower.endsWith('.mkv') ||
-        pathLower.endsWith('.webm') ||
-        pathLower.endsWith('.m4v') ||
-        pathLower.contains('.m3u8/');
+    if (uri == null) return false;
+    return _isLikelyDirectMediaUri(uri);
   }
 
-  static String? _tryDecryptMacCmsPlayerAaaaUrl(String html) {
-    final match = RegExp(
-      r'player_aaaa\s*=\s*(\{[\s\S]*?\})\s*(?:;|</script>)',
+  static String? _normalizeExtractedCandidateUrl(
+    String rawCandidate, {
+    Uri? baseUri,
+  }) {
+    var candidate = rawCandidate
+        .replaceAll(r'\/', '/')
+        .replaceAll('&amp;', '&')
+        .trim();
+    if (candidate.isEmpty) return null;
+
+    if (!candidate.contains('/') &&
+        !candidate.contains(':') &&
+        candidate.startsWith('aHR0c')) {
+      try {
+        final b64 = utf8.decode(
+          base64.decode(base64.normalize(candidate)),
+          allowMalformed: true,
+        );
+        if (b64.isNotEmpty) {
+          candidate = Uri.decodeFull(b64).replaceAll(r'\/', '/').trim();
+        }
+      } catch (_) {}
+    }
+
+    if (candidate.startsWith('http%3A') ||
+        candidate.startsWith('https%3A') ||
+        candidate.startsWith('http%3a') ||
+        candidate.startsWith('https%3a') ||
+        candidate.startsWith('%2F') ||
+        candidate.startsWith('%2f')) {
+      try {
+        candidate = Uri.decodeComponent(candidate).trim();
+      } catch (_) {}
+    }
+
+    if (candidate.startsWith('http://') ||
+        candidate.startsWith('https://') ||
+        candidate.startsWith('//')) {
+      if (candidate.startsWith('//') && baseUri != null) {
+        return '${baseUri.scheme}:$candidate';
+      }
+      return VodDetail.normalizeTvboxEpisodeUrl(candidate);
+    }
+
+    if (baseUri != null &&
+        (candidate.startsWith('/') ||
+            candidate.contains('.m3u8') ||
+            candidate.contains('.mp4') ||
+            candidate.contains('.flv'))) {
+      try {
+        return baseUri.resolve(candidate).toString();
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// Extracts and decrypts video stream URLs from MacCMS / TVBox HTML pages:
+  /// - `player_aaaa = {...}`, `player_data = {...}` (`encrypt: 0, 1, 2`)
+  /// - `MacPlayer.PlayUrl = "..."`
+  /// - `/share/` page variables (`var main = "/.../index.m3u8"`, `var url = "..."`, `var playUrl = "..."`, `url: "..."`)
+  /// - `atob("...")` base64-encoded stream URLs
+  /// - Direct absolute or root-relative `.m3u8` / `.mp4` / `.flv` stream URLs
+  static String? tryDecryptMacCmsPlayerAaaaUrl(
+    String html, {
+    Uri? baseUri,
+  }) {
+    // 1. Check `player_aaaa = {...}` / `player_data = {...}`
+    final playerMatches = RegExp(
+      r'player_(?:aaaa|data|xxxx|config)\s*=\s*(\{[\s\S]*?\})\s*(?:;|</script>|\r|\n)',
       caseSensitive: false,
-    ).firstMatch(html);
-    if (match != null) {
+    ).allMatches(html);
+    for (final match in playerMatches) {
       try {
         final obj = jsonDecode(match.group(1)!);
         if (obj is Map) {
@@ -1135,27 +1388,128 @@ class ApiClient {
             if (encrypt == 1) {
               rawUrl = Uri.decodeComponent(rawUrl);
             } else if (encrypt == 2) {
-              final decodedB64 =
-                  utf8.decode(base64.decode(base64.normalize(rawUrl)), allowMalformed: true);
-              rawUrl = Uri.decodeComponent(decodedB64);
+              final decodedB64 = utf8.decode(
+                base64.decode(base64.normalize(rawUrl)),
+                allowMalformed: true,
+              );
+              try {
+                rawUrl = Uri.decodeComponent(decodedB64);
+              } catch (_) {
+                rawUrl = decodedB64;
+              }
             }
-            rawUrl = rawUrl.replaceAll(r'\/', '/').trim();
-            if (rawUrl.startsWith('http://') ||
-                rawUrl.startsWith('https://') ||
-                rawUrl.startsWith('//')) {
-              return VodDetail.normalizeTvboxEpisodeUrl(rawUrl);
+            final normalized = _normalizeExtractedCandidateUrl(
+              rawUrl,
+              baseUri: baseUri,
+            );
+            if (normalized != null && normalized.isNotEmpty) {
+              return normalized;
             }
           }
         }
       } catch (_) {}
     }
+
+    // 2. Check `atob("...")` containing a base64 stream URL
+    final atobMatches = RegExp(
+      r'''atob\(\s*["']([A-Za-z0-9+/=]{16,})["']\s*\)''',
+      caseSensitive: false,
+    ).allMatches(html);
+    for (final m in atobMatches) {
+      try {
+        final decoded = utf8
+            .decode(base64.decode(base64.normalize(m.group(1)!)),
+                allowMalformed: true)
+            .trim();
+        if (decoded.contains('.m3u8') ||
+            decoded.contains('.mp4') ||
+            decoded.contains('.flv')) {
+          final normalized = _normalizeExtractedCandidateUrl(
+            decoded,
+            baseUri: baseUri,
+          );
+          if (normalized != null && normalized.isNotEmpty) {
+            return normalized;
+          }
+        }
+      } catch (_) {}
+    }
+
     final normalizedHtml = html.replaceAll(r'\/', '/');
+
+    // 3. Check `/share/` and player JS variables: `var main = "..."`, `var url = "..."`, `MacPlayer.PlayUrl = "..."`
+    final jsVarMatches = RegExp(
+      r'''(?:(?:var|let|const)\s+(?:main|url|playUrl|vurl|videoUrl|m3u8|purl|vid)\s*=|MacPlayer\.PlayUrl\s*=|["']?(?:url|videoUrl|m3u8|src)["']?\s*:)\s*["']([^"'<>]+?\.(?:m3u8|mp4|flv)(?:\?[^"'<>]*)?)["']''',
+      caseSensitive: false,
+    ).allMatches(normalizedHtml);
+    for (final m in jsVarMatches) {
+      final normalized = _normalizeExtractedCandidateUrl(
+        m.group(1)!,
+        baseUri: baseUri,
+      );
+      if (normalized != null && normalized.isNotEmpty) {
+        return normalized;
+      }
+    }
+
+    // 4. Direct absolute `http(s)://...(.m3u8|.mp4|.flv)` anywhere in HTML
     final directMediaMatch = RegExp(
       r'''(https?://[^\s"'<>\\]+?\.(?:m3u8|mp4|flv)(?:\?[^\s"'<>\\]*)?)''',
       caseSensitive: false,
     ).firstMatch(normalizedHtml);
     if (directMediaMatch != null) {
       return VodDetail.normalizeTvboxEpisodeUrl(directMediaMatch.group(1)!);
+    }
+
+    // 5. Protocol-relative or root-relative `"/2024.../index.m3u8"` in `/share/` pages
+    if (baseUri != null) {
+      final relativeMediaMatch = RegExp(
+        r'''["']((?://|/)[^\s"'<>\\]+?\.(?:m3u8|mp4|flv)(?:\?[^\s"'<>\\]*)?)["']''',
+        caseSensitive: false,
+      ).firstMatch(normalizedHtml);
+      if (relativeMediaMatch != null) {
+        final normalized = _normalizeExtractedCandidateUrl(
+          relativeMediaMatch.group(1)!,
+          baseUri: baseUri,
+        );
+        if (normalized != null && normalized.isNotEmpty) {
+          return normalized;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  static String? _tryDecryptMacCmsPlayerAaaaUrl(
+    String html, {
+    Uri? baseUri,
+  }) =>
+      tryDecryptMacCmsPlayerAaaaUrl(html, baseUri: baseUri);
+
+  /// Extracts an intermediate player `<iframe src="...">` or JS redirect URL from a wrapper HTML page.
+  static String? tryExtractPlayerIframeOrRedirectUrl(
+    String html, {
+    Uri? baseUri,
+  }) {
+    final normalizedHtml = html.replaceAll(r'\/', '/');
+    final iframeMatches = RegExp(
+      r'''<iframe[^>]+src\s*=\s*["']([^"'<>]+)["']''',
+      caseSensitive: false,
+    ).allMatches(normalizedHtml);
+    for (final m in iframeMatches) {
+      final src = m.group(1)?.trim() ?? '';
+      if (src.isEmpty ||
+          src.startsWith('javascript:') ||
+          src.startsWith('about:')) {
+        continue;
+      }
+      final resolved = _normalizeExtractedCandidateUrl(src, baseUri: baseUri) ??
+          baseUri?.resolve(src).toString();
+      if (resolved != null &&
+          (resolved.startsWith('http://') || resolved.startsWith('https://'))) {
+        return resolved;
+      }
     }
     return null;
   }
@@ -1164,7 +1518,7 @@ class ApiClient {
   /// - Unwraps query-embedded direct media URLs (`?url=https://...m3u8`)
   /// - Follows HTTP 301/302/303/307/308 redirects to direct streams
   /// - Parses JSON `jx` responses (`{"url": "https://..."}` / `{"data": {"url": "..."}}`)
-  /// - Extracts and decrypts MacCMS `player_aaaa` (`encrypt: 0, 1, 2`) or embedded `.m3u8`/`.mp4` from HTML pages
+  /// - Extracts and decrypts MacCMS `player_aaaa` (`encrypt: 0, 1, 2`), `/share/` `var main`, or embedded `.m3u8`/`.mp4` from HTML pages
   Future<({String url, Map<String, String> headers})?>
       _tryClientSideResolveTvboxStream(
     String rawUrl,
@@ -1193,7 +1547,9 @@ class ApiClient {
       ..badCertificateCallback = (_, __, ___) => true;
     try {
       for (var hop = 0; hop < 4; hop++) {
-        final req = await hc.getUrl(uri!).timeout(timeout);
+        final curUri = uri;
+        if (curUri == null) return null;
+        final req = await hc.getUrl(curUri).timeout(timeout);
         req.followRedirects = false;
         headers.forEach((k, v) {
           if (k.toLowerCase() != 'host' && v.trim().isNotEmpty) {
@@ -1201,6 +1557,15 @@ class ApiClient {
           }
         });
         final resp = await req.close().timeout(timeout);
+        // Preserve session cookies across redirect / iframe hops
+        if (resp.cookies.isNotEmpty) {
+          final cookiePairs =
+              resp.cookies.map((c) => '${c.name}=${c.value}').join('; ');
+          final existingCookie = (headers['Cookie'] ?? '').trim();
+          headers['Cookie'] = existingCookie.isEmpty
+              ? cookiePairs
+              : '$existingCookie; $cookiePairs';
+        }
         final code = resp.statusCode;
         final loc = resp.headers.value(HttpHeaders.locationHeader);
         if ((code == 301 ||
@@ -1214,12 +1579,16 @@ class ApiClient {
             final sock = await resp.detachSocket();
             sock.destroy();
           } catch (_) {}
-          final nextUri = uri.resolve(loc.trim());
-          currentUrl = nextUri.toString();
+          final nextUri = curUri.resolve(loc.trim());
+          final nextUnwrapped =
+              _unwrapEmbeddedDirectStreamUrl(nextUri.toString(), headers);
+          currentUrl = nextUnwrapped.url;
+          headers.addAll(nextUnwrapped.headers);
           if (_isDirectPlayableVodUrl(currentUrl)) {
             return (url: currentUrl, headers: headers);
           }
-          uri = nextUri;
+          uri = Uri.tryParse(currentUrl);
+          if (uri == null) return null;
           continue;
         }
         if (code < 200 || code >= 400) {
@@ -1237,10 +1606,10 @@ class ApiClient {
             final sock = await resp.detachSocket();
             sock.destroy();
           } catch (_) {}
-          return (url: uri.toString(), headers: headers);
+          return (url: curUri.toString(), headers: headers);
         }
 
-        // Read up to 96 KB to inspect for #EXTM3U, JSON parser payload, or HTML player_aaaa
+        // Read up to 96 KB to inspect for #EXTM3U, JSON parser payload, or HTML player_aaaa / share main
         final buf = BytesBuilder(copy: false);
         await for (final chunk in resp.timeout(timeout)) {
           if (chunk.isEmpty) continue;
@@ -1265,7 +1634,7 @@ class ApiClient {
                 bytes[0] == 0x46 &&
                 bytes[1] == 0x4C &&
                 bytes[2] == 0x56)) {
-          return (url: uri.toString(), headers: headers);
+          return (url: curUri.toString(), headers: headers);
         }
 
         final text = utf8
@@ -1273,7 +1642,7 @@ class ApiClient {
             .replaceFirst('\uFEFF', '')
             .trimLeft();
         if (text.startsWith('#EXTM3U') || text.startsWith('#EXT')) {
-          return (url: uri.toString(), headers: headers);
+          return (url: curUri.toString(), headers: headers);
         }
         if (text.startsWith('{')) {
           try {
@@ -1282,26 +1651,64 @@ class ApiClient {
               final parsed = ResolvedPlayback.fromJson(decoded);
               if (parsed.directUrl.isNotEmpty) {
                 final innerSplit = _splitInlineStreamHeaders(parsed.directUrl);
-                final resolvedUri = uri.resolve(innerSplit.cleanUrl);
+                final resolvedUri = curUri.resolve(innerSplit.cleanUrl);
                 final nextHeaders = <String, String>{
                   ...headers,
                   ...parsed.headers,
                   ...innerSplit.headers,
                 };
-                return (url: resolvedUri.toString(), headers: nextHeaders);
+                final candidateUrl = resolvedUri.toString();
+                if (_isDirectPlayableVodUrl(candidateUrl) || hop >= 3) {
+                  return (url: candidateUrl, headers: nextHeaders);
+                }
+                headers.addAll(nextHeaders);
+                uri = resolvedUri;
+                continue;
               }
             }
           } catch (_) {}
         }
-        final extractedFromHtml = _tryDecryptMacCmsPlayerAaaaUrl(text);
+        final extractedFromHtml =
+            _tryDecryptMacCmsPlayerAaaaUrl(text, baseUri: curUri);
         if (extractedFromHtml != null && extractedFromHtml.isNotEmpty) {
-          final innerSplit = _splitInlineStreamHeaders(extractedFromHtml);
-          final nextHeaders = <String, String>{
-            ...headers,
-            'Referer': '${uri.scheme}://${uri.authority}/',
-            ...innerSplit.headers,
-          };
-          return (url: innerSplit.cleanUrl, headers: nextHeaders);
+          final unwrappedExtracted = _unwrapEmbeddedDirectStreamUrl(
+            extractedFromHtml,
+            {
+              ...headers,
+              'Referer': '${curUri.scheme}://${curUri.authority}/',
+            },
+          );
+          return (
+            url: unwrappedExtracted.url,
+            headers: unwrappedExtracted.headers,
+          );
+        }
+        if (hop < 3) {
+          final iframeUrl =
+              tryExtractPlayerIframeOrRedirectUrl(text, baseUri: curUri);
+          if (iframeUrl != null && iframeUrl.isNotEmpty) {
+            final unwrappedIframe = _unwrapEmbeddedDirectStreamUrl(
+              iframeUrl,
+              {
+                ...headers,
+                'Referer': '${curUri.scheme}://${curUri.authority}/',
+              },
+            );
+            if (_isDirectPlayableVodUrl(unwrappedIframe.url)) {
+              return (
+                url: unwrappedIframe.url,
+                headers: unwrappedIframe.headers,
+              );
+            }
+            final nextUri = Uri.tryParse(unwrappedIframe.url);
+            if (nextUri != null &&
+                (nextUri.scheme == 'http' || nextUri.scheme == 'https') &&
+                nextUri != curUri) {
+              headers.addAll(unwrappedIframe.headers);
+              uri = nextUri;
+              continue;
+            }
+          }
         }
         break;
       }
@@ -1352,87 +1759,152 @@ class ApiClient {
       );
     }
 
+    final isHttpEpisode = unwrappedEpisode.url.startsWith('http://') ||
+        unwrappedEpisode.url.startsWith('https://');
+    // Launch client-side TVBox stream sniffer (HTML `/share/`, `player_aaaa`, 302 redirect, JSON `jx`)
+    // in parallel with backend `/api/vod/play` so slow/blocked backend requests never stall playback!
+    Future<({String url, Map<String, String> headers})?>? parallelClientSniff;
+    if (isHttpEpisode && !forceRelay) {
+      parallelClientSniff = _tryClientSideResolveTvboxStream(
+        unwrappedEpisode.url,
+        unwrappedEpisode.headers,
+        timeout: const Duration(milliseconds: 5200),
+      );
+    }
+
     final query = <String, String>{
       ...source.toQueryParameters(),
       'flag': playGroup,
       'id': episodeUrl,
     };
-    try {
+
+    Future<ResolvedPlayback?> requestBackendPlay() async {
       final data = await _getJson(
         '/api/vod/play',
         query: query,
-        timeout: Duration(seconds: source.isTvBox ? 24 : 12),
+        timeout: Duration(seconds: source.isTvBox ? 14 : 10),
       );
-      if (data is Map<String, dynamic>) {
-        final rawResolved = ResolvedPlayback.fromJson(data);
-        final unwrappedDirect = _unwrapEmbeddedDirectStreamUrl(
-          rawResolved.directUrl,
-          rawResolved.headers,
-        );
-        var cleanDirect = unwrappedDirect.url;
-        var mergedHeaders = <String, String>{
-          ...unwrappedDirect.headers,
-        };
-        final needSniffOrParse = data['parse'] == 1 ||
-            data['parse'] == '1' ||
-            data['jx'] == 1 ||
-            data['jx'] == '1' ||
-            (cleanDirect.isNotEmpty && !_isDirectPlayableVodUrl(cleanDirect));
-        if (needSniffOrParse &&
-            cleanDirect.startsWith('http') &&
-            !cleanDirect.contains('/api/vod/proxy')) {
-          final clientSniffed = await _tryClientSideResolveTvboxStream(
+      if (data is! Map<String, dynamic>) return null;
+      final rawResolved = ResolvedPlayback.fromJson(data);
+      final unwrappedDirect = _unwrapEmbeddedDirectStreamUrl(
+        rawResolved.directUrl,
+        rawResolved.headers,
+      );
+      var cleanDirect = unwrappedDirect.url;
+      var mergedHeaders = <String, String>{
+        ...unwrappedDirect.headers,
+      };
+      final needSniffOrParse = data['parse'] == 1 ||
+          data['parse'] == '1' ||
+          data['jx'] == 1 ||
+          data['jx'] == '1' ||
+          (cleanDirect.isNotEmpty && !_isDirectPlayableVodUrl(cleanDirect));
+      if (needSniffOrParse &&
+          cleanDirect.startsWith('http') &&
+          !cleanDirect.contains('/api/vod/proxy')) {
+        ({String url, Map<String, String> headers})? clientSniffed;
+        if (parallelClientSniff != null &&
+            cleanDirect == unwrappedEpisode.url) {
+          clientSniffed = await parallelClientSniff;
+        } else {
+          clientSniffed = await _tryClientSideResolveTvboxStream(
             cleanDirect,
             mergedHeaders,
+            timeout: const Duration(seconds: 5),
           );
-          if (clientSniffed != null && clientSniffed.url.isNotEmpty) {
-            cleanDirect = clientSniffed.url;
-            mergedHeaders = clientSniffed.headers;
-          } else if (!_isDirectPlayableVodUrl(cleanDirect)) {
-            try {
-              final extracted = await extractWebVideo(cleanDirect);
-              if (extracted.isNotEmpty) {
-                final best = extracted.first;
-                final s = _splitInlineStreamHeaders(best.url);
-                if (s.cleanUrl.isNotEmpty) {
-                  cleanDirect = s.cleanUrl;
-                  mergedHeaders = {
-                    ...mergedHeaders,
-                    ...best.headers,
-                    ...s.headers,
-                  };
-                }
-              }
-            } catch (_) {}
+          if ((clientSniffed == null || clientSniffed.url.isEmpty) &&
+              parallelClientSniff != null) {
+            clientSniffed = await parallelClientSniff;
           }
         }
-        final proxyUrl = (cleanDirect.isNotEmpty &&
-                cleanDirect != rawResolved.directUrl &&
-                _isDirectPlayableVodUrl(cleanDirect))
-            ? buildServerVodProxyUrl(cleanDirect, mergedHeaders)
-            : (rawResolved.proxyUrl.isNotEmpty
-                ? rawResolved.proxyUrl
-                : (cleanDirect.isNotEmpty
-                    ? buildServerVodProxyUrl(cleanDirect, mergedHeaders)
-                    : ''));
-        final serverProxyUrl = (cleanDirect.isNotEmpty &&
-                cleanDirect != rawResolved.directUrl &&
-                _isDirectPlayableVodUrl(cleanDirect))
-            ? proxyUrl
-            : (rawResolved.serverProxyUrl.isNotEmpty
-                ? rawResolved.serverProxyUrl
-                : proxyUrl);
-        final resolved = ResolvedPlayback(
-          directUrl: cleanDirect,
-          proxyUrl: proxyUrl,
-          serverProxyUrl: serverProxyUrl,
-          headers: mergedHeaders,
-          parseVia: forceRelay ? '服务端代理中转' : rawResolved.parseVia,
-          backendProxyPlayback:
-              forceRelay ? true : rawResolved.backendProxyPlayback,
-          proxyBufferSeconds: rawResolved.proxyBufferSeconds,
+        if (clientSniffed != null && clientSniffed.url.isNotEmpty) {
+          cleanDirect = clientSniffed.url;
+          mergedHeaders = clientSniffed.headers;
+        } else if (!_isDirectPlayableVodUrl(cleanDirect)) {
+          try {
+            final extracted = await extractWebVideo(
+              cleanDirect,
+              timeout: const Duration(seconds: 8),
+            );
+            if (extracted.isNotEmpty) {
+              final best = extracted.first;
+              final s = _splitInlineStreamHeaders(best.url);
+              if (s.cleanUrl.isNotEmpty) {
+                cleanDirect = s.cleanUrl;
+                mergedHeaders = {
+                  ...mergedHeaders,
+                  ...best.headers,
+                  ...s.headers,
+                };
+              }
+            }
+          } catch (_) {}
+        }
+      }
+      final proxyUrl = (cleanDirect.isNotEmpty &&
+              cleanDirect != rawResolved.directUrl &&
+              _isDirectPlayableVodUrl(cleanDirect))
+          ? buildServerVodProxyUrl(cleanDirect, mergedHeaders)
+          : (rawResolved.proxyUrl.isNotEmpty
+              ? rawResolved.proxyUrl
+              : (cleanDirect.isNotEmpty
+                  ? buildServerVodProxyUrl(cleanDirect, mergedHeaders)
+                  : ''));
+      final serverProxyUrl = (cleanDirect.isNotEmpty &&
+              cleanDirect != rawResolved.directUrl &&
+              _isDirectPlayableVodUrl(cleanDirect))
+          ? proxyUrl
+          : (rawResolved.serverProxyUrl.isNotEmpty
+              ? rawResolved.serverProxyUrl
+              : proxyUrl);
+      return ResolvedPlayback(
+        directUrl: cleanDirect,
+        proxyUrl: proxyUrl,
+        serverProxyUrl: serverProxyUrl,
+        headers: mergedHeaders,
+        parseVia: forceRelay ? '服务端代理中转' : rawResolved.parseVia,
+        backendProxyPlayback:
+            forceRelay ? true : rawResolved.backendProxyPlayback,
+        proxyBufferSeconds: rawResolved.proxyBufferSeconds,
+      );
+    }
+
+    try {
+      if (parallelClientSniff != null &&
+          _config.preferDirectPlayback &&
+          !forceServerResolve) {
+        final raced = await _raceFirstValid<ResolvedPlayback>(
+          [
+            parallelClientSniff.then((sniffed) {
+              if (sniffed == null || sniffed.url.isEmpty) return null;
+              final proxyUrl = buildServerVodProxyUrl(
+                sniffed.url,
+                sniffed.headers,
+              );
+              return ResolvedPlayback(
+                directUrl: sniffed.url,
+                proxyUrl: proxyUrl,
+                serverProxyUrl: proxyUrl,
+                headers: sniffed.headers,
+                parseVia: '客户端极速嗅探直连',
+                backendProxyPlayback: false,
+              );
+            }),
+            requestBackendPlay(),
+          ],
+          (res) =>
+              res.directUrl.isNotEmpty &&
+              (_isDirectPlayableVodUrl(res.directUrl) ||
+                  res.directUrl != unwrappedEpisode.url),
         );
-        return resolved;
+        if (raced != null) {
+          return raced;
+        }
+      } else {
+        final resolved = await requestBackendPlay();
+        if (resolved != null) {
+          return resolved;
+        }
       }
     } catch (_) {
       // Fallback 1: if `/api/vod/play` failed but `episodeUrl` is itself a direct stream URL
@@ -1452,13 +1924,9 @@ class ApiClient {
           backendProxyPlayback: false,
         );
       }
-      // Fallback 2: try client-side TVBox stream sniffer / JSON parser / MacCMS player_aaaa extractor
-      if (unwrappedEpisode.url.startsWith('http://') ||
-          unwrappedEpisode.url.startsWith('https://')) {
-        final clientSniffed = await _tryClientSideResolveTvboxStream(
-          unwrappedEpisode.url,
-          unwrappedEpisode.headers,
-        );
+      // Fallback 2: await the parallel client-side TVBox stream sniffer
+      if (parallelClientSniff != null) {
+        final clientSniffed = await parallelClientSniff;
         if (clientSniffed != null && clientSniffed.url.isNotEmpty) {
           final proxyUrl = buildServerVodProxyUrl(
             clientSniffed.url,
@@ -2815,11 +3283,14 @@ class ApiClient {
   }
 
   /// Extract playable/downloadable video URLs from webpage URL or share text
-  Future<List<ExtractedVideoCandidate>> extractWebVideo(String urlOrText) async {
+  Future<List<ExtractedVideoCandidate>> extractWebVideo(
+    String urlOrText, {
+    Duration timeout = const Duration(seconds: 40),
+  }) async {
     final data = await _postJson(
       '/api/web/extract',
       body: {'url': urlOrText.trim()},
-      timeout: const Duration(seconds: 40),
+      timeout: timeout,
     );
     final list = <ExtractedVideoCandidate>[];
     if (data is Map<String, dynamic>) {

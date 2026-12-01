@@ -10,6 +10,7 @@ import 'package:http/io_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
+import 'api_client.dart';
 import 'desktop_config_backup_service.dart';
 import 'm3u8_ad_remover.dart';
 
@@ -3932,55 +3933,23 @@ class LocalProxyTunnelBridge {
           final trimmedText = text.trimLeft();
           final isHtmlResponse = trimmedText.startsWith('<!DOCTYPE') ||
               trimmedText.toLowerCase().startsWith('<html') ||
-              trimmedText.contains('player_aaaa');
+              trimmedText.toLowerCase().startsWith('<script') ||
+              trimmedText.contains('player_aaaa') ||
+              trimmedText.contains('player_data') ||
+              trimmedText.contains('var main');
           if (!text.contains('#EXTM3U') && isHtmlResponse) {
-            // Try extracting MacCMS `player_aaaa` or embedded `.m3u8` URL from HTML wrapper
-            String? extractedMediaUrl;
-            final playerMatch = RegExp(
-              r'player_aaaa\s*=\s*(\{[\s\S]*?\})\s*(?:;|</script>)',
-              caseSensitive: false,
-            ).firstMatch(text);
-            if (playerMatch != null) {
-              try {
-                final obj = jsonDecode(playerMatch.group(1)!);
-                if (obj is Map) {
-                  var rawUrl = (obj['url'] ?? '').toString().trim();
-                  final enc =
-                      int.tryParse((obj['encrypt'] ?? 0).toString()) ?? 0;
-                  if (rawUrl.isNotEmpty) {
-                    if (enc == 1) {
-                      rawUrl = Uri.decodeComponent(rawUrl);
-                    } else if (enc == 2) {
-                      final b64 = utf8.decode(
-                        base64.decode(base64.normalize(rawUrl)),
-                        allowMalformed: true,
-                      );
-                      rawUrl = Uri.decodeComponent(b64);
-                    }
-                    rawUrl = rawUrl.replaceAll(r'\/', '/').trim();
-                    if (rawUrl.startsWith('http://') ||
-                        rawUrl.startsWith('https://') ||
-                        rawUrl.startsWith('//')) {
-                      extractedMediaUrl =
-                          VodDetail.normalizeTvboxEpisodeUrl(rawUrl);
-                    }
-                  }
-                }
-              } catch (_) {}
-            }
-            if (extractedMediaUrl == null) {
-              final normalizedHtml = text.replaceAll(r'\/', '/');
-              final mediaMatch = RegExp(
-                r'''(https?://[^\s"'<>\\]+?\.(?:m3u8|mp4|flv)(?:\?[^\s"'<>\\]*)?)''',
-                caseSensitive: false,
-              ).firstMatch(normalizedHtml);
-              if (mediaMatch != null) {
-                extractedMediaUrl =
-                    VodDetail.normalizeTvboxEpisodeUrl(mediaMatch.group(1)!);
-              }
-            }
+            // Try extracting MacCMS `player_aaaa`, `/share/` `var main`, or embedded `.m3u8` URL from HTML wrapper
+            final extractedMediaUrl = ApiClient.tryDecryptMacCmsPlayerAaaaUrl(
+              text,
+              baseUri: currentUri,
+            );
             if (extractedMediaUrl != null && extractedMediaUrl.isNotEmpty) {
-              final nextUri = currentUri.resolve(extractedMediaUrl);
+              final unwrapped = ApiClient.unwrapEmbeddedDirectStreamUrl(
+                extractedMediaUrl,
+                customHeaders,
+              );
+              customHeaders.addAll(unwrapped.headers);
+              final nextUri = currentUri.resolve(unwrapped.url);
               customHeaders.putIfAbsent(
                 'Referer',
                 () => '${currentUri.scheme}://${currentUri.authority}/',

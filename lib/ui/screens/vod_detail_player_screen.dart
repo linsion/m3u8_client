@@ -1848,10 +1848,16 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       }
     });
 
-    // Delay background alternate-line probing by 1.8s so 100% of network/proxy
-    // bandwidth is dedicated to the primary stream's initial handshake & first frame!
+    // Delay background alternate-line probing slightly so primary stream handshake
+    // gets priority, or start after 450ms when the episode requires TVBox/HTML parsing.
     if (resetTriedLines) {
-      Future<void>.delayed(const Duration(milliseconds: 1800), () {
+      final lowerRaw = episode.rawUrl.toLowerCase();
+      final isDirectMediaEp = lowerRaw.contains('.m3u8') ||
+          lowerRaw.contains('.mp4') ||
+          lowerRaw.contains('.flv');
+      final precheckDelayMs =
+          (!isDirectMediaEp || _activeSource.isTvBox) ? 450 : 1800;
+      Future<void>.delayed(Duration(milliseconds: precheckDelayMs), () {
         if (!mounted || attemptId != _playAttemptSessionId) {
           return;
         }
@@ -2045,9 +2051,12 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     }
 
     // Startup watchdog: give VOD CDNs, M3U8 ad-stripping, and proxy tunnels adequate time
-    // (15s direct/relay, 18s client proxy) for TLS + playlist + key + first segment,
-    // and never abort while video has rendered, buffered, or downstream bytes are flowing!
-    final watchdogMs = _usingClientProxy ? 18000 : 15000;
+    // for TLS + playlist + key + first segment, while switching faster when alternate lines exist.
+    final hasUntriedBackupLines = (_detail?.playGroups.length ?? 0) >
+        _triedGroupIndicesForEpisode.length;
+    final watchdogMs = hasUntriedBackupLines
+        ? (_usingClientProxy ? 11500 : 9500)
+        : (_usingClientProxy ? 18000 : 15000);
     _startupWatchdogTimer = Timer(Duration(milliseconds: watchdogMs), () {
       if (!mounted || activeAttemptId != _playAttemptSessionId) return;
       final hasStarted = _hasRenderedFirstFrame ||

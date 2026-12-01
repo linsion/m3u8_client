@@ -406,10 +406,19 @@ class VodDetail {
             playFrom.contains(note))
         ? note
         : r'$$$';
-    final fromParts = playFrom.isEmpty
-        ? <String>['默认线路']
-        : playFrom.split(fromDelimiter).map((e) => e.trim()).toList();
     final urlParts = playUrl.split(groupDelimiter);
+    List<String> fromParts;
+    if (playFrom.isEmpty) {
+      fromParts = <String>['默认线路'];
+    } else if (playFrom.contains(fromDelimiter)) {
+      fromParts = playFrom.split(fromDelimiter).map((e) => e.trim()).toList();
+    } else if (urlParts.length > 1 && playFrom.contains(',')) {
+      fromParts = playFrom.split(',').map((e) => e.trim()).toList();
+    } else if (urlParts.length > 1 && playFrom.contains('|')) {
+      fromParts = playFrom.split('|').map((e) => e.trim()).toList();
+    } else {
+      fromParts = <String>[playFrom.trim()];
+    }
 
     final groups = <PlayGroup>[];
     for (var i = 0; i < urlParts.length; i++) {
@@ -479,18 +488,25 @@ class VodDetail {
       if (g.episodes.isEmpty) return 0;
       final firstUrl = g.episodes.first.rawUrl.toLowerCase();
       final nameLower = g.name.toLowerCase();
+      final isHtmlOrShare = firstUrl.contains('/share/') ||
+          firstUrl.endsWith('.html') ||
+          firstUrl.endsWith('.htm') ||
+          firstUrl.endsWith('.shtml');
       if (firstUrl.contains('.m3u8') ||
           firstUrl.contains('.mp4') ||
           firstUrl.contains('.flv')) {
+        return 4;
+      }
+      if (nameLower.contains('m3u8') && !isHtmlOrShare) {
         return 3;
       }
-      if (nameLower.contains('m3u8')) {
+      if (!isHtmlOrShare) {
         return 2;
       }
-      if (firstUrl.contains('/share/')) {
-        return 0;
+      if (nameLower.contains('m3u8')) {
+        return 1;
       }
-      return 1;
+      return 0;
     }
 
     groups.sort((a, b) => scorePlayGroup(b).compareTo(scorePlayGroup(a)));
