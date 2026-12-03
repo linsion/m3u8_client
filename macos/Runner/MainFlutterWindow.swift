@@ -165,6 +165,11 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
         } else {
           result(false)
         }
+      case "openLocalFile":
+        let args = call.arguments as? [String: Any]
+        let path = ((args?["path"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let showChooser = (args?["showChooser"] as? Bool) ?? false
+        self?.handleMacOpenLocalFile(path: path, showChooser: showChooser, result: result)
       default:
         result(FlutterMethodNotImplemented)
       }
@@ -1286,5 +1291,92 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
       self?.notificationsChannel?.invokeMethod("onNotificationTapped", arguments: payload)
     }
     completionHandler()
+  }
+
+  private func handleMacOpenLocalFile(path: String, showChooser: Bool, result: @escaping FlutterResult) {
+    guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
+      result(false)
+      return
+    }
+    let fileURL = URL(fileURLWithPath: path)
+    if !showChooser {
+      let ok = NSWorkspace.shared.open(fileURL)
+      result(ok)
+      return
+    }
+
+    DispatchQueue.main.async {
+      let appURLs = NSWorkspace.shared.urlsForApplications(toOpen: fileURL)
+      let menu = NSMenu(title: "选择打开方式")
+      let helper = MacOpenWithMenuTarget.shared
+      helper.currentFileURL = fileURL
+
+      if appURLs.isEmpty {
+        helper.pickCustomApplicationAndOpen(fileURL: fileURL)
+        result(true)
+        return
+      }
+
+      for (idx, appURL) in appURLs.prefix(20).enumerated() {
+        let appName = FileManager.default.displayName(atPath: appURL.path)
+          .replacingOccurrences(of: ".app", with: "")
+        let label = idx == 0 ? "\(appName)（默认）" : appName
+        let item = NSMenuItem(
+          title: label,
+          action: #selector(MacOpenWithMenuTarget.openWithSelectedApp(_:)),
+          keyEquivalent: ""
+        )
+        item.target = helper
+        item.representedObject = appURL
+        let icon = NSWorkspace.shared.icon(forFile: appURL.path)
+        icon.size = NSSize(width: 16, height: 16)
+        item.image = icon
+        menu.addItem(item)
+      }
+
+      menu.addItem(NSMenuItem.separator())
+      let customItem = NSMenuItem(
+        title: "选择其他应用程序...",
+        action: #selector(MacOpenWithMenuTarget.openWithOtherApp(_:)),
+        keyEquivalent: ""
+      )
+      customItem.target = helper
+      menu.addItem(customItem)
+
+      menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+      result(true)
+    }
+  }
+}
+
+private final class MacOpenWithMenuTarget: NSObject {
+  static let shared = MacOpenWithMenuTarget()
+  var currentFileURL: URL?
+
+  @objc func openWithSelectedApp(_ sender: NSMenuItem) {
+    guard let fileURL = currentFileURL,
+          let appURL = sender.representedObject as? URL else { return }
+    let config = NSWorkspace.OpenConfiguration()
+    config.activates = true
+    NSWorkspace.shared.open([fileURL], withApplicationAt: appURL, configuration: config, completionHandler: nil)
+  }
+
+  @objc func openWithOtherApp(_ sender: NSMenuItem) {
+    guard let fileURL = currentFileURL else { return }
+    pickCustomApplicationAndOpen(fileURL: fileURL)
+  }
+
+  func pickCustomApplicationAndOpen(fileURL: URL) {
+    let panel = NSOpenPanel()
+    panel.title = "选择用于打开「\(fileURL.lastPathComponent)」的应用程序"
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    panel.directoryURL = URL(fileURLWithPath: "/Applications")
+    if panel.runModal() == .OK, let appURL = panel.url {
+      let config = NSWorkspace.OpenConfiguration()
+      config.activates = true
+      NSWorkspace.shared.open([fileURL], withApplicationAt: appURL, configuration: config, completionHandler: nil)
+    }
   }
 }

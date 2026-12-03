@@ -4066,6 +4066,44 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                       visualDensity: VisualDensity.compact,
                                     ),
                                     onPressed: () {
+                                      NativeUtilsChannelHub.openLocalFile(
+                                        t.savedPath,
+                                        showAppChooser: false,
+                                      );
+                                    },
+                                    icon: const Icon(
+                                      Icons.open_in_new_rounded,
+                                      size: 14,
+                                    ),
+                                    label: const Text(
+                                      '打开文件',
+                                      style: TextStyle(fontSize: 11),
+                                    ),
+                                  ),
+                                  TextButton.icon(
+                                    style: TextButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                    ),
+                                    onPressed: () {
+                                      NativeUtilsChannelHub.openLocalFile(
+                                        t.savedPath,
+                                        showAppChooser: true,
+                                      );
+                                    },
+                                    icon: const Icon(
+                                      Icons.apps_rounded,
+                                      size: 14,
+                                    ),
+                                    label: const Text(
+                                      '关联软件打开',
+                                      style: TextStyle(fontSize: 11),
+                                    ),
+                                  ),
+                                  TextButton.icon(
+                                    style: TextButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                    ),
+                                    onPressed: () {
                                       _revealOrOpenSavedFile(t.savedPath);
                                     },
                                     icon: const Icon(
@@ -4911,7 +4949,39 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                       ),
                     ),
                   ),
-                if (msg.localFilePath.isNotEmpty && !kIsWeb)
+                if (msg.localFilePath.isNotEmpty && !kIsWeb) ...[
+                  InkWell(
+                    onTap: () {
+                      NativeUtilsChannelHub.openLocalFile(
+                        msg.localFilePath,
+                        showAppChooser: false,
+                      );
+                    },
+                    child: Text(
+                      '🚀 打开文件',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: VideoPlatformTheme.accent,
+                      ),
+                    ),
+                  ),
+                  InkWell(
+                    onTap: () {
+                      NativeUtilsChannelHub.openLocalFile(
+                        msg.localFilePath,
+                        showAppChooser: true,
+                      );
+                    },
+                    child: Text(
+                      '🧩 关联软件打开',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: VideoPlatformTheme.accent,
+                      ),
+                    ),
+                  ),
                   InkWell(
                     onTap: () {
                       _revealOrOpenSavedFile(msg.localFilePath);
@@ -4929,6 +4999,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                       ),
                     ),
                   ),
+                ],
               ],
             ),
           ],

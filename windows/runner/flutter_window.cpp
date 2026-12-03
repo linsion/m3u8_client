@@ -1060,6 +1060,56 @@ bool FlutterWindow::OnCreate() {
           result->Success(flutter::EncodableValue(false));
           return;
         }
+        if (call.method_name() == "openLocalFile") {
+          std::string path_utf8;
+          bool show_chooser = false;
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it_p = map->find(flutter::EncodableValue("path"));
+            if (it_p != map->end()) {
+              if (const auto* s = std::get_if<std::string>(&it_p->second)) {
+                path_utf8 = *s;
+              }
+            }
+            auto it_c = map->find(flutter::EncodableValue("showChooser"));
+            if (it_c != map->end()) {
+              if (const auto* b = std::get_if<bool>(&it_c->second)) {
+                show_chooser = *b;
+              }
+            }
+          }
+          if (!path_utf8.empty()) {
+            int wlen = ::MultiByteToWideChar(CP_UTF8, 0, path_utf8.c_str(), -1,
+                                             nullptr, 0);
+            if (wlen > 1) {
+              std::wstring wpath(static_cast<size_t>(wlen) - 1, L'\0');
+              ::MultiByteToWideChar(CP_UTF8, 0, path_utf8.c_str(), -1,
+                                    wpath.data(), wlen);
+              for (auto& ch : wpath) {
+                if (ch == L'/') ch = L'\\';
+              }
+              DWORD attr = ::GetFileAttributesW(wpath.c_str());
+              if (attr != INVALID_FILE_ATTRIBUTES) {
+                HINSTANCE h_res = nullptr;
+                if (show_chooser && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                  std::wstring params = L"shell32.dll,OpenAs_RunDLL " + wpath;
+                  h_res = ::ShellExecuteW(nullptr, L"open", L"rundll32.exe",
+                                          params.c_str(), nullptr,
+                                          SW_SHOWNORMAL);
+                } else {
+                  h_res = ::ShellExecuteW(nullptr, L"open", wpath.c_str(),
+                                          nullptr, nullptr, SW_SHOWNORMAL);
+                }
+                const bool launched =
+                    reinterpret_cast<intptr_t>(h_res) > 32;
+                result->Success(flutter::EncodableValue(launched));
+                return;
+              }
+            }
+          }
+          result->Success(flutter::EncodableValue(false));
+          return;
+        }
         if (call.method_name() == "captureDesktopScreenJpeg") {
           int max_width = 1280;
           int quality = 72;

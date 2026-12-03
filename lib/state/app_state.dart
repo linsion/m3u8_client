@@ -260,6 +260,8 @@ class AppState extends ChangeNotifier {
   bool _activeReadingAtBottom = true;
   ({String accountId, String peer, int messageId})? _pendingTelegramJumpTarget;
   ({String mountId, String dirPath})? _pendingMediaLibraryJumpTarget;
+  String? _pendingOpenLocalFilePath;
+  bool _pendingPickLocalFileRequest = false;
   VoidCallback? onNavigateToTelegramTab;
   ValueChanged<int>? onNavigateToTab;
   bool Function()? activeChildBackHandler;
@@ -280,6 +282,34 @@ class AppState extends ChangeNotifier {
     );
     selectTab(3);
     notifyListeners();
+  }
+
+  /// Switches to Tab 3 (`视频资料库`) and opens/plays the given local [filePath] directly.
+  void openLocalFileInApp(String filePath) {
+    final clean = filePath.trim();
+    if (clean.isEmpty) return;
+    _pendingOpenLocalFilePath = clean;
+    selectTab(3);
+    notifyListeners();
+  }
+
+  /// Switches to Tab 3 (`视频资料库`) and immediately launches the cross-platform local file picker to open/play a file.
+  void requestPickAndOpenLocalFile() {
+    _pendingPickLocalFileRequest = true;
+    selectTab(3);
+    notifyListeners();
+  }
+
+  String? consumePendingOpenLocalFilePath() {
+    final p = _pendingOpenLocalFilePath;
+    _pendingOpenLocalFilePath = null;
+    return p;
+  }
+
+  bool consumePendingPickLocalFileRequest() {
+    final v = _pendingPickLocalFileRequest;
+    _pendingPickLocalFileRequest = false;
+    return v;
   }
 
   ({String mountId, String dirPath})? consumePendingMediaLibraryJumpTarget() {

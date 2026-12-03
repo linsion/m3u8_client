@@ -20,6 +20,7 @@ import 'package:m3u8_client/services/tv_platform_service.dart';
 import 'package:m3u8_client/state/app_state.dart';
 import 'package:m3u8_client/ui/screens/downloads_screen.dart';
 import 'package:m3u8_client/ui/screens/library_history_screen.dart';
+import 'package:m3u8_client/ui/screens/media_library_screen.dart';
 import 'package:m3u8_client/ui/screens/peer_mesh_screen.dart';
 import 'package:m3u8_client/ui/screens/proxy_server_screen.dart';
 import 'package:m3u8_client/ui/screens/telegram_screen.dart';
@@ -4949,6 +4950,98 @@ proxies:
       await tester.tap(find.text('设为接收与共享位置'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
+    },
+  );
+
+  testWidgets(
+    'Cross-platform openLocalFile and MediaLibraryScreen / DownloadsScreen support opening local files and associated software',
+    (WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 820));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      SharedPreferences.setMockInitialValues({});
+
+      final tempDir = Directory.systemTemp.createTempSync('open_local_test_');
+      final samplePdf = File(
+        '${tempDir.path}${Platform.pathSeparator}manual_doc.pdf',
+      );
+      samplePdf.writeAsBytesSync(List<int>.filled(128, 3));
+      addTearDown(() {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+
+      const nativeChannel = MethodChannel('com.linsion.m3u8_client/native_utils');
+      final recordedCalls = <Map<String, dynamic>>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(nativeChannel, (MethodCall call) async {
+        if (call.method == 'openLocalFile') {
+          final args = Map<String, dynamic>.from(call.arguments as Map);
+          recordedCalls.add(args);
+          return true;
+        }
+        if (call.method == 'pickFiles') {
+          return <Map<String, dynamic>>[
+            {
+              'name': 'manual_doc.pdf',
+              'path': samplePdf.path,
+              'size': 128,
+            },
+          ];
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(nativeChannel, null);
+      });
+
+      final appState = AppState();
+      addTearDown(appState.dispose);
+
+      // 1. Verify DownloadsScreen displays 打开本地文件 button
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: Scaffold(body: DownloadsScreen(appState: appState)),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('打开本地文件'), findsOneWidget);
+
+      // 2. Verify MediaLibraryScreen displays 打开本地文件, opens action sheet for non-media PDF, and invokes openLocalFile (default & chooser)
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: Scaffold(body: MediaLibraryScreen(appState: appState)),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(find.text('打开本地文件'), findsOneWidget);
+      await tester.tap(find.text('打开本地文件'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.text('用默认软件打开'), findsOneWidget);
+      expect(find.text('选择关联软件打开'), findsOneWidget);
+
+      await tester.tap(find.text('选择关联软件打开'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(recordedCalls.length, 1);
+      expect(recordedCalls.first['path'], samplePdf.path);
+      expect(recordedCalls.first['showChooser'], isTrue);
+
+      final okDefault = await NativeUtilsChannelHub.openLocalFile(
+        samplePdf.path,
+        showAppChooser: false,
+      );
+      expect(okDefault, isTrue);
+      expect(recordedCalls.length, 2);
+      expect(recordedCalls.last['showChooser'], isFalse);
     },
   );
 }

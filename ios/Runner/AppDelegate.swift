@@ -26,6 +26,7 @@ import UserNotifications
   private var utilsChannel: FlutterMethodChannel?
   private var pendingQrResult: FlutterResult?
   private var pendingPickFilesResult: FlutterResult?
+  private var activeDocController: AnyObject?
   private var remoteCommandsConfigured = false
   private var cachedNowPlayingArtwork: MPMediaItemArtwork?
   private var cachedNowPlayingTrackTitle: String = ""
@@ -141,6 +142,15 @@ import UserNotifications
             from: controller,
             mediaOnly: mediaOnly,
             allowMultiple: allowMultiple,
+            result: result
+          )
+        case "openLocalFile":
+          let path = (args["path"] as? String) ?? ""
+          let showChooser = (args["showChooser"] as? Bool) ?? false
+          self?.openIosLocalFile(
+            from: controller,
+            path: path,
+            showChooser: showChooser,
             result: result
           )
         default:
@@ -814,7 +824,76 @@ extension AppDelegate: PHPickerViewControllerDelegate {
     }
   }
 }
+
+extension AppDelegate: UIDocumentInteractionControllerDelegate {
+  func documentInteractionControllerViewControllerForPreview(_ controller: UIDocumentInteractionController) -> UIViewController {
+    var topVC: UIViewController = window?.rootViewController ?? UIViewController()
+    while let presented = topVC.presentedViewController {
+      topVC = presented
+    }
+    return topVC
+  }
+}
 #endif
+
+extension AppDelegate {
+  fileprivate func openIosLocalFile(
+    from presenter: UIViewController,
+    path: String,
+    showChooser: Bool,
+    result: @escaping FlutterResult
+  ) {
+    let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanPath.isEmpty, FileManager.default.fileExists(atPath: cleanPath) else {
+      result(false)
+      return
+    }
+    #if os(tvOS)
+    result(false)
+    #else
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else {
+        result(false)
+        return
+      }
+      var topVC: UIViewController = presenter
+      while let presented = topVC.presentedViewController {
+        topVC = presented
+      }
+      let fileURL = URL(fileURLWithPath: cleanPath)
+      let docController = UIDocumentInteractionController(url: fileURL)
+      docController.delegate = self
+      self.activeDocController = docController
+
+      if !showChooser {
+        if docController.presentPreview(animated: true) {
+          result(true)
+          return
+        }
+      }
+
+      let anchorRect = CGRect(
+        x: topVC.view.bounds.midX - 1,
+        y: topVC.view.bounds.midY - 1,
+        width: 2,
+        height: 2
+      )
+      if docController.presentOptionsMenu(from: anchorRect, in: topVC.view, animated: true) {
+        result(true)
+        return
+      }
+
+      let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+      if let popover = activityVC.popoverPresentationController {
+        popover.sourceView = topVC.view
+        popover.sourceRect = anchorRect
+      }
+      topVC.present(activityVC, animated: true)
+      result(true)
+    }
+    #endif
+  }
+}
 
 #if !os(tvOS)
 class IosQrCameraScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {

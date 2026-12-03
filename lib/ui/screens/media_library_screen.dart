@@ -163,6 +163,13 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
     if (jump != null) {
       unawaited(_applyJumpTarget(jump.mountId, jump.dirPath));
     }
+    final openPath = widget.appState.consumePendingOpenLocalFilePath();
+    if (openPath != null && openPath.isNotEmpty) {
+      unawaited(_openArbitraryLocalFilePath(openPath));
+    }
+    if (widget.appState.consumePendingPickLocalFileRequest()) {
+      unawaited(_pickAndOpenLocalFileDirectly());
+    }
   }
 
   Future<void> _applyJumpTarget(String mountId, String dirPath) async {
@@ -221,9 +228,178 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
     final jump = widget.appState.consumePendingMediaLibraryJumpTarget();
     if (jump != null) {
       await _applyJumpTarget(jump.mountId, jump.dirPath);
+    } else {
+      await _loadDirectory('');
+    }
+    final openPath = widget.appState.consumePendingOpenLocalFilePath();
+    if (openPath != null && openPath.isNotEmpty) {
+      unawaited(_openArbitraryLocalFilePath(openPath));
+    }
+    if (widget.appState.consumePendingPickLocalFileRequest()) {
+      unawaited(_pickAndOpenLocalFileDirectly());
+    }
+  }
+
+  /// Picks any local file across all platforms and opens/plays/previews it immediately
+  /// (or launches the associated OS application for external document/archive formats).
+  Future<void> _pickAndOpenLocalFileDirectly() async {
+    String? chosenPath;
+    final nativeList = await NativeUtilsChannelHub.pickSystemFiles(
+      mediaOnly: false,
+      allowMultiple: false,
+    );
+    if (nativeList != null) {
+      if (nativeList.isEmpty) return;
+      final first = nativeList.first;
+      final p = (first['path'] ?? '').toString().trim();
+      if (p.isNotEmpty) {
+        chosenPath = p;
+      } else if (first['bytes'] is Uint8List) {
+        final bytes = first['bytes'] as Uint8List;
+        final safeName = (first['name'] ?? 'local_file')
+            .toString()
+            .replaceAll(RegExp(r'[/\\:*?"<>|]'), '_');
+        final tmpFile = File(
+          '${Directory.systemTemp.path}${Platform.pathSeparator}$safeName',
+        );
+        await tmpFile.writeAsBytes(bytes, flush: true);
+        chosenPath = tmpFile.path;
+      }
+    } else {
+      if (!mounted) return;
+      final selectedPaths = await showDialog<List<String>>(
+        context: context,
+        builder: (_) => const _LocalFileUploadPickerDialog(),
+      );
+      if (!mounted || selectedPaths == null || selectedPaths.isEmpty) return;
+      chosenPath = selectedPaths.first;
+    }
+
+    if (chosenPath != null && chosenPath.isNotEmpty) {
+      await _openArbitraryLocalFilePath(chosenPath);
+    }
+  }
+
+  Future<void> _openArbitraryLocalFilePath(String rawPath) async {
+    final cleanPath = rawPath.trim();
+    if (cleanPath.isEmpty || !mounted) return;
+    final file = File(cleanPath);
+    if (!file.existsSync()) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('本地文件不存在：$cleanPath')),
+      );
       return;
     }
-    await _loadDirectory('');
+    final stat = file.statSync();
+    final name = cleanPath
+            .split(RegExp(r'[/\\]'))
+            .where((s) => s.isNotEmpty)
+            .lastOrNull ??
+        '本地文件';
+    final dot = name.lastIndexOf('.');
+    final ext = dot > 0 ? name.substring(dot).toLowerCase() : '';
+    final dt = stat.modified;
+    final modTime =
+        '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')} '
+        '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+
+    final entry = FileEntry(
+      name: name,
+      path: cleanPath,
+      size: stat.size,
+      modTime: modTime,
+      isDir: false,
+      isMp4: ext == '.mp4',
+      ext: ext,
+      mountId: 'builtin_local',
+      sourceKind: StorageSourceKind.localCache,
+      rawDownloadUrl: Uri.file(cleanPath).toString(),
+    );
+    await _handleDirectEntryClick(entry);
+  }
+
+  Future<void> _openEntryWithSystemApp(
+    FileEntry entry, {
+    required bool showChooser,
+  }) async {
+    if (entry.isDir) {
+      if (entry.sourceKind == StorageSourceKind.localCache) {
+        final ok = await NativeUtilsChannelHub.revealOrOpenLocalPath(
+          entry.path,
+          isDirectory: true,
+        );
+        if (!ok && mounted) {
+          await _loadDirectory(entry.path, folderTitleHint: entry.name);
+        }
+      }
+      return;
+    }
+
+    if (entry.sourceKind == StorageSourceKind.localCache) {
+      final ok = await NativeUtilsChannelHub.openLocalFile(
+        entry.path,
+        showAppChooser: showChooser,
+      );
+      if (!ok && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('未找到可打开「${entry.name}」的关联软件')),
+        );
+      }
+      return;
+    }
+
+    try {
+      final resolved = await _resolveEntryEndpoint(entry);
+      if (entry.isVideo || entry.isAudio) {
+        final ok = await NativeUtilsChannelHub.openExternalMediaUrl(
+          resolved.url,
+          title: entry.name,
+          mimeType: entry.isAudio ? 'audio/*' : 'video/*',
+          showAppChooser: showChooser,
+        );
+        if (!ok && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('未能调起外部关联播放器打开「${entry.name}」')),
+          );
+        }
+        return;
+      }
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('正在缓存「${entry.name}」以便调用关联软件打开...'),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+      }
+      final safeName = entry.name.replaceAll(RegExp(r'[/\\:*?"<>|]'), '_');
+      final tempPath =
+          '${Directory.systemTemp.path}${Platform.pathSeparator}$safeName';
+      await RemoteStorageService.instance.downloadStreamWithProgress(
+        uri: Uri.parse(resolved.url),
+        headers: resolved.headers,
+        destinationPath: tempPath,
+        expectedSizeHint: entry.size,
+        isCancelled: () => false,
+        onProgress: (_, __, ___) {},
+      );
+      final ok = await NativeUtilsChannelHub.openLocalFile(
+        tempPath,
+        showAppChooser: showChooser,
+      );
+      if (!ok && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已缓存文件，但未找到可打开「${entry.name}」的关联软件')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('外部软件打开失败：$e')),
+        );
+      }
+    }
   }
 
   Future<void> _persistCustomMounts() async {
@@ -922,6 +1098,22 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
             ),
           ),
           actions: [
+            TextButton.icon(
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                _openEntryWithSystemApp(entry, showChooser: false);
+              },
+              icon: const Icon(Icons.open_in_new_rounded, size: 16),
+              label: const Text('默认软件打开'),
+            ),
+            TextButton.icon(
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                _openEntryWithSystemApp(entry, showChooser: true);
+              },
+              icon: const Icon(Icons.apps_rounded, size: 16),
+              label: const Text('关联软件打开'),
+            ),
             if (entry.sourceKind != StorageSourceKind.localCache)
               TextButton.icon(
                 onPressed: () {
@@ -2813,6 +3005,40 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
                         icon: const Icon(Icons.visibility_outlined, size: 16),
                         label: const Text('预览内容'),
                       ),
+                    if (!entry.isDir) ...[
+                      FilledButton.tonalIcon(
+                        onPressed: () {
+                          Navigator.of(ctx).pop();
+                          _openEntryWithSystemApp(entry, showChooser: false);
+                        },
+                        icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                        label: const Text('用默认软件打开'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: () {
+                          Navigator.of(ctx).pop();
+                          _openEntryWithSystemApp(entry, showChooser: true);
+                        },
+                        icon: const Icon(Icons.apps_rounded, size: 16),
+                        label: const Text('选择关联软件打开'),
+                      ),
+                    ],
+                    if (entry.sourceKind == StorageSourceKind.localCache)
+                      OutlinedButton.icon(
+                        onPressed: () async {
+                          Navigator.of(ctx).pop();
+                          await NativeUtilsChannelHub.revealOrOpenLocalPath(
+                            entry.path,
+                            isDirectory: entry.isDir,
+                          );
+                        },
+                        icon: const Icon(Icons.folder_open_rounded, size: 16),
+                        label: Text(
+                          Platform.isMacOS
+                              ? '在访达中显示'
+                              : (entry.isDir ? '在系统文件夹打开' : '打开所在位置'),
+                        ),
+                      ),
                     if (!entry.isDir &&
                         entry.sourceKind != StorageSourceKind.localCache)
                       FilledButton.tonalIcon(
@@ -3519,6 +3745,21 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
                           ),
                           if (!isCompactToolbar) ...[
                             const SizedBox(width: 4),
+                            FilledButton.icon(
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              onPressed: _pickAndOpenLocalFileDirectly,
+                              icon: const Icon(
+                                Icons.file_open_outlined,
+                                size: 15,
+                              ),
+                              label: const Text(
+                                '打开本地文件',
+                                style: TextStyle(fontSize: 12),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
                             FilledButton.tonalIcon(
                               style: FilledButton.styleFrom(
                                 visualDensity: VisualDensity.compact,
@@ -3594,6 +3835,25 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
                         child: Row(
                           children: [
                             if (isCompactToolbar) ...[
+                              FilledButton.icon(
+                                style: FilledButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 4,
+                                  ),
+                                ),
+                                onPressed: _pickAndOpenLocalFileDirectly,
+                                icon: const Icon(
+                                  Icons.file_open_outlined,
+                                  size: 14,
+                                ),
+                                label: const Text(
+                                  '打开本地文件',
+                                  style: TextStyle(fontSize: 11.5),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
                               FilledButton.tonalIcon(
                                 style: FilledButton.styleFrom(
                                   visualDensity: VisualDensity.compact,
@@ -7384,6 +7644,20 @@ class _MediaImagePreviewDialog extends StatelessWidget {
                           ),
                         ),
                       ),
+                      if (isLocalFile)
+                        TextButton.icon(
+                          onPressed: () {
+                            NativeUtilsChannelHub.openLocalFile(
+                              imageUrl,
+                              showAppChooser: true,
+                            );
+                          },
+                          icon: const Icon(Icons.apps_rounded, size: 15),
+                          label: const Text(
+                            '关联软件打开',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ),
                       IconButton(
                         icon: const Icon(Icons.close, size: 18),
                         onPressed: () => Navigator.of(context).pop(),

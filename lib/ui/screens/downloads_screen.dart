@@ -1108,6 +1108,12 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                         icon: const Icon(Icons.add_rounded, size: 16),
                         label: const Text('新建 / 嗅探'),
                       ),
+                      FilledButton.tonalIcon(
+                        onPressed: () =>
+                            widget.appState.requestPickAndOpenLocalFile(),
+                        icon: const Icon(Icons.file_open_outlined, size: 16),
+                        label: const Text('打开本地文件'),
+                      ),
                       OutlinedButton.icon(
                         onPressed: _showBatchImportUrlsDialog,
                         icon: const Icon(Icons.playlist_add_rounded, size: 16),
@@ -2099,6 +2105,30 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                         style: const TextStyle(fontSize: 12),
                       ),
                     ),
+                    if (hasLocalOffline)
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 4,
+                          ),
+                        ),
+                        onPressed: () {
+                          final savedPath = _localOfflinePathByTaskId[task.id];
+                          if (savedPath != null && savedPath.isNotEmpty) {
+                            NativeUtilsChannelHub.openLocalFile(
+                              savedPath,
+                              showAppChooser: true,
+                            );
+                          }
+                        },
+                        icon: const Icon(Icons.apps_rounded, size: 14),
+                        label: const Text(
+                          '关联软件打开',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ),
                     Builder(
                       builder: (_) {
                         final isPending115 =

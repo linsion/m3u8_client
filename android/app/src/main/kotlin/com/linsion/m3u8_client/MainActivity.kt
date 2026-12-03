@@ -45,11 +45,13 @@ import android.view.Window
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.webkit.MimeTypeMap
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -744,7 +746,126 @@ class MainActivity : FlutterActivity() {
                     }
                 }
             }
+            "openLocalFile" -> {
+                val rawPath = (call.argument<String>("path") ?: "").trim()
+                val showChooser = call.argument<Boolean>("showChooser") ?: false
+                val explicitMime = (call.argument<String>("mimeType") ?: "").trim()
+                if (rawPath.isEmpty()) {
+                    result.success(false)
+                    return
+                }
+                val file = java.io.File(rawPath)
+                if (!file.exists()) {
+                    result.success(false)
+                    return
+                }
+                try {
+                    val uri = FileProvider.getUriForFile(
+                        this,
+                        "${packageName}.fileprovider",
+                        file
+                    )
+                    val mime = if (explicitMime.isNotEmpty()) explicitMime else resolveAndroidMimeType(file.name)
+                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, mime)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    if (showChooser) {
+                        val chooser = Intent.createChooser(viewIntent, "选择关联软件打开")
+                        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(chooser)
+                    } else {
+                        try {
+                            startActivity(viewIntent)
+                        } catch (_: Exception) {
+                            val fallbackIntent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, "*/*")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(Intent.createChooser(fallbackIntent, "选择关联软件打开"))
+                        }
+                    }
+                    result.success(true)
+                } catch (_: Exception) {
+                    result.success(false)
+                }
+            }
+            "openExternalMediaUrl" -> {
+                val url = (call.argument<String>("url") ?: "").trim()
+                val title = (call.argument<String>("title") ?: "").trim()
+                val mime = (call.argument<String>("mimeType") ?: "video/*").trim().ifEmpty { "video/*" }
+                val showChooser = call.argument<Boolean>("showChooser") ?: true
+                if (url.isEmpty()) {
+                    result.success(false)
+                    return
+                }
+                try {
+                    val uri = Uri.parse(url)
+                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, mime)
+                        if (title.isNotEmpty()) {
+                            putExtra("title", title)
+                            putExtra(Intent.EXTRA_TITLE, title)
+                        }
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    if (showChooser) {
+                        startActivity(Intent.createChooser(viewIntent, "选择外部关联播放器/软件打开"))
+                    } else {
+                        startActivity(viewIntent)
+                    }
+                    result.success(true)
+                } catch (_: Exception) {
+                    result.success(false)
+                }
+            }
             else -> result.notImplemented()
+        }
+    }
+
+    private fun resolveAndroidMimeType(fileName: String): String {
+        val dot = fileName.lastIndexOf('.')
+        val ext = if (dot >= 0 && dot + 1 < fileName.length) {
+            fileName.substring(dot + 1).lowercase()
+        } else {
+            ""
+        }
+        if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let {
+                if (it.isNotBlank()) return it
+            }
+        }
+        return when (ext) {
+            "mp4", "m4v" -> "video/mp4"
+            "mkv", "webm" -> "video/x-matroska"
+            "mov" -> "video/quicktime"
+            "avi" -> "video/x-msvideo"
+            "flv" -> "video/x-flv"
+            "ts", "m2ts" -> "video/mp2t"
+            "rm", "rmvb" -> "application/vnd.rn-realmedia-vbr"
+            "m3u8", "m3u" -> "application/vnd.apple.mpegurl"
+            "mp3" -> "audio/mpeg"
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            "m4a", "aac" -> "audio/mp4"
+            "ogg", "opus" -> "audio/ogg"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            "pdf" -> "application/pdf"
+            "txt", "log", "srt", "ass", "vtt", "md", "json", "xml", "yaml", "yml", "ini", "conf" -> "text/plain"
+            "csv" -> "text/csv"
+            "zip" -> "application/zip"
+            "rar" -> "application/vnd.rar"
+            "7z" -> "application/x-7z-compressed"
+            "apk" -> "application/vnd.android.package-archive"
+            "doc", "docx" -> "application/msword"
+            "xls", "xlsx" -> "application/vnd.ms-excel"
+            "ppt", "pptx" -> "application/vnd.ms-powerpoint"
+            else -> "*/*"
         }
     }
 

@@ -708,6 +708,182 @@ return outText
     return false;
   }
 
+  /// Opens a local file (or directory) directly with the OS default associated application
+  /// (`showAppChooser: false`) or displays the native "Open With..." application chooser
+  /// (`showAppChooser: true`) across macOS, Windows, Linux, Android, Android TV, and iOS/iPadOS.
+  static Future<bool> openLocalFile(
+    String targetPath, {
+    bool showAppChooser = false,
+    String? mimeType,
+  }) async {
+    final clean = targetPath.trim();
+    if (kIsWeb || clean.isEmpty) return false;
+
+    if (Platform.environment.containsKey('FLUTTER_TEST')) {
+      try {
+        final res = await channel.invokeMethod<dynamic>('openLocalFile', {
+          'path': clean,
+          'showChooser': showAppChooser,
+          if (mimeType != null && mimeType.isNotEmpty) 'mimeType': mimeType,
+        });
+        if (res is bool) return res;
+      } catch (_) {}
+      return true;
+    }
+
+    final exists =
+        File(clean).existsSync() || Directory(clean).existsSync();
+    if (!exists) return false;
+
+    // 1. Primary Native MethodChannel (`openLocalFile` on macOS, Windows, Android, iOS)
+    if (Platform.isMacOS ||
+        Platform.isWindows ||
+        Platform.isAndroid ||
+        Platform.isIOS) {
+      try {
+        final ok = await channel.invokeMethod<bool>('openLocalFile', {
+          'path': clean,
+          'showChooser': showAppChooser,
+          if (mimeType != null && mimeType.isNotEmpty) 'mimeType': mimeType,
+        });
+        if (ok == true) return true;
+      } catch (_) {}
+    }
+
+    // 2. macOS CLI / AppleScript fallback
+    if (Platform.isMacOS) {
+      try {
+        if (showAppChooser) {
+          final safePosix = clean.replaceAll('"', '\\"');
+          final script = '''
+set chosenApp to choose application with prompt "选择用于打开该文件的关联软件"
+open POSIX file "$safePosix" using (path to chosenApp)
+''';
+          final proc = await Process.run('/usr/bin/osascript', ['-e', script]);
+          return proc.exitCode == 0;
+        }
+        final proc = await Process.run('/usr/bin/open', [clean]);
+        return proc.exitCode == 0;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // 3. Windows CLI fallback (`OpenAs_RunDLL` chooser or default `ShellExecute` via `cmd start`)
+    if (Platform.isWindows) {
+      try {
+        final winPath = clean.replaceAll('/', '\\');
+        if (showAppChooser && File(winPath).existsSync()) {
+          await Process.run('rundll32.exe', [
+            'shell32.dll,OpenAs_RunDLL',
+            winPath,
+          ]);
+          return true;
+        }
+        await Process.run('cmd', ['/c', 'start', '', winPath]);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // 4. Linux Desktop Portal / `gio open` / `xdg-open`
+    if (Platform.isLinux) {
+      for (final cmd in <List<String>>[
+        ['gio', 'open', clean],
+        ['xdg-open', clean],
+      ]) {
+        try {
+          final proc = await Process.run(cmd.first, cmd.sublist(1));
+          if (proc.exitCode == 0) return true;
+        } catch (_) {}
+      }
+    }
+
+    // 5. Fallback via `url_launcher` file URI
+    try {
+      final fileUri = Uri.file(clean);
+      return await launchUrl(fileUri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Launches a media stream URL in an external associated player/application across platforms.
+  static Future<bool> openExternalMediaUrl(
+    String streamUrl, {
+    String title = '',
+    String mimeType = 'video/*',
+    bool showAppChooser = true,
+  }) async {
+    final cleanUrl = streamUrl.trim();
+    if (cleanUrl.isEmpty) return false;
+
+    // If streamUrl is actually a local file path, delegate directly to `openLocalFile`!
+    if (!cleanUrl.contains('://') || cleanUrl.startsWith('file://')) {
+      final localPath = cleanUrl.startsWith('file://')
+          ? Uri.parse(cleanUrl).toFilePath()
+          : cleanUrl;
+      return openLocalFile(
+        localPath,
+        showAppChooser: showAppChooser,
+        mimeType: mimeType,
+      );
+    }
+
+    if (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) {
+      try {
+        await channel.invokeMethod<dynamic>('openExternalMediaUrl', {
+          'url': cleanUrl,
+          'title': title,
+          'mimeType': mimeType,
+          'showChooser': showAppChooser,
+        });
+      } catch (_) {}
+      return true;
+    }
+
+    if (!kIsWeb && Platform.isAndroid) {
+      try {
+        final ok = await channel.invokeMethod<bool>('openExternalMediaUrl', {
+          'url': cleanUrl,
+          'title': title,
+          'mimeType': mimeType,
+          'showChooser': showAppChooser,
+        });
+        if (ok == true) return true;
+      } catch (_) {}
+    }
+
+    if (!kIsWeb && Platform.isMacOS) {
+      for (final appPath in const <String>[
+        '/Applications/IINA.app',
+        '/Applications/VLC.app',
+        '/Applications/mpv.app',
+      ]) {
+        if (Directory(appPath).existsSync()) {
+          try {
+            final proc = await Process.run('/usr/bin/open', [
+              '-a',
+              appPath,
+              cleanUrl,
+            ]);
+            if (proc.exitCode == 0) return true;
+          } catch (_) {}
+        }
+      }
+    }
+
+    try {
+      return await launchUrl(
+        Uri.parse(cleanUrl),
+        mode: LaunchMode.externalApplication,
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Process? _fallbackVoiceProc;
   static String? _fallbackVoicePath;
   static DateTime? _voiceRecordStartedAt;

@@ -1391,6 +1391,14 @@ class _TelegramScreenState extends State<TelegramScreen> {
       return;
     }
 
+    final openedFile = await NativeUtilsChannelHub.openLocalFile(
+      cleanPath,
+      showAppChooser: false,
+    );
+    if (openedFile) {
+      return;
+    }
+
     await Clipboard.setData(ClipboardData(text: cleanPath));
     _showDownloadHud('已复制本地文件路径：$cleanPath', state: 'success');
   }
@@ -16286,7 +16294,35 @@ class _TelegramScreenState extends State<TelegramScreen> {
               ],
             ),
           ),
-        if (savedLocalPath != null)
+        if (savedLocalPath != null) ...[
+          PopupMenuItem(
+            value: 'open_local_file',
+            child: Row(
+              children: [
+                Icon(
+                  Icons.open_in_new_rounded,
+                  size: 18,
+                  color: tg.tgBlueBright,
+                ),
+                const SizedBox(width: 10),
+                Text('直接打开本地文件 (默认程序)', style: TextStyle(color: tg.textPrimary)),
+              ],
+            ),
+          ),
+          PopupMenuItem(
+            value: 'open_local_with',
+            child: Row(
+              children: [
+                Icon(
+                  Icons.apps_rounded,
+                  size: 18,
+                  color: tg.tgBlueBright,
+                ),
+                const SizedBox(width: 10),
+                Text('选择关联软件打开...', style: TextStyle(color: tg.textPrimary)),
+              ],
+            ),
+          ),
           PopupMenuItem(
             value: 'open_local_dir',
             child: Row(
@@ -16308,6 +16344,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
               ],
             ),
           ),
+        ],
         if (att != null)
           PopupMenuItem(
             value: 'save_local',
@@ -16457,6 +16494,22 @@ class _TelegramScreenState extends State<TelegramScreen> {
         break;
       case 'play':
         _openVideoViewer(chat, msg);
+        break;
+      case 'open_local_file':
+        if (savedLocalPath != null) {
+          NativeUtilsChannelHub.openLocalFile(
+            savedLocalPath,
+            showAppChooser: false,
+          );
+        }
+        break;
+      case 'open_local_with':
+        if (savedLocalPath != null) {
+          NativeUtilsChannelHub.openLocalFile(
+            savedLocalPath,
+            showAppChooser: true,
+          );
+        }
         break;
       case 'open_local_dir':
         if (savedLocalPath != null) {
@@ -23792,7 +23845,7 @@ class _TelegramFilePreviewDialogState
     }
   }
 
-  Future<void> _openWithSystemDefaultApp() async {
+  Future<void> _openWithSystemDefaultApp({bool showChooser = false}) async {
     try {
       String? targetPath = _savedLocalPath;
       if (targetPath == null || targetPath.isEmpty || !File(targetPath).existsSync()) {
@@ -23821,15 +23874,10 @@ class _TelegramFilePreviewDialogState
         }
       }
       if (targetPath == null || targetPath.isEmpty) return;
-      if (Platform.isMacOS) {
-        final openBin =
-            File('/usr/bin/open').existsSync() ? '/usr/bin/open' : 'open';
-        await Process.run(openBin, [targetPath]);
-      } else if (Platform.isWindows) {
-        await Process.run('cmd', ['/c', 'start', '', targetPath]);
-      } else if (Platform.isLinux) {
-        await Process.run('xdg-open', [targetPath]);
-      }
+      await NativeUtilsChannelHub.openLocalFile(
+        targetPath,
+        showAppChooser: showChooser,
+      );
     } catch (_) {}
   }
 
@@ -24142,14 +24190,18 @@ class _TelegramFilePreviewDialogState
                         ),
                       ),
                     ),
-                  if (Platform.isMacOS ||
-                      Platform.isWindows ||
-                      Platform.isLinux)
-                    TextButton.icon(
-                      onPressed: _openWithSystemDefaultApp,
-                      icon: const Icon(Icons.open_in_new_rounded, size: 15),
-                      label: const Text('系统打开'),
-                    ),
+                  TextButton.icon(
+                    onPressed: () =>
+                        _openWithSystemDefaultApp(showChooser: false),
+                    icon: const Icon(Icons.open_in_new_rounded, size: 15),
+                    label: const Text('系统打开'),
+                  ),
+                  TextButton.icon(
+                    onPressed: () =>
+                        _openWithSystemDefaultApp(showChooser: true),
+                    icon: const Icon(Icons.apps_rounded, size: 15),
+                    label: const Text('关联软件'),
+                  ),
                   if (widget.onDownload115 != null)
                     IconButton(
                       visualDensity: VisualDensity.compact,

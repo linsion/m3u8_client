@@ -3372,7 +3372,25 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     ),
                   ),
                 ],
-                const SizedBox(height: 14),
+                const SizedBox(height: 12),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.tonalIcon(
+                    onPressed: () {
+                      Navigator.of(ctx).pop();
+                      state.requestPickAndOpenLocalFile();
+                    },
+                    icon: const Icon(Icons.file_open_outlined, size: 17),
+                    label: const Text(
+                      '打开本地文件（视频 / 音频 / 文档 / 关联软件）',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
                 GridView.count(
                   crossAxisCount: 2,
                   shrinkWrap: true,
@@ -4973,6 +4991,15 @@ class _GlobalCommandPaletteDialogState
       (7, Icons.terminal_rounded, '跳转：终端命令行', '打开交互式系统终端与快捷运维指令'),
       (8, Icons.settings_outlined, '跳转：偏好与服务端设置', '配置 115 网盘、TVBox 源与去广告参数'),
     ];
+    addIfMatch(
+      icon: Icons.file_open_outlined,
+      title: '打开本地文件',
+      subtitle: '直接播放本地视频/音频/M3U8，或调用系统关联软件打开任意本地文件',
+      onRun: () {
+        Navigator.of(context).pop();
+        state.requestPickAndOpenLocalFile();
+      },
+    );
     for (final nav in navItems) {
       addIfMatch(
         icon: nav.$2,
