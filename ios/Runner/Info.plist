@@ -75,6 +75,10 @@
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描代理订阅或代理节点二维码</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>用于从相册识别代理订阅或代理节点二维码图片</string>
+	<string>用于选择视频/图片传输或从相册识别代理二维码</string>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 </dict>
 </plist>

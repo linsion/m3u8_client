@@ -15,6 +15,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_client.dart';
+import 'remote_storage_service.dart';
 import 'tv_platform_service.dart';
 
 class PeerDeviceNode {
@@ -256,7 +257,7 @@ class PeerFileTransferTask {
   final String peerId;
   final String peerName;
   final String fileName;
-  final int totalBytes;
+  int totalBytes;
   int transferredBytes;
   double speedBytesPerSec;
   final bool isUpload;
@@ -402,6 +403,8 @@ class PeerMeshService extends ChangeNotifier {
   static const _prefPairingCodeKey = 'm3u8_peer_wan_pairing_code_v1';
   static const _prefCustomPairingCodeSetKey =
       'm3u8_peer_wan_custom_code_set_v1';
+  static const _prefCustomReceiveDirKey = 'm3u8_peer_custom_receive_dir_v1';
+  static const _prefShareMediaLibraryKey = 'm3u8_peer_share_media_lib_v1';
 
   static const List<String> _wanBrokerUrls = <String>[
     'wss://broker.emqx.io:8084/mqtt',
@@ -443,6 +446,10 @@ class PeerMeshService extends ChangeNotifier {
   final Map<String, Completer<Map<String, dynamic>>> _pendingWanRpcs = {};
   final Map<String, _FragmentAssemblyBuffer> _wanFragBuffers = {};
   final Map<String, _IncomingWanChunkedFile> _incomingWanFiles = {};
+  final Map<String, String> _pendingWanSaveDirs = {};
+  String _customReceiveDirPath = '';
+  bool _shareLocalMediaLibrary =
+      !kIsWeb && (Platform.isIOS || Platform.isAndroid);
 
   HttpServer? _httpServer;
   RawDatagramSocket? _udpSocket;
@@ -500,6 +507,8 @@ class PeerMeshService extends ChangeNotifier {
   bool get isWanConnected => _isWanConnected;
   String get activeWanBroker => _activeWanBroker;
   int get unreadMessageCount => _unreadMessageCount;
+  String get customReceiveDirPath => _customReceiveDirPath;
+  bool get shareLocalMediaLibrary => _shareLocalMediaLibrary;
   Offset? get lastRemoteCursorNormalized {
     if (_lastRemoteCursorNormalized == null || _lastRemoteCursorAt == null) {
       return null;
@@ -706,6 +715,12 @@ class PeerMeshService extends ChangeNotifier {
       if (_hasCustomPairingCode && savedCode.isNotEmpty) {
         _pairingCode = savedCode;
       }
+      _customReceiveDirPath =
+          (prefs.getString(_prefCustomReceiveDirKey) ?? '').trim();
+      final defaultShareMediaLib =
+          !kIsWeb && (Platform.isIOS || Platform.isAndroid);
+      _shareLocalMediaLibrary =
+          prefs.getBool(_prefShareMediaLibraryKey) ?? defaultShareMediaLib;
 
       final savedManual = prefs.getStringList(_prefManualPeersKey) ?? const [];
       _manualHostPorts.addAll(savedManual.where((e) => e.trim().isNotEmpty));
@@ -1421,7 +1436,16 @@ class PeerMeshService extends ChangeNotifier {
       final senderName = (map['senderName'] ?? '跨网设备').toString();
       if (tfId.isEmpty) return;
 
-      final saveDir = await getPeerDownloadsDirectory();
+      final customWanDir = _pendingWanSaveDirs.remove(tfId);
+      Directory saveDir;
+      if (customWanDir != null && customWanDir.trim().isNotEmpty) {
+        saveDir = Directory(customWanDir.trim());
+        if (!await saveDir.exists()) {
+          await saveDir.create(recursive: true);
+        }
+      } else {
+        saveDir = await getPeerDownloadsDirectory();
+      }
       final targetFile = await _resolveUniqueSaveFile(saveDir, fileName);
       final existingTask =
           _transfers.where((t) => t.id == tfId).firstOrNull;
@@ -3257,12 +3281,13 @@ switch ('$type') {
   // File Transfer & Shared Folder Browsing (`传输文件`, LAN + Cross-Network WAN)
   // ===========================================================================
 
-  Future<Directory> getPeerDownloadsDirectory() async {
+  Future<Directory> getDefaultPeerDownloadsDirectory() async {
     if (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) {
       return Directory.systemTemp;
     }
     try {
-      if (!kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux)) {
+      if (!kIsWeb &&
+          (Platform.isMacOS || Platform.isWindows || Platform.isLinux)) {
         final dl = await getDownloadsDirectory();
         if (dl != null) {
           final dir = Directory('${dl.path}${Platform.pathSeparator}流光互联接收');
@@ -3289,21 +3314,75 @@ switch ('$type') {
     }
   }
 
-  /// Sends a local file (or byte buffer) to [peer] via LAN Direct HTTP or Cross-Network WAN Encrypted Tunnel.
+  Future<Directory> getPeerDownloadsDirectory() async {
+    final custom = _customReceiveDirPath.trim();
+    if (custom.isNotEmpty) {
+      try {
+        final customDir = Directory(custom);
+        if (!customDir.existsSync()) {
+          customDir.createSync(recursive: true);
+        }
+        return customDir;
+      } catch (_) {}
+    }
+    return getDefaultPeerDownloadsDirectory();
+  }
+
+  /// Sets or clears (`null` / `''`) a custom receive directory (e.g. from Local Video Media Library).
+  Future<Directory> setCustomReceiveDirectory(String? customDirPath) async {
+    final clean = (customDirPath ?? '').trim();
+    if (clean.isNotEmpty) {
+      final dir = Directory(clean);
+      if (!dir.existsSync()) {
+        dir.createSync(recursive: true);
+      }
+      _customReceiveDirPath = dir.path;
+    } else {
+      _customReceiveDirPath = '';
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (_customReceiveDirPath.isEmpty) {
+        await prefs.remove(_prefCustomReceiveDirKey);
+      } else {
+        await prefs.setString(_prefCustomReceiveDirKey, _customReceiveDirPath);
+      }
+    } catch (_) {}
+    notifyListeners();
+    return getPeerDownloadsDirectory();
+  }
+
+  Future<void> setShareLocalMediaLibrary(bool enabled) async {
+    if (_shareLocalMediaLibrary == enabled) return;
+    _shareLocalMediaLibrary = enabled;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_prefShareMediaLibraryKey, enabled);
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  /// Sends a local file, byte buffer, or remote media library stream to [peer]
+  /// via LAN Direct HTTP or Cross-Network WAN Encrypted Tunnel.
   Future<PeerFileTransferTask> sendFileToPeer({
     required PeerDeviceNode peer,
     required String fileName,
     String? localFilePath,
     Uint8List? rawBytes,
+    String? remoteStreamUrl,
+    Map<String, String>? remoteStreamHeaders,
+    int? expectedBytes,
   }) async {
     File? fileObj;
-    int totalBytes = rawBytes?.length ?? 0;
+    int totalBytes = expectedBytes ?? (rawBytes?.length ?? 0);
     if (localFilePath != null && localFilePath.isNotEmpty) {
       fileObj = File(localFilePath);
       if (await fileObj.exists()) {
         totalBytes = await fileObj.length();
       }
     }
+    final hasRemoteStream =
+        remoteStreamUrl != null && remoteStreamUrl.trim().isNotEmpty;
     final cleanName = fileName.trim().isEmpty ? '传输文件.bin' : fileName.trim();
     final task = PeerFileTransferTask(
       id: 'tf_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(9999)}',
@@ -3319,9 +3398,39 @@ switch ('$type') {
     notifyListeners();
 
     final startedAtMs = DateTime.now().millisecondsSinceEpoch;
+    HttpClient? remoteFetchClient;
     try {
-      if (totalBytes <= 0 && (rawBytes == null || rawBytes.isEmpty)) {
+      Stream<List<int>>? remoteSourceStream;
+      if (fileObj == null &&
+          (rawBytes == null || rawBytes.isEmpty) &&
+          hasRemoteStream) {
+        remoteFetchClient = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 15)
+          ..badCertificateCallback = (_, __, ___) => true;
+        final getReq = await remoteFetchClient.getUrl(
+          Uri.parse(remoteStreamUrl.trim()),
+        );
+        remoteStreamHeaders?.forEach(getReq.headers.set);
+        final getResp = await getReq.close();
+        if (getResp.statusCode < 200 || getResp.statusCode >= 300) {
+          await getResp.drain<void>();
+          throw Exception('资料库读取 HTTP ${getResp.statusCode}');
+        }
+        if (getResp.contentLength > 0) {
+          totalBytes = getResp.contentLength;
+          task.totalBytes = totalBytes;
+          notifyListeners();
+        }
+        remoteSourceStream = getResp;
+      }
+
+      if (fileObj == null &&
+          (rawBytes == null || rawBytes.isEmpty) &&
+          remoteSourceStream == null) {
         throw Exception('待发送文件为空或不存在');
+      }
+      if (fileObj != null && totalBytes <= 0 && !await fileObj.exists()) {
+        throw Exception('待发送文件不存在');
       }
 
       if (peer.isLanReachable) {
@@ -3340,11 +3449,15 @@ switch ('$type') {
         req.headers.set('X-Sender-Name', Uri.encodeComponent(_deviceName));
         req.headers.set('X-Sender-Platform', currentPlatformName);
         req.headers.set('X-Transfer-Id', task.id);
-        req.contentLength = totalBytes;
+        if (totalBytes > 0) {
+          req.contentLength = totalBytes;
+        }
 
         Stream<List<int>> sourceStream;
         if (fileObj != null) {
           sourceStream = fileObj.openRead();
+        } else if (remoteSourceStream != null) {
+          sourceStream = remoteSourceStream;
         } else {
           sourceStream = Stream<List<int>>.fromIterable([rawBytes!]);
         }
@@ -3359,9 +3472,13 @@ switch ('$type') {
               }
               sink.add(chunk);
               task.transferredBytes += chunk.length;
+              if (task.totalBytes <= 0 ||
+                  task.transferredBytes > task.totalBytes) {
+                task.totalBytes = task.transferredBytes;
+              }
               final nowMs = DateTime.now().millisecondsSinceEpoch;
               if (nowMs - lastNotifyMs >= 120 ||
-                  task.transferredBytes >= totalBytes) {
+                  (totalBytes > 0 && task.transferredBytes >= totalBytes)) {
                 lastNotifyMs = nowMs;
                 final elapsedSec =
                     ((nowMs - startedAtMs) / 1000.0).clamp(0.05, 86400.0);
@@ -3387,6 +3504,7 @@ switch ('$type') {
           totalBytes: totalBytes,
           fileObj: fileObj,
           rawBytes: rawBytes,
+          externalStream: remoteSourceStream,
           startedAtMs: startedAtMs,
         );
       } else {
@@ -3394,7 +3512,11 @@ switch ('$type') {
       }
 
       task.status = 'completed';
-      task.transferredBytes = totalBytes;
+      if (task.totalBytes <= 0) {
+        task.totalBytes = task.transferredBytes;
+      } else {
+        task.transferredBytes = task.totalBytes;
+      }
       _appendChatMessage(
         PeerChatMessage(
           id: task.id,
@@ -3405,7 +3527,7 @@ switch ('$type') {
           text: '已发送文件：$cleanName (${peer.connectionModeLabel})',
           type: 'file',
           fileName: cleanName,
-          fileSize: totalBytes,
+          fileSize: task.totalBytes,
           localFilePath: localFilePath ?? '',
           timestamp: DateTime.now(),
           isOutgoing: true,
@@ -3419,6 +3541,8 @@ switch ('$type') {
       task.error = e.toString();
       notifyListeners();
       return task;
+    } finally {
+      remoteFetchClient?.close(force: true);
     }
   }
 
@@ -3429,6 +3553,7 @@ switch ('$type') {
     required int totalBytes,
     required File? fileObj,
     required Uint8List? rawBytes,
+    Stream<List<int>>? externalStream,
     required int startedAtMs,
   }) async {
     final topic = _wanPeerInboxTopic(peer.deviceId);
@@ -3456,8 +3581,12 @@ switch ('$type') {
         'dataB64': base64Encode(slice),
       });
       task.transferredBytes += slice.length;
+      if (task.totalBytes <= 0 || task.transferredBytes > task.totalBytes) {
+        task.totalBytes = task.transferredBytes;
+      }
       final nowMs = DateTime.now().millisecondsSinceEpoch;
-      if (nowMs - lastNotifyMs >= 120 || task.transferredBytes >= totalBytes) {
+      if (nowMs - lastNotifyMs >= 120 ||
+          (totalBytes > 0 && task.transferredBytes >= totalBytes)) {
         lastNotifyMs = nowMs;
         final elapsedSec =
             ((nowMs - startedAtMs) / 1000.0).clamp(0.05, 86400.0);
@@ -3467,8 +3596,9 @@ switch ('$type') {
       await Future<void>.delayed(const Duration(milliseconds: 12));
     }
 
-    if (fileObj != null) {
-      await for (final chunk in fileObj.openRead()) {
+    final chunkedSource = fileObj?.openRead() ?? externalStream;
+    if (chunkedSource != null) {
+      await for (final chunk in chunkedSource) {
         buffer.add(chunk);
         while (buffer.length >= chunkSize) {
           final current = buffer.takeBytes();
@@ -3503,16 +3633,9 @@ switch ('$type') {
     required String relativePath,
     required String transferId,
   }) async {
-    final cleanRel = relativePath.trim();
-    if (cleanRel.isEmpty ||
-        cleanRel.contains('..') ||
-        cleanRel.contains('/') ||
-        cleanRel.contains('\\')) {
-      return;
-    }
-    final dir = await getPeerDownloadsDirectory();
-    final file = File('${dir.path}${Platform.pathSeparator}$cleanRel');
-    if (!await file.exists()) return;
+    final file = await _resolveSharedRelativePathToFile(relativePath);
+    if (file == null || !await file.exists()) return;
+    final cleanFileName = file.uri.pathSegments.last;
     final totalBytes = await file.length();
     final dummyPeer = PeerDeviceNode(
       deviceId: targetPeerId,
@@ -3527,7 +3650,7 @@ switch ('$type') {
       id: transferId,
       peerId: targetPeerId,
       peerName: targetPeerName,
-      fileName: cleanRel,
+      fileName: cleanFileName,
       totalBytes: totalBytes,
       isUpload: true,
       savedPath: file.path,
@@ -3536,7 +3659,7 @@ switch ('$type') {
     await _sendFileOverWanTunnel(
       peer: dummyPeer,
       task: dummyTask,
-      cleanName: cleanRel,
+      cleanName: cleanFileName,
       totalBytes: totalBytes,
       fileObj: file,
       rawBytes: null,
@@ -3596,16 +3719,18 @@ switch ('$type') {
     return '${peer.baseUrl}/api/peer/file-download?path=${Uri.encodeQueryComponent(item.relativePath)}';
   }
 
-  /// Downloads a file from a remote [peer]'s shared folder to local `流光互联接收` (supports LAN & Cross-Network WAN).
+  /// Downloads a file from a remote [peer]'s shared folder to local receive directory or [customSaveDirPath] (supports LAN & Cross-Network WAN).
   Future<PeerFileTransferTask> downloadFileFromPeer({
     required PeerDeviceNode peer,
     required PeerSharedFileItem item,
+    String? customSaveDirPath,
   }) async {
+    final cleanFileName = item.name.replaceFirst(RegExp(r'^\[资料库\]\s*'), '');
     final task = PeerFileTransferTask(
       id: 'dl_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(9999)}',
       peerId: peer.deviceId,
       peerName: peer.deviceName,
-      fileName: item.name,
+      fileName: cleanFileName.isEmpty ? item.name : cleanFileName,
       totalBytes: item.size,
       isUpload: false,
       createdAt: DateTime.now(),
@@ -3614,6 +3739,9 @@ switch ('$type') {
     notifyListeners();
 
     if (!peer.isLanReachable && _isWanConnected) {
+      if (customSaveDirPath != null && customSaveDirPath.trim().isNotEmpty) {
+        _pendingWanSaveDirs[task.id] = customSaveDirPath.trim();
+      }
       await _sendWanRpcRequest(
         peer.deviceId,
         {
@@ -3639,8 +3767,16 @@ switch ('$type') {
         throw Exception('HTTP ${resp.statusCode}');
       }
 
-      final saveDir = await getPeerDownloadsDirectory();
-      final targetFile = await _resolveUniqueSaveFile(saveDir, item.name);
+      Directory saveDir;
+      if (customSaveDirPath != null && customSaveDirPath.trim().isNotEmpty) {
+        saveDir = Directory(customSaveDirPath.trim());
+        if (!await saveDir.exists()) {
+          await saveDir.create(recursive: true);
+        }
+      } else {
+        saveDir = await getPeerDownloadsDirectory();
+      }
+      final targetFile = await _resolveUniqueSaveFile(saveDir, task.fileName);
       sink = targetFile.openWrite();
 
       int lastNotifyMs = 0;
@@ -4042,48 +4178,144 @@ switch ('$type') {
     }
   }
 
+  static bool _isMediaOrShareableFileName(String name, {required bool allFiles}) {
+    if (name.isEmpty || name.startsWith('.')) return false;
+    if (allFiles) return true;
+    final lower = name.toLowerCase();
+    const exts = <String>[
+      '.mp4', '.mkv', '.mov', '.avi', '.webm', '.m4v', '.ts', '.flv', '.m3u8',
+      '.mp3', '.flac', '.m4a', '.wav', '.aac', '.ogg',
+      '.jpg', '.jpeg', '.png', '.gif', '.webp', '.srt', '.ass', '.vtt',
+    ];
+    return exts.any(lower.endsWith);
+  }
+
+  Future<File?> _resolveSharedRelativePathToFile(String rawRel) async {
+    var rel = rawRel.trim().replaceAll('\\', '/');
+    if (rel.isEmpty ||
+        rel.contains('\x00') ||
+        rel.startsWith('/') ||
+        rel.split('/').any((seg) => seg == '..' || seg == '.' || seg.isEmpty)) {
+      return null;
+    }
+
+    Directory baseDir;
+    if (rel.startsWith('@lib/')) {
+      if (!_shareLocalMediaLibrary) return null;
+      rel = rel.substring(5);
+      if (rel.isEmpty) return null;
+      final libRoot =
+          await RemoteStorageService.ensureLocalDownloadsRootInitialized();
+      baseDir = Directory(libRoot);
+    } else {
+      baseDir = await getPeerDownloadsDirectory();
+    }
+
+    final nativeRel = rel.replaceAll('/', Platform.pathSeparator);
+    final candidate = File('${baseDir.path}${Platform.pathSeparator}$nativeRel');
+    if (!await candidate.exists()) return null;
+    try {
+      final resolvedBase = await baseDir.resolveSymbolicLinks();
+      final resolvedFile = await candidate.resolveSymbolicLinks();
+      final normalizedBase = resolvedBase.endsWith(Platform.pathSeparator)
+          ? resolvedBase
+          : '$resolvedBase${Platform.pathSeparator}';
+      if (!resolvedFile.startsWith(normalizedBase)) {
+        return null;
+      }
+    } catch (_) {}
+    return candidate;
+  }
+
   Future<List<PeerSharedFileItem>> _listLocalSharedFiles() async {
     final result = <PeerSharedFileItem>[];
-    final dir = await getPeerDownloadsDirectory();
-    if (!await dir.exists()) return result;
-    await for (final entity in dir.list(followLinks: false)) {
-      if (entity is File) {
+    final seenRealPaths = <String>{};
+
+    Future<void> collectFromRoot(
+      Directory rootDir, {
+      required String relPrefix,
+      required String displayPrefix,
+      required bool allFiles,
+      int maxDepth = 2,
+    }) async {
+      if (!await rootDir.exists()) return;
+      Future<void> walk(Directory cur, String subRel, int depth) async {
         try {
-          final stat = await entity.stat();
-          final name = entity.uri.pathSegments.last;
-          if (name.startsWith('.')) continue;
-          result.add(
-            PeerSharedFileItem(
-              name: name,
-              relativePath: name,
-              size: stat.size,
-              modifiedAt: stat.modified,
-            ),
-          );
+          await for (final entity in cur.list(followLinks: false)) {
+            final segName = entity.uri.pathSegments
+                .where((s) => s.isNotEmpty)
+                .lastOrNull ??
+                '';
+            if (segName.isEmpty || segName.startsWith('.')) continue;
+            final nextSubRel = subRel.isEmpty ? segName : '$subRel/$segName';
+            if (entity is File) {
+              if (!_isMediaOrShareableFileName(segName, allFiles: allFiles)) {
+                continue;
+              }
+              try {
+                final absKey = entity.path;
+                if (!seenRealPaths.add(absKey)) continue;
+                final stat = await entity.stat();
+                final fullRel =
+                    relPrefix.isEmpty ? nextSubRel : '$relPrefix/$nextSubRel';
+                final shownName = displayPrefix.isEmpty
+                    ? (subRel.isEmpty ? segName : '$subRel/$segName')
+                    : '$displayPrefix${subRel.isEmpty ? segName : '$subRel/$segName'}';
+                result.add(
+                  PeerSharedFileItem(
+                    name: shownName,
+                    relativePath: fullRel,
+                    size: stat.size,
+                    modifiedAt: stat.modified,
+                  ),
+                );
+              } catch (_) {}
+            } else if (entity is Directory && depth < maxDepth) {
+              await walk(entity, nextSubRel, depth + 1);
+            }
+          }
         } catch (_) {}
       }
+
+      await walk(rootDir, '', 1);
     }
+
+    final receiveDir = await getPeerDownloadsDirectory();
+    await collectFromRoot(
+      receiveDir,
+      relPrefix: '',
+      displayPrefix: '',
+      allFiles: true,
+    );
+
+    if (_shareLocalMediaLibrary) {
+      final libRootPath =
+          await RemoteStorageService.ensureLocalDownloadsRootInitialized();
+      if (libRootPath.isNotEmpty && libRootPath != receiveDir.path) {
+        final isMobileSandbox =
+            !kIsWeb && (Platform.isIOS || Platform.isAndroid);
+        await collectFromRoot(
+          Directory(libRootPath),
+          relPrefix: '@lib',
+          displayPrefix: '[资料库] ',
+          allFiles: isMobileSandbox,
+        );
+      }
+    }
+
     result.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
     return result;
   }
 
   Future<void> _handleSharedFileDownloadRequest(HttpRequest req) async {
     final rel = (req.uri.queryParameters['path'] ?? '').trim();
-    if (rel.isEmpty ||
-        rel.contains('..') ||
-        rel.contains('/') ||
-        rel.contains('\\')) {
-      req.response.statusCode = HttpStatus.badRequest;
-      await req.response.close();
-      return;
-    }
-    final dir = await getPeerDownloadsDirectory();
-    final file = File('${dir.path}${Platform.pathSeparator}$rel');
-    if (!await file.exists()) {
+    final file = await _resolveSharedRelativePathToFile(rel);
+    if (file == null) {
       req.response.statusCode = HttpStatus.notFound;
       await req.response.close();
       return;
     }
+    final cleanFileName = file.uri.pathSegments.last;
     final totalSize = await file.length();
     final rangeHeader = req.headers.value(HttpHeaders.rangeHeader);
     int start = 0;
@@ -4107,11 +4339,11 @@ switch ('$type') {
     req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
     req.response.headers.set(
       HttpHeaders.contentTypeHeader,
-      _inferMimeType(rel),
+      _inferMimeType(cleanFileName),
     );
     req.response.headers.set(
       'Content-Disposition',
-      'inline; filename="${Uri.encodeComponent(rel)}"',
+      'inline; filename="${Uri.encodeComponent(cleanFileName)}"',
     );
     if (isPartial) {
       req.response.headers.set(

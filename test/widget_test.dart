@@ -4838,6 +4838,119 @@ proxies:
       expect(didTriggerBack, isTrue);
     },
   );
+
+  testWidgets(
+    'Mobile PeerMeshScreen File Transfer integrates Local Video Media Library for file picking and receive folder location',
+    (WidgetTester tester) async {
+      // Simulate iPhone mobile portrait screen size
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      SharedPreferences.setMockInitialValues({});
+
+      // Prepare temporary local video library directory & sample video file
+      final tempRoot = Directory.systemTemp.createTempSync('peer_mobile_lib_');
+      final sampleVideo = File(
+        '${tempRoot.path}${Platform.pathSeparator}mobile_clip.mp4',
+      );
+      sampleVideo.writeAsBytesSync(List<int>.filled(256, 7));
+      final customRecvDir = Directory(
+        '${tempRoot.path}${Platform.pathSeparator}custom_recv_box',
+      );
+      customRecvDir.createSync(recursive: true);
+      addTearDown(() async {
+        await PeerMeshService.instance.setCustomReceiveDirectory('');
+        if (tempRoot.existsSync()) {
+          tempRoot.deleteSync(recursive: true);
+        }
+      });
+
+      await PeerMeshService.instance.setCustomReceiveDirectory(
+        customRecvDir.path,
+      );
+
+      final appState = AppState();
+      int? navigatedTab;
+      appState.onNavigateToTab = (idx) => navigatedTab = idx;
+      addTearDown(appState.dispose);
+
+      PeerMeshService.instance.upsertPeerForTesting(
+        PeerDeviceNode(
+          deviceId: 'peer_mobile_target',
+          deviceName: '客厅 Apple TV',
+          platform: 'apple_tv',
+          host: '192.168.1.99',
+          port: 19999,
+          lastSeenAt: DateTime.now(),
+          isLanReachable: true,
+        ),
+      );
+      addTearDown(() {
+        PeerMeshService.instance.removePeerForTesting('peer_mobile_target');
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: Scaffold(
+            body: PeerMeshScreen(appState: appState),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Switch to 传输文件 & 远端库 on mobile viewport (scroll horizontal tab bar into view first)
+      await tester.ensureVisible(find.text('传输文件 & 远端库'));
+      await tester.pump();
+      await tester.tap(find.text('传输文件 & 远端库'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(find.text('从视频资料库选择'), findsOneWidget);
+      expect(find.text('接收位置设置'), findsOneWidget);
+      expect(find.textContaining('custom_recv_box'), findsOneWidget);
+
+      // Tap 资料库查看 -> jumps AppState to MediaLibraryScreen (tab 3) with target dir
+      await tester.tap(find.text('资料库查看'));
+      await tester.pump();
+      expect(navigatedTab, 3);
+      final jumpTarget = appState.consumePendingMediaLibraryJumpTarget();
+      expect(jumpTarget, isNotNull);
+      expect(jumpTarget!.dirPath, customRecvDir.path);
+
+      // Open 从视频资料库选择 dialog -> switch to 互联接收目录 / navigate up to tempRoot -> see mobile_clip.mp4
+      await tester.tap(find.text('从视频资料库选择'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.text('从视频资料库选择文件发送'), findsOneWidget);
+      await tester.tap(find.text('互联接收目录'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.tap(find.byTooltip('返回上一级目录'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.text('mobile_clip.mp4'), findsOneWidget);
+      await tester.tap(find.text('mobile_clip.mp4'));
+      await tester.pump();
+      expect(find.text('发送已选 (1)'), findsOneWidget);
+
+      await tester.tap(find.text('取消'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Open 接收位置设置 dialog and confirm setting directory
+      await tester.tap(find.text('接收位置设置'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('设置接收文件与本地视频资料库位置'), findsOneWidget);
+      await tester.tap(find.text('设为接收与共享位置'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+    },
+  );
 }
 
 class _FakePlayerStream implements PlayerStream {

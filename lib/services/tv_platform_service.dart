@@ -474,7 +474,11 @@ class NativeUtilsChannelHub {
     }
 
     // 1. Primary: Native MethodChannel (`com.linsion.m3u8_client/native_utils` -> `pickFiles`)
-    if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
+    if (Platform.isMacOS ||
+        Platform.isWindows ||
+        Platform.isLinux ||
+        Platform.isAndroid ||
+        Platform.isIOS) {
       try {
         final res = await channel.invokeMethod<dynamic>('pickFiles', {
           'mediaOnly': mediaOnly,

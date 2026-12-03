@@ -7,7 +7,13 @@ import CoreImage
 import Flutter
 import GameController
 import MediaPlayer
+#if canImport(PhotosUI) && !os(tvOS)
+import PhotosUI
+#endif
 import UIKit
+#if canImport(UniformTypeIdentifiers)
+import UniformTypeIdentifiers
+#endif
 import UserNotifications
 
 @main
@@ -19,6 +25,7 @@ import UserNotifications
   private var mediaSessionChannel: FlutterMethodChannel?
   private var utilsChannel: FlutterMethodChannel?
   private var pendingQrResult: FlutterResult?
+  private var pendingPickFilesResult: FlutterResult?
   private var remoteCommandsConfigured = false
   private var cachedNowPlayingArtwork: MPMediaItemArtwork?
   private var cachedNowPlayingTrackTitle: String = ""
@@ -127,6 +134,15 @@ import UserNotifications
           self?.startIosOutgoingCallKit(args: args, result: result)
         case "endSystemCall":
           self?.endIosCallKit(result: result)
+        case "pickFiles":
+          let mediaOnly = (args["mediaOnly"] as? Bool) ?? false
+          let allowMultiple = (args["allowMultiple"] as? Bool) ?? true
+          self?.startIosPickFiles(
+            from: controller,
+            mediaOnly: mediaOnly,
+            allowMultiple: allowMultiple,
+            result: result
+          )
         default:
           result(FlutterMethodNotImplemented)
         }
@@ -630,7 +646,175 @@ import UserNotifications
     finishQrScan(nil)
   }
   #endif
+
+  private func finishIosPickFiles(_ items: [[String: Any]]?) {
+    let cb = pendingPickFilesResult
+    pendingPickFilesResult = nil
+    DispatchQueue.main.async {
+      cb?(items)
+    }
+  }
+
+  private func startIosPickFiles(
+    from presenter: UIViewController,
+    mediaOnly: Bool,
+    allowMultiple: Bool,
+    result: @escaping FlutterResult
+  ) {
+    #if os(tvOS)
+    result(nil)
+    #else
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else {
+        result(nil)
+        return
+      }
+      self.pendingPickFilesResult = result
+      var topVC: UIViewController = presenter
+      while let presented = topVC.presentedViewController {
+        topVC = presented
+      }
+
+      if mediaOnly {
+        if #available(iOS 14.0, *) {
+          var config = PHPickerConfiguration(photoLibrary: .shared())
+          config.filter = .any(of: [.videos, .images])
+          config.selectionLimit = allowMultiple ? 0 : 1
+          let picker = PHPickerViewController(configuration: config)
+          picker.delegate = self
+          topVC.present(picker, animated: true)
+          return
+        }
+      }
+
+      let docPicker: UIDocumentPickerViewController
+      if #available(iOS 14.0, *) {
+        let types: [UTType] = mediaOnly ? [.movie, .video, .image, .audio] : [.item]
+        docPicker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+      } else {
+        let types = mediaOnly ? ["public.movie", "public.image", "public.audio"] : ["public.item"]
+        docPicker = UIDocumentPickerViewController(documentTypes: types, in: .import)
+      }
+      docPicker.allowsMultipleSelection = allowMultiple
+      docPicker.delegate = self
+      topVC.present(docPicker, animated: true)
+    }
+    #endif
+  }
 }
+
+#if !os(tvOS)
+extension AppDelegate: UIDocumentPickerDelegate {
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      var out: [[String: Any]] = []
+      let fm = FileManager.default
+      let tmpDir = fm.temporaryDirectory
+      for url in urls {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+          if accessed {
+            url.stopAccessingSecurityScopedResource()
+          }
+        }
+        let rawName = url.lastPathComponent.isEmpty ? "传输文件_\(Int(Date().timeIntervalSince1970))" : url.lastPathComponent
+        let safeName = rawName.replacingOccurrences(of: "/", with: "_")
+        let dest = tmpDir.appendingPathComponent("peer_\(UUID().uuidString.prefix(8))_\(safeName)")
+        do {
+          if fm.fileExists(atPath: dest.path) {
+            try fm.removeItem(at: dest)
+          }
+          try fm.copyItem(at: url, to: dest)
+          let attrs = try fm.attributesOfItem(atPath: dest.path)
+          let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+          out.append([
+            "name": rawName,
+            "path": dest.path,
+            "size": size
+          ])
+        } catch {
+          if fm.fileExists(atPath: url.path) {
+            let attrs = try? fm.attributesOfItem(atPath: url.path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            out.append([
+              "name": rawName,
+              "path": url.path,
+              "size": size
+            ])
+          }
+        }
+      }
+      self?.finishIosPickFiles(out)
+    }
+  }
+
+  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    finishIosPickFiles([])
+  }
+}
+
+@available(iOS 14.0, *)
+extension AppDelegate: PHPickerViewControllerDelegate {
+  func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+    picker.dismiss(animated: true)
+    if results.isEmpty {
+      finishIosPickFiles([])
+      return
+    }
+    let group = DispatchGroup()
+    let lock = NSLock()
+    var out: [[String: Any]] = []
+    let fm = FileManager.default
+    let tmpDir = fm.temporaryDirectory
+
+    for item in results {
+      let provider = item.itemProvider
+      let typeId: String
+      if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
+        typeId = UTType.movie.identifier
+      } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+        typeId = UTType.image.identifier
+      } else if let firstType = provider.registeredTypeIdentifiers.first {
+        typeId = firstType
+      } else {
+        continue
+      }
+      group.enter()
+      provider.loadFileRepresentation(forTypeIdentifier: typeId) { url, _ in
+        defer { group.leave() }
+        guard let srcUrl = url else { return }
+        let ext = srcUrl.pathExtension
+        let suggested = provider.suggestedName ?? ""
+        var fileName = suggested.isEmpty ? srcUrl.lastPathComponent : (ext.isEmpty || suggested.lowercased().hasSuffix(".\(ext.lowercased())") ? suggested : "\(suggested).\(ext)")
+        if fileName.isEmpty {
+          fileName = "媒体_\(Int(Date().timeIntervalSince1970)).\(ext.isEmpty ? "bin" : ext)"
+        }
+        let safeName = fileName.replacingOccurrences(of: "/", with: "_")
+        let dest = tmpDir.appendingPathComponent("peer_media_\(UUID().uuidString.prefix(8))_\(safeName)")
+        do {
+          if fm.fileExists(atPath: dest.path) {
+            try fm.removeItem(at: dest)
+          }
+          try fm.copyItem(at: srcUrl, to: dest)
+          let attrs = try fm.attributesOfItem(atPath: dest.path)
+          let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+          lock.lock()
+          out.append([
+            "name": fileName,
+            "path": dest.path,
+            "size": size
+          ])
+          lock.unlock()
+        } catch {}
+      }
+    }
+
+    group.notify(queue: .main) { [weak self] in
+      self?.finishIosPickFiles(out)
+    }
+  }
+}
+#endif
 
 #if !os(tvOS)
 class IosQrCameraScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {

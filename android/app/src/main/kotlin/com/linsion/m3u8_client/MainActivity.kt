@@ -715,20 +715,33 @@ class MainActivity : FlutterActivity() {
             }
             "pickFiles" -> {
                 val mediaOnly = call.argument<Boolean>("mediaOnly") ?: false
+                val allowMultiple = call.argument<Boolean>("allowMultiple") ?: true
                 pendingPickFilesResult = result
                 try {
-                    val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                        type = if (mediaOnly) "*/*" else "*/*"
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        type = "*/*"
                         if (mediaOnly) {
-                            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+                            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("video/*", "image/*", "audio/*"))
                         }
-                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
                         addCategory(Intent.CATEGORY_OPENABLE)
                     }
-                    startActivityForResult(Intent.createChooser(intent, "选择要发送的文件"), 9105)
+                    startActivityForResult(intent, 9105)
                 } catch (_: Exception) {
-                    pendingPickFilesResult = null
-                    result.success(emptyList<Map<String, Any>>())
+                    try {
+                        val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                            type = "*/*"
+                            if (mediaOnly) {
+                                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("video/*", "image/*", "audio/*"))
+                            }
+                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                        }
+                        startActivityForResult(Intent.createChooser(fallbackIntent, "选择要发送的文件"), 9105)
+                    } catch (_: Exception) {
+                        pendingPickFilesResult = null
+                        result.success(null)
+                    }
                 }
             }
             else -> result.notImplemented()
@@ -738,7 +751,7 @@ class MainActivity : FlutterActivity() {
     private fun extractPickedFileItems(data: Intent): List<Map<String, Any>> {
         val uris = mutableListOf<Uri>()
         data.clipData?.let { clip ->
-            for (i in 0 until clip.itemCount.coerceAtMost(10)) {
+            for (i in 0 until clip.itemCount.coerceAtMost(50)) {
                 clip.getItemAt(i)?.uri?.let { uris.add(it) }
             }
         }
@@ -762,8 +775,8 @@ class MainActivity : FlutterActivity() {
                         input.copyTo(output)
                     }
                 }
-                val size = tempFile.length().toInt()
-                if (size > 0) {
+                val size = tempFile.length()
+                if (tempFile.exists() && size >= 0L) {
                     items.add(
                         mapOf(
                             "name" to fileName,

@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../models/models.dart';
 import '../../services/api_client.dart';
 import '../../services/local_115_direct_service.dart';
+import '../../services/peer_mesh_service.dart';
 import '../../services/remote_storage_service.dart';
 import '../../services/smb_client_service.dart';
 import '../../services/tv_platform_service.dart';
@@ -41,6 +42,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
   // Built-in + Custom AList / OpenList / WebDAV Storage Mounts
   List<StorageMount> _mounts = const [];
   String _activeMountId = 'builtin_server';
+  String _peerReceiveDirPath = '';
 
   // Active Directory State
   FileDirectoryListing? _listing;
@@ -103,6 +105,14 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
         kind: StorageSourceKind.localCache,
         rootPath: RemoteStorageService.defaultLocalDownloadsRoot(),
       ),
+      StorageMount(
+        id: 'builtin_peer_receive',
+        name: '设备互联接收',
+        kind: StorageSourceKind.localCache,
+        rootPath: _peerReceiveDirPath.isNotEmpty
+            ? _peerReceiveDirPath
+            : RemoteStorageService.defaultLocalDownloadsRoot(),
+      ),
     ];
   }
 
@@ -110,12 +120,16 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
   void initState() {
     super.initState();
     _mounts = _buildBuiltInMounts();
+    widget.appState.addListener(_onAppStateChanged);
+    PeerMeshService.instance.addListener(_onPeerMeshDirChanged);
     NativeUtilsChannelHub.addListener(_handleNativeDropMethodCall);
     _initPrefsAndLoad();
   }
 
   @override
   void dispose() {
+    widget.appState.removeListener(_onAppStateChanged);
+    PeerMeshService.instance.removeListener(_onPeerMeshDirChanged);
     NativeUtilsChannelHub.removeListener(_handleNativeDropMethodCall);
     _searchController.dispose();
     if (widget.appState.activeChildBackHandler == _handleBackPress) {
@@ -124,7 +138,60 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
     super.dispose();
   }
 
+  void _onPeerMeshDirChanged() {
+    unawaited(_refreshPeerReceiveMountPath());
+  }
+
+  Future<void> _refreshPeerReceiveMountPath() async {
+    try {
+      final dir = await PeerMeshService.instance.getPeerDownloadsDirectory();
+      if (!mounted || dir.path == _peerReceiveDirPath) return;
+      final custom = _mounts.where((m) => !m.isBuiltIn).toList();
+      setState(() {
+        _peerReceiveDirPath = dir.path;
+        _mounts = [..._buildBuiltInMounts(), ...custom];
+      });
+      if (_activeMountId == 'builtin_peer_receive') {
+        await _loadDirectory(dir.path);
+      }
+    } catch (_) {}
+  }
+
+  void _onAppStateChanged() {
+    if (!mounted) return;
+    final jump = widget.appState.consumePendingMediaLibraryJumpTarget();
+    if (jump != null) {
+      unawaited(_applyJumpTarget(jump.mountId, jump.dirPath));
+    }
+  }
+
+  Future<void> _applyJumpTarget(String mountId, String dirPath) async {
+    await RemoteStorageService.ensureLocalDownloadsRootInitialized();
+    await _refreshPeerReceiveMountPath();
+    if (!mounted) return;
+    final targetMount =
+        _mounts.where((m) => m.id == mountId).firstOrNull ??
+        _mounts.where((m) => m.id == 'builtin_local').firstOrNull;
+    if (targetMount == null) return;
+    setState(() {
+      _activeMountId = targetMount.id;
+      _multiSelectMode = false;
+      _selectedPaths.clear();
+      _searchFilter = '';
+      _searchController.clear();
+      _loadError = null;
+    });
+    await _loadDirectory(
+      dirPath.isNotEmpty ? dirPath : targetMount.rootPath,
+    );
+  }
+
   Future<void> _initPrefsAndLoad() async {
+    await RemoteStorageService.ensureLocalDownloadsRootInitialized();
+    try {
+      final peerDir = await PeerMeshService.instance.getPeerDownloadsDirectory();
+      _peerReceiveDirPath = peerDir.path;
+    } catch (_) {}
     try {
       final prefs = await SharedPreferences.getInstance();
       final savedBookmarks = prefs.getStringList(_prefBookmarksKey);
@@ -151,6 +218,11 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
       }
     } catch (_) {}
     await Local115DirectService.instance.ensureInitialized();
+    final jump = widget.appState.consumePendingMediaLibraryJumpTarget();
+    if (jump != null) {
+      await _applyJumpTarget(jump.mountId, jump.dirPath);
+      return;
+    }
     await _loadDirectory('');
   }
 
@@ -406,7 +478,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
             isDir: isDir,
             isMp4: ext == '.mp4',
             ext: ext,
-            mountId: 'builtin_local',
+            mountId: _activeMount.id,
             sourceKind: StorageSourceKind.localCache,
             rawDownloadUrl: Uri.file(entity.path).toString(),
           ),
@@ -417,7 +489,9 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
     return FileDirectoryListing(
       path: dir.path,
       parent: dir.parent.path == dir.path ? '' : dir.parent.path,
-      root: RemoteStorageService.defaultLocalDownloadsRoot(),
+      root: _activeMount.rootPath.isNotEmpty
+          ? _activeMount.rootPath
+          : RemoteStorageService.defaultLocalDownloadsRoot(),
       entries: entries,
     );
   }
@@ -4743,6 +4817,16 @@ class _LocalFileUploadPickerDialogState
     final initial = RemoteStorageService.defaultLocalDownloadsRoot();
     _dirCtrl = TextEditingController(text: initial);
     _listDir(initial);
+    unawaited(_initMobileRoot());
+  }
+
+  Future<void> _initMobileRoot() async {
+    final resolved =
+        await RemoteStorageService.ensureLocalDownloadsRootInitialized();
+    if (!mounted) return;
+    if (resolved != _dirCtrl.text) {
+      _listDir(resolved);
+    }
   }
 
   @override

@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
 import 'api_client.dart';
@@ -1076,10 +1078,59 @@ class RemoteStorageService {
     }
   }
 
+  static String? _cachedWritableLocalRoot;
+
+  /// Resolves and caches a guaranteed-writable local media library root across Desktop & Mobile.
+  /// - Desktop (macOS / Windows / Linux): `~/Downloads`
+  /// - Mobile (iOS / Android): Application Documents directory (contains `流光互联接收` & offline media)
+  static Future<String> ensureLocalDownloadsRootInitialized() async {
+    if (_cachedWritableLocalRoot != null &&
+        _cachedWritableLocalRoot!.isNotEmpty) {
+      return _cachedWritableLocalRoot!;
+    }
+    if (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) {
+      return defaultLocalDownloadsRoot();
+    }
+    try {
+      if (!kIsWeb &&
+          (Platform.isMacOS || Platform.isWindows || Platform.isLinux)) {
+        final dl = await getDownloadsDirectory();
+        if (dl != null) {
+          if (!await dl.exists()) {
+            await dl.create(recursive: true);
+          }
+          _cachedWritableLocalRoot = dl.path;
+          return dl.path;
+        }
+      }
+      if (!kIsWeb && (Platform.isIOS || Platform.isAndroid)) {
+        final doc = await getApplicationDocumentsDirectory();
+        if (!await doc.exists()) {
+          await doc.create(recursive: true);
+        }
+        _cachedWritableLocalRoot = doc.path;
+        return doc.path;
+      }
+    } catch (_) {}
+    final fallback = defaultLocalDownloadsRoot();
+    _cachedWritableLocalRoot = fallback;
+    return fallback;
+  }
+
   static String defaultLocalDownloadsRoot() {
+    if (_cachedWritableLocalRoot != null &&
+        _cachedWritableLocalRoot!.isNotEmpty) {
+      return _cachedWritableLocalRoot!;
+    }
     final home = Platform.environment['HOME'] ??
         Platform.environment['USERPROFILE'] ??
         Directory.systemTemp.path;
+    if (!kIsWeb && Platform.isIOS) {
+      final iosDocs = Directory('$home${Platform.pathSeparator}Documents');
+      if (iosDocs.existsSync()) {
+        return iosDocs.path;
+      }
+    }
     final dl = Directory('$home${Platform.pathSeparator}Downloads');
     if (dl.existsSync()) {
       return dl.path;

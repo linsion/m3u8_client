@@ -8,6 +8,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import '../../models/models.dart';
 import '../../services/api_client.dart';
+import '../../services/remote_storage_service.dart';
 import '../../services/tv_platform_service.dart';
 import '../../state/app_state.dart';
 import '../theme.dart';
@@ -964,12 +965,12 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
         throw HttpException('HTTP ${resp.statusCode}');
       }
       final totalBytes = resp.contentLength;
-      final home = Platform.environment['HOME'] ??
-          Platform.environment['USERPROFILE'] ??
-          Directory.systemTemp.path;
-      final downloadsDir = Directory('$home${Platform.pathSeparator}Downloads');
-      final targetDir =
-          await downloadsDir.exists() ? downloadsDir : Directory.systemTemp;
+      final localRoot =
+          await RemoteStorageService.ensureLocalDownloadsRootInitialized();
+      final targetDir = Directory(localRoot);
+      if (!await targetDir.exists()) {
+        await targetDir.create(recursive: true);
+      }
       final safeName = fileName.replaceAll(RegExp(r'[/\\:*?"<>|]'), '_');
       final outPath = '${targetDir.path}${Platform.pathSeparator}$safeName';
       final outFile = File(outPath);
@@ -2066,13 +2067,19 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                       ),
                       onPressed: localSavePct != null
                           ? null
-                          : () {
+                          : () async {
                               final savedPath = _localOfflinePathByTaskId[task.id];
                               if (savedPath != null &&
                                   File(savedPath).existsSync()) {
-                                NativeUtilsChannelHub.revealOrOpenLocalPath(
-                                  savedPath,
-                                );
+                                final opened =
+                                    await NativeUtilsChannelHub.revealOrOpenLocalPath(
+                                      savedPath,
+                                    );
+                                if (!opened && mounted) {
+                                  widget.appState.openLocalDirectoryInMediaLibrary(
+                                    File(savedPath).parent.path,
+                                  );
+                                }
                               } else {
                                 _saveTaskToLocalOffline(task);
                               }

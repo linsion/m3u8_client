@@ -8,7 +8,9 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../models/models.dart';
 import '../../services/peer_mesh_service.dart';
+import '../../services/remote_storage_service.dart';
 import '../../services/tv_platform_service.dart';
 import '../../state/app_state.dart';
 import '../theme.dart';
@@ -112,6 +114,9 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     } else {
       _touchInputMode = 'direct';
     }
+    if (_mesh.customReceiveDirPath.isNotEmpty) {
+      _localSaveDirPath = _mesh.customReceiveDirPath;
+    }
     _zoomController.addListener(_onZoomMatrixChanged);
     _mesh.setPeerScreenActive(true);
     _mesh.addListener(_onMeshChanged);
@@ -133,20 +138,24 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
   final Set<String> _failed115Keys = <String>{};
 
   Future<void> _initAsync() async {
+    await RemoteStorageService.ensureLocalDownloadsRootInitialized();
     await _mesh.ensureInitialized();
     final dir = await _mesh.getPeerDownloadsDirectory();
+    if (mounted) {
+      setState(() {
+        _localSaveDirPath = dir.path;
+        if (_selectedPeerId == null && _mesh.peers.isNotEmpty) {
+          _selectedPeerId = _mesh.peers.first.deviceId;
+        }
+      });
+    }
     if (!kIsWeb && (Platform.isMacOS || Platform.isAndroid)) {
       final perms = await _mesh.checkMacDesktopPermissions(prompt: false);
       _osHasScreenCapture = perms['screenCapture'] == true;
       _osHasAccessibility = perms['accessibility'] == true;
+      if (mounted) setState(() {});
     }
     if (!mounted) return;
-    setState(() {
-      _localSaveDirPath = dir.path;
-      if (_selectedPeerId == null && _mesh.peers.isNotEmpty) {
-        _selectedPeerId = _mesh.peers.first.deviceId;
-      }
-    });
     if (selectedPeer != null) {
       unawaited(_refreshRemoteSharedFiles());
     }
@@ -711,7 +720,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     });
   }
 
-  Future<void> _openReceiveFolder() async {
+  Future<void> _openReceiveFolder({bool forceInMediaLibrary = false}) async {
     var targetDir = _localSaveDirPath.trim();
     if (targetDir.isEmpty) {
       try {
@@ -723,10 +732,27 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
       } catch (_) {}
     }
     if (targetDir.isEmpty) return;
-    await NativeUtilsChannelHub.revealOrOpenLocalPath(
+    if (forceInMediaLibrary) {
+      widget.appState.openLocalDirectoryInMediaLibrary(targetDir);
+      return;
+    }
+    final opened = await NativeUtilsChannelHub.revealOrOpenLocalPath(
       targetDir,
       isDirectory: true,
     );
+    if (!opened && mounted) {
+      widget.appState.openLocalDirectoryInMediaLibrary(targetDir);
+    }
+  }
+
+  Future<void> _revealOrOpenSavedFile(String savedPath) async {
+    final clean = savedPath.trim();
+    if (clean.isEmpty) return;
+    final opened = await NativeUtilsChannelHub.revealOrOpenLocalPath(clean);
+    if (!opened && mounted) {
+      final parentDir = File(clean).parent.path;
+      widget.appState.openLocalDirectoryInMediaLibrary(parentDir);
+    }
   }
 
   Future<void> _pickAndSendFilesToPeer({required bool mediaOnly}) async {
@@ -742,7 +768,13 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         mediaOnly: mediaOnly,
         allowMultiple: true,
       );
-      if (res != null && res.isNotEmpty) {
+      if (res == null) {
+        // Platform has no native system file dialog -> open built-in Local Video Media Library picker
+        await _pickFromMediaLibraryAndSendToPeer(mediaOnly: mediaOnly);
+        return;
+      }
+      if (res.isNotEmpty) {
+        int count = 0;
         for (final item in res) {
           final name = (item['name'] ?? '传输文件').toString();
           final path = item['path']?.toString();
@@ -750,6 +782,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
           final bytes =
               (rawB is Uint8List && rawB.isNotEmpty) ? rawB : null;
           if ((path != null && path.isNotEmpty) || bytes != null) {
+            count++;
             unawaited(
               _mesh.sendFileToPeer(
                 peer: peer,
@@ -760,6 +793,13 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
             );
           }
         }
+        if (count > 0 && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('已向「${peer.deviceName}」发起 $count 个文件传输'),
+            ),
+          );
+        }
       }
     } catch (e) {
       if (mounted) {
@@ -768,6 +808,124 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         );
       }
     }
+  }
+
+  Future<void> _pickFromMediaLibraryAndSendToPeer({
+    bool mediaOnly = false,
+  }) async {
+    final peer = selectedPeer;
+    if (peer == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先选择或添加一台目标客户端设备')),
+      );
+      return;
+    }
+    await RemoteStorageService.ensureLocalDownloadsRootInitialized();
+    final peerDir = await _mesh.getPeerDownloadsDirectory();
+    if (!mounted) return;
+    final picked = await showDialog<List<_PickedLibraryTransferItem>>(
+      context: context,
+      builder: (_) => _PeerMediaLibraryFilePickerDialog(
+        appState: widget.appState,
+        peerReceiveDirPath: peerDir.path,
+        initialMediaOnly: mediaOnly,
+      ),
+    );
+    if (!mounted || picked == null || picked.isEmpty) return;
+    for (final item in picked) {
+      unawaited(
+        _mesh.sendFileToPeer(
+          peer: peer,
+          fileName: item.name,
+          localFilePath: item.localPath,
+          remoteStreamUrl: item.remoteUrl,
+          remoteStreamHeaders: item.remoteHeaders,
+          expectedBytes: item.size > 0 ? item.size : null,
+        ),
+      );
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '已从视频资料库选择 ${picked.length} 个文件发送给「${peer.deviceName}」',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _chooseReceiveDirectoryFromMediaLibrary() async {
+    await RemoteStorageService.ensureLocalDownloadsRootInitialized();
+    final defaultPeerDir = await _mesh.getDefaultPeerDownloadsDirectory();
+    final currentDir = await _mesh.getPeerDownloadsDirectory();
+    if (!mounted) return;
+    final chosenPath = await showDialog<String>(
+      context: context,
+      builder: (_) => _PeerReceiveDirectoryPickerDialog(
+        title: '设置接收文件与本地视频资料库位置',
+        confirmLabel: '设为接收与共享位置',
+        initialDirPath: currentDir.path,
+        defaultPeerReceiveDirPath: defaultPeerDir.path,
+        localLibraryRootPath: RemoteStorageService.defaultLocalDownloadsRoot(),
+      ),
+    );
+    if (!mounted || chosenPath == null) return;
+    final nextCustom =
+        chosenPath == defaultPeerDir.path ? '' : chosenPath.trim();
+    final resolved = await _mesh.setCustomReceiveDirectory(nextCustom);
+    if (!mounted) return;
+    setState(() {
+      _localSaveDirPath = resolved.path;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('接收文件位置已设为：${resolved.path}'),
+        action: SnackBarAction(
+          label: '去资料库查看',
+          onPressed: () {
+            widget.appState.openLocalDirectoryInMediaLibrary(resolved.path);
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _downloadRemoteSharedFileToChosenLibraryFolder(
+    PeerDeviceNode peer,
+    PeerSharedFileItem item,
+  ) async {
+    await RemoteStorageService.ensureLocalDownloadsRootInitialized();
+    final defaultPeerDir = await _mesh.getDefaultPeerDownloadsDirectory();
+    final currentDir = await _mesh.getPeerDownloadsDirectory();
+    if (!mounted) return;
+    final chosenDir = await showDialog<String>(
+      context: context,
+      builder: (_) => _PeerReceiveDirectoryPickerDialog(
+        title: '保存「${item.name}」到本地视频资料库',
+        confirmLabel: '保存到此目录',
+        initialDirPath: currentDir.path,
+        defaultPeerReceiveDirPath: defaultPeerDir.path,
+        localLibraryRootPath: RemoteStorageService.defaultLocalDownloadsRoot(),
+      ),
+    );
+    if (!mounted || chosenDir == null || chosenDir.trim().isEmpty) return;
+    unawaited(
+      _mesh.downloadFileFromPeer(
+        peer: peer,
+        item: item,
+        customSaveDirPath: chosenDir.trim(),
+      ),
+    );
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('开始保存「${item.name}」至 ${chosenDir.trim()}'),
+        action: SnackBarAction(
+          label: '打开资料库',
+          onPressed: () {
+            widget.appState.openLocalDirectoryInMediaLibrary(chosenDir.trim());
+          },
+        ),
+      ),
+    );
   }
 
   Future<void> _saveCurrentDesktopSnapshot() async {
@@ -1216,6 +1374,213 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                 (!_osHasScreenCapture || !_osHasAccessibility)) ||
             (Platform.isAndroid && !_osHasAccessibility));
 
+    final identityLeft = Row(
+      children: [
+        Container(
+          width: 34,
+          height: 34,
+          decoration: BoxDecoration(
+            color: VideoPlatformTheme.accent.withValues(alpha: 0.16),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: VideoPlatformTheme.accent.withValues(alpha: 0.4),
+            ),
+          ),
+          child: Icon(
+            Icons.hub_rounded,
+            size: 19,
+            color: VideoPlatformTheme.accent,
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      '本机：${_mesh.deviceName}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w800,
+                        color: VideoPlatformTheme.textPrimary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  InkWell(
+                    onTap: _showRenameDeviceDialog,
+                    borderRadius: BorderRadius.circular(4),
+                    child: Padding(
+                      padding: const EdgeInsets.all(3),
+                      child: Icon(
+                        Icons.edit_outlined,
+                        size: 14,
+                        color: VideoPlatformTheme.accent,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 2),
+              Text(
+                '本机：${_mesh.localEndpoint} · 跨网配对码：${_mesh.pairingCode} (${_mesh.isWanConnected ? "跨网已通" : (_mesh.wanEnabled ? "跨网连接中" : "仅局域网")}) · 在线：$onlineCount 台',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11,
+                  color: VideoPlatformTheme.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+
+    final actionStrip = SingleChildScrollView(
+      controller: _topBarScrollController,
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ActionChip(
+            visualDensity: VisualDensity.compact,
+            avatar: Icon(
+              _mesh.isWanConnected
+                  ? Icons.public_rounded
+                  : Icons.vpn_key_rounded,
+              size: 14,
+              color: _mesh.isWanConnected
+                  ? const Color(0xFF22C55E)
+                  : VideoPlatformTheme.accent,
+            ),
+            label: Text(
+              '跨网配对码: ${_mesh.pairingCode}',
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            onPressed: _showWanPairingCodeDialog,
+          ),
+          const SizedBox(width: 6),
+          if (needsOsPermission) ...[
+            ActionChip(
+              visualDensity: VisualDensity.compact,
+              avatar: const Icon(
+                Icons.security_rounded,
+                size: 14,
+                color: Color(0xFFF59E0B),
+              ),
+              label: Text(
+                Platform.isAndroid ? '开启安卓全设备远控无障碍' : '授权系统桌面与键鼠控制',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              onPressed: () async {
+                final perms =
+                    await _mesh.checkMacDesktopPermissions(prompt: true);
+                if (!mounted) return;
+                setState(() {
+                  _osHasScreenCapture = perms['screenCapture'] == true;
+                  _osHasAccessibility = perms['accessibility'] == true;
+                });
+              },
+            ),
+            const SizedBox(width: 6),
+          ],
+          FilterChip(
+            visualDensity: VisualDensity.compact,
+            showCheckmark: false,
+            selected: _mesh.allowRemoteControl,
+            label: const Text(
+              '允许被控',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            onSelected: (v) => _mesh.setAllowRemoteControl(v),
+          ),
+          const SizedBox(width: 6),
+          if (_mesh.supportsNativeDesktopCapture) ...[
+            FilterChip(
+              visualDensity: VisualDensity.compact,
+              showCheckmark: false,
+              selected: _mesh.allowDesktopCapture,
+              label: const Text(
+                '共享全桌面',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              onSelected: (v) => _mesh.setAllowDesktopCapture(v),
+            ),
+            const SizedBox(width: 6),
+          ],
+          OutlinedButton.icon(
+            style: OutlinedButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+            ),
+            onPressed: _showLocalQrDialog,
+            icon: const Icon(Icons.qr_code_rounded, size: 14),
+            label: const Text(
+              '二维码',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          OutlinedButton.icon(
+            style: OutlinedButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+            ),
+            onPressed: _showAddPeerDialog,
+            icon: const Icon(Icons.add_link_rounded, size: 14),
+            label: const Text(
+              '添加 IP',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          FilledButton.tonalIcon(
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+            ),
+            onPressed: () async {
+              await _mesh.refreshDiscoveryNow();
+              if (selectedPeer != null) {
+                unawaited(_refreshRemoteSharedFiles());
+              }
+            },
+            icon: const Icon(Icons.radar_rounded, size: 14),
+            label: const Text(
+              '刷新扫描',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
       decoration: BoxDecoration(
@@ -1224,215 +1589,23 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
           bottom: BorderSide(color: VideoPlatformTheme.borderSubtle),
         ),
       ),
-      child: Row(
-        children: [
-          Container(
-            width: 34,
-            height: 34,
-            decoration: BoxDecoration(
-              color: VideoPlatformTheme.accent.withValues(alpha: 0.16),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: VideoPlatformTheme.accent.withValues(alpha: 0.4),
-              ),
-            ),
-            child: Icon(
-              Icons.hub_rounded,
-              size: 19,
-              color: VideoPlatformTheme.accent,
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
+      child: isWide
+          ? Row(
+              children: [
+                Expanded(child: identityLeft),
+                const SizedBox(width: 10),
+                Flexible(child: actionStrip),
+              ],
+            )
+          : Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Flexible(
-                      child: Text(
-                        '本机：${_mesh.deviceName}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w800,
-                          color: VideoPlatformTheme.textPrimary,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    InkWell(
-                      onTap: _showRenameDeviceDialog,
-                      borderRadius: BorderRadius.circular(4),
-                      child: Padding(
-                        padding: const EdgeInsets.all(3),
-                        child: Icon(
-                          Icons.edit_outlined,
-                          size: 14,
-                          color: VideoPlatformTheme.accent,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  '本机：${_mesh.localEndpoint} · 跨网配对码：${_mesh.pairingCode} (${_mesh.isWanConnected ? "跨网已通" : (_mesh.wanEnabled ? "跨网连接中" : "仅局域网")}) · 在线：$onlineCount 台',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: VideoPlatformTheme.textSecondary,
-                  ),
-                ),
+                identityLeft,
+                const SizedBox(height: 6),
+                actionStrip,
               ],
             ),
-          ),
-          const SizedBox(width: 10),
-          Flexible(
-            flex: 0,
-            child: SingleChildScrollView(
-              controller: _topBarScrollController,
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  ActionChip(
-                    visualDensity: VisualDensity.compact,
-                    avatar: Icon(
-                      _mesh.isWanConnected
-                          ? Icons.public_rounded
-                          : Icons.vpn_key_rounded,
-                      size: 14,
-                      color: _mesh.isWanConnected
-                          ? const Color(0xFF22C55E)
-                          : VideoPlatformTheme.accent,
-                    ),
-                    label: Text(
-                      '跨网配对码: ${_mesh.pairingCode}',
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    onPressed: _showWanPairingCodeDialog,
-                  ),
-                  const SizedBox(width: 6),
-                  if (needsOsPermission) ...[
-                    ActionChip(
-                      visualDensity: VisualDensity.compact,
-                      avatar: const Icon(
-                        Icons.security_rounded,
-                        size: 14,
-                        color: Color(0xFFF59E0B),
-                      ),
-                      label: Text(
-                        Platform.isAndroid ? '开启安卓全设备远控无障碍' : '授权系统桌面与键鼠控制',
-                        style: const TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      onPressed: () async {
-                        final perms =
-                            await _mesh.checkMacDesktopPermissions(prompt: true);
-                        if (!mounted) return;
-                        setState(() {
-                          _osHasScreenCapture = perms['screenCapture'] == true;
-                          _osHasAccessibility = perms['accessibility'] == true;
-                        });
-                      },
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  FilterChip(
-                    visualDensity: VisualDensity.compact,
-                    showCheckmark: false,
-                    selected: _mesh.allowRemoteControl,
-                    label: const Text(
-                      '允许被控',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    onSelected: (v) => _mesh.setAllowRemoteControl(v),
-                  ),
-                  const SizedBox(width: 6),
-                  if (_mesh.supportsNativeDesktopCapture) ...[
-                    FilterChip(
-                      visualDensity: VisualDensity.compact,
-                      showCheckmark: false,
-                      selected: _mesh.allowDesktopCapture,
-                      label: const Text(
-                        '共享全桌面',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      onSelected: (v) => _mesh.setAllowDesktopCapture(v),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    onPressed: _showLocalQrDialog,
-                    icon: const Icon(Icons.qr_code_rounded, size: 14),
-                    label: const Text(
-                      '二维码',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    onPressed: _showAddPeerDialog,
-                    icon: const Icon(Icons.add_link_rounded, size: 14),
-                    label: const Text(
-                      '添加 IP',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  FilledButton.tonalIcon(
-                    style: FilledButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    onPressed: () async {
-                      await _mesh.refreshDiscoveryNow();
-                      if (selectedPeer != null) {
-                        unawaited(_refreshRemoteSharedFiles());
-                      }
-                    },
-                    icon: const Icon(Icons.radar_rounded, size: 14),
-                    label: const Text(
-                      '刷新扫描',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
     );
   }
 
@@ -3667,6 +3840,633 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     final peer = selectedPeer;
     final transfers = _mesh.transfers;
 
+    final transferQueueCard = Container(
+      decoration: BoxDecoration(
+        color: VideoPlatformTheme.bgElevated,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: VideoPlatformTheme.borderSubtle,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: 8,
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.swap_vert_circle_outlined,
+                  size: 18,
+                  color: VideoPlatformTheme.accent,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '文件传输队列 (${transfers.length})',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: () => _openReceiveFolder(forceInMediaLibrary: true),
+                  icon: const Icon(
+                    Icons.video_library_outlined,
+                    size: 14,
+                  ),
+                  label: const Text(
+                    '资料库查看',
+                    style: TextStyle(fontSize: 11.5),
+                  ),
+                ),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: () => _openReceiveFolder(),
+                  icon: const Icon(
+                    Icons.folder_open_rounded,
+                    size: 15,
+                  ),
+                  label: const Text(
+                    '打开接收文件夹',
+                    style: TextStyle(fontSize: 11.5),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: transfers.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Text(
+                        '暂无文件传输记录\n可点击上方「选择文件发送」或「从视频资料库选择」互传视频与文件',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: VideoPlatformTheme.textMuted,
+                        ),
+                      ),
+                    ),
+                  )
+                : ListView.separated(
+                    controller: _transfersScrollController,
+                    padding: const EdgeInsets.all(10),
+                    itemCount: transfers.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 8),
+                    itemBuilder: (_, idx) {
+                      final t = transfers[idx];
+                      final pct = (t.progress * 100).toStringAsFixed(1);
+                      final lowerSaved = t.savedPath.toLowerCase();
+                      final isPlayableMedia = lowerSaved.endsWith('.mp4') ||
+                          lowerSaved.endsWith('.mkv') ||
+                          lowerSaved.endsWith('.mov') ||
+                          lowerSaved.endsWith('.webm') ||
+                          lowerSaved.endsWith('.m4v') ||
+                          lowerSaved.endsWith('.mp3') ||
+                          lowerSaved.endsWith('.flac') ||
+                          lowerSaved.endsWith('.m4a') ||
+                          lowerSaved.endsWith('.wav');
+                      return Container(
+                        padding: const EdgeInsets.all(11),
+                        decoration: BoxDecoration(
+                          color: VideoPlatformTheme.bgCard,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: VideoPlatformTheme.borderSubtle,
+                          ),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(
+                                  t.isUpload
+                                      ? Icons.arrow_upward_rounded
+                                      : Icons.arrow_downward_rounded,
+                                  size: 16,
+                                  color: t.status == 'failed'
+                                      ? const Color(0xFFEF4444)
+                                      : VideoPlatformTheme.accent,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    '[${t.isUpload ? '发送' : '接收'}] ${t.fileName}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                                Text(
+                                  t.status == 'transferring'
+                                      ? '$pct% · ${_formatBytes(t.speedBytesPerSec.round())}/s'
+                                      : (t.status == 'completed'
+                                          ? '已完成'
+                                          : '失败'),
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                    color: t.status == 'completed'
+                                        ? const Color(0xFF22C55E)
+                                        : (t.status == 'failed'
+                                            ? const Color(0xFFEF4444)
+                                            : VideoPlatformTheme.accent),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            LinearProgressIndicator(
+                              value: t.progress,
+                              minHeight: 5,
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 4,
+                              runSpacing: 2,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Text(
+                                  '${t.isUpload ? '目标' : '来源'}：${t.peerName} · ${_formatBytes(t.transferredBytes)} / ${_formatBytes(t.totalBytes)}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                    color: VideoPlatformTheme.textSecondary,
+                                  ),
+                                ),
+                                if (t.status == 'transferring')
+                                  TextButton(
+                                    style: TextButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                    ),
+                                    onPressed: () {
+                                      setState(() {
+                                        t.isCancelled = true;
+                                      });
+                                    },
+                                    child: const Text(
+                                      '取消',
+                                      style: TextStyle(fontSize: 11),
+                                    ),
+                                  ),
+                                if (t.status == 'completed' &&
+                                    t.savedPath.isNotEmpty) ...[
+                                  if (isPlayableMedia)
+                                    TextButton.icon(
+                                      style: TextButton.styleFrom(
+                                        visualDensity: VisualDensity.compact,
+                                      ),
+                                      onPressed: () {
+                                        widget.appState.startMiniPlayer(
+                                          MiniPlayerSession(
+                                            title: t.fileName,
+                                            subtitle: '设备互联本地文件',
+                                            streamUrl: t.savedPath,
+                                          ),
+                                        );
+                                      },
+                                      icon: Icon(
+                                        Icons.play_circle_outline_rounded,
+                                        size: 14,
+                                        color: VideoPlatformTheme.accent,
+                                      ),
+                                      label: const Text(
+                                        '立即播放',
+                                        style: TextStyle(fontSize: 11),
+                                      ),
+                                    ),
+                                  TextButton.icon(
+                                    style: TextButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                    ),
+                                    onPressed: () {
+                                      _revealOrOpenSavedFile(t.savedPath);
+                                    },
+                                    icon: const Icon(
+                                      Icons.folder_open_rounded,
+                                      size: 14,
+                                    ),
+                                    label: Text(
+                                      (!kIsWeb && Platform.isMacOS)
+                                          ? '在访达中显示'
+                                          : ((!kIsWeb &&
+                                                  (Platform.isIOS ||
+                                                      Platform.isAndroid))
+                                              ? '在资料库打开'
+                                              : '打开所在位置'),
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                  ),
+                                  Builder(
+                                    builder: (_) {
+                                      final k115 =
+                                          'tx_${t.id}_${t.savedPath}';
+                                      final isPending115 =
+                                          _pending115Keys.contains(k115);
+                                      final isDone115 =
+                                          _completed115Keys.contains(k115);
+                                      final isFailed115 =
+                                          _failed115Keys.contains(k115);
+                                      final c115 = isDone115
+                                          ? const Color(0xFF22C55E)
+                                          : (isFailed115
+                                              ? const Color(0xFFEF4444)
+                                              : null);
+                                      return TextButton.icon(
+                                        style: TextButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                        ),
+                                        onPressed: isPending115
+                                            ? null
+                                            : () async {
+                                                setState(() {
+                                                  _pending115Keys.add(k115);
+                                                  _failed115Keys.remove(k115);
+                                                });
+                                                final res =
+                                                    await trigger115CloudDownload(
+                                                  context: context,
+                                                  api: widget.appState.api,
+                                                  downloadUrl: '',
+                                                  fileName: t.fileName,
+                                                  localFilePath: t.savedPath,
+                                                );
+                                                if (!mounted) {
+                                                  return;
+                                                }
+                                                setState(() {
+                                                  _pending115Keys.remove(k115);
+                                                  if (res.ok) {
+                                                    _completed115Keys.add(k115);
+                                                  } else {
+                                                    _failed115Keys.add(k115);
+                                                  }
+                                                });
+                                              },
+                                        icon: isPending115
+                                            ? const SizedBox(
+                                                width: 12,
+                                                height: 12,
+                                                child:
+                                                    CircularProgressIndicator(
+                                                  strokeWidth: 1.8,
+                                                ),
+                                              )
+                                            : Icon(
+                                                isDone115
+                                                    ? Icons.check_circle_rounded
+                                                    : (isFailed115
+                                                        ? Icons
+                                                            .error_outline_rounded
+                                                        : Icons
+                                                            .cloud_upload_rounded),
+                                                size: 14,
+                                                color: c115,
+                                              ),
+                                        label: Text(
+                                          isPending115
+                                              ? '115上传中...'
+                                              : (isDone115
+                                                  ? '已存115 ✓'
+                                                  : (isFailed115
+                                                      ? '115失败·重试'
+                                                      : '115云下载')),
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: c115,
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+
+    final remoteSharedLibraryCard = Container(
+      decoration: BoxDecoration(
+        color: VideoPlatformTheme.bgElevated,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: VideoPlatformTheme.borderSubtle,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: 8,
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.cloud_download_outlined,
+                  size: 18,
+                  color: VideoPlatformTheme.accent,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    peer != null
+                        ? '「${peer.deviceName}」共享文件 (${_remoteFiles.length})'
+                        : '远端共享文件库',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                FilterChip(
+                  visualDensity: VisualDensity.compact,
+                  showCheckmark: false,
+                  selected: _mesh.shareLocalMediaLibrary,
+                  tooltip: '开启后，对方客户端浏览本机远端库时可直接访问并下载本机视频资料库文件',
+                  label: const Text(
+                    '共享本机资料库',
+                    style: TextStyle(fontSize: 11),
+                  ),
+                  onSelected: (v) async {
+                    await _mesh.setShareLocalMediaLibrary(v);
+                    if (mounted) setState(() {});
+                  },
+                ),
+                const SizedBox(width: 4),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: '刷新远端共享文件',
+                  onPressed: peer == null ? null : _refreshRemoteSharedFiles,
+                  icon: const Icon(Icons.refresh_rounded, size: 17),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: _loadingRemoteFiles
+                ? const Center(child: CircularProgressIndicator())
+                : (_remoteFiles.isEmpty
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Text(
+                            peer == null
+                                ? '请先选择一台客户端'
+                                : '对方接收目录与共享资料库暂无文件\n（可在对方设备开启「共享本机资料库」或发送文件）',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: VideoPlatformTheme.textMuted,
+                            ),
+                          ),
+                        ),
+                      )
+                    : ListView.separated(
+                        controller: _remoteFilesScrollController,
+                        padding: const EdgeInsets.all(10),
+                        itemCount: _remoteFiles.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 6),
+                        itemBuilder: (_, idx) {
+                          final item = _remoteFiles[idx];
+                          return Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: VideoPlatformTheme.bgCard,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: VideoPlatformTheme.borderSubtle,
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  item.isVideo
+                                      ? Icons.movie_creation_outlined
+                                      : (item.isAudio
+                                          ? Icons.music_note_rounded
+                                          : Icons.insert_drive_file_outlined),
+                                  size: 18,
+                                  color: VideoPlatformTheme.accent,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        item.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                      Text(
+                                        _formatBytes(item.size),
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: VideoPlatformTheme.textMuted,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                if ((item.isVideo || item.isAudio) &&
+                                    (peer?.isLanReachable ?? false))
+                                  IconButton(
+                                    visualDensity: VisualDensity.compact,
+                                    tooltip: '直接串流播放该远端文件',
+                                    onPressed: () {
+                                      if (peer == null) return;
+                                      final url =
+                                          _mesh.buildRemoteFileStreamUrl(
+                                        peer,
+                                        item,
+                                      );
+                                      widget.appState.startMiniPlayer(
+                                        MiniPlayerSession(
+                                          title: item.name,
+                                          subtitle: '来自 ${peer.deviceName}',
+                                          streamUrl: url,
+                                        ),
+                                      );
+                                    },
+                                    icon: Icon(
+                                      Icons.play_circle_fill_rounded,
+                                      color: VideoPlatformTheme.accent,
+                                      size: 20,
+                                    ),
+                                  ),
+                                IconButton(
+                                  visualDensity: VisualDensity.compact,
+                                  tooltip: '下载到本机接收位置',
+                                  onPressed: () {
+                                    if (peer == null) return;
+                                    unawaited(
+                                      _mesh.downloadFileFromPeer(
+                                        peer: peer,
+                                        item: item,
+                                      ),
+                                    );
+                                  },
+                                  icon: const Icon(
+                                    Icons.download_rounded,
+                                    size: 18,
+                                  ),
+                                ),
+                                IconButton(
+                                  visualDensity: VisualDensity.compact,
+                                  tooltip: '选择本地视频资料库目录保存',
+                                  onPressed: peer == null
+                                      ? null
+                                      : () =>
+                                          _downloadRemoteSharedFileToChosenLibraryFolder(
+                                            peer,
+                                            item,
+                                          ),
+                                  icon: const Icon(
+                                    Icons.drive_file_move_outline,
+                                    size: 18,
+                                  ),
+                                ),
+                                Builder(
+                                  builder: (_) {
+                                    final k115 =
+                                        'remote_${peer?.deviceId}_${item.relativePath}';
+                                    final isPending115 =
+                                        _pending115Keys.contains(k115);
+                                    final isDone115 =
+                                        _completed115Keys.contains(k115);
+                                    final isFailed115 =
+                                        _failed115Keys.contains(k115);
+                                    return IconButton(
+                                      visualDensity: VisualDensity.compact,
+                                      tooltip: isDone115
+                                          ? '已存115 ✓'
+                                          : (isFailed115
+                                              ? '115云下载失败，点击重试'
+                                              : '115云下载'),
+                                      onPressed: isPending115
+                                          ? null
+                                          : () async {
+                                              if (peer == null) {
+                                                return;
+                                              }
+                                              final url = _mesh
+                                                  .buildRemoteFileStreamUrl(
+                                                peer,
+                                                item,
+                                              );
+                                              setState(() {
+                                                _pending115Keys.add(k115);
+                                                _failed115Keys.remove(k115);
+                                              });
+                                              final res =
+                                                  await trigger115CloudDownload(
+                                                context: context,
+                                                api: widget.appState.api,
+                                                downloadUrl: url,
+                                                fileName: item.name,
+                                              );
+                                              if (!mounted) {
+                                                return;
+                                              }
+                                              setState(() {
+                                                _pending115Keys.remove(k115);
+                                                if (res.ok) {
+                                                  _completed115Keys.add(k115);
+                                                } else {
+                                                  _failed115Keys.add(k115);
+                                                }
+                                              });
+                                            },
+                                      icon: isPending115
+                                          ? const SizedBox(
+                                              width: 15,
+                                              height: 15,
+                                              child:
+                                                  CircularProgressIndicator(
+                                                strokeWidth: 2,
+                                                color: Color(0xFF38BDF8),
+                                              ),
+                                            )
+                                          : Icon(
+                                              isDone115
+                                                  ? Icons.check_circle_rounded
+                                                  : (isFailed115
+                                                      ? Icons
+                                                          .error_outline_rounded
+                                                      : Icons
+                                                          .cloud_download_rounded),
+                                              size: 18,
+                                              color: isDone115
+                                                  ? const Color(0xFF22C55E)
+                                                  : (isFailed115
+                                                      ? const Color(
+                                                          0xFFEF4444,
+                                                        )
+                                                      : const Color(
+                                                          0xFF38BDF8,
+                                                        )),
+                                            ),
+                                    );
+                                  },
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      )),
+          ),
+        ],
+      ),
+    );
+
     return Padding(
       padding: const EdgeInsets.all(14),
       child: Column(
@@ -3689,7 +4489,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
             ),
             child: LayoutBuilder(
               builder: (ctx, headerConstraints) {
-                final isCompactHeader = headerConstraints.maxWidth < 680;
+                final isCompactHeader = headerConstraints.maxWidth < 760;
                 final infoColumn = Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
@@ -3707,13 +4507,33 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                       ),
                     ),
                     const SizedBox(height: 3),
-                    Text(
-                      '本机接收目录：${_localSaveDirPath.isEmpty ? "流光互联接收" : _localSaveDirPath}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: VideoPlatformTheme.textSecondary,
+                    InkWell(
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: _chooseReceiveDirectoryFromMediaLibrary,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              '本机接收目录：${_localSaveDirPath.isEmpty ? "流光互联接收" : _localSaveDirPath}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: VideoPlatformTheme.textSecondary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            '[更改位置]',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: VideoPlatformTheme.accent,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
@@ -3732,12 +4552,26 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                     FilledButton.tonalIcon(
                       onPressed: peer == null
                           ? null
+                          : () => _pickFromMediaLibraryAndSendToPeer(
+                                mediaOnly: false,
+                              ),
+                      icon: const Icon(Icons.video_library_rounded, size: 16),
+                      label: const Text('从视频资料库选择'),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: peer == null
+                          ? null
                           : () => _pickAndSendFilesToPeer(mediaOnly: true),
                       icon: const Icon(Icons.perm_media_rounded, size: 16),
                       label: const Text('发送视频/图片'),
                     ),
                     OutlinedButton.icon(
-                      onPressed: _openReceiveFolder,
+                      onPressed: _chooseReceiveDirectoryFromMediaLibrary,
+                      icon: const Icon(Icons.create_new_folder_outlined, size: 16),
+                      label: const Text('接收位置设置'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => _openReceiveFolder(),
                       icon: const Icon(Icons.folder_open_rounded, size: 16),
                       label: const Text('打开接收文件夹'),
                     ),
@@ -3757,7 +4591,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                   children: [
                     Expanded(child: infoColumn),
                     const SizedBox(width: 12),
-                    actionButtons,
+                    Flexible(child: actionButtons),
                   ],
                 );
               },
@@ -3765,611 +4599,27 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
           ),
           const SizedBox(height: 12),
           Expanded(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  flex: 5,
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: VideoPlatformTheme.bgElevated,
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: VideoPlatformTheme.borderSubtle,
-                      ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 8,
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                Icons.swap_vert_circle_outlined,
-                                size: 18,
-                                color: VideoPlatformTheme.accent,
-                              ),
-                              const SizedBox(width: 6),
-                              Expanded(
-                                child: Text(
-                                  '文件传输队列 (${transfers.length})',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                                ),
-                              ),
-                              TextButton.icon(
-                                style: TextButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                ),
-                                onPressed: _openReceiveFolder,
-                                icon: const Icon(
-                                  Icons.folder_open_rounded,
-                                  size: 15,
-                                ),
-                                label: const Text(
-                                  '打开接收文件夹',
-                                  style: TextStyle(fontSize: 11.5),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const Divider(height: 1),
-                        Expanded(
-                          child: transfers.isEmpty
-                              ? Center(
-                                  child: Text(
-                                    '暂无文件传输记录\n支持局域网高速直传与跨网络云端加密互传',
-                                    textAlign: TextAlign.center,
-                                    style: TextStyle(
-                                      fontSize: 12.5,
-                                      color: VideoPlatformTheme.textMuted,
-                                    ),
-                                  ),
-                                )
-                              : ListView.separated(
-                                  controller: _transfersScrollController,
-                                  padding: const EdgeInsets.all(10),
-                                  itemCount: transfers.length,
-                                  separatorBuilder: (_, __) =>
-                                      const SizedBox(height: 8),
-                                  itemBuilder: (_, idx) {
-                                    final t = transfers[idx];
-                                    final pct = (t.progress * 100)
-                                        .toStringAsFixed(1);
-                                    return Container(
-                                      padding: const EdgeInsets.all(11),
-                                      decoration: BoxDecoration(
-                                        color: VideoPlatformTheme.bgCard,
-                                        borderRadius: BorderRadius.circular(10),
-                                        border: Border.all(
-                                          color: VideoPlatformTheme.borderSubtle,
-                                        ),
-                                      ),
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Row(
-                                            children: [
-                                              Icon(
-                                                t.isUpload
-                                                    ? Icons.arrow_upward_rounded
-                                                    : Icons.arrow_downward_rounded,
-                                                size: 16,
-                                                color: t.status == 'failed'
-                                                    ? const Color(0xFFEF4444)
-                                                    : VideoPlatformTheme.accent,
-                                              ),
-                                              const SizedBox(width: 6),
-                                              Expanded(
-                                                child: Text(
-                                                  '[${t.isUpload ? '发送' : '接收'}] ${t.fileName}',
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style: const TextStyle(
-                                                    fontSize: 13,
-                                                    fontWeight: FontWeight.w700,
-                                                  ),
-                                                ),
-                                              ),
-                                              Text(
-                                                t.status == 'transferring'
-                                                    ? '$pct% · ${_formatBytes(t.speedBytesPerSec.round())}/s'
-                                                    : (t.status == 'completed'
-                                                        ? '已完成'
-                                                        : '失败'),
-                                                style: TextStyle(
-                                                  fontSize: 11.5,
-                                                  fontWeight: FontWeight.w700,
-                                                  fontFeatures: const [
-                                                    FontFeature.tabularFigures(),
-                                                  ],
-                                                  color: t.status == 'completed'
-                                                      ? const Color(0xFF22C55E)
-                                                      : (t.status == 'failed'
-                                                          ? const Color(0xFFEF4444)
-                                                          : VideoPlatformTheme.accent),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                          const SizedBox(height: 6),
-                                          LinearProgressIndicator(
-                                            value: t.progress,
-                                            minHeight: 5,
-                                            borderRadius:
-                                                BorderRadius.circular(4),
-                                          ),
-                                          const SizedBox(height: 6),
-                                          Row(
-                                            children: [
-                                              Expanded(
-                                                child: Text(
-                                                  '${t.isUpload ? '目标' : '来源'}：${t.peerName} · ${_formatBytes(t.transferredBytes)} / ${_formatBytes(t.totalBytes)}',
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style: TextStyle(
-                                                    fontSize: 11,
-                                                    fontFeatures: const [
-                                                      FontFeature.tabularFigures(),
-                                                    ],
-                                                    color: VideoPlatformTheme
-                                                        .textSecondary,
-                                                  ),
-                                                ),
-                                              ),
-                                              if (t.status == 'transferring')
-                                                TextButton(
-                                                  onPressed: () {
-                                                    setState(() {
-                                                      t.isCancelled = true;
-                                                    });
-                                                  },
-                                                  child: const Text(
-                                                    '取消',
-                                                    style:
-                                                        TextStyle(fontSize: 11),
-                                                  ),
-                                                ),
-                                              if (t.status == 'completed' &&
-                                                  t.savedPath.isNotEmpty) ...[
-                                                TextButton.icon(
-                                                  onPressed: () {
-                                                    NativeUtilsChannelHub
-                                                        .revealOrOpenLocalPath(
-                                                      t.savedPath,
-                                                    );
-                                                  },
-                                                  icon: const Icon(
-                                                    Icons.folder_open_rounded,
-                                                    size: 14,
-                                                  ),
-                                                  label: Text(
-                                                    (!kIsWeb &&
-                                                            Platform.isMacOS)
-                                                        ? '在访达中显示'
-                                                        : '打开所在位置',
-                                                    style: const TextStyle(
-                                                      fontSize: 11,
-                                                    ),
-                                                  ),
-                                                ),
-                                                Builder(
-                                                  builder: (_) {
-                                                    final k115 =
-                                                        'tx_${t.id}_${t.savedPath}';
-                                                    final isPending115 =
-                                                        _pending115Keys
-                                                            .contains(k115);
-                                                    final isDone115 =
-                                                        _completed115Keys
-                                                            .contains(k115);
-                                                    final isFailed115 =
-                                                        _failed115Keys
-                                                            .contains(k115);
-                                                    final c115 = isDone115
-                                                        ? const Color(
-                                                            0xFF22C55E,
-                                                          )
-                                                        : (isFailed115
-                                                            ? const Color(
-                                                                0xFFEF4444,
-                                                              )
-                                                            : null);
-                                                    return TextButton.icon(
-                                                      onPressed: isPending115
-                                                          ? null
-                                                          : () async {
-                                                              setState(() {
-                                                                _pending115Keys
-                                                                    .add(k115);
-                                                                _failed115Keys
-                                                                    .remove(
-                                                                      k115,
-                                                                    );
-                                                              });
-                                                              final res =
-                                                                  await trigger115CloudDownload(
-                                                                context:
-                                                                    context,
-                                                                api: widget
-                                                                    .appState
-                                                                    .api,
-                                                                downloadUrl: '',
-                                                                fileName:
-                                                                    t.fileName,
-                                                                localFilePath:
-                                                                    t.savedPath,
-                                                              );
-                                                              if (!mounted) {
-                                                                return;
-                                                              }
-                                                              setState(() {
-                                                                _pending115Keys
-                                                                    .remove(
-                                                                      k115,
-                                                                    );
-                                                                if (res.ok) {
-                                                                  _completed115Keys
-                                                                      .add(
-                                                                        k115,
-                                                                      );
-                                                                } else {
-                                                                  _failed115Keys
-                                                                      .add(
-                                                                        k115,
-                                                                      );
-                                                                }
-                                                              });
-                                                            },
-                                                      icon: isPending115
-                                                          ? const SizedBox(
-                                                              width: 12,
-                                                              height: 12,
-                                                              child:
-                                                                  CircularProgressIndicator(
-                                                                strokeWidth:
-                                                                    1.8,
-                                                              ),
-                                                            )
-                                                          : Icon(
-                                                              isDone115
-                                                                  ? Icons
-                                                                      .check_circle_rounded
-                                                                  : (isFailed115
-                                                                      ? Icons
-                                                                          .error_outline_rounded
-                                                                      : Icons
-                                                                          .cloud_upload_rounded),
-                                                              size: 14,
-                                                              color: c115,
-                                                            ),
-                                                      label: Text(
-                                                        isPending115
-                                                            ? '115上传中...'
-                                                            : (isDone115
-                                                                ? '已存115 ✓'
-                                                                : (isFailed115
-                                                                    ? '115失败·重试'
-                                                                    : '115云下载')),
-                                                        style: TextStyle(
-                                                          fontSize: 11,
-                                                          color: c115,
-                                                        ),
-                                                      ),
-                                                    );
-                                                  },
-                                                ),
-                                              ],
-                                            ],
-                                          ),
-                                        ],
-                                      ),
-                                    );
-                                  },
-                                ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  flex: 5,
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: VideoPlatformTheme.bgElevated,
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: VideoPlatformTheme.borderSubtle,
-                      ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 8,
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                Icons.cloud_download_outlined,
-                                size: 18,
-                                color: VideoPlatformTheme.accent,
-                              ),
-                              const SizedBox(width: 6),
-                              Expanded(
-                                child: Text(
-                                  peer != null
-                                      ? '「${peer.deviceName}」共享文件 (${_remoteFiles.length})'
-                                      : '远端共享文件库',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                                ),
-                              ),
-                              IconButton(
-                                visualDensity: VisualDensity.compact,
-                                tooltip: '刷新远端共享文件',
-                                onPressed: peer == null
-                                    ? null
-                                    : _refreshRemoteSharedFiles,
-                                icon: const Icon(Icons.refresh_rounded, size: 17),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const Divider(height: 1),
-                        Expanded(
-                          child: _loadingRemoteFiles
-                              ? const Center(child: CircularProgressIndicator())
-                              : (_remoteFiles.isEmpty
-                                  ? Center(
-                                      child: Text(
-                                        peer == null
-                                            ? '请先选择一台客户端'
-                                            : '对方「流光互联接收」目录暂无文件',
-                                        style: TextStyle(
-                                          fontSize: 12.5,
-                                          color: VideoPlatformTheme.textMuted,
-                                        ),
-                                      ),
-                                    )
-                                  : ListView.separated(
-                                      controller: _remoteFilesScrollController,
-                                      padding: const EdgeInsets.all(10),
-                                      itemCount: _remoteFiles.length,
-                                      separatorBuilder: (_, __) =>
-                                          const SizedBox(height: 6),
-                                      itemBuilder: (_, idx) {
-                                        final item = _remoteFiles[idx];
-                                        return Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 10,
-                                            vertical: 8,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: VideoPlatformTheme.bgCard,
-                                            borderRadius:
-                                                BorderRadius.circular(10),
-                                            border: Border.all(
-                                              color: VideoPlatformTheme
-                                                  .borderSubtle,
-                                            ),
-                                          ),
-                                          child: Row(
-                                            children: [
-                                              Icon(
-                                                item.isVideo
-                                                    ? Icons.movie_creation_outlined
-                                                    : (item.isAudio
-                                                        ? Icons.music_note_rounded
-                                                        : Icons.insert_drive_file_outlined),
-                                                size: 18,
-                                                color: VideoPlatformTheme.accent,
-                                              ),
-                                              const SizedBox(width: 8),
-                                              Expanded(
-                                                child: Column(
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment.start,
-                                                  children: [
-                                                    Text(
-                                                      item.name,
-                                                      maxLines: 1,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                      style: const TextStyle(
-                                                        fontSize: 12.5,
-                                                        fontWeight:
-                                                            FontWeight.w700,
-                                                      ),
-                                                    ),
-                                                    Text(
-                                                      _formatBytes(item.size),
-                                                      style: TextStyle(
-                                                        fontSize: 11,
-                                                        color: VideoPlatformTheme
-                                                            .textMuted,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ),
-                                              if ((item.isVideo || item.isAudio) &&
-                                                  (peer?.isLanReachable ?? false))
-                                                IconButton(
-                                                  visualDensity:
-                                                      VisualDensity.compact,
-                                                  tooltip: '直接串流播放该远端文件',
-                                                  onPressed: () {
-                                                    if (peer == null) return;
-                                                    final url = _mesh
-                                                        .buildRemoteFileStreamUrl(
-                                                      peer,
-                                                      item,
-                                                    );
-                                                    widget.appState
-                                                        .startMiniPlayer(
-                                                      MiniPlayerSession(
-                                                        title: item.name,
-                                                        subtitle:
-                                                            '来自 ${peer.deviceName}',
-                                                        streamUrl: url,
-                                                      ),
-                                                    );
-                                                  },
-                                                  icon: Icon(
-                                                    Icons.play_circle_fill_rounded,
-                                                    color: VideoPlatformTheme
-                                                        .accent,
-                                                    size: 20,
-                                                  ),
-                                                ),
-                                              IconButton(
-                                                visualDensity:
-                                                    VisualDensity.compact,
-                                                tooltip: '下载到本机',
-                                                onPressed: () {
-                                                  if (peer == null) return;
-                                                  unawaited(
-                                                    _mesh.downloadFileFromPeer(
-                                                      peer: peer,
-                                                      item: item,
-                                                    ),
-                                                  );
-                                                },
-                                                icon: const Icon(
-                                                  Icons.download_rounded,
-                                                  size: 18,
-                                                ),
-                                              ),
-                                              Builder(
-                                                builder: (_) {
-                                                  final k115 =
-                                                      'remote_${peer?.deviceId}_${item.relativePath}';
-                                                  final isPending115 =
-                                                      _pending115Keys
-                                                          .contains(k115);
-                                                  final isDone115 =
-                                                      _completed115Keys
-                                                          .contains(k115);
-                                                  final isFailed115 =
-                                                      _failed115Keys
-                                                          .contains(k115);
-                                                  return IconButton(
-                                                    visualDensity:
-                                                        VisualDensity.compact,
-                                                    tooltip: isDone115
-                                                        ? '已存115 ✓'
-                                                        : (isFailed115
-                                                            ? '115云下载失败，点击重试'
-                                                            : '115云下载'),
-                                                    onPressed: isPending115
-                                                        ? null
-                                                        : () async {
-                                                            if (peer == null) {
-                                                              return;
-                                                            }
-                                                            final url = _mesh
-                                                                .buildRemoteFileStreamUrl(
-                                                              peer,
-                                                              item,
-                                                            );
-                                                            setState(() {
-                                                              _pending115Keys
-                                                                  .add(k115);
-                                                              _failed115Keys
-                                                                  .remove(k115);
-                                                            });
-                                                            final res =
-                                                                await trigger115CloudDownload(
-                                                              context: context,
-                                                              api: widget
-                                                                  .appState.api,
-                                                              downloadUrl: url,
-                                                              fileName:
-                                                                  item.name,
-                                                            );
-                                                            if (!mounted) {
-                                                              return;
-                                                            }
-                                                            setState(() {
-                                                              _pending115Keys
-                                                                  .remove(k115);
-                                                              if (res.ok) {
-                                                                _completed115Keys
-                                                                    .add(k115);
-                                                              } else {
-                                                                _failed115Keys
-                                                                    .add(k115);
-                                                              }
-                                                            });
-                                                          },
-                                                    icon: isPending115
-                                                        ? const SizedBox(
-                                                            width: 15,
-                                                            height: 15,
-                                                            child:
-                                                                CircularProgressIndicator(
-                                                              strokeWidth: 2,
-                                                              color: Color(
-                                                                0xFF38BDF8,
-                                                              ),
-                                                            ),
-                                                          )
-                                                        : Icon(
-                                                            isDone115
-                                                                ? Icons
-                                                                    .check_circle_rounded
-                                                                : (isFailed115
-                                                                    ? Icons
-                                                                        .error_outline_rounded
-                                                                    : Icons
-                                                                        .cloud_download_rounded),
-                                                            size: 18,
-                                                            color: isDone115
-                                                                ? const Color(
-                                                                    0xFF22C55E,
-                                                                  )
-                                                                : (isFailed115
-                                                                    ? const Color(
-                                                                        0xFFEF4444,
-                                                                      )
-                                                                    : const Color(
-                                                                        0xFF38BDF8,
-                                                                      )),
-                                                          ),
-                                                  );
-                                                },
-                                              ),
-                                            ],
-                                          ),
-                                        );
-                                      },
-                                    )),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
+            child: LayoutBuilder(
+              builder: (ctx, bodyConstraints) {
+                final isNarrowBody = bodyConstraints.maxWidth < 720;
+                if (isNarrowBody) {
+                  return Column(
+                    children: [
+                      Expanded(flex: 5, child: transferQueueCard),
+                      const SizedBox(height: 10),
+                      Expanded(flex: 5, child: remoteSharedLibraryCard),
+                    ],
+                  );
+                }
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(flex: 5, child: transferQueueCard),
+                    const SizedBox(width: 12),
+                    Expanded(flex: 5, child: remoteSharedLibraryCard),
+                  ],
+                );
+              },
             ),
           ),
         ],
@@ -4484,6 +4734,15 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                     ? null
                     : () => _pickAndSendFilesToPeer(mediaOnly: false),
                 icon: const Icon(Icons.attach_file_rounded, size: 20),
+              ),
+              IconButton(
+                tooltip: '从本地视频资料库选择发送',
+                onPressed: peer == null
+                    ? null
+                    : () => _pickFromMediaLibraryAndSendToPeer(
+                          mediaOnly: false,
+                        ),
+                icon: const Icon(Icons.video_library_outlined, size: 19),
               ),
               IconButton(
                 tooltip: '一键发送本机剪贴板内容',
@@ -4655,12 +4914,14 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                 if (msg.localFilePath.isNotEmpty && !kIsWeb)
                   InkWell(
                     onTap: () {
-                      NativeUtilsChannelHub.revealOrOpenLocalPath(
-                        msg.localFilePath,
-                      );
+                      _revealOrOpenSavedFile(msg.localFilePath);
                     },
                     child: Text(
-                      Platform.isMacOS ? '📂 在访达中显示' : '📂 打开所在文件夹',
+                      Platform.isMacOS
+                          ? '📂 在访达中显示'
+                          : ((Platform.isIOS || Platform.isAndroid)
+                              ? '📂 在资料库查看'
+                              : '📂 打开所在文件夹'),
                       style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
@@ -4786,5 +5047,839 @@ class _RdpVirtualCursorPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _RdpVirtualCursorPainter oldDelegate) {
     return oldDelegate.isDragLocked != isDragLocked;
+  }
+}
+
+class _PickedLibraryTransferItem {
+  final String key;
+  final String name;
+  final int size;
+  final String? localPath;
+  final String? remoteUrl;
+  final Map<String, String>? remoteHeaders;
+
+  const _PickedLibraryTransferItem({
+    required this.key,
+    required this.name,
+    required this.size,
+    this.localPath,
+    this.remoteUrl,
+    this.remoteHeaders,
+  });
+}
+
+/// Mobile & Desktop friendly file picker backed by Local Video Media Library (`本机离线目录` / `流光互联接收` / `流光服务端资料库`).
+class _PeerMediaLibraryFilePickerDialog extends StatefulWidget {
+  final AppState appState;
+  final String peerReceiveDirPath;
+  final bool initialMediaOnly;
+
+  const _PeerMediaLibraryFilePickerDialog({
+    required this.appState,
+    required this.peerReceiveDirPath,
+    this.initialMediaOnly = false,
+  });
+
+  @override
+  State<_PeerMediaLibraryFilePickerDialog> createState() =>
+      _PeerMediaLibraryFilePickerDialogState();
+}
+
+class _PeerMediaLibraryFilePickerDialogState
+    extends State<_PeerMediaLibraryFilePickerDialog> {
+  String _sourceTab = 'local_lib'; // 'local_lib', 'peer_receive', 'server_lib'
+  String _currentLocalDir = '';
+  String _currentServerPath = '';
+  String _parentServerPath = '';
+  bool _mediaOnly = false;
+  bool _loading = false;
+  String? _error;
+  String _searchQuery = '';
+  List<FileEntry> _entries = const [];
+  final Map<String, _PickedLibraryTransferItem> _selected = {};
+  final TextEditingController _searchCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _mediaOnly = widget.initialMediaOnly;
+    _currentLocalDir = RemoteStorageService.defaultLocalDownloadsRoot();
+    unawaited(_loadEntries());
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  bool get _canGoUp {
+    if (_sourceTab == 'server_lib') {
+      return _currentServerPath.isNotEmpty && _currentServerPath != '/';
+    }
+    if (_currentLocalDir.isEmpty) return false;
+    final d = Directory(_currentLocalDir);
+    return d.parent.path != d.path;
+  }
+
+  void _goUp() {
+    if (!_canGoUp) return;
+    if (_sourceTab == 'server_lib') {
+      _currentServerPath = _parentServerPath;
+      unawaited(_loadEntries());
+      return;
+    }
+    _currentLocalDir = Directory(_currentLocalDir).parent.path;
+    unawaited(_loadEntries());
+  }
+
+  Future<void> _switchSource(String nextSource) async {
+    if (_sourceTab == nextSource) return;
+    setState(() {
+      _sourceTab = nextSource;
+      _error = null;
+      if (nextSource == 'local_lib') {
+        _currentLocalDir = RemoteStorageService.defaultLocalDownloadsRoot();
+      } else if (nextSource == 'peer_receive') {
+        _currentLocalDir = widget.peerReceiveDirPath.isNotEmpty
+            ? widget.peerReceiveDirPath
+            : RemoteStorageService.defaultLocalDownloadsRoot();
+      } else {
+        _currentServerPath = '';
+        _parentServerPath = '';
+      }
+    });
+    await _loadEntries();
+  }
+
+  Future<void> _loadEntries() async {
+    if (!mounted) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      if (_sourceTab == 'server_lib') {
+        final listing = await widget.appState.api.fetchFiles(
+          path: _currentServerPath,
+        );
+        final sorted = List<FileEntry>.from(listing.entries)
+          ..sort((a, b) {
+            if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+            return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+          });
+        if (!mounted) return;
+        setState(() {
+          _currentServerPath = listing.path;
+          _parentServerPath = listing.parent;
+          _entries = sorted;
+          _loading = false;
+        });
+        return;
+      }
+
+      final targetPath = _currentLocalDir.trim().isEmpty
+          ? RemoteStorageService.defaultLocalDownloadsRoot()
+          : _currentLocalDir.trim();
+      final dir = Directory(targetPath);
+      if (!dir.existsSync()) {
+        dir.createSync(recursive: true);
+      }
+      final rawEntities = dir.listSync(followLinks: false);
+      final list = <FileEntry>[];
+      for (final entity in rawEntities) {
+        final name = entity.path
+                .split(RegExp(r'[/\\]'))
+                .where((s) => s.isNotEmpty)
+                .lastOrNull ??
+            '';
+        if (name.isEmpty || name.startsWith('.')) continue;
+        try {
+          final stat = entity.statSync();
+          final isDir = stat.type == FileSystemEntityType.directory;
+          String ext = '';
+          if (!isDir) {
+            final dot = name.lastIndexOf('.');
+            if (dot > 0) ext = name.substring(dot).toLowerCase();
+          }
+          final dt = stat.modified;
+          final modTime =
+              '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')} '
+              '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+          list.add(
+            FileEntry(
+              name: name,
+              path: entity.path,
+              size: isDir ? 0 : stat.size,
+              modTime: modTime,
+              isDir: isDir,
+              isMp4: ext == '.mp4',
+              ext: ext,
+              mountId: 'builtin_local',
+              sourceKind: StorageSourceKind.localCache,
+            ),
+          );
+        } catch (_) {}
+      }
+      list.sort((a, b) {
+        if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+        return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      });
+      if (!mounted) return;
+      setState(() {
+        _currentLocalDir = dir.path;
+        _entries = list;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = e.toString();
+        _loading = false;
+      });
+    }
+  }
+
+  bool _matchesFilter(FileEntry entry) {
+    final q = _searchQuery.trim().toLowerCase();
+    if (q.isNotEmpty && !entry.name.toLowerCase().contains(q)) {
+      return false;
+    }
+    if (!entry.isDir && _mediaOnly) {
+      return entry.isVideo || entry.isAudio || entry.isImage;
+    }
+    return true;
+  }
+
+  _PickedLibraryTransferItem _toPickedItem(FileEntry entry) {
+    if (_sourceTab == 'server_lib') {
+      return _PickedLibraryTransferItem(
+        key: 'srv::${entry.path}',
+        name: entry.name,
+        size: entry.size,
+        remoteUrl: widget.appState.api.buildFileDownloadUrl(entry.path),
+        remoteHeaders: widget.appState.api.authHeaders,
+      );
+    }
+    return _PickedLibraryTransferItem(
+      key: 'loc::${entry.path}',
+      name: entry.name,
+      size: entry.size,
+      localPath: entry.path,
+    );
+  }
+
+  void _toggleSelectEntry(FileEntry entry) {
+    if (entry.isDir) {
+      if (_sourceTab == 'server_lib') {
+        _currentServerPath = entry.path;
+      } else {
+        _currentLocalDir = entry.path;
+      }
+      unawaited(_loadEntries());
+      return;
+    }
+    final picked = _toPickedItem(entry);
+    setState(() {
+      if (_selected.containsKey(picked.key)) {
+        _selected.remove(picked.key);
+      } else {
+        _selected[picked.key] = picked;
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final screen = MediaQuery.sizeOf(context);
+    final dialogW = min(640.0, screen.width - 24);
+    final dialogH = min(540.0, screen.height * 0.78);
+    final visibleEntries = _entries.where(_matchesFilter).toList();
+    final selectableFiles = visibleEntries.where((e) => !e.isDir).toList();
+    final currentPathDisplay = _sourceTab == 'server_lib'
+        ? (_currentServerPath.isEmpty ? '/' : _currentServerPath)
+        : _currentLocalDir;
+
+    return AlertDialog(
+      backgroundColor: VideoPlatformTheme.bgElevated,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
+      titlePadding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+      contentPadding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
+      title: Row(
+        children: [
+          Icon(
+            Icons.video_library_rounded,
+            color: VideoPlatformTheme.accent,
+            size: 20,
+          ),
+          const SizedBox(width: 8),
+          const Expanded(
+            child: Text(
+              '从视频资料库选择文件发送',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800),
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: dialogW,
+        height: dialogH,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  ChoiceChip(
+                    visualDensity: VisualDensity.compact,
+                    showCheckmark: false,
+                    selected: _sourceTab == 'local_lib',
+                    avatar: const Icon(Icons.folder_special_outlined, size: 15),
+                    label: const Text(
+                      '本机视频资料库',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                    ),
+                    onSelected: (_) => _switchSource('local_lib'),
+                  ),
+                  const SizedBox(width: 6),
+                  ChoiceChip(
+                    visualDensity: VisualDensity.compact,
+                    showCheckmark: false,
+                    selected: _sourceTab == 'peer_receive',
+                    avatar: const Icon(Icons.folder_shared_outlined, size: 15),
+                    label: const Text(
+                      '互联接收目录',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                    ),
+                    onSelected: (_) => _switchSource('peer_receive'),
+                  ),
+                  const SizedBox(width: 6),
+                  ChoiceChip(
+                    visualDensity: VisualDensity.compact,
+                    showCheckmark: false,
+                    selected: _sourceTab == 'server_lib',
+                    avatar: const Icon(Icons.dns_outlined, size: 15),
+                    label: const Text(
+                      '流光服务端资料库',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                    ),
+                    onSelected: (_) => _switchSource('server_lib'),
+                  ),
+                  const SizedBox(width: 8),
+                  FilterChip(
+                    visualDensity: VisualDensity.compact,
+                    showCheckmark: false,
+                    selected: _mediaOnly,
+                    label: const Text('仅媒体', style: TextStyle(fontSize: 11.5)),
+                    onSelected: (v) => setState(() => _mediaOnly = v),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: '返回上一级目录',
+                  onPressed: _canGoUp ? _goUp : null,
+                  icon: const Icon(Icons.arrow_upward_rounded, size: 18),
+                ),
+                Expanded(
+                  child: Text(
+                    currentPathDisplay,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: VideoPlatformTheme.textSecondary,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: '刷新目录',
+                  onPressed: _loadEntries,
+                  icon: const Icon(Icons.refresh_rounded, size: 17),
+                ),
+                if (selectableFiles.isNotEmpty)
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: () {
+                      setState(() {
+                        for (final f in selectableFiles) {
+                          final p = _toPickedItem(f);
+                          _selected[p.key] = p;
+                        }
+                      });
+                    },
+                    child: const Text('全选当前', style: TextStyle(fontSize: 11.5)),
+                  ),
+              ],
+            ),
+            SizedBox(
+              height: 36,
+              child: TextField(
+                controller: _searchCtrl,
+                onChanged: (v) => setState(() => _searchQuery = v),
+                style: const TextStyle(fontSize: 12.5),
+                decoration: InputDecoration(
+                  hintText: '搜索视频或文件名...',
+                  prefixIcon: const Icon(Icons.search_rounded, size: 17),
+                  suffixIcon: _searchQuery.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.clear_rounded, size: 15),
+                          onPressed: () {
+                            _searchCtrl.clear();
+                            setState(() => _searchQuery = '');
+                          },
+                        )
+                      : null,
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: Material(
+                color: VideoPlatformTheme.bgCard,
+                clipBehavior: Clip.antiAlias,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  side: BorderSide(color: VideoPlatformTheme.borderSubtle),
+                ),
+                child: _loading
+                    ? const Center(child: CircularProgressIndicator())
+                    : (_error != null
+                        ? Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(14),
+                              child: Text(
+                                '读取目录失败：$_error',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: VideoPlatformTheme.textSecondary,
+                                ),
+                              ),
+                            ),
+                          )
+                        : (visibleEntries.isEmpty
+                            ? Center(
+                                child: Padding(
+                                  padding: const EdgeInsets.all(16),
+                                  child: Text(
+                                    '当前资料库目录暂无可选文件\n（可在视频资料库/离线下载保存视频，或切换到其他标签）',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: VideoPlatformTheme.textMuted,
+                                    ),
+                                  ),
+                                ),
+                              )
+                            : ListView.separated(
+                                itemCount: visibleEntries.length,
+                                separatorBuilder: (_, __) =>
+                                    const Divider(height: 1),
+                                itemBuilder: (_, idx) {
+                                  final e = visibleEntries[idx];
+                                  final itemKey = _sourceTab == 'server_lib'
+                                      ? 'srv::${e.path}'
+                                      : 'loc::${e.path}';
+                                  final checked =
+                                      !e.isDir && _selected.containsKey(itemKey);
+                                  return ListTile(
+                                    dense: true,
+                                    visualDensity: VisualDensity.compact,
+                                    leading: Icon(
+                                      e.isDir
+                                          ? Icons.folder_rounded
+                                          : (e.isVideo
+                                              ? Icons.movie_creation_outlined
+                                              : (e.isAudio
+                                                  ? Icons.music_note_rounded
+                                                  : (e.isImage
+                                                      ? Icons.image_outlined
+                                                      : Icons
+                                                          .insert_drive_file_outlined))),
+                                      size: 20,
+                                      color: e.isDir
+                                          ? VideoPlatformTheme.warning
+                                          : VideoPlatformTheme.accent,
+                                    ),
+                                    title: Text(
+                                      e.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: checked
+                                            ? FontWeight.w700
+                                            : FontWeight.w500,
+                                      ),
+                                    ),
+                                    subtitle: e.isDir
+                                        ? Text(
+                                            '点击进入文件夹',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              color:
+                                                  VideoPlatformTheme.textMuted,
+                                            ),
+                                          )
+                                        : Text(
+                                            '${e.formattedSize}${e.modTime.isNotEmpty ? " · ${e.modTime}" : ""}',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              color:
+                                                  VideoPlatformTheme.textMuted,
+                                            ),
+                                          ),
+                                    trailing: e.isDir
+                                        ? const Icon(
+                                            Icons.chevron_right_rounded,
+                                            size: 18,
+                                          )
+                                        : Checkbox(
+                                            value: checked,
+                                            onChanged: (_) =>
+                                                _toggleSelectEntry(e),
+                                          ),
+                                    onTap: () => _toggleSelectEntry(e),
+                                  );
+                                },
+                              ))),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        if (_selected.isNotEmpty)
+          TextButton(
+            onPressed: () => setState(() => _selected.clear()),
+            child: Text('清空已选 (${_selected.length})'),
+          ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton.icon(
+          onPressed: _selected.isEmpty
+              ? null
+              : () => Navigator.of(context).pop(_selected.values.toList()),
+          icon: const Icon(Icons.send_rounded, size: 15),
+          label: Text(
+            _selected.isEmpty ? '请选择文件' : '发送已选 (${_selected.length})',
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Mobile & Desktop friendly directory picker backed by Local Video Media Library for choosing receive / download folder.
+class _PeerReceiveDirectoryPickerDialog extends StatefulWidget {
+  final String title;
+  final String confirmLabel;
+  final String initialDirPath;
+  final String defaultPeerReceiveDirPath;
+  final String localLibraryRootPath;
+
+  const _PeerReceiveDirectoryPickerDialog({
+    required this.title,
+    required this.confirmLabel,
+    required this.initialDirPath,
+    required this.defaultPeerReceiveDirPath,
+    required this.localLibraryRootPath,
+  });
+
+  @override
+  State<_PeerReceiveDirectoryPickerDialog> createState() =>
+      _PeerReceiveDirectoryPickerDialogState();
+}
+
+class _PeerReceiveDirectoryPickerDialogState
+    extends State<_PeerReceiveDirectoryPickerDialog> {
+  late String _currentDirPath;
+  List<Directory> _subDirs = const [];
+  int _fileCountInCurrent = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _currentDirPath = widget.initialDirPath.trim().isNotEmpty
+        ? widget.initialDirPath.trim()
+        : widget.defaultPeerReceiveDirPath;
+    _loadSubDirs(_currentDirPath);
+  }
+
+  bool get _canGoUp {
+    if (_currentDirPath.isEmpty) return false;
+    final d = Directory(_currentDirPath);
+    return d.parent.path != d.path;
+  }
+
+  void _loadSubDirs(String path) {
+    try {
+      final dir = Directory(path);
+      if (!dir.existsSync()) {
+        dir.createSync(recursive: true);
+      }
+      final subs = <Directory>[];
+      int files = 0;
+      for (final entity in dir.listSync(followLinks: false)) {
+        final name = entity.path
+                .split(RegExp(r'[/\\]'))
+                .where((s) => s.isNotEmpty)
+                .lastOrNull ??
+            '';
+        if (name.isEmpty || name.startsWith('.')) continue;
+        if (entity is Directory) {
+          subs.add(entity);
+        } else if (entity is File) {
+          files++;
+        }
+      }
+      subs.sort(
+        (a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()),
+      );
+      setState(() {
+        _currentDirPath = dir.path;
+        _subDirs = subs;
+        _fileCountInCurrent = files;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _promptCreateNewSubfolder() async {
+    final ctrl = TextEditingController();
+    final folderName = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: VideoPlatformTheme.bgElevated,
+        title: const Text('在当前资料库位置新建文件夹', style: TextStyle(fontSize: 15)),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          onSubmitted: (v) => Navigator.of(ctx).pop(v),
+          decoration: const InputDecoration(
+            labelText: '文件夹名称',
+            hintText: '例如：互传电影 / 手机视频库',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text),
+            child: const Text('创建并进入'),
+          ),
+        ],
+      ),
+    );
+    final clean = (folderName ?? '')
+        .trim()
+        .replaceAll(RegExp(r'[/\\:*?"<>|]'), '_');
+    if (clean.isEmpty) return;
+    final nextPath = RemoteStorageService.joinLocalPath(_currentDirPath, clean);
+    _loadSubDirs(nextPath);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final screen = MediaQuery.sizeOf(context);
+    final dialogW = min(560.0, screen.width - 24);
+    final dialogH = min(460.0, screen.height * 0.72);
+    final isDefaultPeer = _currentDirPath == widget.defaultPeerReceiveDirPath;
+    final isLibRoot = _currentDirPath == widget.localLibraryRootPath;
+
+    return AlertDialog(
+      backgroundColor: VideoPlatformTheme.bgElevated,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
+      title: Row(
+        children: [
+          Icon(
+            Icons.folder_special_rounded,
+            color: VideoPlatformTheme.accent,
+            size: 20,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              widget.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: dialogW,
+        height: dialogH,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                ChoiceChip(
+                  visualDensity: VisualDensity.compact,
+                  showCheckmark: false,
+                  selected: isDefaultPeer,
+                  avatar: const Icon(Icons.folder_shared_outlined, size: 15),
+                  label: const Text(
+                    '默认：流光互联接收',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                  ),
+                  onSelected: (_) =>
+                      _loadSubDirs(widget.defaultPeerReceiveDirPath),
+                ),
+                ChoiceChip(
+                  visualDensity: VisualDensity.compact,
+                  showCheckmark: false,
+                  selected: isLibRoot,
+                  avatar: const Icon(Icons.video_library_outlined, size: 15),
+                  label: const Text(
+                    '本地视频资料库根目录',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                  ),
+                  onSelected: (_) => _loadSubDirs(widget.localLibraryRootPath),
+                ),
+                ActionChip(
+                  visualDensity: VisualDensity.compact,
+                  avatar: const Icon(Icons.create_new_folder_outlined, size: 15),
+                  label: const Text('新建文件夹', style: TextStyle(fontSize: 12)),
+                  onPressed: _promptCreateNewSubfolder,
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: VideoPlatformTheme.bgCard,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: VideoPlatformTheme.borderSubtle),
+              ),
+              child: Row(
+                children: [
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: '返回上一级',
+                    onPressed: _canGoUp
+                        ? () =>
+                            _loadSubDirs(Directory(_currentDirPath).parent.path)
+                        : null,
+                    icon: const Icon(Icons.arrow_upward_rounded, size: 17),
+                  ),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _currentDirPath,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        Text(
+                          '当前目录已有 $_fileCountInCurrent 个文件 · 保存后可在「本地视频资料库」直接播放与管理',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: VideoPlatformTheme.textMuted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: Material(
+                color: VideoPlatformTheme.bgCard,
+                clipBehavior: Clip.antiAlias,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  side: BorderSide(color: VideoPlatformTheme.borderSubtle),
+                ),
+                child: _subDirs.isEmpty
+                    ? Center(
+                        child: Text(
+                          '当前目录下暂无子文件夹\n可直接点击右下角「${widget.confirmLabel}」或点击上方「新建文件夹」',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: VideoPlatformTheme.textMuted,
+                          ),
+                        ),
+                      )
+                    : ListView.separated(
+                        itemCount: _subDirs.length,
+                        separatorBuilder: (_, __) => const Divider(height: 1),
+                        itemBuilder: (_, idx) {
+                          final sub = _subDirs[idx];
+                          final name = sub.path
+                                  .split(RegExp(r'[/\\]'))
+                                  .where((s) => s.isNotEmpty)
+                                  .lastOrNull ??
+                              sub.path;
+                          return ListTile(
+                            dense: true,
+                            leading: Icon(
+                              Icons.folder_rounded,
+                              color: VideoPlatformTheme.warning,
+                              size: 20,
+                            ),
+                            title: Text(
+                              name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            trailing: const Icon(
+                              Icons.chevron_right_rounded,
+                              size: 18,
+                            ),
+                            onTap: () => _loadSubDirs(sub.path),
+                          );
+                        },
+                      ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton.icon(
+          onPressed: () => Navigator.of(context).pop(_currentDirPath),
+          icon: const Icon(Icons.check_rounded, size: 16),
+          label: Text(widget.confirmLabel),
+        ),
+      ],
+    );
   }
 }

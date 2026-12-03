@@ -259,6 +259,7 @@ class AppState extends ChangeNotifier {
   String _activeReadingTelegramPeer = '';
   bool _activeReadingAtBottom = true;
   ({String accountId, String peer, int messageId})? _pendingTelegramJumpTarget;
+  ({String mountId, String dirPath})? _pendingMediaLibraryJumpTarget;
   VoidCallback? onNavigateToTelegramTab;
   ValueChanged<int>? onNavigateToTab;
   bool Function()? activeChildBackHandler;
@@ -267,6 +268,28 @@ class AppState extends ChangeNotifier {
   void selectTab(int index) {
     onNavigateToTab?.call(index);
   }
+
+  /// Switches to Tab 3 (`视频资料库` / `本地视频资料库`) and opens [dirPath] under [mountId].
+  void openLocalDirectoryInMediaLibrary(
+    String dirPath, {
+    String mountId = 'builtin_local',
+  }) {
+    _pendingMediaLibraryJumpTarget = (
+      mountId: mountId,
+      dirPath: dirPath.trim(),
+    );
+    selectTab(3);
+    notifyListeners();
+  }
+
+  ({String mountId, String dirPath})? consumePendingMediaLibraryJumpTarget() {
+    final target = _pendingMediaLibraryJumpTarget;
+    _pendingMediaLibraryJumpTarget = null;
+    return target;
+  }
+
+  ({String mountId, String dirPath})? get pendingMediaLibraryJumpTarget =>
+      _pendingMediaLibraryJumpTarget;
 
   AppState({ApiClient? customApi}) {
     proxyService = ProxyRoutingService();
