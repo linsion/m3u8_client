@@ -104,55 +104,60 @@ class _LoginScreenState extends State<LoginScreen> {
                     children: [
                       const AppBrandLogo(size: 36),
                       const SizedBox(width: 12),
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                '流光视频',
-                                style: TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w700,
-                                  color: VideoPlatformTheme.textPrimary,
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 1.5,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: VideoPlatformTheme.accent
-                                      .withValues(alpha: 0.16),
-                                  borderRadius: BorderRadius.circular(6),
-                                  border: Border.all(
-                                    color: VideoPlatformTheme.accent
-                                        .withValues(alpha: 0.4),
-                                  ),
-                                ),
-                                child: Text(
-                                  widget.appState.appShortVersion,
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Text(
+                                  '流光视频',
                                   style: TextStyle(
-                                    fontSize: 11,
+                                    fontSize: 18,
                                     fontWeight: FontWeight.w700,
-                                    color: VideoPlatformTheme.accent,
+                                    color: VideoPlatformTheme.textPrimary,
                                   ),
                                 ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '请输入访问密码以连接视频服务',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: VideoPlatformTheme.textMuted,
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: VideoPlatformTheme.accent
+                                        .withValues(alpha: 0.16),
+                                    borderRadius: BorderRadius.circular(6),
+                                    border: Border.all(
+                                      color: VideoPlatformTheme.accent
+                                          .withValues(alpha: 0.4),
+                                    ),
+                                  ),
+                                  child: Text(
+                                    widget.appState.appShortVersion,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: VideoPlatformTheme.accent,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
-                          ),
-                        ],
+                            const SizedBox(height: 2),
+                            Text(
+                              '请输入访问密码以连接视频服务',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: VideoPlatformTheme.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ],
                   ),

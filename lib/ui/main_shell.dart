@@ -2686,7 +2686,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
             child: Text(
-              '流光视频 ${state.appFullVersion}',
+              '流光视频 ${(Platform.isAndroid || Platform.isIOS || MediaQuery.sizeOf(context).width < 680) ? state.appShortVersion : state.appFullVersion}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 10.5,
                 color: VideoPlatformTheme.textMuted,

@@ -1898,6 +1898,8 @@ class TelegramChat {
   final bool muted;
   final int topMessageId;
   final int readOutboxMaxId;
+  final int memberCount;
+  final int onlineCount;
 
   const TelegramChat({
     required this.peer,
@@ -1917,6 +1919,8 @@ class TelegramChat {
     this.muted = false,
     this.topMessageId = 0,
     this.readOutboxMaxId = 0,
+    this.memberCount = 0,
+    this.onlineCount = 0,
   });
 
   bool get hasSharpAvatar =>
@@ -1967,6 +1971,8 @@ class TelegramChat {
     bool? muted,
     int? topMessageId,
     int? readOutboxMaxId,
+    int? memberCount,
+    int? onlineCount,
   }) {
     return TelegramChat(
       peer: peer ?? this.peer,
@@ -1986,7 +1992,42 @@ class TelegramChat {
       muted: muted ?? this.muted,
       topMessageId: topMessageId ?? this.topMessageId,
       readOutboxMaxId: readOutboxMaxId ?? this.readOutboxMaxId,
+      memberCount: memberCount ?? this.memberCount,
+      onlineCount: onlineCount ?? this.onlineCount,
     );
+  }
+
+  static int parseMemberCountFromMap(Map<String, dynamic> json) {
+    final raw = json['member_count'] ??
+        json['members_count'] ??
+        json['participants_count'] ??
+        json['participant_count'] ??
+        json['subscribers_count'] ??
+        json['user_count'] ??
+        json['count'];
+    if (raw != null) {
+      final parsed = int.tryParse(raw.toString().trim()) ?? 0;
+      if (parsed > 0) return parsed;
+    }
+    final kindStr = (json['kind'] ?? '').toString();
+    if (kindStr.isNotEmpty) {
+      final m = RegExp(
+        r'(\d+)\s*(?:位成员|名成员|人|members)\b',
+        caseSensitive: false,
+      ).firstMatch(kindStr);
+      if (m != null) {
+        return int.tryParse(m.group(1) ?? '') ?? 0;
+      }
+    }
+    return 0;
+  }
+
+  static int parseOnlineCountFromMap(Map<String, dynamic> json) {
+    final raw = json['online_count'] ?? json['online_members'];
+    if (raw != null) {
+      return int.tryParse(raw.toString().trim()) ?? 0;
+    }
+    return 0;
   }
 
   factory TelegramChat.fromJson(Map<String, dynamic> json) {
@@ -2017,6 +2058,8 @@ class TelegramChat {
       topMessageId: int.tryParse((json['top_message_id'] ?? 0).toString()) ?? 0,
       readOutboxMaxId:
           int.tryParse((json['read_outbox_max_id'] ?? 0).toString()) ?? 0,
+      memberCount: parseMemberCountFromMap(json),
+      onlineCount: parseOnlineCountFromMap(json),
     );
   }
 }

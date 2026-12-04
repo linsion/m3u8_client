@@ -3809,13 +3809,32 @@ class ApiClient {
       if (raw is List) {
         for (final item in raw) {
           if (item is Map<String, dynamic>) {
-            chats.add(TelegramChat.fromJson(item));
+            final parsed = TelegramChat.fromJson(item);
+            chats.add(parsed);
+            if (parsed.memberCount > 0 || parsed.onlineCount > 0) {
+              final norm = TelegramChat.normalizePeerIdentifier(parsed.peer);
+              learnedTelegramChatCounts['$accountId|$norm'] = (
+                memberCount: parsed.memberCount,
+                onlineCount: parsed.onlineCount,
+              );
+            }
           }
         }
       }
     }
     return (chats: chats, nextCursor: nextCursor);
   }
+
+  /// Cached authoritative `(memberCount, onlineCount)` learned from `/api/telegram/chats`,
+  /// `/api/telegram/messages`, or `/api/telegram/members` responses (`$accountId|$normPeer`).
+  final Map<String, ({int memberCount, int onlineCount})>
+      learnedTelegramChatCounts = {};
+
+  /// Cached inline group participants if included in `/api/telegram/messages`.
+  final Map<String, List<TelegramGroupParticipant>>
+      learnedTelegramGroupParticipants = {};
+
+  final Set<String> _unsupportedTelegramMemberEndpoints = {};
 
   Future<({List<TelegramMessage> messages, int nextOffset})>
       fetchTelegramMessages({
@@ -3839,6 +3858,45 @@ class ApiClient {
     final messages = <TelegramMessage>[];
     int nextOffset = 0;
     if (data is Map<String, dynamic>) {
+      final normPeer = TelegramChat.normalizePeerIdentifier(peer);
+      final countKey = '$accountId|$normPeer';
+      int mCount = TelegramChat.parseMemberCountFromMap(data);
+      int oCount = TelegramChat.parseOnlineCountFromMap(data);
+      final chatObj = data['chat'];
+      if (chatObj is Map<String, dynamic>) {
+        if (mCount <= 0) {
+          mCount = TelegramChat.parseMemberCountFromMap(chatObj);
+        }
+        if (oCount <= 0) {
+          oCount = TelegramChat.parseOnlineCountFromMap(chatObj);
+        }
+      }
+      if (mCount > 0 || oCount > 0) {
+        final prev = learnedTelegramChatCounts[countKey];
+        learnedTelegramChatCounts[countKey] = (
+          memberCount: mCount > 0 ? mCount : (prev?.memberCount ?? 0),
+          onlineCount: oCount > 0 ? oCount : (prev?.onlineCount ?? 0),
+        );
+      }
+      final inlineMembers = data['members'] ?? data['participants'];
+      if (inlineMembers is List && inlineMembers.isNotEmpty) {
+        final parsedMembers = <TelegramGroupParticipant>[];
+        for (final item in inlineMembers) {
+          if (item is Map<String, dynamic>) {
+            parsedMembers.add(TelegramGroupParticipant.fromJson(item));
+          } else if (item is Map) {
+            parsedMembers.add(
+              TelegramGroupParticipant.fromJson(
+                Map<String, dynamic>.from(item),
+              ),
+            );
+          }
+        }
+        if (parsedMembers.isNotEmpty) {
+          learnedTelegramGroupParticipants[countKey] = parsedMembers;
+        }
+      }
+
       nextOffset = int.tryParse((data['next_offset'] ?? 0).toString()) ?? 0;
       final raw = data['messages'];
       if (raw is List) {
@@ -3868,13 +3926,23 @@ class ApiClient {
     int limit = 200,
     int offset = 0,
   }) async {
+    final normPeer = TelegramChat.normalizePeerIdentifier(peer);
+    final countKey = '$accountId|$normPeer';
+    final basePrefix = config.normalizedBaseUrl;
     for (final endpoint in const [
       '/api/telegram/members',
       '/api/telegram/participants',
       '/api/telegram/chat-members',
+      '/api/telegram/group-members',
+      '/api/telegram/chat-info',
+      '/api/telegram/chat',
     ]) {
+      final endpointCacheKey = '$basePrefix|$endpoint';
+      if (_unsupportedTelegramMemberEndpoints.contains(endpointCacheKey)) {
+        continue;
+      }
       try {
-        final data = await _getJson(
+        final rawData = await _getJson(
           endpoint,
           query: {
             'account_id': accountId,
@@ -3884,9 +3952,48 @@ class ApiClient {
           },
           timeout: const Duration(seconds: 8),
         );
-        if (data is Map<String, dynamic>) {
+        if (rawData is List) {
+          final members = <TelegramGroupParticipant>[];
+          for (final item in rawData) {
+            if (item is Map<String, dynamic>) {
+              members.add(TelegramGroupParticipant.fromJson(item));
+            } else if (item is Map) {
+              members.add(
+                TelegramGroupParticipant.fromJson(
+                  Map<String, dynamic>.from(item),
+                ),
+              );
+            }
+          }
+          return (members: members, totalCount: members.length);
+        }
+        if (rawData is Map<String, dynamic>) {
+          final data = rawData['data'] is Map<String, dynamic>
+              ? rawData['data'] as Map<String, dynamic>
+              : rawData;
           final rawList =
               data['members'] ?? data['participants'] ?? data['users'];
+          int total = TelegramChat.parseMemberCountFromMap(data);
+          if (total <= 0) {
+            total = int.tryParse((data['total'] ?? 0).toString()) ?? 0;
+          }
+          int online = TelegramChat.parseOnlineCountFromMap(data);
+          final chatSub = data['chat'];
+          if (chatSub is Map<String, dynamic>) {
+            if (total <= 0) {
+              total = TelegramChat.parseMemberCountFromMap(chatSub);
+            }
+            if (online <= 0) {
+              online = TelegramChat.parseOnlineCountFromMap(chatSub);
+            }
+          }
+          if (total > 0 || online > 0) {
+            final prev = learnedTelegramChatCounts[countKey];
+            learnedTelegramChatCounts[countKey] = (
+              memberCount: total > 0 ? total : (prev?.memberCount ?? 0),
+              onlineCount: online > 0 ? online : (prev?.onlineCount ?? 0),
+            );
+          }
           if (rawList is List) {
             final members = <TelegramGroupParticipant>[];
             for (final item in rawList) {
@@ -3900,20 +4007,26 @@ class ApiClient {
                 );
               }
             }
-            final total = int.tryParse(
-                  (data['total'] ??
-                          data['count'] ??
-                          data['participants_count'] ??
-                          members.length)
-                      .toString(),
-                ) ??
-                members.length;
-            return (members: members, totalCount: total);
+            final effectiveTotal = total > members.length ? total : members.length;
+            return (members: members, totalCount: effectiveTotal);
           }
+          if (total > 0) {
+            final inline = learnedTelegramGroupParticipants[countKey] ??
+                const <TelegramGroupParticipant>[];
+            return (members: inline, totalCount: total);
+          }
+        }
+      } on ApiException catch (e) {
+        if (e.statusCode == HttpStatus.notFound ||
+            e.statusCode == HttpStatus.methodNotAllowed) {
+          _unsupportedTelegramMemberEndpoints.add(endpointCacheKey);
         }
       } catch (_) {}
     }
-    return (members: const <TelegramGroupParticipant>[], totalCount: 0);
+    final fallbackCount = learnedTelegramChatCounts[countKey]?.memberCount ?? 0;
+    final fallbackMembers = learnedTelegramGroupParticipants[countKey] ??
+        const <TelegramGroupParticipant>[];
+    return (members: fallbackMembers, totalCount: fallbackCount);
   }
 
   /// Acknowledge / mark a Telegram chat as read on the server if supported.

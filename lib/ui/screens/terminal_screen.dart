@@ -274,10 +274,13 @@ class _TerminalTabSession {
   StreamSubscription<Uint8List>? sshStdoutSub;
   StreamSubscription<Uint8List>? sshStderrSub;
 
-  // 3) Local Shell mode (Process)
+  // 3) Local Shell mode (Process + POSIX PTY / Pipe bridge)
   Process? localProcess;
-  StreamSubscription<List<int>>? localStdoutSub;
-  StreamSubscription<List<int>>? localStderrSub;
+  StreamSubscription<String>? localStdoutSub;
+  StreamSubscription<String>? localStderrSub;
+  bool localUsesPty = false;
+  String? localPtyTtyPath;
+  final StringBuffer localLineBuffer = StringBuffer();
 
   bool isConnecting = false;
   bool isConnected = false;
@@ -289,6 +292,8 @@ class _TerminalTabSession {
 
   // SFTP State for this tab
   String sftpCurrentPath = '/';
+  String? sftpParentPath;
+  String sftpRootPath = '/';
   List<SftpEntryItem> sftpEntries = const [];
   bool isLoadingSftp = false;
   String? sftpError;
@@ -309,7 +314,7 @@ class _TerminalTabSession {
     required void Function(String title) onTitleChange,
   }) {
     sftpCurrentPath = hostProfile.initialSftpPath.trim().isEmpty
-        ? '/'
+        ? (hostProfile.kind == TerminalHostKind.backendWs ? '' : '/')
         : hostProfile.initialSftpPath.trim();
     terminal = Terminal(
       maxLines: 8000,
@@ -362,6 +367,12 @@ class _TerminalTabSession {
     localStdoutSub = null;
     await localStderrSub?.cancel();
     localStderrSub = null;
+    localLineBuffer.clear();
+    localUsesPty = false;
+    localPtyTtyPath = null;
+    try {
+      unawaited(localProcess?.stdin.close().catchError((_) {}));
+    } catch (_) {}
     try {
       localProcess?.kill();
     } catch (_) {}
@@ -991,9 +1002,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
       });
 
       _sendResize(tab, tab.lastCols, tab.lastRows);
-      if (tab == _activeTab) {
-        tab.focusNode.requestFocus();
-      }
+      _requestTabTerminalFocus(tab);
 
       tab.wsSub = ws.listen(
         (dynamic event) {
@@ -1137,9 +1146,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
         _sendToSingleTab(tab, '${p.startupCommand.trim()}\n');
       }
 
-      if (tab == _activeTab) {
-        tab.focusNode.requestFocus();
-      }
+      _requestTabTerminalFocus(tab);
 
       // Initialize SFTP directory & start live server monitor
       if (sftp != null) {
@@ -1164,32 +1171,132 @@ class _TerminalScreenState extends State<TerminalScreen> {
     }
   }
 
-  Future<void> _connectLocalShellTab(_TerminalTabSession tab) async {
-    try {
-      final shellBin = Platform.isWindows
-          ? 'powershell.exe'
-          : (Platform.environment['SHELL'] ??
-              (await File('/bin/zsh').exists() ? '/bin/zsh' : '/bin/bash'));
-      final homeDir =
-          Platform.environment['HOME'] ?? Directory.current.path;
+  void _requestTabTerminalFocus(_TerminalTabSession tab) {
+    if (!mounted || tab != _activeTab) return;
+    tab.focusNode.requestFocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && tab == _activeTab) {
+        tab.focusNode.requestFocus();
+      }
+    });
+  }
 
-      final proc = await Process.start(
-        shellBin,
-        Platform.isWindows ? const [] : const ['-i'],
-        workingDirectory: homeDir,
-        environment: {
-          ...Platform.environment,
-          'TERM': 'xterm-256color',
-          'LANG': 'en_US.UTF-8',
-        },
-      );
+  Future<void> _connectLocalShellTab(_TerminalTabSession tab) async {
+    File? ttyPathFile;
+    try {
+      String shellBin;
+      if (Platform.isWindows) {
+        shellBin = 'powershell.exe';
+      } else {
+        final envShell = (Platform.environment['SHELL'] ?? '').trim();
+        if (envShell.isNotEmpty && await File(envShell).exists()) {
+          shellBin = envShell;
+        } else if (await File('/bin/zsh').exists()) {
+          shellBin = '/bin/zsh';
+        } else if (await File('/bin/bash').exists()) {
+          shellBin = '/bin/bash';
+        } else {
+          shellBin = '/bin/sh';
+        }
+      }
+
+      final homeDir = Platform.environment['HOME'] ??
+          Platform.environment['USERPROFILE'] ??
+          Directory.current.path;
+      final initCols = tab.lastCols.clamp(40, 500);
+      final initRows = tab.lastRows.clamp(12, 200);
+      final currentLang = (Platform.environment['LANG'] ?? '').trim();
+      final env = <String, String>{
+        ...Platform.environment,
+        'TERM': 'xterm-256color',
+        'COLORTERM': 'truecolor',
+        'COLUMNS': '$initCols',
+        'LINES': '$initRows',
+        'LANG': currentLang.isNotEmpty ? currentLang : 'en_US.UTF-8',
+      };
+
+      String? scriptBin;
+      if (Platform.isMacOS || Platform.isLinux) {
+        if (await File('/usr/bin/script').exists()) {
+          scriptBin = '/usr/bin/script';
+        } else if (await File('/bin/script').exists()) {
+          scriptBin = '/bin/script';
+        }
+      }
+
+      Process proc;
+      bool usesPty = false;
+      if (scriptBin != null) {
+        ttyPathFile = File(
+          '${Directory.systemTemp.path}${Platform.pathSeparator}liuguang_pty_${tab.id}_${DateTime.now().microsecondsSinceEpoch}.tty',
+        );
+        if (Platform.isMacOS) {
+          proc = await Process.start(
+            scriptBin,
+            [
+              '-q',
+              '/dev/null',
+              '/bin/sh',
+              '-c',
+              'tty > "\$1" 2>/dev/null; stty rows "\$2" cols "\$3" 2>/dev/null; exec "\$4" -l -i 2>/dev/null || exec "\$4" -i',
+              'sh',
+              ttyPathFile.path,
+              '$initRows',
+              '$initCols',
+              shellBin,
+            ],
+            workingDirectory: homeDir,
+            environment: env,
+          );
+        } else {
+          final escTty = ttyPathFile.path.replaceAll("'", "'\\''");
+          final escShell = shellBin.replaceAll("'", "'\\''");
+          final initCmd =
+              "tty > '$escTty' 2>/dev/null; stty rows $initRows cols $initCols 2>/dev/null; exec '$escShell' -l -i 2>/dev/null || exec '$escShell' -i";
+          proc = await Process.start(
+            scriptBin,
+            ['-q', '-c', initCmd, '/dev/null'],
+            workingDirectory: homeDir,
+            environment: env,
+          );
+        }
+        usesPty = true;
+      } else if (Platform.isWindows) {
+        proc = await Process.start(
+          shellBin,
+          const [
+            '-NoLogo',
+            '-NoExit',
+            '-Command',
+            '[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(\$false)',
+          ],
+          workingDirectory: homeDir,
+          environment: env,
+        );
+      } else {
+        proc = await Process.start(
+          shellBin,
+          const ['-i'],
+          workingDirectory: homeDir,
+          environment: env,
+        );
+      }
 
       if (!mounted) {
+        try {
+          if (ttyPathFile != null && await ttyPathFile.exists()) {
+            await ttyPathFile.delete();
+          }
+        } catch (_) {}
         proc.kill();
         return;
       }
 
       tab.localProcess = proc;
+      tab.localUsesPty = usesPty;
+      tab.localPtyTtyPath = null;
+      tab.localLineBuffer.clear();
+
       setState(() {
         tab.isConnecting = false;
         tab.isConnected = true;
@@ -1198,16 +1305,42 @@ class _TerminalScreenState extends State<TerminalScreen> {
         tab.sessionMeta = '$shellBin · $homeDir';
       });
 
-      tab.localStdoutSub = proc.stdout.listen((List<int> data) {
+      if (usesPty && ttyPathFile != null) {
+        final capturedFile = ttyPathFile;
+        Future<void>.delayed(const Duration(milliseconds: 280), () async {
+          try {
+            if (await capturedFile.exists()) {
+              final rawTty = (await capturedFile.readAsString()).trim();
+              await capturedFile.delete();
+              if (mounted &&
+                  tab.localProcess == proc &&
+                  rawTty.startsWith('/dev/')) {
+                tab.localPtyTtyPath = rawTty;
+                _sendResize(tab, tab.lastCols, tab.lastRows);
+              }
+            }
+          } catch (_) {
+            try {
+              if (await capturedFile.exists()) await capturedFile.delete();
+            } catch (_) {}
+          }
+        });
+      }
+
+      tab.localStdoutSub = proc.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .listen((String chunk) {
         if (!mounted) return;
         tab.terminal.write(
-          utf8.decode(data, allowMalformed: true).replaceAll('\n', '\r\n'),
+          usesPty ? chunk : chunk.replaceAll(RegExp(r'\r?\n'), '\r\n'),
         );
       });
-      tab.localStderrSub = proc.stderr.listen((List<int> data) {
+      tab.localStderrSub = proc.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .listen((String chunk) {
         if (!mounted) return;
         tab.terminal.write(
-          utf8.decode(data, allowMalformed: true).replaceAll('\n', '\r\n'),
+          usesPty ? chunk : chunk.replaceAll(RegExp(r'\r?\n'), '\r\n'),
         );
       });
       unawaited(
@@ -1221,8 +1354,18 @@ class _TerminalScreenState extends State<TerminalScreen> {
         }),
       );
 
+      if (tab.hostProfile.startupCommand.trim().isNotEmpty) {
+        _sendToSingleTab(tab, '${tab.hostProfile.startupCommand.trim()}\n');
+      }
+
+      _requestTabTerminalFocus(tab);
       unawaited(_loadSftpDirectory(tab, homeDir));
     } catch (e) {
+      try {
+        if (ttyPathFile != null && await ttyPathFile.exists()) {
+          await ttyPathFile.delete();
+        }
+      } catch (_) {}
       if (!mounted) return;
       setState(() {
         tab.isConnecting = false;
@@ -1331,8 +1474,78 @@ echo "KERN:$(uname -sr 2>/dev/null)"
     }
 
     if (tab.localProcess != null) {
-      tab.localProcess!.stdin.add(bytes);
+      if (tab.localUsesPty) {
+        tab.localProcess!.stdin.add(bytes);
+        unawaited(tab.localProcess!.stdin.flush().catchError((_) {}));
+      } else {
+        _writeLocalPipeInput(tab, data);
+      }
       return;
+    }
+  }
+
+  void _writeLocalPipeInput(_TerminalTabSession tab, String data) {
+    final proc = tab.localProcess;
+    if (proc == null || data.isEmpty) return;
+    final eol = Platform.isWindows ? '\r\n' : '\n';
+
+    for (var i = 0; i < data.length; i++) {
+      final ch = data[i];
+      final code = data.codeUnitAt(i);
+
+      if (code == 0x03) {
+        // Ctrl+C
+        tab.localLineBuffer.clear();
+        tab.terminal.write('^C\r\n');
+        proc.stdin.add(utf8.encode('\x03$eol'));
+        unawaited(proc.stdin.flush().catchError((_) {}));
+        continue;
+      }
+
+      if (code == 0x7f || code == 0x08) {
+        // Backspace
+        final cur = tab.localLineBuffer.toString();
+        if (cur.isNotEmpty) {
+          final runes = cur.runes.toList();
+          runes.removeLast();
+          tab.localLineBuffer
+            ..clear()
+            ..write(String.fromCharCodes(runes));
+          tab.terminal.write('\b \b');
+        }
+        continue;
+      }
+
+      if (ch == '\r' || ch == '\n') {
+        if (ch == '\r' && i + 1 < data.length && data[i + 1] == '\n') {
+          i++;
+        }
+        final line = tab.localLineBuffer.toString();
+        tab.localLineBuffer.clear();
+        tab.terminal.write('\r\n');
+        proc.stdin.add(utf8.encode('$line$eol'));
+        unawaited(proc.stdin.flush().catchError((_) {}));
+        continue;
+      }
+
+      if (ch == '\x1b') {
+        // Skip CSI / SS3 ANSI escape sequences in non-PTY pipe mode
+        if (i + 1 < data.length &&
+            (data[i + 1] == '[' || data[i + 1] == 'O')) {
+          i += 2;
+          while (i < data.length) {
+            final c = data.codeUnitAt(i);
+            if (c >= 0x40 && c <= 0x7e) break;
+            i++;
+          }
+        }
+        continue;
+      }
+
+      if (code >= 0x20 || ch == '\t') {
+        tab.localLineBuffer.write(ch);
+        tab.terminal.write(ch);
+      }
     }
   }
 
@@ -1371,6 +1584,16 @@ echo "KERN:$(uname -sr 2>/dev/null)"
       );
     } else if (tab.sshShellSession != null) {
       tab.sshShellSession!.resizeTerminal(safeCols, safeRows);
+    } else if (tab.localUsesPty &&
+        tab.localPtyTtyPath != null &&
+        (Platform.isMacOS || Platform.isLinux)) {
+      final flag = Platform.isMacOS ? '-f' : '-F';
+      unawaited(
+        Process.run(
+          'stty',
+          [flag, tab.localPtyTtyPath!, 'rows', '$safeRows', 'cols', '$safeCols'],
+        ).catchError((_) => ProcessResult(0, 0, '', '')),
+      );
     }
   }
 
@@ -1462,6 +1685,49 @@ echo "KERN:$(uname -sr 2>/dev/null)"
     return trimmed.substring(0, idx);
   }
 
+  static String _normalizeServerRelativePath(String path) {
+    var clean = path.replaceAll('\\', '/').trim();
+    while (clean.startsWith('/')) {
+      clean = clean.substring(1);
+    }
+    while (clean.endsWith('/')) {
+      clean = clean.substring(0, clean.length - 1);
+    }
+    if (clean == '.' || clean == '..') return '';
+    return clean;
+  }
+
+  static String _parentServerRelativePath(String path) {
+    final clean = _normalizeServerRelativePath(path);
+    if (clean.isEmpty) return '';
+    final idx = clean.lastIndexOf('/');
+    if (idx < 0) return '';
+    return clean.substring(0, idx);
+  }
+
+  void _navigateSftpUp(_TerminalTabSession tab) {
+    if (tab.hostProfile.kind == TerminalHostKind.backendWs) {
+      final cur = _normalizeServerRelativePath(tab.sftpCurrentPath);
+      if (cur.isEmpty) {
+        _loadSftpDirectory(tab, '');
+        return;
+      }
+      final parent = tab.sftpParentPath != null && tab.sftpParentPath!.isNotEmpty
+          ? _normalizeServerRelativePath(tab.sftpParentPath!)
+          : _parentServerRelativePath(cur);
+      _loadSftpDirectory(tab, parent);
+      return;
+    }
+    if (tab.hostProfile.kind == TerminalHostKind.localShell) {
+      final cur = tab.sftpCurrentPath.trim();
+      final parent = cur.isEmpty ? '/' : Directory(cur).parent.path;
+      _loadSftpDirectory(tab, parent);
+      return;
+    }
+    final parent = _parentPosixPath(tab.sftpCurrentPath);
+    _loadSftpDirectory(tab, parent);
+  }
+
   Future<void> _loadSftpDirectory(
     _TerminalTabSession tab,
     String targetPath,
@@ -1514,9 +1780,14 @@ echo "KERN:$(uname -sr 2>/dev/null)"
           );
         }
       } else if (tab.hostProfile.kind == TerminalHostKind.backendWs) {
-        final listing =
-            await widget.appState.api.fetchFiles(path: resolvedPath);
-        resolvedPath = listing.path.isEmpty ? '/' : listing.path;
+        final reqPath = _normalizeServerRelativePath(resolvedPath);
+        final listing = await widget.appState.api.fetchFiles(path: reqPath);
+        final cleanListedPath = _normalizeServerRelativePath(listing.path);
+        resolvedPath = cleanListedPath.isEmpty ? '/' : cleanListedPath;
+        tab.sftpParentPath = listing.parent.trim().isNotEmpty
+            ? _normalizeServerRelativePath(listing.parent)
+            : _parentServerRelativePath(cleanListedPath);
+        tab.sftpRootPath = listing.root.trim().isEmpty ? '/' : listing.root.trim();
         for (final e in listing.entries) {
           items.add(
             SftpEntryItem(
@@ -4305,49 +4576,57 @@ echo "KERN:$(uname -sr 2>/dev/null)"
             index: _activeTabIndex.clamp(0, _tabs.length - 1),
             children: [
               for (final t in _tabs)
-                TerminalView(
-                  t.terminal,
-                  key: ValueKey('term_tab_${t.id}'),
-                  controller: t.controller,
-                  focusNode: t.focusNode,
-                  autofocus: true,
-                  theme: _activeXtermTheme,
-                  padding: EdgeInsets.all(isMobile ? 8 : 12),
-                  cursorType: _cursorType,
-                  alwaysShowCursor: true,
-                  textScaler: TextScaler.noScaling,
-                  textStyle: TerminalStyle(
-                    fontSize: _fontSize,
-                    height: 1.2,
-                    fontFamily: Platform.isMacOS ? 'Menlo' : 'Consolas',
-                    fontFamilyFallback: const [
-                      'Menlo',
-                      'Monaco',
-                      'Consolas',
-                      'Cascadia Mono',
-                      'Liberation Mono',
-                      'Sarasa Mono SC',
-                      'Noto Sans Mono CJK SC',
-                      'PingFang SC',
-                      'Heiti SC',
-                      'Microsoft YaHei Mono',
-                      'monospace',
-                    ],
-                  ),
-                  onSecondaryTapDown: (details, offset) async {
-                    final selection = t.controller.selection;
-                    if (selection != null) {
-                      final text = t.terminal.buffer.getText(selection);
-                      t.controller.clearSelection();
-                      await Clipboard.setData(ClipboardData(text: text));
-                    } else {
-                      final data = await Clipboard.getData('text/plain');
-                      final text = data?.text;
-                      if (text != null && text.isNotEmpty) {
-                        t.terminal.paste(text);
-                      }
+                Listener(
+                  behavior: HitTestBehavior.translucent,
+                  onPointerDown: (_) {
+                    if (!t.focusNode.hasFocus) {
+                      t.focusNode.requestFocus();
                     }
                   },
+                  child: TerminalView(
+                    t.terminal,
+                    key: ValueKey('term_tab_${t.id}'),
+                    controller: t.controller,
+                    focusNode: t.focusNode,
+                    autofocus: true,
+                    theme: _activeXtermTheme,
+                    padding: EdgeInsets.all(isMobile ? 8 : 12),
+                    cursorType: _cursorType,
+                    alwaysShowCursor: true,
+                    textScaler: TextScaler.noScaling,
+                    textStyle: TerminalStyle(
+                      fontSize: _fontSize,
+                      height: 1.2,
+                      fontFamily: Platform.isMacOS ? 'Menlo' : 'Consolas',
+                      fontFamilyFallback: const [
+                        'Menlo',
+                        'Monaco',
+                        'Consolas',
+                        'Cascadia Mono',
+                        'Liberation Mono',
+                        'Sarasa Mono SC',
+                        'Noto Sans Mono CJK SC',
+                        'PingFang SC',
+                        'Heiti SC',
+                        'Microsoft YaHei Mono',
+                        'monospace',
+                      ],
+                    ),
+                    onSecondaryTapDown: (details, offset) async {
+                      final selection = t.controller.selection;
+                      if (selection != null) {
+                        final text = t.terminal.buffer.getText(selection);
+                        t.controller.clearSelection();
+                        await Clipboard.setData(ClipboardData(text: text));
+                      } else {
+                        final data = await Clipboard.getData('text/plain');
+                        final text = data?.text;
+                        if (text != null && text.isNotEmpty) {
+                          t.terminal.paste(text);
+                        }
+                      }
+                    },
+                  ),
                 ),
             ],
           ),
@@ -4597,29 +4876,39 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                               ],
                             )
                           else
-                            Row(
-                              children: [
-                                OutlinedButton.icon(
-                                  onPressed: () =>
-                                      _showHostProfileEditorDialog(),
-                                  icon: const Icon(Icons.add_rounded, size: 16),
-                                  label: const Text('新增 SSH / SFTP 远程服务器'),
-                                ),
-                                const Spacer(),
-                                FilledButton.icon(
-                                  style: FilledButton.styleFrom(
-                                    backgroundColor: VideoPlatformTheme.accent,
-                                    foregroundColor: Colors.white,
+                            SizedBox(
+                              width: double.infinity,
+                              child: Wrap(
+                                spacing: 10,
+                                runSpacing: 8,
+                                alignment: WrapAlignment.spaceBetween,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  OutlinedButton.icon(
+                                    onPressed: () =>
+                                        _showHostProfileEditorDialog(),
+                                    icon:
+                                        const Icon(Icons.add_rounded, size: 16),
+                                    label:
+                                        const Text('新增 SSH / SFTP 远程服务器'),
                                   ),
-                                  onPressed: () => _connectTab(activeTab),
-                                  icon: const Icon(
-                                    Icons.play_arrow_rounded,
-                                    size: 17,
+                                  FilledButton.icon(
+                                    style: FilledButton.styleFrom(
+                                      backgroundColor:
+                                          VideoPlatformTheme.accent,
+                                      foregroundColor: Colors.white,
+                                    ),
+                                    onPressed: () => _connectTab(activeTab),
+                                    icon: const Icon(
+                                      Icons.play_arrow_rounded,
+                                      size: 17,
+                                    ),
+                                    label: Text(
+                                      '连接「${activeTab.hostProfile.name}」',
+                                    ),
                                   ),
-                                  label:
-                                      Text('连接「${activeTab.hostProfile.name}」'),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                         ],
                       ),
@@ -4692,9 +4981,23 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                         onTap: !tab.isConnected
                             ? null
                             : () {
-                                final p = tab.sftpCurrentPath.isEmpty
-                                    ? '/'
-                                    : tab.sftpCurrentPath;
+                                String p;
+                                if (tab.hostProfile.kind ==
+                                    TerminalHostKind.backendWs) {
+                                  final rel = _normalizeServerRelativePath(
+                                    tab.sftpCurrentPath,
+                                  );
+                                  final root = tab.sftpRootPath.trim().isEmpty
+                                      ? '/'
+                                      : tab.sftpRootPath.trim();
+                                  p = rel.isEmpty
+                                      ? root
+                                      : _joinPosixPath(root, rel);
+                                } else {
+                                  p = tab.sftpCurrentPath.isEmpty
+                                      ? '/'
+                                      : tab.sftpCurrentPath;
+                                }
                                 _sendToSingleTab(tab, 'cd "$p"\n');
                                 if (isMobile) {
                                   setState(() => _mobilePageIndex = 0);
@@ -4755,10 +5058,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                     IconButton(
                       visualDensity: VisualDensity.compact,
                       tooltip: '返回上级目录 (..)',
-                      onPressed: () {
-                        final parent = _parentPosixPath(tab.sftpCurrentPath);
-                        _loadSftpDirectory(tab, parent);
-                      },
+                      onPressed: () => _navigateSftpUp(tab),
                       icon: const Icon(Icons.arrow_upward_rounded, size: 16),
                     ),
                     Expanded(
@@ -4952,13 +5252,15 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                               ),
                             ),
                           )
-                        : ListView.separated(
-                            itemCount: filtered.length,
-                            separatorBuilder: (_, __) => Divider(
-                              height: 1,
-                              color: VideoPlatformTheme.borderSubtle,
-                            ),
-                            itemBuilder: (_, idx) {
+                        : Material(
+                            type: MaterialType.transparency,
+                            child: ListView.separated(
+                              itemCount: filtered.length,
+                              separatorBuilder: (_, __) => Divider(
+                                height: 1,
+                                color: VideoPlatformTheme.borderSubtle,
+                              ),
+                              itemBuilder: (_, idx) {
                               final item = filtered[idx];
                               return ListTile(
                                 dense: true,
@@ -5102,7 +5404,8 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                                 ),
                               );
                             },
-                          ))),
+                          ),
+                        ))),
           ),
         ],
       ),

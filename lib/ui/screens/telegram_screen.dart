@@ -185,6 +185,7 @@ const List<_TgEmojiCategory> _kTelegramEmojiCategories = [
 class _TelegramGroupMember {
   final String key;
   final String name;
+  final String username;
   final String peer;
   final String avatar;
   final int lastActiveDate;
@@ -196,6 +197,7 @@ class _TelegramGroupMember {
   const _TelegramGroupMember({
     required this.key,
     required this.name,
+    this.username = '',
     this.peer = '',
     this.avatar = '',
     this.lastActiveDate = 0,
@@ -344,6 +346,15 @@ class _TelegramScreenState extends State<TelegramScreen> {
   static final Map<String, double> _cachedChatListScrollOffsetByFolder = {};
   static final Map<String, Map<String, _TelegramGroupMember>>
       _cachedDiscoveredGroupMembersByPeer = {};
+  static final Map<String, Map<String, _TelegramGroupMember>>
+      _cachedAuthoritativeGroupMembersByPeer = {};
+  static final Map<String, int> _cachedAuthoritativeMemberCountByPeer = {};
+  static final Map<String, int> _cachedAuthoritativeOnlineCountByPeer = {};
+  static final Map<String, int> _nextServerMemberOffsetByPeer = {};
+  static final Map<String, int> _deepestScannedMemberHistoryOffsetByPeer = {};
+  static final Map<String, Map<String, int>> _leftGroupMemberTimestampsByPeer =
+      {};
+  static final Map<String, String> _learnedSelfRealNameByAccount = {};
   static final Map<String, Set<int>> _recordedGroupMemberMsgIdsByPeer = {};
   static final Set<String> _fetchingGroupMembersPeers = {};
 
@@ -443,6 +454,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
   String _rightInfoTab = 'auto'; // 'auto', 'members', 'media'
   String _memberSearchQuery = '';
   bool _isScanningMoreMembers = false;
+  Timer? _autoMemberScanTimer;
   bool _isDialogsSidebarCollapsed = false;
 
   TelegramMessage? _replyingToMessage;
@@ -1603,38 +1615,168 @@ class _TelegramScreenState extends State<TelegramScreen> {
     return false;
   }
 
+  static String _stripLeadingServiceDecorations(String raw) {
+    return raw
+        .trim()
+        .replaceFirst(RegExp(r'^[📌👤👋✏️🖼️✨🧹📸📞📹]+\s*'), '')
+        .trim();
+  }
+
+  ({
+    String displayName,
+    String peer,
+    String username,
+    String avatar,
+    Set<String> aliasLowerNames,
+  }) _resolveSelfMemberIdentity(String accountId, {String chatTitle = ''}) {
+    String displayName = '我';
+    String selfPeer = '';
+    String selfUsername = '';
+    String selfAvatar = '';
+    final aliases = <String>{'我'};
+    final chatTitleLower = chatTitle.trim().toLowerCase();
+
+    for (final acc in _accounts) {
+      if (acc.id == accountId) {
+        final slotName = acc.name.trim();
+        if (slotName.isNotEmpty &&
+            slotName != 'Telegram' &&
+            !TelegramChat.isRawPeerIdentifier(slotName)) {
+          displayName = slotName;
+          if (slotName != '默认账号') {
+            aliases.add(slotName.toLowerCase());
+          }
+        }
+        final uName =
+            acc.username.trim().replaceFirst(RegExp(r'^@+'), '').toLowerCase();
+        if (uName.isNotEmpty) {
+          selfUsername = uName;
+          aliases.add(uName);
+          aliases.add('@$uName');
+        }
+        if (acc.userId.trim().isNotEmpty && acc.userId.trim() != '0') {
+          selfPeer = 'user:${acc.userId.trim()}';
+        }
+        if (acc.avatar.trim().isNotEmpty) {
+          selfAvatar = acc.avatar.trim();
+        }
+        break;
+      }
+    }
+
+    final learnedRealName = (_learnedSelfRealNameByAccount[accountId] ?? '').trim();
+    if (learnedRealName.isNotEmpty &&
+        learnedRealName.toLowerCase() != chatTitleLower &&
+        !TelegramChat.isRawPeerIdentifier(learnedRealName)) {
+      displayName = learnedRealName;
+      aliases.add(learnedRealName.toLowerCase());
+    }
+
+    if (selfPeer.isNotEmpty) {
+      final resolvedTitle = widget.appState
+          .resolveTelegramChatTitle(accountId, selfPeer)
+          .trim();
+      if (resolvedTitle.isNotEmpty &&
+          resolvedTitle != '收藏夹' &&
+          resolvedTitle.toLowerCase() != chatTitleLower &&
+          !TelegramChat.isRawPeerIdentifier(resolvedTitle)) {
+        displayName = resolvedTitle;
+        aliases.add(resolvedTitle.toLowerCase());
+      }
+      for (final c in _chats) {
+        if (TelegramChat.normalizePeerIdentifier(c.peer) == selfPeer || c.self) {
+          if (c.avatar.isNotEmpty && selfAvatar.isEmpty) {
+            selfAvatar = c.avatar;
+          }
+          break;
+        }
+      }
+    }
+
+    return (
+      displayName: displayName,
+      peer: selfPeer,
+      username: selfUsername,
+      avatar: selfAvatar,
+      aliasLowerNames: aliases,
+    );
+  }
+
+  bool _isEntryMatchingSelf(
+    ({
+      String displayName,
+      String peer,
+      String username,
+      String avatar,
+      Set<String> aliasLowerNames,
+    }) selfIdentity, {
+    String name = '',
+    String peer = '',
+    String username = '',
+    bool explicitSelf = false,
+  }) {
+    if (explicitSelf) return true;
+    final normPeer = TelegramChat.normalizePeerIdentifier(peer.trim());
+    if (selfIdentity.peer.isNotEmpty && normPeer == selfIdentity.peer) {
+      return true;
+    }
+    final cleanUser =
+        username.trim().replaceFirst(RegExp(r'^@+'), '').toLowerCase();
+    if (selfIdentity.username.isNotEmpty &&
+        cleanUser.isNotEmpty &&
+        cleanUser == selfIdentity.username) {
+      return true;
+    }
+    final cleanNameLower = _stripLeadingServiceDecorations(name).toLowerCase();
+    if (cleanNameLower.isNotEmpty &&
+        selfIdentity.aliasLowerNames.contains(cleanNameLower)) {
+      return true;
+    }
+    return false;
+  }
+
   void _upsertGroupMemberEntry(
     Map<String, _TelegramGroupMember> map, {
     required String name,
+    String username = '',
     String peer = '',
     String avatar = '',
     int date = 0,
     int messageCountDelta = 0,
+    bool isSelf = false,
     bool isCreatorOrAdmin = false,
     String customTitle = '',
     String? accountId,
   }) {
-    final cleanName = name.trim();
+    final cleanName = _stripLeadingServiceDecorations(name);
     if (cleanName.isEmpty ||
-        cleanName == '我' ||
         cleanName == '收藏夹' ||
         TelegramChat.isRawPeerIdentifier(cleanName)) {
       return;
     }
-    final memberKey = cleanName.toLowerCase();
     final accId = accountId ?? _activeAccountId;
-    var resolvedPeer = peer.trim();
+    var resolvedPeer = TelegramChat.normalizePeerIdentifier(peer.trim());
+    if (resolvedPeer.startsWith('channel:') ||
+        resolvedPeer.startsWith('chat:')) {
+      return;
+    }
     var resolvedAvatar = avatar.trim();
+    final cleanUsername = username.trim().replaceFirst(RegExp(r'^@+'), '');
+    final nameLower = cleanName.toLowerCase();
+
     if (resolvedPeer.isEmpty) {
-      resolvedPeer = widget.appState.resolveTelegramUserPeerByTitle(
-        accId,
-        cleanName,
+      resolvedPeer = TelegramChat.normalizePeerIdentifier(
+        widget.appState.resolveTelegramUserPeerByTitle(accId, cleanName),
       );
+      if (resolvedPeer.startsWith('channel:') ||
+          resolvedPeer.startsWith('chat:')) {
+        resolvedPeer = '';
+      }
     }
     if (resolvedPeer.isEmpty || resolvedAvatar.isEmpty) {
       for (final c in _chats) {
         if (c.peer.startsWith('user:') &&
-            _resolveDisplayChatTitle(c).toLowerCase() == memberKey) {
+            _resolveDisplayChatTitle(c).toLowerCase() == nameLower) {
           if (resolvedPeer.isEmpty) {
             resolvedPeer = TelegramChat.normalizePeerIdentifier(c.peer);
           }
@@ -1646,34 +1788,112 @@ class _TelegramScreenState extends State<TelegramScreen> {
       }
     }
 
-    final existing = map[memberKey];
+    // Deduplicate by unique user peer first, or merge with any prior name-keyed entry
+    String targetKey = isSelf
+        ? '__self__'
+        : (resolvedPeer.isNotEmpty
+            ? resolvedPeer.toLowerCase()
+            : (cleanUsername.isNotEmpty
+                ? '@${cleanUsername.toLowerCase()}'
+                : nameLower));
+    String? matchedExistingKey;
+    if (map.containsKey(targetKey)) {
+      matchedExistingKey = targetKey;
+    } else {
+      for (final entry in map.entries) {
+        final v = entry.value;
+        if (isSelf && v.isSelf) {
+          matchedExistingKey = entry.key;
+          break;
+        }
+        if (resolvedPeer.isNotEmpty &&
+            v.peer.isNotEmpty &&
+            v.peer.toLowerCase() == resolvedPeer.toLowerCase()) {
+          matchedExistingKey = entry.key;
+          break;
+        }
+        if (cleanUsername.isNotEmpty &&
+            v.username.isNotEmpty &&
+            v.username.toLowerCase() == cleanUsername.toLowerCase()) {
+          matchedExistingKey = entry.key;
+          break;
+        }
+        if (v.name.toLowerCase() == nameLower) {
+          matchedExistingKey = entry.key;
+          break;
+        }
+      }
+    }
+
+    final existing =
+        matchedExistingKey != null ? map[matchedExistingKey] : null;
+    if (matchedExistingKey != null && matchedExistingKey != targetKey) {
+      map.remove(matchedExistingKey);
+    }
+
     if (existing == null) {
-      map[memberKey] = _TelegramGroupMember(
-        key: memberKey,
+      map[targetKey] = _TelegramGroupMember(
+        key: targetKey,
         name: cleanName,
+        username: cleanUsername,
         peer: resolvedPeer,
         avatar: resolvedAvatar,
         lastActiveDate: date,
         messageCount: messageCountDelta,
-        isSelf: false,
+        isSelf: isSelf,
         isCreatorOrAdmin: isCreatorOrAdmin,
         customTitle: customTitle,
       );
     } else {
-      map[memberKey] = _TelegramGroupMember(
-        key: memberKey,
-        name: existing.name,
-        peer: existing.peer.isNotEmpty ? existing.peer : resolvedPeer,
-        avatar: existing.avatar.isNotEmpty ? existing.avatar : resolvedAvatar,
+      final preferNewName = date >= existing.lastActiveDate &&
+          cleanName != '我' &&
+          cleanName.isNotEmpty;
+      map[targetKey] = _TelegramGroupMember(
+        key: targetKey,
+        name: preferNewName ? cleanName : existing.name,
+        username:
+            cleanUsername.isNotEmpty ? cleanUsername : existing.username,
+        peer: resolvedPeer.isNotEmpty ? resolvedPeer : existing.peer,
+        avatar: resolvedAvatar.isNotEmpty ? resolvedAvatar : existing.avatar,
         lastActiveDate:
             date > existing.lastActiveDate ? date : existing.lastActiveDate,
         messageCount: existing.messageCount + messageCountDelta,
-        isSelf: false,
+        isSelf: existing.isSelf || isSelf,
         isCreatorOrAdmin: existing.isCreatorOrAdmin || isCreatorOrAdmin,
         customTitle: existing.customTitle.isNotEmpty
             ? existing.customTitle
             : customTitle,
       );
+    }
+  }
+
+  void _markGroupMemberLeft(
+    String peerKey,
+    Map<String, _TelegramGroupMember> map,
+    String rawLeaverName,
+    int leaveDate,
+  ) {
+    final clean = _stripLeadingServiceDecorations(rawLeaverName);
+    if (clean.isEmpty || TelegramChat.isRawPeerIdentifier(clean)) return;
+    final lower = clean.toLowerCase();
+    final leftMap = _leftGroupMemberTimestampsByPeer.putIfAbsent(
+      peerKey,
+      () => <String, int>{},
+    );
+    final prevLeft = leftMap[lower] ?? 0;
+    if (leaveDate >= prevLeft) {
+      leftMap[lower] = leaveDate;
+    }
+    final keysToRemove = <String>[];
+    for (final entry in map.entries) {
+      if (entry.value.isSelf) continue;
+      if (entry.value.name.toLowerCase() == lower &&
+          entry.value.lastActiveDate <= leaveDate) {
+        keysToRemove.add(entry.key);
+      }
+    }
+    for (final k in keysToRemove) {
+      map.remove(k);
     }
   }
 
@@ -1693,43 +1913,191 @@ class _TelegramScreenState extends State<TelegramScreen> {
       peerKey,
       () => <String, _TelegramGroupMember>{},
     );
+    final leftMap = _leftGroupMemberTimestampsByPeer.putIfAbsent(
+      peerKey,
+      () => <String, int>{},
+    );
     final recordedMsgIds = _recordedGroupMemberMsgIdsByPeer.putIfAbsent(
       peerKey,
       () => <int>{},
     );
-    final chatTitle = _resolveDisplayChatTitle(chat);
+    final chatTitle = _resolveDisplayChatTitle(chat).trim();
+    final chatTitleLower = chatTitle.toLowerCase();
     final poolList = messages.toList();
+
+    // First pass: learn real Telegram display name from outgoing group messages
+    for (final m in poolList) {
+      if (m.outgoing && !chat.broadcast) {
+        final rawOutSender = _stripLeadingServiceDecorations(m.sender);
+        if (rawOutSender.isNotEmpty &&
+            rawOutSender != '我' &&
+            rawOutSender != '收藏夹' &&
+            rawOutSender != '默认账号' &&
+            rawOutSender.toLowerCase() != chatTitleLower &&
+            !TelegramChat.isRawPeerIdentifier(rawOutSender)) {
+          _learnedSelfRealNameByAccount[accId] = rawOutSender;
+        }
+      }
+    }
+    final selfIdentity =
+        _resolveSelfMemberIdentity(accId, chatTitle: chatTitle);
+
+    // Purge any stale non-self entries that actually belong to current user or group title
+    map.removeWhere(
+      (_, v) =>
+          !v.isSelf &&
+          (v.name.toLowerCase() == chatTitleLower ||
+              _isEntryMatchingSelf(
+                selfIdentity,
+                name: v.name,
+                peer: v.peer,
+                username: v.username,
+              )),
+    );
+
+    bool isCurrentlyLeft(String candidateName, int eventDate) {
+      final cleanLower =
+          _stripLeadingServiceDecorations(candidateName).toLowerCase();
+      final leftAt = leftMap[cleanLower];
+      if (leftAt == null) return false;
+      return eventDate > 0 ? eventDate <= leftAt : true;
+    }
 
     for (final m in poolList) {
       final isNewMsg = m.id > 0 && recordedMsgIds.add(m.id);
-      if (!(m.outgoing && !chat.broadcast) &&
-          !(m.isServiceMessage && m.sender.trim().isEmpty)) {
-        final resolvedName =
-            _resolveDisplaySenderName(chat, m, messagePool: poolList).trim();
-        if (resolvedName.isNotEmpty) {
-          final isGroupAdminAnon = resolvedName == chatTitle;
-          String senderPeer = '';
-          final rawSender = m.sender.trim();
-          if (TelegramChat.isRawPeerIdentifier(rawSender)) {
-            senderPeer = TelegramChat.normalizePeerIdentifier(rawSender);
+
+      // Handle service messages first (joins, invites, leaves, kicks, pins)
+      if (m.isServiceMessage && m.text.trim().isNotEmpty) {
+        final cleanServiceText = _stripLeadingServiceDecorations(m.text);
+
+        final kickedByMatch = RegExp(
+          r'^.+?\s+将\s+(.+?)\s+移出了群组',
+        ).firstMatch(cleanServiceText);
+        if (kickedByMatch != null) {
+          final removedRaw = kickedByMatch.group(1)?.trim() ?? '';
+          for (final part in removedRaw.split(RegExp(r'[、,，]'))) {
+            _markGroupMemberLeft(peerKey, map, part, m.date);
           }
-          String senderAvatar = m.senderAvatar;
-          if (senderAvatar.isEmpty &&
-              isGroupAdminAnon &&
-              chat.avatar.isNotEmpty) {
-            senderAvatar = chat.avatar;
-          }
-          _upsertGroupMemberEntry(
+          continue;
+        }
+
+        final leaveMatch = RegExp(
+          r'^(.+?)\s+(?:退出了群组|离开了群组|被移出了群组|left the group|was removed)',
+          caseSensitive: false,
+        ).firstMatch(cleanServiceText);
+        if (leaveMatch != null) {
+          _markGroupMemberLeft(
+            peerKey,
             map,
-            name: resolvedName,
-            peer: senderPeer,
-            avatar: senderAvatar,
-            date: m.date,
-            messageCountDelta: isNewMsg ? 1 : 0,
-            isCreatorOrAdmin: isGroupAdminAnon,
-            customTitle: isGroupAdminAnon ? '匿名管理员' : '',
-            accountId: accId,
+            leaveMatch.group(1) ?? '',
+            m.date,
           );
+          continue;
+        }
+
+        final invitedMatch = RegExp(
+          r'^(.+?)\s+邀请了\s+(.+?)\s+加入(?:了)?群组',
+        ).firstMatch(cleanServiceText);
+        if (invitedMatch != null) {
+          final inviter = _stripLeadingServiceDecorations(
+            invitedMatch.group(1) ?? '',
+          );
+          final inviteesRaw = invitedMatch.group(2)?.trim() ?? '';
+          for (final candidate in [
+            inviter,
+            ...inviteesRaw.split(RegExp(r'[、,，]')),
+          ]) {
+            final cName = _stripLeadingServiceDecorations(candidate);
+            if (cName.isEmpty ||
+                cName.length > 40 ||
+                cName.toLowerCase() == chatTitleLower ||
+                _isEntryMatchingSelf(selfIdentity, name: cName)) {
+              continue;
+            }
+            final prevLeft = leftMap[cName.toLowerCase()];
+            if (prevLeft != null && m.date > prevLeft) {
+              leftMap.remove(cName.toLowerCase());
+            }
+            if (!isCurrentlyLeft(cName, m.date)) {
+              _upsertGroupMemberEntry(
+                map,
+                name: cName,
+                date: m.date,
+                messageCountDelta: 0,
+                accountId: accId,
+              );
+            }
+          }
+          continue;
+        }
+
+        final joinOrPinMatch = RegExp(
+          r'^(.+?)\s+(?:加入了群组|通过邀请链接加入了群组|置顶了一条消息|joined the group)',
+          caseSensitive: false,
+        ).firstMatch(cleanServiceText);
+        if (joinOrPinMatch != null) {
+          final actorName = _stripLeadingServiceDecorations(
+            joinOrPinMatch.group(1) ?? '',
+          );
+          if (actorName.isNotEmpty &&
+              actorName.length <= 40 &&
+              actorName.toLowerCase() != chatTitleLower &&
+              !_isEntryMatchingSelf(selfIdentity, name: actorName)) {
+            final prevLeft = leftMap[actorName.toLowerCase()];
+            if (prevLeft != null && m.date > prevLeft) {
+              leftMap.remove(actorName.toLowerCase());
+            }
+            if (!isCurrentlyLeft(actorName, m.date)) {
+              _upsertGroupMemberEntry(
+                map,
+                name: actorName,
+                date: m.date,
+                messageCountDelta: 0,
+                accountId: accId,
+              );
+            }
+          }
+          continue;
+        }
+      }
+
+      if (!(m.outgoing && !chat.broadcast) && !m.isServiceMessage) {
+        final rawSender = m.sender.trim();
+        String senderPeer = '';
+        if (TelegramChat.isRawPeerIdentifier(rawSender)) {
+          senderPeer = TelegramChat.normalizePeerIdentifier(rawSender);
+        }
+        // Skip channel-forwarded posts & anonymous group self-signatures
+        if (senderPeer == normPeer ||
+            senderPeer.startsWith('channel:') ||
+            senderPeer.startsWith('chat:')) {
+          continue;
+        }
+        final resolvedName = _stripLeadingServiceDecorations(
+          _resolveDisplaySenderName(chat, m, messagePool: poolList),
+        );
+        if (resolvedName.isNotEmpty &&
+            resolvedName.toLowerCase() != chatTitleLower &&
+            !_isEntryMatchingSelf(
+              selfIdentity,
+              name: resolvedName,
+              peer: senderPeer,
+            )) {
+          final prevLeft = leftMap[resolvedName.toLowerCase()];
+          if (prevLeft != null && m.date > prevLeft) {
+            leftMap.remove(resolvedName.toLowerCase());
+          }
+          if (!isCurrentlyLeft(resolvedName, m.date)) {
+            _upsertGroupMemberEntry(
+              map,
+              name: resolvedName,
+              peer: senderPeer,
+              avatar: m.senderAvatar,
+              date: m.date,
+              messageCountDelta: isNewMsg ? 1 : 0,
+              accountId: accId,
+            );
+          }
         }
       }
 
@@ -1740,13 +2108,26 @@ class _TelegramScreenState extends State<TelegramScreen> {
         String replyPeer = '';
         if (TelegramChat.isRawPeerIdentifier(rawReplySender)) {
           replyPeer = TelegramChat.normalizePeerIdentifier(rawReplySender);
-          final resolved = widget.appState
-              .resolveTelegramChatTitle(accId, replyPeer)
-              .trim();
-          replyName = resolved;
+          if (replyPeer == normPeer ||
+              replyPeer.startsWith('channel:') ||
+              replyPeer.startsWith('chat:')) {
+            replyName = '';
+          } else {
+            replyName = widget.appState
+                .resolveTelegramChatTitle(accId, replyPeer)
+                .trim();
+          }
         }
+        replyName = _stripLeadingServiceDecorations(replyName);
         if (replyName.isNotEmpty &&
-            !TelegramChat.isRawPeerIdentifier(replyName)) {
+            replyName.toLowerCase() != chatTitleLower &&
+            !TelegramChat.isRawPeerIdentifier(replyName) &&
+            !_isEntryMatchingSelf(
+              selfIdentity,
+              name: replyName,
+              peer: replyPeer,
+            ) &&
+            !isCurrentlyLeft(replyName, m.date > 0 ? m.date - 1 : 0)) {
           _upsertGroupMemberEntry(
             map,
             name: replyName,
@@ -1757,28 +2138,69 @@ class _TelegramScreenState extends State<TelegramScreen> {
           );
         }
       }
-
-      // Also extract member name from service messages such as "👤 XXX 加入了群组"
-      if (m.isServiceMessage && m.text.trim().isNotEmpty) {
-        final joinMatch = RegExp(
-          r'^(?:👤\s*)?(.+?)\s+(?:加入了群组|通过邀请链接加入了群组|退出了群组|置顶了一条消息)',
-        ).firstMatch(m.text.trim());
-        final joinedName = joinMatch?.group(1)?.trim() ?? '';
-        if (joinedName.isNotEmpty && joinedName.length <= 40) {
-          _upsertGroupMemberEntry(
-            map,
-            name: joinedName,
-            date: m.date,
-            messageCountDelta: 0,
-            accountId: accId,
-          );
-        }
-      }
     }
   }
 
-  /// Aggregates all known participants for a group [chat] from the persistent per-group
-  /// member registry, loaded messages, current account info, and known user peers,
+  /// Resolves the authoritative / official group member count to display in headers & tabs.
+  int _resolveEffectiveGroupMemberCount(
+    TelegramChat chat,
+    List<_TelegramGroupMember> groupMembers,
+  ) {
+    final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
+    final peerKey = '$_activeAccountId|$normPeer';
+    final authCount = _cachedAuthoritativeMemberCountByPeer[peerKey] ?? 0;
+    if (authCount > 0) {
+      return authCount > groupMembers.length ? authCount : groupMembers.length;
+    }
+    final learnedCount =
+        widget.appState.api.learnedTelegramChatCounts[peerKey]?.memberCount ?? 0;
+    final chatCount =
+        chat.memberCount > learnedCount ? chat.memberCount : learnedCount;
+    if (chatCount > 0) {
+      final authMap = _cachedAuthoritativeGroupMembersByPeer[peerKey];
+      if (authMap != null && authMap.length > chatCount) {
+        return authMap.length;
+      }
+      return chatCount;
+    }
+    return groupMembers.length;
+  }
+
+  /// Resolves the effective online member count for a group [chat].
+  int _resolveEffectiveGroupOnlineCount(
+    TelegramChat chat,
+    List<_TelegramGroupMember> groupMembers,
+  ) {
+    final discoveredOnline = groupMembers.where((m) => m.isOnlineNow).length;
+    final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
+    final peerKey = '$_activeAccountId|$normPeer';
+    final authOnline = _cachedAuthoritativeOnlineCountByPeer[peerKey] ?? 0;
+    final learnedOnline =
+        widget.appState.api.learnedTelegramChatCounts[peerKey]?.onlineCount ?? 0;
+    final bestServerOnline = [authOnline, learnedOnline, chat.onlineCount]
+        .reduce((a, b) => a > b ? a : b);
+    return bestServerOnline > discoveredOnline
+        ? bestServerOnline
+        : discoveredOnline;
+  }
+
+  bool _hasMoreGroupMembersToLoad(
+    TelegramChat chat,
+    List<_TelegramGroupMember> groupMembers,
+  ) {
+    final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
+    final peerKey = '$_activeAccountId|$normPeer';
+    final authCount = _cachedAuthoritativeMemberCountByPeer[peerKey] ?? 0;
+    if (_cachedAuthoritativeGroupMembersByPeer.containsKey(peerKey)) {
+      return authCount > groupMembers.length;
+    }
+    final deepestOffset = _deepestScannedMemberHistoryOffsetByPeer[peerKey];
+    if (deepestOffset == 0) return false;
+    return _nextMessageOffset > 0 || (deepestOffset != null && deepestOffset > 1);
+  }
+
+  /// Aggregates all known participants for a group [chat] from either the authoritative
+  /// backend participant list (if supported) or the deduplicated per-group message registry,
   /// sorted in official Telegram order: online / self / admins first, then by recent activity.
   List<_TelegramGroupMember> _collectGroupMembers(
     TelegramChat chat, {
@@ -1788,42 +2210,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _recordDiscoveredGroupMembers(chat, pool);
     final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
     final peerKey = '$_activeAccountId|$normPeer';
-    final byKey = <String, _TelegramGroupMember>{
-      ...?_cachedDiscoveredGroupMembersByPeer[peerKey],
-    };
-    final chatTitle = _resolveDisplayChatTitle(chat);
-
-    // 1. Always include current logged-in user ('我') as a group member
-    String selfName = '我';
-    String selfPeer = '';
-    String selfAvatar = '';
-    for (final acc in _accounts) {
-      if (acc.id == _activeAccountId) {
-        final n = acc.name.trim();
-        if (n.isNotEmpty &&
-            n != 'Telegram' &&
-            !TelegramChat.isRawPeerIdentifier(n)) {
-          selfName = n;
-        }
-        if (acc.userId.trim().isNotEmpty) {
-          selfPeer = 'user:${acc.userId.trim()}';
-        }
-        break;
-      }
-    }
-    if (selfPeer.isNotEmpty) {
-      for (final c in _chats) {
-        if (TelegramChat.normalizePeerIdentifier(c.peer) == selfPeer || c.self) {
-          if (c.avatar.isNotEmpty) selfAvatar = c.avatar;
-          break;
-        }
-      }
-    }
+    final chatTitle = _resolveDisplayChatTitle(chat).trim();
+    final selfIdentity =
+        _resolveSelfMemberIdentity(_activeAccountId, chatTitle: chatTitle);
 
     int selfLastDate = 0;
     int selfMsgCount = 0;
-
-    // 2. Scan all loaded messages in the group to ensure up-to-date self stats and any unrecorded pool items
+    String selfAvatar = selfIdentity.avatar;
     for (final m in pool) {
       if (m.outgoing && !chat.broadcast) {
         selfMsgCount++;
@@ -1831,74 +2224,127 @@ class _TelegramScreenState extends State<TelegramScreen> {
         if (m.senderAvatar.isNotEmpty && selfAvatar.isEmpty) {
           selfAvatar = m.senderAvatar;
         }
-        continue;
       }
-      if (m.isServiceMessage && m.sender.trim().isEmpty) continue;
-      final resolvedName =
-          _resolveDisplaySenderName(chat, m, messagePool: pool).trim();
-      if (resolvedName.isEmpty) continue;
-
-      final isGroupAdminAnon = resolvedName == chatTitle;
-      final memberKey = resolvedName.toLowerCase();
-      if (byKey.containsKey(memberKey)) continue;
-
-      String peer = '';
-      String avatar = m.senderAvatar;
-      final rawSender = m.sender.trim();
-      if (TelegramChat.isRawPeerIdentifier(rawSender)) {
-        peer = TelegramChat.normalizePeerIdentifier(rawSender);
-      } else {
-        peer = widget.appState.resolveTelegramUserPeerByTitle(
-          _activeAccountId,
-          resolvedName,
-        );
-      }
-      if (peer.isEmpty || avatar.isEmpty) {
-        for (final c in _chats) {
-          if (c.peer.startsWith('user:') &&
-              _resolveDisplayChatTitle(c).toLowerCase() == memberKey) {
-            if (peer.isEmpty) {
-              peer = TelegramChat.normalizePeerIdentifier(c.peer);
-            }
-            if (avatar.isEmpty && c.avatar.isNotEmpty) {
-              avatar = c.avatar;
-            }
-            break;
-          }
-        }
-      }
-      if (avatar.isEmpty && isGroupAdminAnon && chat.avatar.isNotEmpty) {
-        avatar = chat.avatar;
-      }
-
-      byKey[memberKey] = _TelegramGroupMember(
-        key: memberKey,
-        name: resolvedName,
-        peer: peer,
-        avatar: avatar,
-        lastActiveDate: m.date,
-        messageCount: 1,
-        isSelf: false,
-        isCreatorOrAdmin: isGroupAdminAnon,
-        customTitle: isGroupAdminAnon ? '匿名管理员' : '',
-      );
     }
 
-    // Remove any duplicate entry that matches selfName
-    byKey.remove(selfName.toLowerCase());
-    byKey['__self__'] = _TelegramGroupMember(
-      key: '__self__',
-      name: selfName,
-      peer: selfPeer,
-      avatar: selfAvatar,
-      lastActiveDate: selfLastDate > 0
-          ? selfLastDate
-          : (DateTime.now().millisecondsSinceEpoch ~/ 1000),
-      messageCount: selfMsgCount,
-      isSelf: true,
-      isCreatorOrAdmin: false,
-      customTitle: '我',
-    );
+    final discoveredMap = _cachedDiscoveredGroupMembersByPeer[peerKey];
+    final authMap = _cachedAuthoritativeGroupMembersByPeer[peerKey];
+
+    Map<String, _TelegramGroupMember> byKey;
+    if (authMap != null && authMap.isNotEmpty) {
+      // Use authoritative server participant list without polluting with historical leavers
+      byKey = <String, _TelegramGroupMember>{};
+      bool hasSelfInAuth = false;
+      for (final entry in authMap.entries) {
+        final m = entry.value;
+        final isSelfEntry = m.isSelf ||
+            _isEntryMatchingSelf(
+              selfIdentity,
+              name: m.name,
+              peer: m.peer,
+              username: m.username,
+            );
+        // Enrich message count / recent activity from discovered message stats if available
+        _TelegramGroupMember? msgStats;
+        if (discoveredMap != null) {
+          if (m.peer.isNotEmpty) {
+            msgStats = discoveredMap[m.peer.toLowerCase()];
+          }
+          msgStats ??= discoveredMap[m.name.toLowerCase()];
+        }
+        if (isSelfEntry) {
+          hasSelfInAuth = true;
+          byKey['__self__'] = _TelegramGroupMember(
+            key: '__self__',
+            name: m.name.isNotEmpty ? m.name : selfIdentity.displayName,
+            username:
+                m.username.isNotEmpty ? m.username : selfIdentity.username,
+            peer: m.peer.isNotEmpty ? m.peer : selfIdentity.peer,
+            avatar: m.avatar.isNotEmpty ? m.avatar : selfAvatar,
+            lastActiveDate: selfLastDate > m.lastActiveDate
+                ? selfLastDate
+                : (m.lastActiveDate > 0
+                    ? m.lastActiveDate
+                    : (DateTime.now().millisecondsSinceEpoch ~/ 1000)),
+            messageCount:
+                selfMsgCount > m.messageCount ? selfMsgCount : m.messageCount,
+            isSelf: true,
+            isCreatorOrAdmin: m.isCreatorOrAdmin,
+            customTitle: m.customTitle.isNotEmpty ? m.customTitle : '我',
+          );
+        } else {
+          final mergedDate = (msgStats != null &&
+                  msgStats.lastActiveDate > m.lastActiveDate)
+              ? msgStats.lastActiveDate
+              : m.lastActiveDate;
+          final mergedCount = msgStats != null && msgStats.messageCount > 0
+              ? msgStats.messageCount
+              : m.messageCount;
+          byKey[entry.key] = _TelegramGroupMember(
+            key: entry.key,
+            name: m.name,
+            username: m.username,
+            peer: m.peer,
+            avatar: m.avatar.isNotEmpty
+                ? m.avatar
+                : (msgStats?.avatar ?? ''),
+            lastActiveDate: mergedDate,
+            messageCount: mergedCount,
+            isSelf: false,
+            isCreatorOrAdmin: m.isCreatorOrAdmin,
+            customTitle: m.customTitle,
+          );
+        }
+      }
+      final authTotal = _cachedAuthoritativeMemberCountByPeer[peerKey] ?? 0;
+      if (!hasSelfInAuth &&
+          !chat.readOnly &&
+          authTotal > authMap.length) {
+        byKey['__self__'] = _TelegramGroupMember(
+          key: '__self__',
+          name: selfIdentity.displayName,
+          username: selfIdentity.username,
+          peer: selfIdentity.peer,
+          avatar: selfAvatar,
+          lastActiveDate: selfLastDate > 0
+              ? selfLastDate
+              : (DateTime.now().millisecondsSinceEpoch ~/ 1000),
+          messageCount: selfMsgCount,
+          isSelf: true,
+          isCreatorOrAdmin: false,
+          customTitle: '我',
+        );
+      }
+    } else {
+      byKey = <String, _TelegramGroupMember>{
+        ...?discoveredMap,
+      };
+      byKey.removeWhere(
+        (_, v) => _isEntryMatchingSelf(
+          selfIdentity,
+          name: v.name,
+          peer: v.peer,
+          username: v.username,
+          explicitSelf: v.isSelf,
+        ),
+      );
+      if (!chat.readOnly || selfMsgCount > 0 || !chat.broadcast) {
+        byKey['__self__'] = _TelegramGroupMember(
+          key: '__self__',
+          name: selfIdentity.displayName,
+          username: selfIdentity.username,
+          peer: selfIdentity.peer,
+          avatar: selfAvatar,
+          lastActiveDate: selfLastDate > 0
+              ? selfLastDate
+              : (DateTime.now().millisecondsSinceEpoch ~/ 1000),
+          messageCount: selfMsgCount,
+          isSelf: true,
+          isCreatorOrAdmin: false,
+          customTitle: '我',
+        );
+      }
+    }
 
     final list = byKey.values.toList();
     list.sort((a, b) {
@@ -1916,13 +2362,156 @@ class _TelegramScreenState extends State<TelegramScreen> {
     return list;
   }
 
+  void _ingestServerParticipants(
+    String accountId,
+    TelegramChat chat,
+    List<TelegramGroupParticipant> participants,
+    int totalCount, {
+    bool replaceExisting = false,
+  }) {
+    final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
+    final peerKey = '$accountId|$normPeer';
+    final chatTitle = _resolveDisplayChatTitle(chat).trim();
+    final selfIdentity =
+        _resolveSelfMemberIdentity(accountId, chatTitle: chatTitle);
+    if (totalCount > 0) {
+      final prev = _cachedAuthoritativeMemberCountByPeer[peerKey] ?? 0;
+      _cachedAuthoritativeMemberCountByPeer[peerKey] =
+          totalCount > prev ? totalCount : prev;
+    }
+    final learnedOnline =
+        widget.appState.api.learnedTelegramChatCounts[peerKey]?.onlineCount ?? 0;
+    if (learnedOnline > 0) {
+      _cachedAuthoritativeOnlineCountByPeer[peerKey] = learnedOnline;
+    }
+    if (participants.isEmpty) return;
+
+    final authMap = replaceExisting
+        ? <String, _TelegramGroupMember>{}
+        : (_cachedAuthoritativeGroupMembersByPeer[peerKey] ??
+            <String, _TelegramGroupMember>{});
+    for (final p in participants) {
+      if (p.peer.isNotEmpty &&
+          p.name.isNotEmpty &&
+          !TelegramChat.isRawPeerIdentifier(p.name)) {
+        widget.appState.registerTelegramChatTitle(
+          accountId,
+          p.peer,
+          p.name,
+        );
+      }
+      final isSelf = _isEntryMatchingSelf(
+        selfIdentity,
+        name: p.name,
+        peer: p.peer,
+        username: p.username,
+        explicitSelf: p.isSelf,
+      );
+      if (isSelf &&
+          p.name.isNotEmpty &&
+          !TelegramChat.isRawPeerIdentifier(p.name)) {
+        _learnedSelfRealNameByAccount[accountId] = p.name.trim();
+      }
+      _upsertGroupMemberEntry(
+        authMap,
+        name: p.name,
+        username: p.username,
+        peer: p.peer,
+        avatar: p.avatar,
+        date: p.isOnline
+            ? (DateTime.now().millisecondsSinceEpoch ~/ 1000)
+            : p.lastActiveDate,
+        isSelf: isSelf,
+        isCreatorOrAdmin: p.isCreatorOrAdmin,
+        customTitle: p.customTitle,
+        accountId: accountId,
+      );
+    }
+    _cachedAuthoritativeGroupMembersByPeer[peerKey] = authMap;
+    final curTotal = _cachedAuthoritativeMemberCountByPeer[peerKey] ?? 0;
+    if (authMap.length > curTotal) {
+      _cachedAuthoritativeMemberCountByPeer[peerKey] = authMap.length;
+    }
+  }
+
+  /// Queries backend `/api/telegram/members` (or cached inline participants) without
+  /// mutating message history or scroll offset. Safe to invoke immediately on chat selection.
+  Future<bool> _fetchAuthoritativeGroupMembersOnly(TelegramChat chat) async {
+    if (!_isGroupConversation(chat)) return false;
+    final reqAccountId = _activeAccountId;
+    final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
+    final peerKey = '$reqAccountId|$normPeer';
+    try {
+      final apiRes = await widget.appState.api.fetchTelegramGroupMembers(
+        accountId: reqAccountId,
+        peer: chat.peer,
+        limit: 200,
+        offset: 0,
+      );
+      if (apiRes.members.isNotEmpty || apiRes.totalCount > 0) {
+        _ingestServerParticipants(
+          reqAccountId,
+          chat,
+          apiRes.members,
+          apiRes.totalCount,
+          replaceExisting: apiRes.members.isNotEmpty,
+        );
+        _nextServerMemberOffsetByPeer[peerKey] = apiRes.members.length;
+        // For medium groups (201..600 members), fetch remaining participant pages automatically
+        if (apiRes.members.isNotEmpty &&
+            apiRes.totalCount > apiRes.members.length &&
+            apiRes.totalCount <= 600) {
+          var offset = apiRes.members.length;
+          for (var pageIdx = 0; pageIdx < 2 && offset < apiRes.totalCount; pageIdx++) {
+            final nextPage =
+                await widget.appState.api.fetchTelegramGroupMembers(
+              accountId: reqAccountId,
+              peer: chat.peer,
+              limit: 200,
+              offset: offset,
+            );
+            if (nextPage.members.isEmpty) break;
+            _ingestServerParticipants(
+              reqAccountId,
+              chat,
+              nextPage.members,
+              nextPage.totalCount,
+              replaceExisting: false,
+            );
+            offset += nextPage.members.length;
+            _nextServerMemberOffsetByPeer[peerKey] = offset;
+          }
+        }
+        if (mounted) setState(() {});
+        return apiRes.members.isNotEmpty;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  void _scheduleAutoGroupMemberHistoryScan(TelegramChat chat) {
+    _autoMemberScanTimer?.cancel();
+    if (!_isGroupConversation(chat)) return;
+    final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
+    final peerKey = '$_activeAccountId|$normPeer';
+    if (_cachedAuthoritativeGroupMembersByPeer.containsKey(peerKey)) return;
+    if (_deepestScannedMemberHistoryOffsetByPeer[peerKey] == 0) return;
+    if (_nextMessageOffset <= 0) return;
+    _autoMemberScanTimer = Timer(const Duration(milliseconds: 260), () {
+      if (!mounted || _isDisposing) return;
+      if (_selectedChat?.peer != chat.peer) return;
+      unawaited(_ensureGroupMembersPopulated(chat, maxHistoryPages: 12));
+    });
+  }
+
   /// Fetches official group participants from the backend (if supported) and
   /// automatically scans history pages in the background to discover all group members.
   Future<void> _ensureGroupMembersPopulated(
     TelegramChat chat, {
-    int maxHistoryPages = 8,
+    int maxHistoryPages = 12,
   }) async {
     if (!_isGroupConversation(chat)) return;
+    _autoMemberScanTimer?.cancel();
     final reqAccountId = _activeAccountId;
     final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
     final peerKey = '$reqAccountId|$normPeer';
@@ -1931,66 +2520,113 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
     try {
       // 1. Try native backend participants endpoint first
-      final apiRes = await widget.appState.api.fetchTelegramGroupMembers(
-        accountId: reqAccountId,
-        peer: chat.peer,
-        limit: 200,
-      );
-      if (apiRes.members.isNotEmpty) {
-        final map = _cachedDiscoveredGroupMembersByPeer.putIfAbsent(
-          peerKey,
-          () => <String, _TelegramGroupMember>{},
-        );
-        for (final p in apiRes.members) {
-          if (p.isSelf) continue;
-          if (p.peer.isNotEmpty && p.name.isNotEmpty) {
-            widget.appState.registerTelegramChatTitle(
-              reqAccountId,
-              p.peer,
-              p.name,
-            );
-          }
-          _upsertGroupMemberEntry(
-            map,
-            name: p.name,
-            peer: p.peer,
-            avatar: p.avatar,
-            date: p.isOnline
-                ? (DateTime.now().millisecondsSinceEpoch ~/ 1000)
-                : p.lastActiveDate,
-            isCreatorOrAdmin: p.isCreatorOrAdmin,
-            customTitle: p.customTitle,
-            accountId: reqAccountId,
-          );
-        }
-        if (mounted) setState(() {});
-        return;
-      }
+      final gotAuthMembers = await _fetchAuthoritativeGroupMembersOnly(chat);
+      if (gotAuthMembers) return;
 
       // 2. Fallback: deep-scan message history pages in the background without mutating
-      // the active scroll view if the user has switched chats, accumulating all members.
-      await _scanMoreGroupMembers(maxPages: maxHistoryPages);
+      // `_messages` or scroll offset, accumulating all real members cleanly.
+      await _scanMoreGroupMembers(
+        targetChat: chat,
+        maxPages: maxHistoryPages,
+      );
     } finally {
       _fetchingGroupMembersPeers.remove(peerKey);
     }
   }
 
-  /// Background-loads additional message history pages to discover more group members
-  /// when the user opens the Group Members panel or clicks "加载更多群成员".
-  Future<void> _scanMoreGroupMembers({int maxPages = 10}) async {
-    if (_isScanningMoreMembers ||
-        _nextMessageOffset <= 0 ||
-        _selectedChat == null) {
+  /// Background-loads additional participant pages (from `/api/telegram/members` if supported,
+  /// otherwise from `/api/telegram/messages` history without mutating `_messages` scroll state).
+  Future<void> _scanMoreGroupMembers({
+    TelegramChat? targetChat,
+    int maxPages = 12,
+  }) async {
+    final chat = targetChat ?? _selectedChat;
+    if (_isScanningMoreMembers || chat == null || !_isGroupConversation(chat)) {
       return;
     }
-    setState(() => _isScanningMoreMembers = true);
+    final reqAccountId = _activeAccountId;
+    final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
+    final peerKey = '$reqAccountId|$normPeer';
+
+    // Case A: Paginate next chunk of authoritative server members if available
+    if (_cachedAuthoritativeGroupMembersByPeer.containsKey(peerKey)) {
+      final total = _cachedAuthoritativeMemberCountByPeer[peerKey] ?? 0;
+      var curOffset = _nextServerMemberOffsetByPeer[peerKey] ??
+          (_cachedAuthoritativeGroupMembersByPeer[peerKey]?.length ?? 0);
+      if (curOffset >= total) return;
+      if (mounted) setState(() => _isScanningMoreMembers = true);
+      try {
+        final nextPage = await widget.appState.api.fetchTelegramGroupMembers(
+          accountId: reqAccountId,
+          peer: chat.peer,
+          limit: 200,
+          offset: curOffset,
+        );
+        if (nextPage.members.isNotEmpty) {
+          _ingestServerParticipants(
+            reqAccountId,
+            chat,
+            nextPage.members,
+            nextPage.totalCount,
+            replaceExisting: false,
+          );
+          _nextServerMemberOffsetByPeer[peerKey] =
+              curOffset + nextPage.members.length;
+        } else {
+          _cachedAuthoritativeMemberCountByPeer[peerKey] =
+              _cachedAuthoritativeGroupMembersByPeer[peerKey]?.length ?? 0;
+        }
+      } finally {
+        if (mounted) setState(() => _isScanningMoreMembers = false);
+      }
+      return;
+    }
+
+    // Case B: Non-destructive background history scan for member discovery
+    var scanOffset = _deepestScannedMemberHistoryOffsetByPeer[peerKey] ??
+        (_selectedChat?.peer == chat.peer ? _nextMessageOffset : 0);
+    if (scanOffset <= 0) return;
+
+    if (mounted) setState(() => _isScanningMoreMembers = true);
     try {
       for (int i = 0; i < maxPages; i++) {
-        if (!mounted || _nextMessageOffset <= 0 || _selectedChat == null) break;
-        final prevOffset = _nextMessageOffset;
-        await _loadMessages(loadOlder: true, silent: true);
-        if (_nextMessageOffset == prevOffset) break;
+        if (!mounted || _isDisposing || scanOffset <= 0) break;
+        final prevOffset = scanOffset;
+        final res = await widget.appState.api.fetchTelegramMessages(
+          accountId: reqAccountId,
+          peer: chat.peer,
+          offsetId: scanOffset,
+          limit: 100,
+          markRead: false,
+        );
+        if (res.messages.isNotEmpty) {
+          final normalized = res.messages
+              .map(
+                (m) => _normalizeIncomingMessageSender(
+                  chat,
+                  m,
+                  messagePool: res.messages,
+                ),
+              )
+              .toList();
+          _recordDiscoveredGroupMembers(
+            chat,
+            normalized,
+            accountId: reqAccountId,
+          );
+          if (mounted) setState(() {});
+        }
+        if (res.messages.isEmpty ||
+            res.nextOffset <= 1 ||
+            res.nextOffset >= prevOffset) {
+          scanOffset = 0;
+          _deepestScannedMemberHistoryOffsetByPeer[peerKey] = 0;
+          break;
+        }
+        scanOffset = res.nextOffset;
+        _deepestScannedMemberHistoryOffsetByPeer[peerKey] = scanOffset;
       }
+    } catch (_) {
     } finally {
       if (mounted) {
         setState(() => _isScanningMoreMembers = false);
@@ -2474,6 +3110,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _typingCancelTimer?.cancel();
     _voiceRecordTimer?.cancel();
     _voiceCallTimer?.cancel();
+    _autoMemberScanTimer?.cancel();
     _persistReadStateTimer?.cancel();
     if (_readStateDirty) {
       unawaited(_flushReadStateToPrefs());
@@ -4059,8 +4696,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
           (chat.date > cachedLastDate)) {
         unawaited(_loadMessages(loadOlder: false, silent: true));
       }
-      if (_showRightInfoPanel && _isGroupConversation(cleanChat)) {
-        unawaited(_ensureGroupMembersPopulated(cleanChat));
+      if (_isGroupConversation(cleanChat)) {
+        if (_showRightInfoPanel) {
+          unawaited(_ensureGroupMembersPopulated(cleanChat));
+        } else {
+          unawaited(_fetchAuthoritativeGroupMembersOnly(cleanChat));
+          _scheduleAutoGroupMemberHistoryScan(cleanChat);
+        }
       }
       return;
     }
@@ -4202,6 +4844,21 @@ class _TelegramScreenState extends State<TelegramScreen> {
       });
       _lastLoadOlderAt = DateTime.now();
       _saveCurrentChatToMemoryCache();
+      if (!loadOlder && !silent && _isGroupConversation(chat)) {
+        final inlineMembers = widget.appState.api.learnedTelegramGroupParticipants[
+            '$reqAccountId|${TelegramChat.normalizePeerIdentifier(chat.peer)}'];
+        if (inlineMembers != null && inlineMembers.isNotEmpty) {
+          _ingestServerParticipants(
+            reqAccountId,
+            chat,
+            inlineMembers,
+            0,
+            replaceExisting: true,
+          );
+        }
+        unawaited(_fetchAuthoritativeGroupMembersOnly(chat));
+        _scheduleAutoGroupMemberHistoryScan(chat);
+      }
       final isActivelyReadingNow =
           widget.appState.isTelegramViewActive &&
           widget.appState.isAppForeground &&
@@ -9878,8 +10535,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final isGroupChat = _isGroupConversation(chat);
     final groupMembers =
         isGroupChat ? _collectGroupMembers(chat) : const <_TelegramGroupMember>[];
-    final onlineMemberCount =
-        groupMembers.where((m) => m.isOnlineNow).length;
+    final effectiveGroupMemberCount = isGroupChat
+        ? _resolveEffectiveGroupMemberCount(chat, groupMembers)
+        : 0;
+    final onlineMemberCount = isGroupChat
+        ? _resolveEffectiveGroupOnlineCount(chat, groupMembers)
+        : 0;
 
     return Column(
       children: [
@@ -10026,10 +10687,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                             else
                                               '会话',
                                             if (isGroupChat &&
-                                                groupMembers.isNotEmpty)
+                                                effectiveGroupMemberCount > 0)
                                               onlineMemberCount > 0
-                                                  ? '${groupMembers.length} 位成员 ($onlineMemberCount 人在线)'
-                                                  : '${groupMembers.length} 位成员',
+                                                  ? '$effectiveGroupMemberCount 位成员 ($onlineMemberCount 人在线)'
+                                                  : '$effectiveGroupMemberCount 位成员',
                                             '${_messages.length} 条消息',
                                             if (videoCount > 0)
                                               '$videoCount 个视频',
@@ -10186,7 +10847,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                     ),
                                     const SizedBox(width: 10),
                                     Text(
-                                      '查看群成员 (${groupMembers.length})',
+                                      '查看群成员 ($effectiveGroupMemberCount)',
                                       style: TextStyle(
                                         fontSize: 13.5,
                                         fontWeight: FontWeight.w600,
@@ -10390,7 +11051,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                           const SizedBox(width: 6),
                           _buildTvFocusableActionChip(
                             icon: Icons.group_rounded,
-                            label: '成员 (${groupMembers.length})',
+                            label: '成员 ($effectiveGroupMemberCount)',
                             tooltip: '查看群成员列表',
                             textColor: (_showRightInfoPanel &&
                                     _rightInfoTab != 'media')
@@ -20017,7 +20678,14 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final isGroupChat = _isGroupConversation(chat);
     final groupMembers =
         isGroupChat ? _collectGroupMembers(chat) : const <_TelegramGroupMember>[];
-    final onlineCount = groupMembers.where((m) => m.isOnlineNow).length;
+    final effectiveGroupMemberCount = isGroupChat
+        ? _resolveEffectiveGroupMemberCount(chat, groupMembers)
+        : 0;
+    final onlineCount = isGroupChat
+        ? _resolveEffectiveGroupOnlineCount(chat, groupMembers)
+        : 0;
+    final canLoadMoreMembers = isGroupChat &&
+        _hasMoreGroupMembersToLoad(chat, groupMembers);
     final activeTab = isGroupChat
         ? (_rightInfoTab == 'media' ? 'media' : 'members')
         : 'media';
@@ -20030,6 +20698,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
             .where(
               (m) =>
                   m.name.toLowerCase().contains(memberQuery) ||
+                  m.username.toLowerCase().contains(memberQuery) ||
                   m.peer.toLowerCase().contains(memberQuery) ||
                   m.customTitle.toLowerCase().contains(memberQuery),
             )
@@ -20110,7 +20779,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 const SizedBox(height: 4),
                 Text(
                   isGroupChat
-                      ? '${chat.kind.isNotEmpty ? chat.kind : "群组"} · ${groupMembers.length} 位成员${onlineCount > 0 ? " ($onlineCount 人在线)" : ""}'
+                      ? '${chat.kind.isNotEmpty ? chat.kind : "群组"} · $effectiveGroupMemberCount 位成员${onlineCount > 0 ? " ($onlineCount 人在线)" : ""}'
                       : '${chat.kind.isNotEmpty ? chat.kind : "Telegram 会话"} · ID: ${chat.peer}',
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 12, color: tg.textSecondary),
@@ -20224,7 +20893,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                             ),
                             const SizedBox(width: 6),
                             Text(
-                              '成员 (${groupMembers.length})',
+                              '成员 ($effectiveGroupMemberCount)',
                               style: TextStyle(
                                 fontSize: 12.5,
                                 fontWeight: activeTab == 'members'
@@ -20370,7 +21039,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         vertical: 4,
                       ),
                       itemCount: filteredMembers.length +
-                          (_nextMessageOffset > 0 ? 1 : 0),
+                          (canLoadMoreMembers ? 1 : 0),
                       itemBuilder: (ctx, idx) {
                         if (idx == filteredMembers.length) {
                           return Padding(
@@ -20382,7 +21051,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
                               borderRadius: BorderRadius.circular(10),
                               onTap: _isScanningMoreMembers
                                   ? null
-                                  : () => _scanMoreGroupMembers(maxPages: 10),
+                                  : () => _scanMoreGroupMembers(
+                                        targetChat: chat,
+                                        maxPages: 12,
+                                      ),
                               child: Container(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 12,

@@ -77,7 +77,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
   bool _isFullscreenMode = false;
   bool _fullscreenControlsVisible = false;
   Timer? _fullscreenControlsTimer;
-  bool _mobileStageOsdVisible = false;
+  bool _mobileStageOsdVisible = true;
   Timer? _mobileStageOsdTimer;
   final FocusNode _fullscreenStageFocusNode =
       FocusNode(debugLabel: 'VodFullscreenStage');
@@ -270,6 +270,9 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
           _videoHeight = nextH;
         }
       });
+      if (firstFrame) {
+        _scheduleWindowedStageOsdAutoHide();
+      }
       if (_isFullscreenMode &&
           _fullscreenLandscapeOverride == null &&
           _isPortraitVideo != prevPortrait) {
@@ -1487,6 +1490,22 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     }
   }
 
+  void _scheduleWindowedStageOsdAutoHide() {
+    _mobileStageOsdTimer?.cancel();
+    _mobileStageOsdTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted && !_isSliderDragging && _player.state.playing) {
+        setState(() => _mobileStageOsdVisible = false);
+      }
+    });
+  }
+
+  void _pokeWindowedStageOsd() {
+    if (!_mobileStageOsdVisible && mounted) {
+      setState(() => _mobileStageOsdVisible = true);
+    }
+    _scheduleWindowedStageOsdAutoHide();
+  }
+
   void _toggleMobileStageOsd() {
     _mobileStageOsdTimer?.cancel();
     final next = !_mobileStageOsdVisible;
@@ -1494,11 +1513,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       setState(() => _mobileStageOsdVisible = next);
     }
     if (next) {
-      _mobileStageOsdTimer = Timer(const Duration(seconds: 4), () {
-        if (mounted) {
-          setState(() => _mobileStageOsdVisible = false);
-        }
-      });
+      _scheduleWindowedStageOsdAutoHide();
     }
   }
 
@@ -1562,11 +1577,15 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       _startupWatchdogTimer?.cancel();
       if ((!_hasRenderedFirstFrame || _playError != null || _isResolvingPlay) &&
           mounted) {
+        final wasFirst = !_hasRenderedFirstFrame;
         setState(() {
           _hasRenderedFirstFrame = true;
           _playError = null;
           _isResolvingPlay = false;
         });
+        if (wasFirst) {
+          _scheduleWindowedStageOsdAutoHide();
+        }
       }
       if ((pos - _lastValidPosition).inSeconds.abs() >= 3) {
         _prematureEofRecoveryCount = 0;
@@ -4093,9 +4112,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                         CrossAxisAlignment.start,
                                     children: [
                                       _buildVideoPlayerStage(),
-                                      const SizedBox(height: 6),
-                                      _buildInteractiveProgressBar(),
-                                      const SizedBox(height: 10),
+                                      const SizedBox(height: 12),
                                       _buildPlayerToolbar(),
                                       const SizedBox(height: 16),
                                       _buildMetadataPanel(),
@@ -4201,7 +4218,6 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                     return Column(
                       children: [
                         _buildVideoPlayerStage(fullBleed: true),
-                        _buildMobileCompactTransportBar(),
                         Expanded(
                           child: SingleChildScrollView(
                             padding: const EdgeInsets.fromLTRB(12, 10, 12, 20),
@@ -4908,6 +4924,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     required VoidCallback? onPressed,
     String? tooltip,
     bool isPrimary = false,
+    bool overlayStyle = false,
     bool showLabel = true,
     bool autofocus = false,
     FocusNode? focusNode,
@@ -4919,6 +4936,8 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       onFocusChange: (focused) {
         if (focused && _isFullscreenMode) {
           _pokeFullscreenControls();
+        } else if (focused && overlayStyle) {
+          _pokeWindowedStageOsd();
         }
         if (mounted) setState(() {});
       },
@@ -4927,7 +4946,11 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
           return KeyEventResult.ignored;
         }
         if (event is KeyDownEvent) {
-          if (_isFullscreenMode) _pokeFullscreenControls();
+          if (_isFullscreenMode) {
+            _pokeFullscreenControls();
+          } else if (overlayStyle) {
+            _pokeWindowedStageOsd();
+          }
           if (event.logicalKey == LogicalKeyboardKey.select ||
               event.logicalKey == LogicalKeyboardKey.enter ||
               event.logicalKey == LogicalKeyboardKey.numpadEnter ||
@@ -4942,12 +4965,28 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       child: Builder(
         builder: (ctx) {
           final hasFocus = Focus.of(ctx).hasPrimaryFocus;
+          final fgColor = hasFocus
+              ? Colors.white
+              : (isPrimary
+                  ? VideoPlatformTheme.accent
+                  : (overlayStyle
+                      ? Colors.white
+                      : VideoPlatformTheme.textPrimary));
           return Tooltip(
             message: tooltip ?? label,
             child: InkWell(
               canRequestFocus: false,
               borderRadius: BorderRadius.circular(6),
-              onTap: onPressed,
+              onTap: onPressed == null
+                  ? null
+                  : () {
+                      if (_isFullscreenMode) {
+                        _pokeFullscreenControls();
+                      } else if (overlayStyle) {
+                        _pokeWindowedStageOsd();
+                      }
+                      onPressed();
+                    },
               child: Container(
                 padding: EdgeInsets.symmetric(
                   horizontal: showLabel ? 10 : 8,
@@ -4957,15 +4996,20 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                   color: hasFocus
                       ? VideoPlatformTheme.accent
                       : (isPrimary
-                          ? VideoPlatformTheme.accent.withValues(alpha: 0.16)
-                          : VideoPlatformTheme.bgCard),
+                          ? VideoPlatformTheme.accent
+                              .withValues(alpha: overlayStyle ? 0.22 : 0.16)
+                          : (overlayStyle
+                              ? const Color(0x8C0B121D)
+                              : VideoPlatformTheme.bgCard)),
                   borderRadius: BorderRadius.circular(6),
                   border: Border.all(
                     color: hasFocus
                         ? Colors.white
                         : (isPrimary
                             ? VideoPlatformTheme.accent
-                            : VideoPlatformTheme.borderSubtle),
+                            : (overlayStyle
+                                ? Colors.white24
+                                : VideoPlatformTheme.borderSubtle)),
                     width: hasFocus ? 2.0 : 1.0,
                   ),
                   boxShadow: hasFocus
@@ -4985,11 +5029,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                     Icon(
                       icon,
                       size: 18,
-                      color: hasFocus
-                          ? Colors.white
-                          : (isPrimary
-                              ? VideoPlatformTheme.accent
-                              : VideoPlatformTheme.textPrimary),
+                      color: fgColor,
                     ),
                     if (showLabel) ...[
                       const SizedBox(width: 5),
@@ -4999,11 +5039,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                           fontSize: 12,
                           fontWeight:
                               hasFocus || isPrimary ? FontWeight.w700 : FontWeight.w500,
-                          color: hasFocus
-                              ? Colors.white
-                              : (isPrimary
-                                  ? VideoPlatformTheme.accent
-                                  : VideoPlatformTheme.textPrimary),
+                          color: fgColor,
                         ),
                       ),
                     ],
@@ -5020,7 +5056,9 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
   Widget _buildInteractiveProgressBar({
     bool fullBleed = false,
     bool isFullscreen = false,
+    bool overlayOnStage = false,
   }) {
+    final useOverlay = isFullscreen || overlayOnStage;
     return StreamBuilder<Duration>(
       stream: _player.stream.position,
       initialData: _player.state.position,
@@ -5042,17 +5080,30 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                     : rawPos.inSeconds.toDouble().clamp(0.0, maxSec));
 
             return Container(
-              padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
+              padding: useOverlay
+                  ? const EdgeInsets.fromLTRB(12, 16, 12, 10)
+                  : const EdgeInsets.fromLTRB(10, 6, 10, 8),
               decoration: BoxDecoration(
-                color: isFullscreen
-                    ? const Color(0xEE090E14)
-                    : VideoPlatformTheme.bgElevated,
-                borderRadius: (fullBleed || isFullscreen)
+                gradient: useOverlay
+                    ? const LinearGradient(
+                        begin: Alignment.bottomCenter,
+                        end: Alignment.topCenter,
+                        colors: [
+                          Color(0xF0060A12),
+                          Color(0xBD060A12),
+                          Color(0x00060A12),
+                        ],
+                      )
+                    : null,
+                color: useOverlay ? null : VideoPlatformTheme.bgElevated,
+                borderRadius: (fullBleed || useOverlay)
                     ? BorderRadius.zero
                     : BorderRadius.circular(6),
-                border: Border.all(
-                  color: VideoPlatformTheme.borderSubtle,
-                ),
+                border: useOverlay
+                    ? null
+                    : Border.all(
+                        color: VideoPlatformTheme.borderSubtle,
+                      ),
               ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -5062,6 +5113,8 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                     onFocusChange: (focused) {
                       if (focused && _isFullscreenMode) {
                         _pokeFullscreenControls();
+                      } else if (focused && overlayOnStage) {
+                        _pokeWindowedStageOsd();
                       }
                       if (mounted) setState(() {});
                     },
@@ -5070,7 +5123,11 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                         return KeyEventResult.ignored;
                       }
                       if (event is KeyDownEvent || event is KeyRepeatEvent) {
-                        if (_isFullscreenMode) _pokeFullscreenControls();
+                        if (_isFullscreenMode) {
+                          _pokeFullscreenControls();
+                        } else if (overlayOnStage) {
+                          _pokeWindowedStageOsd();
+                        }
                         if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
                           _rewindSeconds(15);
                           return KeyEventResult.handled;
@@ -5144,7 +5201,9 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                   fontWeight: FontWeight.w600,
                                   color: hasBarFocus
                                       ? VideoPlatformTheme.accent
-                                      : VideoPlatformTheme.textPrimary,
+                                      : (useOverlay
+                                          ? Colors.white
+                                          : VideoPlatformTheme.textPrimary),
                                 ),
                               ),
                               Expanded(
@@ -5162,8 +5221,9 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                       ),
                                       activeTrackColor:
                                           VideoPlatformTheme.accent,
-                                      inactiveTrackColor:
-                                          VideoPlatformTheme.borderStrong,
+                                      inactiveTrackColor: useOverlay
+                                          ? Colors.white24
+                                          : VideoPlatformTheme.borderStrong,
                                       thumbColor: Colors.white,
                                     ),
                                     child: Slider(
@@ -5171,6 +5231,11 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                       min: 0.0,
                                       max: maxSec,
                                       onChangeStart: (val) {
+                                        if (isFullscreen) {
+                                          _fullscreenControlsTimer?.cancel();
+                                        } else {
+                                          _mobileStageOsdTimer?.cancel();
+                                        }
                                         setState(() {
                                           _isSliderDragging = true;
                                           _sliderPreviewSeconds = val;
@@ -5190,6 +5255,11 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                         _player.seek(
                                           Duration(seconds: val.round()),
                                         );
+                                        if (isFullscreen) {
+                                          _pokeFullscreenControls();
+                                        } else if (overlayOnStage) {
+                                          _pokeWindowedStageOsd();
+                                        }
                                       },
                                     ),
                                   ),
@@ -5210,7 +5280,9 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                         ),
                                   style: TextStyle(
                                     fontSize: 12,
-                                    color: VideoPlatformTheme.textSecondary,
+                                    color: useOverlay
+                                        ? Colors.white70
+                                        : VideoPlatformTheme.textSecondary,
                                     fontFeatures: const [
                                       FontFeature.tabularFigures(),
                                     ],
@@ -5221,7 +5293,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               PlayerVolumeControl(
                                 player: _player,
                                 compact: true,
-                                overlayStyle: isFullscreen,
+                                overlayStyle: useOverlay,
                                 sliderWidth:
                                     MediaQuery.sizeOf(context).width < 720
                                         ? 52
@@ -5277,6 +5349,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                     focusNode: isFullscreen
                                         ? _fullscreenPlayBtnFocusNode
                                         : _windowedPlayBtnFocusNode,
+                                    overlayStyle: useOverlay,
                                     icon: playing
                                         ? Icons.pause_rounded
                                         : Icons.play_arrow_rounded,
@@ -5288,6 +5361,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               ),
                               const SizedBox(width: 8),
                               _buildTvFocusableControlBtn(
+                                overlayStyle: useOverlay,
                                 icon: Icons.replay_10_rounded,
                                 label: '快退15s',
                                 tooltip: '快退 15 秒',
@@ -5295,6 +5369,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               ),
                               const SizedBox(width: 8),
                               _buildTvFocusableControlBtn(
+                                overlayStyle: useOverlay,
                                 icon: Icons.forward_10_rounded,
                                 label: '快进15s',
                                 tooltip: '快进 15 秒',
@@ -5305,6 +5380,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               ),
                               const SizedBox(width: 8),
                               _buildTvFocusableControlBtn(
+                                overlayStyle: useOverlay,
                                 icon: Icons.skip_next_rounded,
                                 label: '跳广告+30s',
                                 tooltip: '快进跳过 30 秒广告',
@@ -5316,6 +5392,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                   )) ...[
                                 const SizedBox(width: 8),
                                 _buildTvFocusableControlBtn(
+                                  overlayStyle: useOverlay,
                                   icon: Icons.skip_next_outlined,
                                   label: '下一集',
                                   tooltip: '播放下一集',
@@ -5326,6 +5403,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                   _detail!.playGroups.isNotEmpty) ...[
                                 const SizedBox(width: 8),
                                 _buildTvFocusableControlBtn(
+                                  overlayStyle: useOverlay,
                                   icon: Icons.playlist_play_rounded,
                                   label: '选集/线路',
                                   tooltip: '弹窗选择剧集或切换播放线路',
@@ -5335,6 +5413,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               if (isFullscreen) ...[
                                 const SizedBox(width: 8),
                                 _buildTvFocusableControlBtn(
+                                  overlayStyle: useOverlay,
                                   icon: Icons.swap_horiz_rounded,
                                   label: '换源',
                                   tooltip: '跨站点智能切换同名片源',
@@ -5343,6 +5422,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               ],
                               const SizedBox(width: 8),
                               _buildTvFocusableControlBtn(
+                                overlayStyle: useOverlay,
                                 icon: Icons.surround_sound_rounded,
                                 label: '音轨',
                                 tooltip: '弹出列表选择音轨与声道',
@@ -5350,6 +5430,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               ),
                               const SizedBox(width: 8),
                               _buildTvFocusableControlBtn(
+                                overlayStyle: useOverlay,
                                 icon: Icons.subtitles_rounded,
                                 label: '字幕',
                                 tooltip: '弹出列表选择内嵌或外挂字幕',
@@ -5359,6 +5440,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               ),
                               const SizedBox(width: 8),
                               _buildTvFocusableControlBtn(
+                                overlayStyle: useOverlay,
                                 icon: Icons.speed_rounded,
                                 label: _playbackSpeed == 1.0
                                     ? '倍速'
@@ -5370,6 +5452,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               if (Platform.isAndroid) ...[
                                 const SizedBox(width: 8),
                                 _buildTvFocusableControlBtn(
+                                  overlayStyle: useOverlay,
                                   icon: Icons.bolt_rounded,
                                   label: 'Exo硬解',
                                   tooltip: '使用内嵌 ExoPlayer 零拷贝硬解全屏播放',
@@ -5380,6 +5463,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               ],
                               const SizedBox(width: 8),
                               _buildTvFocusableControlBtn(
+                                overlayStyle: useOverlay,
                                 icon: _videoAspectMode == 'cover'
                                     ? Icons.crop_free_rounded
                                     : Icons.aspect_ratio_rounded,
@@ -5396,6 +5480,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                   !widget.appState.tvMode) ...[
                                 const SizedBox(width: 8),
                                 _buildTvFocusableControlBtn(
+                                  overlayStyle: useOverlay,
                                   icon: Icons.screen_rotation_rounded,
                                   label: '横竖屏',
                                   tooltip: '手动切换横屏全屏 / 竖屏全屏',
@@ -5415,7 +5500,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                 selected115Url: _using115Direct
                                     ? _activeStreamUrl
                                     : null,
-                                overlayStyle: isFullscreen,
+                                overlayStyle: useOverlay,
                                 compact: true,
                                 onResolved: _applyResolved115Stream,
                               ),
@@ -5423,7 +5508,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               VideoProxyNodeSelector(
                                 proxyService: widget.appState.proxyService,
                                 scenario: RequestScenario.vodStream,
-                                overlayStyle: isFullscreen,
+                                overlayStyle: useOverlay,
                                 compact: true,
                                 onProxyChanged: _onProxyNodeSwitched,
                               ),
@@ -5432,7 +5517,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                 proxyService: widget.appState.proxyService,
                                 scenario: RequestScenario.vodStream,
                                 isShowingStats: _showProxyStatsOverlay,
-                                overlayStyle: isFullscreen,
+                                overlayStyle: useOverlay,
                                 compact: true,
                                 onToggle: () {
                                   setState(() {
@@ -5447,6 +5532,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                       ),
                       const SizedBox(width: 8),
                       _buildTvFocusableControlBtn(
+                        overlayStyle: useOverlay,
                         icon: isFullscreen
                             ? Icons.fullscreen_exit_rounded
                             : Icons.fullscreen_rounded,
@@ -5487,10 +5573,6 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         : (_videoAspectMode == '4:3' ? 4 / 3 : null);
 
     final screenSize = MediaQuery.sizeOf(context);
-    final isMobilePortrait =
-        screenSize.height >= screenSize.width &&
-        (screenSize.width < 680 ||
-            (screenSize.width < 860 && !widget.appState.tvMode));
     // Larger video window on mobile portrait:
     // - For portrait/vertical videos (9:16), expand up to 52% of screen height.
     // - For standard/landscape videos, use at least 35% of screen height (or 16:9 width), up to 420px.
@@ -5662,7 +5744,9 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
               final showStageOsd = isFullscreen
                   ? (_fullscreenControlsVisible && !_isFullscreenLocked)
                   : (!widget.appState.tvMode &&
-                      (!isMobilePortrait || _mobileStageOsdVisible));
+                      (_mobileStageOsdVisible ||
+                          _isSliderDragging ||
+                          (_hasRenderedFirstFrame && !_player.state.playing)));
               final qualityBadge = _videoQualityBadge();
               return Stack(
                 fit: StackFit.expand,
@@ -6408,61 +6492,114 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       child: Builder(
         builder: (ctx) {
           final hasStageFocus = Focus.of(ctx).hasPrimaryFocus;
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              stageContent,
-              if (hasStageFocus && !isFullscreen)
-                IgnorePointer(
-                  child: Container(
-                    decoration: BoxDecoration(
-                      borderRadius: fullBleed
-                          ? BorderRadius.zero
-                          : BorderRadius.circular(6),
-                      border: Border.all(
-                        color: VideoPlatformTheme.accent,
-                        width: 2.5,
-                      ),
-                    ),
-                    alignment: Alignment.bottomLeft,
-                    padding: const EdgeInsets.all(12),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 5,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xDD090E14),
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(color: VideoPlatformTheme.accent),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            _isFullscreenMode
-                                ? Icons.play_circle_fill_rounded
-                                : Icons.fullscreen_rounded,
-                            size: 16,
-                            color: VideoPlatformTheme.accent,
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            _isFullscreenMode
-                                ? '按确认键(OK)暂停/播放 · 左右键快退/快进 · 返回键退出全屏'
-                                : '按确认键(OK)全屏放大播放 · 左右键快退/快进 15s',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
+          return MouseRegion(
+            onEnter: (_) {
+              if (!isFullscreen && !widget.appState.tvMode) {
+                _pokeWindowedStageOsd();
+              }
+            },
+            onHover: (_) {
+              if (!isFullscreen && !widget.appState.tvMode) {
+                _pokeWindowedStageOsd();
+              }
+            },
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                stageContent,
+                if (!isFullscreen && !widget.appState.tvMode)
+                  StreamBuilder<bool>(
+                    stream: _player.stream.playing,
+                    initialData: _player.state.playing,
+                    builder: (_, playSnap) {
+                      final isPlayingNow = playSnap.data ?? false;
+                      final showOverlayControls = _mobileStageOsdVisible ||
+                          _isSliderDragging ||
+                          (_hasRenderedFirstFrame && !isPlayingNow);
+                      final useCompactOverlay =
+                          fullBleed || screenSize.width < 720;
+                      return Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: IgnorePointer(
+                          ignoring: !showOverlayControls,
+                          child: AnimatedOpacity(
+                            opacity: showOverlayControls ? 1.0 : 0.0,
+                            duration: const Duration(milliseconds: 180),
+                            child: ClipRRect(
+                              borderRadius: fullBleed
+                                  ? BorderRadius.zero
+                                  : const BorderRadius.vertical(
+                                      bottom: Radius.circular(6),
+                                    ),
+                              child: FocusTraversalGroup(
+                                child: useCompactOverlay
+                                    ? _buildMobileCompactTransportBar(
+                                        overlayOnStage: true,
+                                      )
+                                    : _buildInteractiveProgressBar(
+                                        overlayOnStage: true,
+                                      ),
+                              ),
                             ),
                           ),
-                        ],
+                        ),
+                      );
+                    },
+                  ),
+                if (hasStageFocus && !isFullscreen)
+                  IgnorePointer(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        borderRadius: fullBleed
+                            ? BorderRadius.zero
+                            : BorderRadius.circular(6),
+                        border: Border.all(
+                          color: VideoPlatformTheme.accent,
+                          width: 2.5,
+                        ),
+                      ),
+                      alignment: Alignment.bottomLeft,
+                      padding: const EdgeInsets.all(12),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xDD090E14),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: VideoPlatformTheme.accent),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              _isFullscreenMode
+                                  ? Icons.play_circle_fill_rounded
+                                  : Icons.fullscreen_rounded,
+                              size: 16,
+                              color: VideoPlatformTheme.accent,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              _isFullscreenMode
+                                  ? '按确认键(OK)暂停/播放 · 左右键快退/快进 · 返回键退出全屏'
+                                  : '按确认键(OK)全屏放大播放 · 左右键快退/快进 15s',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
-                ),
-            ],
+              ],
+            ),
           );
         },
       ),
@@ -6484,7 +6621,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     );
   }
 
-  Widget _buildMobileCompactTransportBar() {
+  Widget _buildMobileCompactTransportBar({bool overlayOnStage = false}) {
     return StreamBuilder<Duration>(
       stream: _player.stream.position,
       initialData: _player.state.position,
@@ -6507,14 +6644,41 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                     : rawPos.inSeconds.toDouble().clamp(0.0, maxSec));
             final hasMultipleEps = _detail != null &&
                 _detail!.playGroups.any((g) => g.episodes.length > 1);
+            final primaryFg =
+                overlayOnStage ? Colors.white : VideoPlatformTheme.textPrimary;
+            final secondaryFg = overlayOnStage
+                ? Colors.white.withValues(alpha: 0.88)
+                : VideoPlatformTheme.textSecondary;
+            final pillBg = overlayOnStage
+                ? const Color(0x8C0B121D)
+                : VideoPlatformTheme.bgCard;
+            final pillBorder = overlayOnStage
+                ? Colors.white24
+                : VideoPlatformTheme.borderSubtle;
 
             return Container(
-              padding: const EdgeInsets.fromLTRB(12, 4, 8, 6),
+              padding: overlayOnStage
+                  ? const EdgeInsets.fromLTRB(10, 14, 10, 8)
+                  : const EdgeInsets.fromLTRB(12, 4, 8, 6),
               decoration: BoxDecoration(
-                color: VideoPlatformTheme.bgElevated,
-                border: Border(
-                  bottom: BorderSide(color: VideoPlatformTheme.borderSubtle),
-                ),
+                gradient: overlayOnStage
+                    ? const LinearGradient(
+                        begin: Alignment.bottomCenter,
+                        end: Alignment.topCenter,
+                        colors: [
+                          Color(0xF005080F),
+                          Color(0xBA05080F),
+                          Color(0x0005080F),
+                        ],
+                      )
+                    : null,
+                color: overlayOnStage ? null : VideoPlatformTheme.bgElevated,
+                border: overlayOnStage
+                    ? null
+                    : Border(
+                        bottom:
+                            BorderSide(color: VideoPlatformTheme.borderSubtle),
+                      ),
               ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -6529,7 +6693,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w600,
-                            color: VideoPlatformTheme.textPrimary,
+                            color: primaryFg,
                           ),
                         ),
                         Expanded(
@@ -6544,8 +6708,9 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                   overlayRadius: 12.0,
                                 ),
                                 activeTrackColor: VideoPlatformTheme.accent,
-                                inactiveTrackColor:
-                                    VideoPlatformTheme.borderStrong,
+                                inactiveTrackColor: overlayOnStage
+                                    ? Colors.white24
+                                    : VideoPlatformTheme.borderStrong,
                                 thumbColor: Colors.white,
                               ),
                               child: Slider(
@@ -6553,6 +6718,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                 min: 0.0,
                                 max: maxSec,
                                 onChangeStart: (val) {
+                                  _mobileStageOsdTimer?.cancel();
                                   setState(() {
                                     _isSliderDragging = true;
                                     _sliderPreviewSeconds = val;
@@ -6570,15 +6736,21 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                     _sliderPreviewSeconds = val;
                                   });
                                   _player.seek(Duration(seconds: val.round()));
+                                  if (overlayOnStage) {
+                                    _pokeWindowedStageOsd();
+                                  }
                                 },
                               ),
                             ),
                           ),
                         ),
                         GestureDetector(
-                          onTap: () => setState(
-                            () => _showRemainingTime = !_showRemainingTime,
-                          ),
+                          onTap: () {
+                            if (overlayOnStage) _pokeWindowedStageOsd();
+                            setState(
+                              () => _showRemainingTime = !_showRemainingTime,
+                            );
+                          },
                           child: Text(
                             _showRemainingTime && rawDur.inSeconds > 0
                                 ? '-${_formatDurationLabel((rawDur.inSeconds - curSec.round()).clamp(0, rawDur.inSeconds))}'
@@ -6589,7 +6761,9 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                   ),
                             style: TextStyle(
                               fontSize: 11,
-                              color: VideoPlatformTheme.textMuted,
+                              color: overlayOnStage
+                                  ? Colors.white70
+                                  : VideoPlatformTheme.textMuted,
                               fontFeatures: const [
                                 FontFeature.tabularFigures(),
                               ],
@@ -6600,7 +6774,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                     ),
                   ),
                   const SizedBox(height: 2),
-                  // Row 2: Clean 1-row mobile transport strip
+                  // Row 2: Clean 1-row mobile transport strip on video window
                   SizedBox(
                     height: 34,
                     child: Row(
@@ -6612,7 +6786,10 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                             final playing = playSnap.data ?? false;
                             return InkWell(
                               borderRadius: BorderRadius.circular(16),
-                              onTap: () => _player.playOrPause(),
+                              onTap: () {
+                                _player.playOrPause();
+                                if (overlayOnStage) _pokeWindowedStageOsd();
+                              },
                               child: Padding(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 6,
@@ -6623,7 +6800,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                       ? Icons.pause_rounded
                                       : Icons.play_arrow_rounded,
                                   size: 24,
-                                  color: VideoPlatformTheme.textPrimary,
+                                  color: primaryFg,
                                 ),
                               ),
                             );
@@ -6632,7 +6809,10 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                         if (hasMultipleEps)
                           InkWell(
                             borderRadius: BorderRadius.circular(16),
-                            onTap: _playNextEpisodeIfAvailable,
+                            onTap: () {
+                              if (overlayOnStage) _pokeWindowedStageOsd();
+                              _playNextEpisodeIfAvailable();
+                            },
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 6,
@@ -6641,209 +6821,230 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               child: Icon(
                                 Icons.skip_next_rounded,
                                 size: 22,
-                                color: VideoPlatformTheme.textPrimary,
+                                color: primaryFg,
                               ),
                             ),
                           ),
                         const SizedBox(width: 4),
-                        InkWell(
-                          borderRadius: BorderRadius.circular(14),
-                          onTap: () => _skipForwardSeconds(30),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: VideoPlatformTheme.bgCard,
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(
-                                color: VideoPlatformTheme.borderSubtle,
-                              ),
-                            ),
+                        Expanded(
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(
-                                  Icons.fast_forward_rounded,
-                                  size: 13,
-                                  color: VideoPlatformTheme.accent,
+                                InkWell(
+                                  borderRadius: BorderRadius.circular(14),
+                                  onTap: () {
+                                    if (overlayOnStage) _pokeWindowedStageOsd();
+                                    _skipForwardSeconds(30);
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: pillBg,
+                                      borderRadius: BorderRadius.circular(14),
+                                      border: Border.all(color: pillBorder),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.fast_forward_rounded,
+                                          size: 13,
+                                          color: VideoPlatformTheme.accent,
+                                        ),
+                                        const SizedBox(width: 3),
+                                        Text(
+                                          '跳广告+30s',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                            color: primaryFg,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
                                 ),
-                                const SizedBox(width: 3),
-                                Text(
-                                  '跳广告+30s',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                    color: VideoPlatformTheme.textPrimary,
+                                const SizedBox(width: 6),
+                                PlayerVolumeControl(
+                                  player: _player,
+                                  compact: true,
+                                  overlayStyle: overlayOnStage,
+                                  sliderWidth: 44,
+                                  showPercentage: false,
+                                  onVolumeChanged: (val) {
+                                    if (overlayOnStage) _pokeWindowedStageOsd();
+                                    if (mounted) {
+                                      setState(() => _volumePercent = val);
+                                    }
+                                  },
+                                ),
+                                const SizedBox(width: 4),
+                                // Audio track pop-up list pill
+                                InkWell(
+                                  borderRadius: BorderRadius.circular(12),
+                                  onTap: () {
+                                    if (overlayOnStage) _pokeWindowedStageOsd();
+                                    _showVodAudioTrackSelectorDialog();
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7,
+                                      vertical: 4,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: pillBg,
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(color: pillBorder),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.surround_sound_rounded,
+                                          size: 13,
+                                          color: VideoPlatformTheme.accent,
+                                        ),
+                                        const SizedBox(width: 2),
+                                        Text(
+                                          '音轨',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                            color: secondaryFg,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                // Subtitle pop-up list pill
+                                InkWell(
+                                  borderRadius: BorderRadius.circular(12),
+                                  onTap: () {
+                                    if (overlayOnStage) _pokeWindowedStageOsd();
+                                    _showVodSubtitleSelectorSheet();
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7,
+                                      vertical: 4,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: pillBg,
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(color: pillBorder),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.subtitles_rounded,
+                                          size: 13,
+                                          color: VideoPlatformTheme.accent,
+                                        ),
+                                        const SizedBox(width: 2),
+                                        Text(
+                                          '字幕',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                            color: secondaryFg,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                // Aspect ratio / Fit-Cover quick toggle pill
+                                InkWell(
+                                  borderRadius: BorderRadius.circular(12),
+                                  onTap: () {
+                                    if (overlayOnStage) _pokeWindowedStageOsd();
+                                    _cycleVideoAspectMode();
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7,
+                                      vertical: 4,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: _videoAspectMode != 'fit'
+                                          ? VideoPlatformTheme.accent
+                                              .withValues(alpha: 0.22)
+                                          : pillBg,
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(
+                                        color: _videoAspectMode != 'fit'
+                                            ? VideoPlatformTheme.accent
+                                            : pillBorder,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      _videoAspectMode == 'fit'
+                                          ? '适应'
+                                          : (_videoAspectMode == 'cover'
+                                              ? '铺满'
+                                              : _videoAspectMode),
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                        color: _videoAspectMode != 'fit'
+                                            ? VideoPlatformTheme.accent
+                                            : secondaryFg,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 5),
+                                // Speed selector pill (VidHub sheet)
+                                InkWell(
+                                  borderRadius: BorderRadius.circular(12),
+                                  onTap: () {
+                                    if (overlayOnStage) _pokeWindowedStageOsd();
+                                    _showVodSpeedSelectorSheet();
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 4,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: _playbackSpeed != 1.0
+                                          ? VideoPlatformTheme.accent
+                                              .withValues(alpha: 0.22)
+                                          : pillBg,
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(
+                                        color: _playbackSpeed != 1.0
+                                            ? VideoPlatformTheme.accent
+                                            : pillBorder,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      '${_playbackSpeed}x',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: _playbackSpeed != 1.0
+                                            ? VideoPlatformTheme.accent
+                                            : secondaryFg,
+                                      ),
+                                    ),
                                   ),
                                 ),
                               ],
-                            ),
-                          ),
-                        ),
-                        const Spacer(),
-                        PlayerVolumeControl(
-                          player: _player,
-                          compact: true,
-                          sliderWidth: 44,
-                          showPercentage: false,
-                          onVolumeChanged: (val) {
-                            if (mounted) {
-                              setState(() => _volumePercent = val);
-                            }
-                          },
-                        ),
-                        const SizedBox(width: 4),
-                        // Audio track pop-up list pill
-                        InkWell(
-                          borderRadius: BorderRadius.circular(12),
-                          onTap: _showVodAudioTrackSelectorDialog,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 4,
-                            ),
-                            decoration: BoxDecoration(
-                              color: VideoPlatformTheme.bgCard,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: VideoPlatformTheme.borderSubtle,
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  Icons.surround_sound_rounded,
-                                  size: 13,
-                                  color: VideoPlatformTheme.accent,
-                                ),
-                                const SizedBox(width: 2),
-                                Text(
-                                  '音轨',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                    color: VideoPlatformTheme.textSecondary,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        // Subtitle pop-up list pill
-                        InkWell(
-                          borderRadius: BorderRadius.circular(12),
-                          onTap: _showVodSubtitleSelectorSheet,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 4,
-                            ),
-                            decoration: BoxDecoration(
-                              color: VideoPlatformTheme.bgCard,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: VideoPlatformTheme.borderSubtle,
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  Icons.subtitles_rounded,
-                                  size: 13,
-                                  color: VideoPlatformTheme.accent,
-                                ),
-                                const SizedBox(width: 2),
-                                Text(
-                                  '字幕',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                    color: VideoPlatformTheme.textSecondary,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        // Aspect ratio / Fit-Cover quick toggle pill
-                        InkWell(
-                          borderRadius: BorderRadius.circular(12),
-                          onTap: _cycleVideoAspectMode,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 4,
-                            ),
-                            decoration: BoxDecoration(
-                              color: _videoAspectMode != 'fit'
-                                  ? VideoPlatformTheme.accent
-                                      .withValues(alpha: 0.16)
-                                  : VideoPlatformTheme.bgCard,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: _videoAspectMode != 'fit'
-                                    ? VideoPlatformTheme.accent
-                                    : VideoPlatformTheme.borderSubtle,
-                              ),
-                            ),
-                            child: Text(
-                              _videoAspectMode == 'fit'
-                                  ? '适应'
-                                  : (_videoAspectMode == 'cover'
-                                      ? '铺满'
-                                      : _videoAspectMode),
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                color: _videoAspectMode != 'fit'
-                                    ? VideoPlatformTheme.accent
-                                    : VideoPlatformTheme.textSecondary,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 5),
-                        // Speed selector pill (VidHub sheet)
-                        InkWell(
-                          borderRadius: BorderRadius.circular(12),
-                          onTap: _showVodSpeedSelectorSheet,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 4,
-                            ),
-                            decoration: BoxDecoration(
-                              color: _playbackSpeed != 1.0
-                                  ? VideoPlatformTheme.accent
-                                      .withValues(alpha: 0.16)
-                                  : VideoPlatformTheme.bgCard,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: _playbackSpeed != 1.0
-                                    ? VideoPlatformTheme.accent
-                                    : VideoPlatformTheme.borderSubtle,
-                              ),
-                            ),
-                            child: Text(
-                              '${_playbackSpeed}x',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                                color: _playbackSpeed != 1.0
-                                    ? VideoPlatformTheme.accent
-                                    : VideoPlatformTheme.textSecondary,
-                              ),
                             ),
                           ),
                         ),
                         const SizedBox(width: 6),
-                        // Fullscreen button
+                        // Fullscreen button pinned on right edge of video window
                         InkWell(
                           borderRadius: BorderRadius.circular(14),
                           onTap: () => _toggleFullscreenMode(),
@@ -6854,7 +7055,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                             ),
                             decoration: BoxDecoration(
                               color: VideoPlatformTheme.accent
-                                  .withValues(alpha: 0.18),
+                                  .withValues(alpha: 0.24),
                               borderRadius: BorderRadius.circular(14),
                               border: Border.all(
                                 color: VideoPlatformTheme.accent,
@@ -7302,18 +7503,6 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         MediaQuery.sizeOf(context).width < 680 && !widget.appState.tvMode;
 
     final items = <Widget>[
-          // Prominent Fullscreen button in toolbar as well
-          FilledButton.tonalIcon(
-            onPressed: () => _toggleFullscreenMode(),
-            icon: Icon(
-              _isFullscreenMode
-                  ? Icons.fullscreen_exit_rounded
-                  : Icons.fullscreen_rounded,
-              size: 18,
-              color: VideoPlatformTheme.accent,
-            ),
-            label: Text(_isFullscreenMode ? '退出全屏' : '全屏放大'),
-          ),
           // Favorite button
           OutlinedButton.icon(
             onPressed: detail == null

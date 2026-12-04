@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -459,30 +460,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   // Version & Runtime Info Banner
-                  Container(
-                    width: double.infinity,
-                    margin: const EdgeInsets.only(bottom: 16),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 18,
-                      vertical: 14,
-                    ),
-                    decoration: BoxDecoration(
-                      color: VideoPlatformTheme.bgElevated,
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(
-                        color: VideoPlatformTheme.accent.withValues(alpha: 0.35),
-                      ),
-                    ),
-                    child: Wrap(
-                      spacing: 12,
-                      runSpacing: 8,
-                      alignment: WrapAlignment.spaceBetween,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
+                  Builder(
+                    builder: (context) {
+                      final screenWidth = MediaQuery.sizeOf(context).width;
+                      final isCompactMobile = !state.tvMode &&
+                          (screenWidth < 680 ||
+                              Platform.isAndroid ||
+                              Platform.isIOS);
+                      final versionBadgeText = isCompactMobile
+                          ? widget.appState.appShortVersion
+                          : widget.appState.appFullVersion;
+                      return Container(
+                        width: double.infinity,
+                        margin: const EdgeInsets.only(bottom: 16),
+                        padding: EdgeInsets.symmetric(
+                          horizontal: isCompactMobile ? 14 : 18,
+                          vertical: isCompactMobile ? 12 : 14,
+                        ),
+                        decoration: BoxDecoration(
+                          color: VideoPlatformTheme.bgElevated,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(
+                            color: VideoPlatformTheme.accent
+                                .withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: Row(
                           children: [
-                            if (widget.onBackToPrevious != null) ...[
+                            if (widget.onBackToPrevious != null &&
+                                (!isCompactMobile || screenWidth >= 680)) ...[
                               Tooltip(
                                 message: prevLabel.isNotEmpty
                                     ? '返回 $prevLabel 并继续之前的操作 (Esc)'
@@ -530,59 +536,68 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               color: VideoPlatformTheme.accent,
                             ),
                             const SizedBox(width: 10),
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      '流光视频客户端',
-                                      style: TextStyle(
-                                        fontSize: 15,
-                                        fontWeight: FontWeight.w700,
-                                        color: VideoPlatformTheme.textPrimary,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 8,
-                                        vertical: 2,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: VideoPlatformTheme.accent
-                                            .withValues(alpha: 0.18),
-                                        borderRadius: BorderRadius.circular(12),
-                                        border: Border.all(
-                                          color: VideoPlatformTheme.accent,
-                                        ),
-                                      ),
-                                      child: Text(
-                                        widget.appState.appFullVersion,
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 4,
+                                    crossAxisAlignment:
+                                        WrapCrossAlignment.center,
+                                    children: [
+                                      Text(
+                                        '流光视频客户端',
                                         style: TextStyle(
-                                          fontSize: 11.5,
+                                          fontSize: 15,
                                           fontWeight: FontWeight.w700,
-                                          color: VideoPlatformTheme.accent,
+                                          color: VideoPlatformTheme.textPrimary,
                                         ),
                                       ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  '当前主题：${activePreset.name} · 交互模式：${state.tvMode ? "TV 大屏遥控器模式" : "标准桌面/触屏模式"}',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: VideoPlatformTheme.textSecondary,
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: VideoPlatformTheme.accent
+                                              .withValues(alpha: 0.18),
+                                          borderRadius:
+                                              BorderRadius.circular(12),
+                                          border: Border.all(
+                                            color: VideoPlatformTheme.accent,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          versionBadgeText,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w700,
+                                            color: VideoPlatformTheme.accent,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                   ),
-                                ),
-                              ],
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    '当前主题：${activePreset.name} · 交互模式：${state.tvMode ? "TV 大屏遥控器模式" : "标准桌面/触屏模式"}',
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: VideoPlatformTheme.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
                           ],
                         ),
-                      ],
-                    ),
+                      );
+                    },
                   ),
 
                   // 0. UI Theme Appearance Settings
@@ -648,6 +663,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         Expanded(
                           flex: 2,
                           child: DropdownButtonFormField<AuthMode>(
+                            isExpanded: true,
                             value: _authMode,
                             decoration: const InputDecoration(
                               labelText: '认证方式',
@@ -982,19 +998,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     const SizedBox(height: 12),
                     if (!_is115LoggedIn) ...[
-                      Row(
-                        children: [
-                          Expanded(
-                            child: TextField(
-                              controller: _cookie115Ctrl,
-                              decoration: const InputDecoration(
-                                labelText: '115 Cookie 登录 (包含 UID, CID, SEID)',
-                                hintText: 'UID=...; CID=...; SEID=...',
-                              ),
+                      LayoutBuilder(
+                        builder: (ctx, c) {
+                          final cookieField = TextField(
+                            controller: _cookie115Ctrl,
+                            decoration: const InputDecoration(
+                              labelText: '115 Cookie 登录 (包含 UID, CID, SEID)',
+                              hintText: 'UID=...; CID=...; SEID=...',
                             ),
-                          ),
-                          const SizedBox(width: 10),
-                          FilledButton(
+                          );
+                          final loginBtn = FilledButton(
                             onPressed: _isBusy115
                                 ? null
                                 : () async {
@@ -1029,14 +1042,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     }
                                   },
                             child: const Text('Cookie 登录'),
-                          ),
-                          const SizedBox(width: 8),
-                          OutlinedButton.icon(
+                          );
+                          final qrBtn = OutlinedButton.icon(
                             onPressed: _show115QrCodeDialog,
                             icon: const Icon(Icons.qr_code_2_rounded, size: 17),
                             label: const Text('手机扫码登录'),
-                          ),
-                        ],
+                          );
+                          if (c.maxWidth < 460) {
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                cookieField,
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 8,
+                                  children: [loginBtn, qrBtn],
+                                ),
+                              ],
+                            );
+                          }
+                          return Row(
+                            children: [
+                              Expanded(child: cookieField),
+                              const SizedBox(width: 10),
+                              loginBtn,
+                              const SizedBox(width: 8),
+                              qrBtn,
+                            ],
+                          );
+                        },
                       ),
                       const SizedBox(height: 12),
                     ],

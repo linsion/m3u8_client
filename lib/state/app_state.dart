@@ -116,7 +116,16 @@ class AppState extends ChangeNotifier {
   PackageInfo? _packageInfo;
 
   String get appShortVersion {
-    final version = _packageInfo?.version.trim() ?? '';
+    var version = _packageInfo?.version.trim() ?? '';
+    if (version.isEmpty) return '版本未知';
+    if (version.startsWith('v') || version.startsWith('V')) {
+      version = version.substring(1).trim();
+    }
+    version = version.split('+').first.split('-').first.trim();
+    final parts = version.split('.');
+    if (parts.length > 3) {
+      version = parts.take(3).join('.');
+    }
     return version.isEmpty ? '版本未知' : 'v$version';
   }
 
