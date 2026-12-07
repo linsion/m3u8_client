@@ -131,12 +131,13 @@ class RemoteStorageService {
     String endpointPath,
     Map<String, dynamic> body, {
     bool isRetry = false,
+    Duration timeout = const Duration(seconds: 15),
+    bool allowRetry = true,
   }) async {
     final base = cleanBaseUrl(mount.baseUrl);
     final uri = Uri.parse('$base$endpointPath');
     final token = await resolveAlistToken(mount, forceRefresh: isRetry);
     final client = _createHttpClient();
-    const timeout = Duration(seconds: 15);
     try {
       final req = await client.postUrl(uri).timeout(timeout);
       req.headers.set('Content-Type', 'application/json; charset=utf-8');
@@ -161,6 +162,7 @@ class RemoteStorageService {
               resp.statusCode == 401 ||
               resp.statusCode == 403) &&
           !isRetry &&
+          allowRetry &&
           (mount.username.isNotEmpty || mount.password.isNotEmpty)) {
         _cachedAlistTokens.remove(mount.id);
         return await _alistJsonRequest(
@@ -168,6 +170,8 @@ class RemoteStorageService {
           endpointPath,
           body,
           isRetry: true,
+          timeout: timeout,
+          allowRetry: false,
         );
       }
       if (code != 200) {
@@ -176,12 +180,14 @@ class RemoteStorageService {
       }
       return root;
     } catch (e) {
-      if (!isRetry && e is! ApiException) {
+      if (!isRetry && allowRetry && e is! ApiException) {
         return await _alistJsonRequest(
           mount,
           endpointPath,
           body,
           isRetry: true,
+          timeout: timeout,
+          allowRetry: false,
         );
       }
       rethrow;
@@ -285,6 +291,117 @@ class RemoteStorageService {
       root: normalizePath(mount.rootPath),
       entries: entries,
     );
+  }
+
+  final Map<String, DateTime> _alistSearchUnsupportedUntil = {};
+
+  /// Searches an AList / OpenList v3 mount via `/api/fs/search`.
+  /// Returns `null` if the remote AList server has search indexing disabled, allowing callers to fall back.
+  Future<List<FileEntry>?> searchAlistFiles(
+    StorageMount mount, {
+    required String keyword,
+    String parentPath = '',
+    int scope = 0, // 0 = all, 1 = dir only, 2 = file only
+    int maxPages = 2,
+    bool forceRefresh = false,
+  }) async {
+    final cleanKeyword = keyword.trim();
+    if (cleanKeyword.isEmpty) return const [];
+    if (!forceRefresh) {
+      final skipUntil = _alistSearchUnsupportedUntil[mount.id];
+      if (skipUntil != null && DateTime.now().isBefore(skipUntil)) {
+        return null;
+      }
+    }
+    final effectiveParent = parentPath.trim().isEmpty
+        ? normalizePath(mount.rootPath)
+        : normalizePath(parentPath);
+    final base = cleanBaseUrl(mount.baseUrl);
+    final entries = <FileEntry>[];
+    final seenPaths = <String>{};
+    const perPage = 100;
+
+    try {
+      for (var page = 1; page <= maxPages; page++) {
+        final root = await _alistJsonRequest(
+          mount,
+          '/api/fs/search',
+          {
+            'parent': effectiveParent,
+            'keywords': cleanKeyword,
+            'scope': scope,
+            'page': page,
+            'per_page': perPage,
+            'password': '',
+          },
+          timeout: const Duration(seconds: 4),
+          allowRetry: false,
+        );
+        final data = root['data'];
+        final content =
+            (data is Map<String, dynamic> && data['content'] is List)
+                ? data['content'] as List
+                : const [];
+        final totalCount = data is Map<String, dynamic>
+            ? (int.tryParse((data['total'] ?? 0).toString()) ?? 0)
+            : 0;
+        if (content.isEmpty) break;
+
+        var added = 0;
+        for (final item in content) {
+          if (item is! Map<String, dynamic>) continue;
+          final name = (item['name'] ?? '').toString().trim();
+          if (name.isEmpty) continue;
+          final isDir = item['is_dir'] == true;
+          final size = int.tryParse((item['size'] ?? 0).toString()) ?? 0;
+          final itemParent = normalizePath(
+            (item['parent'] ?? effectiveParent).toString(),
+          );
+          final itemPath = joinPath(itemParent, name);
+          if (!seenPaths.add(itemPath)) continue;
+          added++;
+
+          String ext = '';
+          if (!isDir) {
+            final dot = name.lastIndexOf('.');
+            if (dot > 0) ext = name.substring(dot).toLowerCase();
+          }
+          String directDownload = '';
+          if (!isDir) {
+            final encodedPath = itemPath
+                .split('/')
+                .map(Uri.encodeComponent)
+                .join('/');
+            directDownload = '$base/d$encodedPath';
+          }
+          entries.add(
+            FileEntry(
+              name: name,
+              path: itemPath,
+              size: size,
+              modTime: '',
+              isDir: isDir,
+              isMp4: ext == '.mp4',
+              ext: ext,
+              mountId: mount.id,
+              sourceKind: StorageSourceKind.alist,
+              rawDownloadUrl: directDownload,
+            ),
+          );
+        }
+
+        if (added == 0 ||
+            content.length < perPage ||
+            (totalCount > 0 && entries.length >= totalCount)) {
+          break;
+        }
+      }
+      return entries;
+    } catch (_) {
+      _alistSearchUnsupportedUntil[mount.id] =
+          DateTime.now().add(const Duration(minutes: 2));
+      return null;
+    }
   }
 
   Future<String> resolveAlistDirectUrl(

@@ -24,6 +24,7 @@ class ApiException implements Exception {
 class ApiClient {
   ServerConfig _config;
   ProxyRoutingService? _proxyService;
+  bool Function()? allowHistoryWriteGuard;
   late http.Client _client;
   late HttpClient _rawHttpClient;
   HttpClient? _ioHttpClient;
@@ -1772,10 +1773,13 @@ class ApiClient {
       );
     }
 
+    final isIncognito =
+        allowHistoryWriteGuard != null && !allowHistoryWriteGuard!();
     final query = <String, String>{
       ...source.toQueryParameters(),
       'flag': playGroup,
       'id': episodeUrl,
+      if (isIncognito) 'no_history': '1',
     };
 
     Future<ResolvedPlayback?> requestBackendPlay() async {
@@ -2036,6 +2040,11 @@ class ApiClient {
 
   /// Upsert item into favorites or history
   Future<void> upsertLibraryItem(String kind, LibraryItem item) async {
+    if (kind == 'history' &&
+        allowHistoryWriteGuard != null &&
+        !allowHistoryWriteGuard!()) {
+      return;
+    }
     await _putJson(
       '/api/tvbox/library',
       body: {
@@ -3809,10 +3818,16 @@ class ApiClient {
       if (raw is List) {
         for (final item in raw) {
           if (item is Map<String, dynamic>) {
-            final parsed = TelegramChat.fromJson(item);
+            var parsed = TelegramChat.fromJson(item);
+            if (folder == '1' && !parsed.muted) {
+              parsed = parsed.copyWith(muted: true);
+            }
             chats.add(parsed);
+            final norm = TelegramChat.normalizePeerIdentifier(parsed.peer);
+            if (parsed.muted && norm.isNotEmpty) {
+              learnedTelegramChatMuted.add('$accountId|$norm');
+            }
             if (parsed.memberCount > 0 || parsed.onlineCount > 0) {
-              final norm = TelegramChat.normalizePeerIdentifier(parsed.peer);
               learnedTelegramChatCounts['$accountId|$norm'] = (
                 memberCount: parsed.memberCount,
                 onlineCount: parsed.onlineCount,
@@ -3829,6 +3844,9 @@ class ApiClient {
   /// `/api/telegram/messages`, or `/api/telegram/members` responses (`$accountId|$normPeer`).
   final Map<String, ({int memberCount, int onlineCount})>
       learnedTelegramChatCounts = {};
+
+  /// Peers confirmed muted via `/api/telegram/chats` (including `folder=1`) or `/api/telegram/messages`.
+  final Set<String> learnedTelegramChatMuted = {};
 
   /// Cached inline group participants if included in `/api/telegram/messages`.
   final Map<String, List<TelegramGroupParticipant>>
@@ -3862,6 +3880,7 @@ class ApiClient {
       final countKey = '$accountId|$normPeer';
       int mCount = TelegramChat.parseMemberCountFromMap(data);
       int oCount = TelegramChat.parseOnlineCountFromMap(data);
+      bool isMutedMeta = TelegramChat.parseMutedFromMap(data);
       final chatObj = data['chat'];
       if (chatObj is Map<String, dynamic>) {
         if (mCount <= 0) {
@@ -3870,6 +3889,12 @@ class ApiClient {
         if (oCount <= 0) {
           oCount = TelegramChat.parseOnlineCountFromMap(chatObj);
         }
+        if (!isMutedMeta && TelegramChat.parseMutedFromMap(chatObj)) {
+          isMutedMeta = true;
+        }
+      }
+      if (isMutedMeta && normPeer.isNotEmpty) {
+        learnedTelegramChatMuted.add(countKey);
       }
       if (mCount > 0 || oCount > 0) {
         final prev = learnedTelegramChatCounts[countKey];
@@ -3878,7 +3903,8 @@ class ApiClient {
           onlineCount: oCount > 0 ? oCount : (prev?.onlineCount ?? 0),
         );
       }
-      final inlineMembers = data['members'] ?? data['participants'];
+      final inlineMembers =
+          data['members'] ?? data['participants'] ?? data['users'];
       if (inlineMembers is List && inlineMembers.isNotEmpty) {
         final parsedMembers = <TelegramGroupParticipant>[];
         for (final item in inlineMembers) {
@@ -3892,6 +3918,18 @@ class ApiClient {
             );
           }
         }
+        if (parsedMembers.isNotEmpty) {
+          learnedTelegramGroupParticipants[countKey] = parsedMembers;
+        }
+      } else if (inlineMembers is Map && inlineMembers.isNotEmpty) {
+        final parsedMembers = <TelegramGroupParticipant>[];
+        inlineMembers.forEach((key, value) {
+          if (value is Map) {
+            final map = Map<String, dynamic>.from(value);
+            map.putIfAbsent('user_id', () => key);
+            parsedMembers.add(TelegramGroupParticipant.fromJson(map));
+          }
+        });
         if (parsedMembers.isNotEmpty) {
           learnedTelegramGroupParticipants[countKey] = parsedMembers;
         }

@@ -329,77 +329,74 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
                 const SizedBox(width: 10),
                 _buildTabButton(1, '我的收藏 (${state.favorites.length})'),
                 const SizedBox(width: 12),
-                if (_tabIndex == 0) ...[
-                  Tooltip(
-                    message: state.watchHistoryEnabled
-                        ? '已开启观看历史记录（点击可暂停记录观看历史与播放进度）'
-                        : '已暂停观看历史记录（点击可重新开启记录）',
-                    child: InkWell(
-                      key: const ValueKey('library_watch_history_toggle_btn'),
-                      borderRadius: BorderRadius.circular(6),
-                      onFocusChange: (_) {
-                        if (mounted) setState(() {});
-                      },
-                      onTap: () => state.setWatchHistoryEnabled(
-                        !state.watchHistoryEnabled,
-                      ),
-                      child: Builder(
-                        builder: (ctx) {
-                          final isFocused = Focus.of(ctx).hasPrimaryFocus;
-                          return Container(
-                            height: 32,
-                            padding: const EdgeInsets.symmetric(horizontal: 10),
-                            decoration: BoxDecoration(
+                Tooltip(
+                  message: state.watchHistoryEnabled
+                      ? '已开启观看历史记录（点击可暂停记录观看历史与播放进度）'
+                      : '已暂停观看历史记录（点击可重新开启记录）',
+                  child: InkWell(
+                    key: const ValueKey('library_watch_history_toggle_btn'),
+                    borderRadius: BorderRadius.circular(6),
+                    onFocusChange: (_) {
+                      if (mounted) setState(() {});
+                    },
+                    onTap: () => state.setWatchHistoryEnabled(
+                      !state.watchHistoryEnabled,
+                    ),
+                    child: Builder(
+                      builder: (ctx) {
+                        final isFocused = Focus.of(ctx).hasPrimaryFocus;
+                        return Container(
+                          height: 32,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          decoration: BoxDecoration(
+                            color: isFocused
+                                ? VideoPlatformTheme.accent
+                                    .withValues(alpha: 0.26)
+                                : (state.watchHistoryEnabled
+                                    ? VideoPlatformTheme.accent
+                                        .withValues(alpha: 0.14)
+                                    : VideoPlatformTheme.bgCard),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
                               color: isFocused
-                                  ? VideoPlatformTheme.accent
-                                      .withValues(alpha: 0.26)
+                                  ? (state.tvMode
+                                      ? Colors.white
+                                      : VideoPlatformTheme.accent)
                                   : (state.watchHistoryEnabled
                                       ? VideoPlatformTheme.accent
-                                          .withValues(alpha: 0.14)
-                                      : VideoPlatformTheme.bgCard),
-                              borderRadius: BorderRadius.circular(6),
-                              border: Border.all(
-                                color: isFocused
-                                    ? (state.tvMode
-                                        ? Colors.white
-                                        : VideoPlatformTheme.accent)
-                                    : (state.watchHistoryEnabled
-                                        ? VideoPlatformTheme.accent
-                                            .withValues(alpha: 0.55)
-                                        : VideoPlatformTheme.borderSubtle),
-                                width: isFocused ? 2.0 : 1.0,
-                              ),
+                                          .withValues(alpha: 0.55)
+                                      : VideoPlatformTheme.borderSubtle),
+                              width: isFocused ? 2.0 : 1.0,
                             ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  state.watchHistoryEnabled
-                                      ? Icons.history_toggle_off_rounded
-                                      : Icons.pause_circle_outline_rounded,
-                                  size: 15,
-                                  color: (state.watchHistoryEnabled ||
-                                          isFocused)
-                                      ? VideoPlatformTheme.accent
-                                      : VideoPlatformTheme.textMuted,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                state.watchHistoryEnabled
+                                    ? Icons.history_toggle_off_rounded
+                                    : Icons.pause_circle_outline_rounded,
+                                size: 15,
+                                color: (state.watchHistoryEnabled || isFocused)
+                                    ? VideoPlatformTheme.accent
+                                    : VideoPlatformTheme.textMuted,
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                state.watchHistoryEnabled ? '记录已开启' : '记录已关闭',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: isFocused
+                                      ? Colors.white
+                                      : (state.watchHistoryEnabled
+                                          ? VideoPlatformTheme.accent
+                                          : VideoPlatformTheme.textSecondary),
                                 ),
-                                const SizedBox(width: 5),
-                                Text(
-                                  state.watchHistoryEnabled
-                                      ? '记录已开启'
-                                      : '记录已关闭',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600,
-                                    color: isFocused
-                                        ? Colors.white
-                                        : (state.watchHistoryEnabled
-                                            ? VideoPlatformTheme.accent
-                                            : VideoPlatformTheme.textSecondary),
-                                  ),
-                                ),
-                                const SizedBox(width: 4),
-                                ExcludeFocus(
+                              ),
+                              const SizedBox(width: 4),
+                              IgnorePointer(
+                                child: ExcludeFocus(
                                   child: SizedBox(
                                     height: 20,
                                     child: Switch(
@@ -407,19 +404,19 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
                                       activeColor: VideoPlatformTheme.accent,
                                       materialTapTargetSize:
                                           MaterialTapTargetSize.shrinkWrap,
-                                      onChanged: state.setWatchHistoryEnabled,
+                                      onChanged: (_) {},
                                     ),
                                   ),
                                 ),
-                              ],
-                            ),
-                          );
-                        },
-                      ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
                     ),
                   ),
-                  const SizedBox(width: 10),
-                ],
+                ),
+                const SizedBox(width: 10),
                 if (!state.tvMode)
                   SizedBox(
                     width: 190,

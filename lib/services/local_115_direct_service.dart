@@ -4359,6 +4359,41 @@ class Local115DirectService extends ChangeNotifier {
     return _cidParentMap[cid] ?? '0';
   }
 
+  /// Registers a known folder name (and optional parent CID) into the in-memory 115 folder chain map
+  /// so fast subtree index queries preserve artist/album ancestor context.
+  void registerKnownFolderName(String cid, String name, {String? parentCid}) {
+    final cleanCid = cid.trim();
+    final cleanName = name.trim();
+    if (cleanCid.isEmpty || cleanCid == '0' || cleanCid == '/') return;
+    if (cleanName.isNotEmpty) {
+      _cidNameMap[cleanCid] = cleanName;
+    }
+    if (parentCid != null) {
+      final cleanParent = parentCid.trim();
+      if (cleanParent.isNotEmpty && cleanParent != cleanCid) {
+        _cidParentMap.putIfAbsent(cleanCid, () => cleanParent);
+      }
+    }
+  }
+
+  /// Returns known folder name or ancestor path chain for [cid] (e.g. `华语无损/周杰伦`).
+  String folderNameChainForCid(String cid) {
+    final clean = cid.trim();
+    if (clean.isEmpty || clean == '0' || clean == '/') return '';
+    final segments = <String>[];
+    final visited = <String>{};
+    var cur = clean;
+    for (var depth = 0; depth < 8; depth++) {
+      if (cur.isEmpty || cur == '0' || !visited.add(cur)) break;
+      final name = _cidNameMap[cur]?.trim() ?? '';
+      if (name.isNotEmpty) {
+        segments.insert(0, name);
+      }
+      cur = _cidParentMap[cur] ?? '';
+    }
+    return segments.join('/');
+  }
+
   /// Synchronizes the 115 cookie from the backend server settings (`/api/settings`)
   /// if the local device does not currently have a valid 115 cookie.
   Future<bool> syncCookieFromServerIfNeeded(ApiClient? api) async {
@@ -4419,7 +4454,7 @@ class Local115DirectService extends ChangeNotifier {
           try {
             final res = await _getJson(
               Uri.parse(urlStr),
-              timeout: const Duration(seconds: 15),
+              timeout: const Duration(seconds: 6),
             );
             if (res is Map<String, dynamic>) {
               root ??= res;
@@ -4456,6 +4491,12 @@ class Local115DirectService extends ChangeNotifier {
                   pageItems = const [];
                   break;
                 }
+              } else if (isStateOk &&
+                  errNo == 0 &&
+                  (res['data'] == false || res['data'] == null)) {
+                root = res;
+                pageItems = const [];
+                break;
               }
             }
           } catch (_) {}
@@ -4563,6 +4604,457 @@ class Local115DirectService extends ChangeNotifier {
       root: '0',
       entries: entries,
     );
+  }
+
+  final Map<String, ({DateTime cachedAt, List<FileEntry> entries})>
+      _search115Cache = {};
+  final Map<String, ({DateTime cachedAt, List<FileEntry> entries})>
+      _typeList115Cache = {};
+
+  void clear115SearchCache() {
+    _search115Cache.clear();
+    _typeList115Cache.clear();
+  }
+
+  /// Uses 115 Cloud Drive's native server-side category index (`webapi.115.com/files?cid=<cid>&type=<fileType>`)
+  /// to list all files of [fileType] (`3` = audio/music, `5` = archive, `4` = video) recursively inside [cid]
+  /// across all nested subfolders in flat pages (~150ms per page) without walking directory trees.
+  Future<List<FileEntry>> list115FilesByTypeFast({
+    required String cid,
+    required int fileType,
+    String mountId = 'builtin_115',
+    String? folderHintName,
+    int maxPages = 5,
+    int maxItems = 1500,
+    bool forceRefresh = false,
+    ApiClient? fallbackServerApi,
+  }) async {
+    await ensureInitialized();
+    if (!hasLocalCookie && fallbackServerApi != null) {
+      await syncCookieFromServerIfNeeded(fallbackServerApi);
+    }
+    if (!hasLocalCookie) {
+      throw const ApiException('请先扫码或使用 Cookie 登录 115 网盘账号');
+    }
+
+    final cleanCid = (cid.trim().isEmpty || cid.trim() == '/') ? '0' : cid.trim();
+    if (folderHintName != null && folderHintName.trim().isNotEmpty) {
+      registerKnownFolderName(cleanCid, folderHintName);
+    }
+
+    final cacheKey = '$mountId|$cleanCid|type=$fileType|$maxPages|$maxItems';
+    if (!forceRefresh) {
+      final hit = _typeList115Cache[cacheKey];
+      if (hit != null &&
+          DateTime.now().difference(hit.cachedAt) <
+              const Duration(seconds: 90)) {
+        return hit.entries;
+      }
+    }
+
+    const pageLimit = 115;
+    final allRawItems = <Map<String, dynamic>>[];
+    Map<String, dynamic>? firstResponse;
+    bool anyStateOk = false;
+    int offset = 0;
+
+    for (var page = 0;
+        page < maxPages && allRawItems.length < maxItems;
+        page++) {
+      final params = <String, String>{
+        'aid': '1',
+        'cid': cleanCid,
+        'type': '$fileType',
+        'o': 'user_ptime',
+        'asc': '0',
+        'offset': '$offset',
+        'limit': '$pageLimit',
+        'show_dir': '0',
+        'format': 'json',
+      };
+      final candidateUris = <Uri>[
+        Uri.https('webapi.115.com', '/files', params),
+        Uri.https('proapi.115.com', '/android/2.0/ufile/files', params),
+      ];
+
+      List<dynamic>? pageItems;
+      int totalCount = 0;
+      for (var attempt = 0; attempt < 2 && pageItems == null; attempt++) {
+        bool hitAuthError = false;
+        for (final uri in candidateUris) {
+          try {
+            final res = await _getJson(
+              uri,
+              timeout: const Duration(seconds: 5),
+            );
+            if (res is Map<String, dynamic>) {
+              firstResponse ??= res;
+              final stateVal = res['state'];
+              final isStateOk = stateVal == true ||
+                  (int.tryParse((stateVal ?? 0).toString()) ?? 0) == 1;
+              final errNo = int.tryParse(
+                    (res['errNo'] ?? res['errno'] ?? res['errCode'] ?? 0)
+                        .toString(),
+                  ) ??
+                  0;
+              final errMsg =
+                  (res['error'] ?? res['msg'] ?? '').toString().trim();
+              if (!isStateOk &&
+                  (errNo == 99 ||
+                      errNo == 990001 ||
+                      errMsg.contains('登录'))) {
+                hitAuthError = true;
+              }
+              if (isStateOk) {
+                anyStateOk = true;
+              }
+              totalCount = int.tryParse((res['count'] ?? 0).toString()) ?? 0;
+              if (res['data'] is List) {
+                final arr = res['data'] as List;
+                if (arr.isNotEmpty) {
+                  pageItems = arr;
+                  anyStateOk = true;
+                  break;
+                } else if (isStateOk && errNo == 0) {
+                  pageItems = const [];
+                  break;
+                }
+              } else if (isStateOk &&
+                  errNo == 0 &&
+                  (res['data'] == false || res['data'] == null)) {
+                pageItems = const [];
+                break;
+              }
+            }
+          } catch (_) {}
+        }
+
+        if (pageItems == null &&
+            hitAuthError &&
+            attempt == 0 &&
+            fallbackServerApi != null) {
+          final oldCookie = _cookie;
+          await clearCookie();
+          final synced = await syncCookieFromServerIfNeeded(fallbackServerApi);
+          if (!synced || _cookie == oldCookie) {
+            break;
+          }
+          firstResponse = null;
+        } else {
+          break;
+        }
+      }
+
+      if (pageItems == null || pageItems.isEmpty) {
+        break;
+      }
+      offset += pageItems.length;
+      for (final raw in pageItems) {
+        if (raw is Map<String, dynamic>) {
+          allRawItems.add(raw);
+          if (allRawItems.length >= maxItems) break;
+        }
+      }
+      if (pageItems.length < 90 ||
+          (totalCount > 0 && offset >= totalCount)) {
+        break;
+      }
+    }
+
+    if (allRawItems.isEmpty && !anyStateOk && firstResponse != null) {
+      final errNo = int.tryParse(
+            (firstResponse['errNo'] ??
+                    firstResponse['errno'] ??
+                    firstResponse['errCode'] ??
+                    0)
+                .toString(),
+          ) ??
+          0;
+      final errMsg =
+          (firstResponse['error'] ?? firstResponse['msg'] ?? '')
+              .toString()
+              .trim();
+      if (errNo == 99 || errNo == 990001 || errMsg.contains('登录')) {
+        await clearCookie();
+        throw const ApiException('115 网盘登录已过期或被其他设备顶下线，请重新扫码登录');
+      }
+      if (errMsg.isNotEmpty) {
+        throw ApiException('115 接口返回：$errMsg (code $errNo)');
+      }
+    }
+
+    final entries = <FileEntry>[];
+    final seenKeys = <String>{};
+    for (final raw in allRawItems) {
+      final itemCid =
+          (raw['cid'] ?? raw['category_id'] ?? '').toString().trim();
+      final rawPid = (raw['pid'] ?? raw['parent_id'] ?? '').toString().trim();
+      final effectiveParentCid = itemCid.isNotEmpty
+          ? itemCid
+          : (rawPid.isNotEmpty ? rawPid : cleanCid);
+
+      final dp = (raw['dp'] ?? raw['path_str'] ?? '').toString().trim();
+      if (dp.isNotEmpty &&
+          effectiveParentCid.isNotEmpty &&
+          effectiveParentCid != '0') {
+        _cidNameMap.putIfAbsent(effectiveParentCid, () => dp);
+      }
+      if (cleanCid != '0' &&
+          effectiveParentCid.isNotEmpty &&
+          effectiveParentCid != '0' &&
+          effectiveParentCid != cleanCid) {
+        _cidParentMap.putIfAbsent(effectiveParentCid, () => cleanCid);
+      }
+
+      final entry = _decode115Entry(
+        raw,
+        parentCid: effectiveParentCid,
+        mountId: mountId,
+      );
+      if (entry == null || entry.isDir) continue;
+      final dedupKey =
+          '${entry.path}::${entry.pickcode115}::${entry.name}';
+      if (!seenKeys.add(dedupKey)) continue;
+      entries.add(entry);
+    }
+
+    if (_typeList115Cache.length >= 40) {
+      _typeList115Cache.remove(_typeList115Cache.keys.first);
+    }
+    _typeList115Cache[cacheKey] = (
+      cachedAt: DateTime.now(),
+      entries: List<FileEntry>.unmodifiable(entries),
+    );
+    return entries;
+  }
+
+  /// Uses 115 Cloud Drive's native server-side inverted index (`/files/search`)
+  /// to search files and/or folders recursively within [cid] (`'0'` = entire account) in ~100-300ms.
+  ///
+  /// [fileType]: `0` = all types, `1` = doc, `2` = image, `3` = audio/music, `4` = video, `5` = archive.
+  Future<List<FileEntry>> search115Files({
+    required String keyword,
+    String cid = '0',
+    String mountId = 'builtin_115',
+    int fileType = 0,
+    bool showFolders = true,
+    int maxPages = 3,
+    bool forceRefresh = false,
+    ApiClient? fallbackServerApi,
+  }) async {
+    final cleanKeyword = keyword.trim();
+    if (cleanKeyword.isEmpty) return const [];
+
+    await ensureInitialized();
+    if (!hasLocalCookie && fallbackServerApi != null) {
+      await syncCookieFromServerIfNeeded(fallbackServerApi);
+    }
+    if (!hasLocalCookie) {
+      throw const ApiException('请先扫码或使用 Cookie 登录 115 网盘账号');
+    }
+
+    final cleanCid = (cid.trim().isEmpty || cid.trim() == '/') ? '0' : cid.trim();
+    final cacheKey =
+        '$mountId|$cleanCid|$fileType|$showFolders|$maxPages|${cleanKeyword.toLowerCase()}';
+    if (!forceRefresh) {
+      final hit = _search115Cache[cacheKey];
+      if (hit != null &&
+          DateTime.now().difference(hit.cachedAt) <
+              const Duration(seconds: 90)) {
+        return hit.entries;
+      }
+    }
+
+    const pageLimit = 115;
+    final allRawItems = <Map<String, dynamic>>[];
+    Map<String, dynamic>? firstResponse;
+    bool anyStateOk = false;
+
+    for (var page = 0; page < maxPages; page++) {
+      final offset = page * pageLimit;
+      final params = <String, String>{
+        'aid': '1',
+        'cid': cleanCid,
+        'search_value': cleanKeyword,
+        'offset': '$offset',
+        'limit': '$pageLimit',
+        'format': 'json',
+        if (fileType > 0) 'type': '$fileType',
+        if (fileType <= 0) 'show_dir': showFolders ? '1' : '0',
+      };
+      final candidateUris = <Uri>[
+        Uri.https('webapi.115.com', '/files/search', params),
+        Uri.https('proapi.115.com', '/android/2.0/ufile/search', params),
+      ];
+
+      List<dynamic>? pageItems;
+      int totalCount = 0;
+      for (var attempt = 0; attempt < 2 && pageItems == null; attempt++) {
+        bool hitAuthError = false;
+        for (final uri in candidateUris) {
+          try {
+            final res = await _getJson(
+              uri,
+              timeout: const Duration(seconds: 5),
+            );
+            if (res is Map<String, dynamic>) {
+              firstResponse ??= res;
+              final stateVal = res['state'];
+              final isStateOk = stateVal == true ||
+                  (int.tryParse((stateVal ?? 0).toString()) ?? 0) == 1;
+              final errNo = int.tryParse(
+                    (res['errNo'] ?? res['errno'] ?? res['errCode'] ?? 0)
+                        .toString(),
+                  ) ??
+                  0;
+              final errMsg =
+                  (res['error'] ?? res['msg'] ?? '').toString().trim();
+              if (!isStateOk &&
+                  (errNo == 99 ||
+                      errNo == 990001 ||
+                      errMsg.contains('登录'))) {
+                hitAuthError = true;
+              }
+              if (isStateOk) {
+                anyStateOk = true;
+              }
+              totalCount = int.tryParse((res['count'] ?? 0).toString()) ?? 0;
+              if (res['data'] is List) {
+                final arr = res['data'] as List;
+                if (arr.isNotEmpty) {
+                  pageItems = arr;
+                  anyStateOk = true;
+                  break;
+                } else if (isStateOk && errNo == 0) {
+                  pageItems = const [];
+                  break;
+                }
+              } else if (isStateOk &&
+                  errNo == 0 &&
+                  (res['data'] == false || res['data'] == null)) {
+                pageItems = const [];
+                break;
+              }
+            }
+          } catch (_) {}
+        }
+
+        if (pageItems == null &&
+            hitAuthError &&
+            attempt == 0 &&
+            fallbackServerApi != null) {
+          final oldCookie = _cookie;
+          await clearCookie();
+          final synced = await syncCookieFromServerIfNeeded(fallbackServerApi);
+          if (!synced || _cookie == oldCookie) {
+            break;
+          }
+          firstResponse = null;
+        } else {
+          break;
+        }
+      }
+
+      if (pageItems == null || pageItems.isEmpty) {
+        break;
+      }
+      for (final raw in pageItems) {
+        if (raw is Map<String, dynamic>) {
+          allRawItems.add(raw);
+        }
+      }
+      if (pageItems.length < 90 ||
+          (totalCount > 0 && allRawItems.length >= totalCount)) {
+        break;
+      }
+    }
+
+    if (allRawItems.isEmpty && !anyStateOk && firstResponse != null) {
+      final errNo = int.tryParse(
+            (firstResponse['errNo'] ??
+                    firstResponse['errno'] ??
+                    firstResponse['errCode'] ??
+                    0)
+                .toString(),
+          ) ??
+          0;
+      final errMsg =
+          (firstResponse['error'] ?? firstResponse['msg'] ?? '')
+              .toString()
+              .trim();
+      if (errNo == 99 || errNo == 990001 || errMsg.contains('登录')) {
+        await clearCookie();
+        throw const ApiException('115 网盘登录已过期或被其他设备顶下线，请重新扫码登录');
+      }
+      if (errMsg.isNotEmpty) {
+        throw ApiException('115 搜索接口返回：$errMsg (code $errNo)');
+      }
+    }
+
+    final entries = <FileEntry>[];
+    final seenKeys = <String>{};
+    for (final raw in allRawItems) {
+      final fid = (raw['fid'] ?? raw['file_id'] ?? '').toString().trim();
+      final itemCid =
+          (raw['cid'] ?? raw['category_id'] ?? '').toString().trim();
+      final hasValidFid = fid.isNotEmpty && fid != '0';
+      final isFolder = switch (raw['fc']?.toString()) {
+        '0' => true,
+        '1' => false,
+        _ => !hasValidFid && itemCid.isNotEmpty && itemCid != '0',
+      };
+      final rawPid = (raw['pid'] ?? raw['parent_id'] ?? '').toString().trim();
+      final String effectiveParentCid;
+      if (isFolder) {
+        final fCid = hasValidFid ? fid : itemCid;
+        if (rawPid.isNotEmpty && rawPid != fCid) {
+          effectiveParentCid = rawPid;
+        } else if (cleanCid != fCid) {
+          effectiveParentCid = cleanCid;
+        } else {
+          continue;
+        }
+      } else {
+        effectiveParentCid = itemCid.isNotEmpty
+            ? itemCid
+            : (rawPid.isNotEmpty ? rawPid : cleanCid);
+      }
+
+      final dp = (raw['dp'] ?? raw['path_str'] ?? '').toString().trim();
+      if (!isFolder &&
+          dp.isNotEmpty &&
+          effectiveParentCid.isNotEmpty &&
+          effectiveParentCid != '0') {
+        _cidNameMap.putIfAbsent(effectiveParentCid, () => dp);
+      }
+
+      final entry = _decode115Entry(
+        raw,
+        parentCid: effectiveParentCid,
+        mountId: mountId,
+      );
+      if (entry == null) continue;
+      final dedupKey =
+          '${entry.isDir}::${entry.path}::${entry.pickcode115}::${entry.name}';
+      if (!seenKeys.add(dedupKey)) continue;
+
+      if (entry.isDir) {
+        if (effectiveParentCid.isNotEmpty &&
+            effectiveParentCid != entry.cid115) {
+          _cidParentMap.putIfAbsent(entry.cid115, () => effectiveParentCid);
+        }
+        _cidNameMap[entry.cid115] = entry.name;
+      }
+      entries.add(entry);
+    }
+    if (_search115Cache.length >= 60) {
+      _search115Cache.remove(_search115Cache.keys.first);
+    }
+    _search115Cache[cacheKey] = (
+      cachedAt: DateTime.now(),
+      entries: List<FileEntry>.unmodifiable(entries),
+    );
+    return entries;
   }
 
   FileEntry? _decode115Entry(

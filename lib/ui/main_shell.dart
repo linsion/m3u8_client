@@ -4406,7 +4406,8 @@ class _FloatingMiniPlayerOverlayState
 
     // Periodically save VOD progress while watching in mini-player
     final s = widget.session;
-    if (!s.isLive &&
+    if (widget.appState.watchHistoryEnabled &&
+        !s.isLive &&
         s.vodSource != null &&
         s.vodId != null &&
         pos.inSeconds > 2) {

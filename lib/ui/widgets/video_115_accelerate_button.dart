@@ -279,12 +279,19 @@ class _Video115AccelerateButtonState extends State<Video115AccelerateButton> {
                         color: fgColor,
                       ),
                       const SizedBox(width: 4),
-                      Text(
-                        label,
-                        style: TextStyle(
-                          fontSize: widget.compact ? 11 : 12,
-                          fontWeight: FontWeight.w600,
-                          color: fgColor,
+                      Flexible(
+                        fit: FlexFit.loose,
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: widget.compact ? 11 : 12,
+                            height: 1.15,
+                            fontWeight: FontWeight.w600,
+                            color: fgColor,
+                          ),
                         ),
                       ),
                     ],
@@ -407,38 +414,50 @@ class _QuickLogin115DialogState extends State<_QuickLogin115Dialog> {
   @override
   Widget build(BuildContext context) {
     final svc = Local115DirectService.instance;
+    final mqSize = MediaQuery.sizeOf(context);
+    final isMobile = mqSize.width < 600 || mqSize.height < 500;
+    final qrBoxSize = mqSize.height < 440 ? 136.0 : (isMobile ? 168.0 : 200.0);
     return AlertDialog(
+      scrollable: true,
       backgroundColor: VideoPlatformTheme.bgElevated,
+      insetPadding: EdgeInsets.symmetric(
+        horizontal: isMobile ? 14 : 40,
+        vertical: isMobile ? 10 : 24,
+      ),
       title: Row(
         children: [
-          Icon(Icons.bolt_rounded, color: VideoPlatformTheme.accent, size: 22),
+          Icon(Icons.bolt_rounded, color: VideoPlatformTheme.accent, size: 20),
           const SizedBox(width: 8),
-          const Expanded(
+          Expanded(
             child: Text(
-              '登录 115 网盘开启「云端下载 + 本地直连 115 播放」',
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+              isMobile
+                  ? '登录 115 开启云端加速直连播放'
+                  : '登录 115 网盘开启「云端下载 + 本地直连 115 播放」',
+              style: TextStyle(
+                fontSize: isMobile ? 14 : 15,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         ],
       ),
       content: SizedBox(
-        width: 480,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                '先由服务器高速下载资源并上传至 115 网盘，再由本地客户端直接请求 115 国内 CDN 高速播放',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: VideoPlatformTheme.textSecondary,
-                ),
+        width: isMobile ? mqSize.width : 480,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '先由服务器高速下载资源并上传至 115 网盘，再由本地客户端直接请求 115 国内 CDN 高速播放',
+              style: TextStyle(
+                fontSize: isMobile ? 11.5 : 12.5,
+                color: VideoPlatformTheme.textSecondary,
               ),
-              const SizedBox(height: 16),
-              Container(
-                width: 200,
-                height: 200,
-                padding: const EdgeInsets.all(10),
+            ),
+            SizedBox(height: isMobile ? 10 : 16),
+            Container(
+              width: qrBoxSize,
+              height: qrBoxSize,
+              padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
                   color: Colors.white,
                   borderRadius: BorderRadius.circular(12),
@@ -520,7 +539,6 @@ class _QuickLogin115DialogState extends State<_QuickLogin115Dialog> {
               ),
             ],
           ),
-        ),
       ),
       actions: [
         TextButton(
@@ -580,9 +598,16 @@ Future<Resolved115Stream?> show115AccelerationProgressDialog({
       return ListenableBuilder(
         listenable: svc,
         builder: (ctx, _) {
+          final mqSize = MediaQuery.sizeOf(ctx);
+          final isMobile = mqSize.width < 600 || mqSize.height < 500;
           final pct = (svc.progress.clamp(0.02, 1.0) * 100).toStringAsFixed(0);
           return AlertDialog(
+            scrollable: true,
             backgroundColor: VideoPlatformTheme.bgElevated,
+            insetPadding: EdgeInsets.symmetric(
+              horizontal: isMobile ? 14 : 40,
+              vertical: isMobile ? 10 : 24,
+            ),
             title: Row(
               children: [
                 SizedBox(
@@ -616,7 +641,7 @@ Future<Resolved115Stream?> show115AccelerationProgressDialog({
               ],
             ),
             content: SizedBox(
-              width: 440,
+              width: isMobile ? mqSize.width : 440,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,

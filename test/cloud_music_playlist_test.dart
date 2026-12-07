@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:m3u8_client/models/models.dart';
+import 'package:m3u8_client/services/open_music_sources_service.dart';
 import 'package:m3u8_client/state/app_state.dart';
 import 'package:m3u8_client/ui/widgets/cloud_music_player.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -479,6 +481,832 @@ void main() {
       // Switch to Tab 0 (搜人名/关键词建表) on mobile screen
       await tester.tap(find.text('搜人名/关键词建表'));
       await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'CloudMusicQuickSearchDialog uses fast native index search without crawling unrelated folders and supports instant play & playlist creation on Desktop and Mobile',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final appState = AppState();
+      addTearDown(appState.dispose);
+
+      final controller = CloudMusicController(
+        appState: appState,
+        endpointResolver: (entry) async => (
+          url: 'file:///tmp/${entry.name}',
+          headers: const <String, String>{},
+          subtitle: '115 网盘直连',
+        ),
+      );
+      await controller.stopAndClose();
+
+      final crawledFolders = <String>[];
+      final nativeSearchCalls = <String>[];
+
+      controller.customDirectoryLister = (mount, path) async {
+        crawledFolders.add(path);
+        if (path == '/音乐库/周杰伦') {
+          return const [
+            FileEntry(
+              name: '01. 夜曲.flac',
+              path: '/音乐库/周杰伦/01. 夜曲.flac',
+              size: 28000000,
+              modTime: '',
+              isDir: false,
+              isMp4: false,
+              ext: '.flac',
+              mountId: 'builtin_server',
+              sourceKind: StorageSourceKind.server,
+            ),
+          ];
+        }
+        return const [
+          FileEntry(
+            name: '无关文件夹A',
+            path: '/音乐库/无关文件夹A',
+            size: 0,
+            modTime: '',
+            isDir: true,
+            isMp4: false,
+            ext: '',
+          ),
+        ];
+      };
+
+      controller.customMountSearcher = (mount, path, keyword) async {
+        nativeSearchCalls.add('${mount.id}:$path:$keyword');
+        if (keyword == '周杰伦') {
+          return const [
+            FileEntry(
+              name: '周杰伦 - 晴天.flac',
+              path: '/音乐库/单曲/周杰伦 - 晴天.flac',
+              size: 31000000,
+              modTime: '',
+              isDir: false,
+              isMp4: false,
+              ext: '.flac',
+              mountId: 'builtin_server',
+              sourceKind: StorageSourceKind.server,
+            ),
+            FileEntry(
+              name: '周杰伦',
+              path: '/音乐库/周杰伦',
+              size: 0,
+              modTime: '',
+              isDir: true,
+              isMp4: false,
+              ext: '',
+              mountId: 'builtin_server',
+              sourceKind: StorageSourceKind.server,
+            ),
+          ];
+        }
+        return const [];
+      };
+
+      addTearDown(() {
+        controller.customDirectoryLister = null;
+        controller.customMountSearcher = null;
+        controller.customEndpointResolver = null;
+      });
+
+      const rootSource = SavedMusicFolderItem(
+        mountId: 'builtin_server',
+        mountName: '流光服务端',
+        sourceKind: StorageSourceKind.server,
+        path: '/音乐库',
+        title: '音乐库',
+      );
+
+      // 1. Direct fastSearchMusicTracks call must use native search + expand only matched folder (/音乐库/周杰伦), never crawling /音乐库 root!
+      final hits = await controller.fastSearchMusicTracks(
+        query: '周杰伦',
+        sources: const [rootSource],
+      );
+      expect(nativeSearchCalls, ['builtin_server:/音乐库:周杰伦']);
+      expect(crawledFolders, ['/音乐库/周杰伦']);
+      expect(
+        hits.map((t) => t.name).toList(),
+        ['周杰伦 - 晴天.flac', '01. 夜曲.flac'],
+      );
+
+      // 2. Test Desktop Music Hall -> Quick Search button -> live search -> instant play & save playlist
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 900);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: CloudMusicHallBody(
+              controller: controller,
+              isStandalonePage: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('快速搜歌'));
+      await tester.pumpAndSettle();
+      expect(find.byType(CloudMusicQuickSearchDialog), findsOneWidget);
+
+      await tester.tap(
+        find.descendant(
+          of: find.byType(CloudMusicQuickSearchDialog),
+          matching: find.text('流光服务端'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(CloudMusicQuickSearchDialog),
+          matching: find.byType(TextField),
+        ),
+        '周杰伦',
+      );
+      await tester.tap(find.text('快速搜索'));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('找到 2 首歌曲'), findsOneWidget);
+      expect(find.text('晴天'), findsOneWidget);
+      expect(find.text('夜曲'), findsOneWidget);
+
+      // Tap song to audition/play immediately (use pump since vinyl turntable animation starts spinning!)
+      await tester.tap(
+        find.descendant(
+          of: find.byType(CloudMusicQuickSearchDialog),
+          matching: find.text('夜曲'),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(controller.currentTrack?.name, '01. 夜曲.flac');
+
+      // Save search results as playlist
+      await tester.tap(find.text('存为歌单'));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(controller.activePlaylistName, '周杰伦');
+      expect(controller.queue, hasLength(2));
+      expect(tester.takeException(), isNull);
+
+      await controller.stopAndClose();
+      await tester.pumpAndSettle();
+
+      // 3. Verify Mobile (375x812) Quick Search renders cleanly without overflow
+      tester.view.physicalSize = const Size(375, 812);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: CloudMusicHallBody(
+              controller: controller,
+              isStandalonePage: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('快速搜歌'));
+      await tester.pumpAndSettle();
+      expect(find.byType(CloudMusicQuickSearchDialog), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  test(
+    'OpenMusicSourcesService resolves lossless FLAC, live radio, Archive.org, HearThis, OpenSubsonic, and M3U playlists',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final svc = OpenMusicSourcesService.instance;
+      svc.resetForTesting();
+      addTearDown(svc.resetForTesting);
+
+      svc.customHttpGetText = (uri, {headers}) async {
+        final host = uri.host;
+        final path = uri.path;
+        final q = uri.queryParameters;
+        if (host == 'music-api.gdstudio.xyz') {
+          if (q['types'] == 'search' && q['source'] == 'joox') {
+            return jsonEncode([
+              {
+                'id': 'jx_99',
+                'url_id': 'jx_99',
+                'name': '七里香',
+                'artist': ['周杰伦'],
+                'album': '七里香',
+                'pic_id': 'pic_jx_99',
+                'lyric_id': 'lrc_jx_99',
+              },
+            ]);
+          }
+          if (q['types'] == 'url' && q['id'] == 'jx_99') {
+            return jsonEncode({
+              'url': 'https://cdn.example.com/lossless/jx_99.flac',
+              'br': 999,
+            });
+          }
+          if (q['types'] == 'pic' && q['id'] == 'pic_jx_99') {
+            return jsonEncode({
+              'url': 'https://cdn.example.com/covers/jx_99_500.jpg',
+            });
+          }
+          if (q['types'] == 'lyric' && q['id'] == 'lrc_jx_99') {
+            return jsonEncode({
+              'lyric': '[00:01.00]窗外的麻雀 在电线杆上多嘴\n[00:05.50]你说这一句 很有夏天的感觉',
+            });
+          }
+        }
+        if (host.endsWith('radio-browser.info')) {
+          return jsonEncode([
+            {
+              'stationuuid': 'rb-flac-1',
+              'name': 'Radio Paradise Main Mix',
+              'url_resolved': 'https://stream.radioparadise.com/flac',
+              'codec': 'FLAC',
+              'bitrate': 1411,
+              'countrycode': 'US',
+              'favicon': 'https://radioparadise.com/logo.png',
+            },
+          ]);
+        }
+        if (host == 'somafm.com') {
+          return jsonEncode({
+            'channels': [
+              {
+                'id': 'groovesalad',
+                'title': 'Groove Salad',
+                'description': 'Ambient chillout beats',
+                'genre': 'ambient|electronica',
+                'largeimage': 'https://somafm.com/img/groovesalad.jpg',
+              },
+            ],
+          });
+        }
+        if (host == 'archive.org' && path == '/advancedsearch.php') {
+          return jsonEncode({
+            'response': {
+              'docs': [
+                {
+                  'identifier': 'chopin_nocturnes_flac',
+                  'title': 'Nocturne Op.9 No.2',
+                  'creator': 'Frederic Chopin',
+                  'format': ['Flac', 'VBR MP3'],
+                },
+              ],
+            },
+          });
+        }
+        if (host == 'archive.org' &&
+            path == '/metadata/chopin_nocturnes_flac') {
+          return jsonEncode({
+            'files': [
+              {'name': '01_nocturne_op9_no2.flac'},
+              {'name': '01_nocturne_op9_no2.mp3'},
+            ],
+          });
+        }
+        if (host == 'api-v2.hearthis.at') {
+          return jsonEncode([
+            {
+              'id': 'ht_101',
+              'title': 'Midnight Synthwave',
+              'stream_url': 'https://stream.hearthis.at/ht_101.mp3',
+              'artwork_url': 'https://img.hearthis.at/ht_101.jpg',
+              'genre': 'Synthwave',
+              'user': {'username': 'NeonDJ'},
+            },
+          ]);
+        }
+        if (host == 'navidrome.example.com' && path == '/rest/search3.view') {
+          expect(q['u'], 'alice');
+          expect(q['t'], isNotEmpty);
+          expect(q['s'], isNotEmpty);
+          return jsonEncode({
+            'subsonic-response': {
+              'status': 'ok',
+              'searchResult3': {
+                'song': [
+                  {
+                    'id': 'sub_77',
+                    'title': '渡口',
+                    'artist': '蔡琴',
+                    'album': '民歌蔡琴',
+                    'suffix': 'flac',
+                    'size': 32000000,
+                    'coverArt': 'cov_77',
+                  },
+                ],
+              },
+            },
+          });
+        }
+        if (host == 'open.example.com' && path == '/chill.m3u8') {
+          return '#EXTM3U\n'
+              '#EXTINF:-1 tvg-logo="https://open.example.com/c1.jpg",久石让 - Summer\n'
+              'https://open.example.com/audio/summer.flac\n';
+        }
+        return '[]';
+      };
+
+      final appState = AppState();
+      addTearDown(appState.dispose);
+      final controller = CloudMusicController(appState: appState);
+      controller.customEndpointResolver = null;
+      await controller.stopAndClose();
+
+      // 1. JOOX FLAC + Cover + LRC + CloudMusicController.resolveEntryEndpoint
+      final jooxSrc = svc.sourceById('online_gd_joox')!;
+      final jooxTracks = await svc.searchSource(
+        source: jooxSrc,
+        query: '周杰伦',
+      );
+      expect(jooxTracks, hasLength(1));
+      expect(jooxTracks.first.name, '周杰伦 - 七里香.flac');
+      expect(OpenMusicSourcesService.isOnlineTrack(jooxTracks.first), isTrue);
+
+      final resolvedJoox = await controller.resolveEntryEndpoint(
+        jooxTracks.first,
+      );
+      expect(resolvedJoox.url, 'https://cdn.example.com/lossless/jx_99.flac');
+      expect(resolvedJoox.subtitle, contains('FLAC 无损直连'));
+      expect(
+        await svc.resolveTrackCoverUrl(jooxTracks.first),
+        'https://cdn.example.com/covers/jx_99_500.jpg',
+      );
+      expect(
+        await svc.fetchTrackRawLrc(jooxTracks.first),
+        contains('窗外的麻雀'),
+      );
+
+      // 2. Radio Browser FLAC Live Station & SomaFM
+      final rbTracks = await svc.browseCategory(
+        source: svc.sourceById('online_radiobrowser')!,
+        categoryId: 'flac',
+      );
+      expect(rbTracks, hasLength(1));
+      expect(OpenMusicSourcesService.isLiveStreamTrack(rbTracks.first), isTrue);
+      expect(rbTracks.first.rawDownloadUrl, 'https://stream.radioparadise.com/flac');
+
+      final somaTracks = await svc.browseCategory(
+        source: svc.sourceById('online_somafm')!,
+        categoryId: 'ambient',
+      );
+      expect(somaTracks, hasLength(1));
+      expect(
+        somaTracks.first.rawDownloadUrl,
+        'https://ice2.somafm.com/groovesalad-128-mp3',
+      );
+
+      // 3. Internet Archive lossless FLAC metadata resolution + HearThis
+      final archiveTracks = await svc.searchSource(
+        source: svc.sourceById('online_archive')!,
+        query: 'chopin',
+      );
+      expect(archiveTracks, hasLength(1));
+      final resolvedArchive = await controller.resolveEntryEndpoint(
+        archiveTracks.first,
+      );
+      expect(
+        resolvedArchive.url,
+        'https://archive.org/download/chopin_nocturnes_flac/01_nocturne_op9_no2.flac',
+      );
+
+      final hearThisTracks = await svc.browseCategory(
+        source: svc.sourceById('online_hearthis')!,
+        categoryId: 'popular',
+      );
+      expect(hearThisTracks, hasLength(1));
+      expect(hearThisTracks.first.name, 'NeonDJ - Midnight Synthwave.mp3');
+
+      // 4. Custom OpenSubsonic (Navidrome) & Custom M3U Playlist
+      final subsonicCfg = OpenMusicSourceConfig.fromJson({
+        'id': 'online_custom_navidrome',
+        'name': '我的 Navidrome',
+        'protocol': 'opensubsonic',
+        'base_url': 'https://navidrome.example.com',
+        'username': 'alice',
+        'password': 'secret',
+      });
+      await svc.addCustomSource(subsonicCfg);
+      final subTracks = await svc.searchSource(
+        source: subsonicCfg,
+        query: '蔡琴',
+      );
+      expect(subTracks, hasLength(1));
+      expect(subTracks.first.name, '蔡琴 - 渡口.flac');
+      final subStream = await controller.resolveEntryEndpoint(subTracks.first);
+      expect(subStream.url, contains('https://navidrome.example.com/rest/stream.view'));
+      expect(subStream.url, contains('id=sub_77'));
+
+      final m3uCfg = OpenMusicSourceConfig.fromJson({
+        'id': 'online_custom_m3u',
+        'name': '纯音精选 M3U',
+        'protocol': 'custom_m3u',
+        'base_url': 'https://open.example.com/chill.m3u8',
+      });
+      await svc.addCustomSource(m3uCfg);
+      final m3uTracks = await svc.browseCategory(
+        source: m3uCfg,
+        categoryId: 'all',
+      );
+      expect(m3uTracks, hasLength(1));
+      expect(m3uTracks.first.name, '久石让 - Summer.flac');
+      expect(
+        m3uTracks.first.rawDownloadUrl,
+        'https://open.example.com/audio/summer.flac',
+      );
+    },
+  );
+
+  testWidgets(
+    'CloudOnlineMusicBrowserDialog opens from Desktop and compact Mobile without overflow and supports browsing, aggregated search, custom source addition, and saving playlists',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final svc = OpenMusicSourcesService.instance;
+      svc.resetForTesting();
+      addTearDown(svc.resetForTesting);
+
+      svc.customHttpGetText = (uri, {headers}) async {
+        final q = uri.queryParameters;
+        if (uri.host == 'music-api.gdstudio.xyz' && q['types'] == 'search') {
+          final src = q['source'] ?? 'joox';
+          final kw = q['name'] ?? '周杰伦';
+          return jsonEncode([
+            {
+              'id': '${src}_1',
+              'url_id': '${src}_1',
+              'name': kw == '晴天' ? '晴天' : '稻香',
+              'artist': ['周杰伦'],
+              'album': '魔杰座',
+              'pic_id': 'p1',
+              'lyric_id': 'l1',
+            },
+          ]);
+        }
+        if (uri.host.endsWith('radio-browser.info')) {
+          return jsonEncode([
+            {
+              'stationuuid': 'rb_1',
+              'name': 'Jazz24 Seattle',
+              'url_resolved': 'https://live.example.com/jazz24.mp3',
+              'codec': 'MP3',
+              'bitrate': 128,
+              'countrycode': 'US',
+            },
+          ]);
+        }
+        if (uri.host == 'api-v2.hearthis.at') {
+          return jsonEncode([
+            {
+              'id': 'ht_1',
+              'title': '晴天 Lo-Fi Remix',
+              'stream_url': 'https://stream.hearthis.at/lofi.mp3',
+              'user': {'username': 'ChillProducer'},
+            },
+          ]);
+        }
+        if (uri.host == 'demo.example.com') {
+          return jsonEncode([
+            {
+              'name': '天空之城',
+              'artist': '久石让',
+              'url': 'https://demo.example.com/laputa.flac',
+            },
+          ]);
+        }
+        return '[]';
+      };
+
+      final appState = AppState();
+      addTearDown(appState.dispose);
+      final controller = CloudMusicController(
+        appState: appState,
+        endpointResolver: (entry) async => (
+          url: 'file:///tmp/${entry.name}',
+          headers: const <String, String>{},
+          subtitle: '在线测试直连',
+        ),
+      );
+      addTearDown(() => controller.customEndpointResolver = null);
+      await controller.stopAndClose();
+
+      // 1. Desktop (1280x900): Open Online Music Browser from Music Hall
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 900);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: CloudMusicHallBody(
+              controller: controller,
+              isStandalonePage: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.text('开源在线音源').first);
+      await tester.pumpAndSettle();
+      expect(find.byType(CloudOnlineMusicBrowserDialog), findsOneWidget);
+      expect(find.text('稻香'), findsOneWidget);
+
+      // Run aggregated search across all open sources
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(CloudOnlineMusicBrowserDialog),
+          matching: find.byType(TextField),
+        ),
+        '晴天',
+      );
+      await tester.tap(find.text('聚合搜全部开源源'));
+      await tester.pumpAndSettle();
+      expect(find.text('晴天 Lo-Fi Remix'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Add a custom JSON/M3U open music source via dialog
+      await tester.tap(find.text('添加自建音源'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('开源 M3U / JSON 歌单'));
+      await tester.pumpAndSettle();
+      final addFields = find.descendant(
+        of: find.byType(AlertDialog).last,
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(addFields.at(0), '吉卜力无损单');
+      await tester.enterText(addFields.at(1), 'https://demo.example.com/list.json');
+      await tester.tap(find.text('添加并启用'));
+      await tester.pumpAndSettle();
+      expect(find.text('天空之城'), findsOneWidget);
+
+      // Save online tracks as a local playlist
+      await tester.tap(find.text('存为本地歌单'));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(controller.activePlaylistName, contains('吉卜力无损单'));
+      expect(controller.queue.first.name, '久石让 - 天空之城.flac');
+      expect(tester.takeException(), isNull);
+
+      await controller.stopAndClose();
+      await tester.pumpAndSettle();
+
+      // 2. Ultra-compact Mobile (320x640 @ 1.25x text scale): zero overflow!
+      tester.view.physicalSize = const Size(320, 640);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: const TextScaler.linear(1.25),
+            ),
+            child: child!,
+          ),
+          home: Scaffold(
+            body: CloudMusicHallBody(
+              controller: controller,
+              isStandalonePage: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.byTooltip('开源在线音源'));
+      await tester.pumpAndSettle();
+      expect(find.byType(CloudOnlineMusicBrowserDialog), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'CloudMusicQuickSearchDialog streams fast partial results immediately without blocking on slow mounts, ignores uncommitted IME Pinyin composition, and supports instant stop',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final appState = AppState();
+      addTearDown(appState.dispose);
+      final controller = CloudMusicController(appState: appState);
+      controller.invalidateMusicSearchCache();
+      await controller.stopAndClose();
+
+      final slowMountCompleter = Completer<List<FileEntry>>();
+      final searchedKeywords = <String>[];
+
+      controller.customMountSearcher = (mount, path, keyword) async {
+        searchedKeywords.add('${mount.id}:$keyword');
+        if (mount.id == 'fast_mount') {
+          return const [
+            FileEntry(
+              name: '陈奕迅 - 富士山下.flac',
+              path: '/fast/陈奕迅 - 富士山下.flac',
+              size: 29000000,
+              modTime: '',
+              isDir: false,
+              isMp4: false,
+              ext: '.flac',
+              mountId: 'fast_mount',
+              sourceKind: StorageSourceKind.server,
+            ),
+          ];
+        }
+        return await slowMountCompleter.future;
+      };
+      addTearDown(() {
+        controller.customMountSearcher = null;
+        if (!slowMountCompleter.isCompleted) {
+          slowMountCompleter.complete(const []);
+        }
+      });
+
+      const sources = [
+        SavedMusicFolderItem(
+          mountId: 'fast_mount',
+          mountName: '高速115源',
+          sourceKind: StorageSourceKind.server,
+          path: '/fast',
+          title: '高速目录',
+        ),
+        SavedMusicFolderItem(
+          mountId: 'slow_mount',
+          mountName: '慢速远程源',
+          sourceKind: StorageSourceKind.server,
+          path: '/slow',
+          title: '慢速目录',
+        ),
+      ];
+
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 900);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: CloudMusicQuickSearchDialog(
+              controller: controller,
+              initialSources: sources,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. Uncommitted Pinyin IME composition (`chen` still underlined) must NOT trigger network search
+      final textField = tester.widget<TextField>(find.byType(TextField));
+      textField.controller!.value = const TextEditingValue(
+        text: 'chen',
+        selection: TextSelection.collapsed(offset: 4),
+        composing: TextRange(start: 0, end: 4),
+      );
+      textField.onChanged?.call('chen');
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(searchedKeywords, isEmpty);
+
+      // 2. Commit '富士山下' and tap 快速搜索: fast_mount result appears IMMEDIATELY even while slow_mount is still pending!
+      await tester.enterText(find.byType(TextField), '富士山下');
+      await tester.tap(find.text('快速搜索'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(
+        find.descendant(
+          of: find.byType(ListView),
+          matching: find.text('富士山下'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('已秒出 1 首歌曲'), findsOneWidget);
+      expect(find.text('停止'), findsOneWidget);
+
+      // 3. Tapping 停止 immediately halts the active search indicator while keeping found tracks playable
+      await tester.tap(find.text('停止'));
+      await tester.pump();
+      expect(find.text('停止'), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(ListView),
+          matching: find.text('富士山下'),
+        ),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'CloudMusicSmartPlaylistDialog (目录搜歌建表) streams fast partial results without blocking on slow sources, shows 115 fast indicator, and supports instant stop',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final appState = AppState();
+      addTearDown(appState.dispose);
+      final controller = CloudMusicController(appState: appState);
+      controller.invalidateMusicSearchCache();
+      await controller.stopAndClose();
+
+      final slowSourceCompleter = Completer<List<FileEntry>>();
+      controller.customMountSearcher = (mount, path, keyword) async {
+        if (mount.id == 'builtin_115') {
+          return const [
+            FileEntry(
+              name: '周杰伦 - 夜曲.flac',
+              path: '8801',
+              size: 31000000,
+              modTime: '',
+              isDir: false,
+              isMp4: false,
+              ext: '.flac',
+              mountId: 'builtin_115',
+              sourceKind: StorageSourceKind.cloud115,
+              cid115: '800',
+              fid115: '8801',
+              pickcode115: 'pc_yequ',
+            ),
+          ];
+        }
+        return await slowSourceCompleter.future;
+      };
+      addTearDown(() {
+        controller.customMountSearcher = null;
+        if (!slowSourceCompleter.isCompleted) {
+          slowSourceCompleter.complete(const []);
+        }
+      });
+
+      const sources = [
+        SavedMusicFolderItem(
+          mountId: 'builtin_115',
+          mountName: '115 网盘直连',
+          sourceKind: StorageSourceKind.cloud115,
+          path: '800',
+          title: '115无损曲库',
+        ),
+        SavedMusicFolderItem(
+          mountId: 'slow_nas',
+          mountName: '慢速NAS',
+          sourceKind: StorageSourceKind.server,
+          path: '/nas_slow',
+          title: '慢速目录',
+        ),
+      ];
+
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 900);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: CloudMusicSmartPlaylistDialog(
+              controller: controller,
+              initialSources: sources,
+              initialTab: 0,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Verify 115 fast API indicator badge and quick-toggle chip are rendered
+      expect(find.text('⚡ 115快速接口已启用'), findsOneWidget);
+      expect(find.text('⚡ 115 全盘秒搜'), findsOneWidget);
+
+      await tester.enterText(
+        find.widgetWithText(TextField, '输入指定人名 (歌手) 或关键词'),
+        '周杰伦',
+      );
+      await tester.pump();
+      await tester.tap(find.text('在指定目录中查找歌曲'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // 115 result appears immediately in the list even while slow_nas is still pending!
+      expect(find.text('夜曲'), findsOneWidget);
+      expect(find.textContaining('已秒出 1 首歌曲'), findsOneWidget);
+      expect(find.text('停止'), findsOneWidget);
+
+      // Tap 停止 and immediately create playlist from the 115 result
+      await tester.tap(find.text('停止'));
+      await tester.pump();
+      expect(find.text('新建播放列表 (1 首)'), findsOneWidget);
+
+      await tester.tap(find.text('新建播放列表 (1 首)'));
+      await tester.pumpAndSettle();
+
+      expect(controller.activePlaylistName, '周杰伦');
+      expect(controller.queue.single.pickcode115, 'pc_yequ');
       expect(tester.takeException(), isNull);
     },
   );

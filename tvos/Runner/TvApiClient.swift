@@ -12680,9 +12680,15 @@ final class TvApiClient {
         broadcast: (item["broadcast"] as? Bool) == true,
         isSelf: (item["self"] as? Bool) == true,
         isContact: (item["contact"] as? Bool) == true,
-        muted: (item["muted"] as? Bool) == true
+        muted: folder == "1"
+          || (item["muted"] as? Bool) == true
+          || (item["is_muted"] as? Bool) == true
           || (item["notification_muted"] as? Bool) == true
-          || (item["silent"] as? Bool) == true,
+          || (item["silent"] as? Bool) == true
+          || (item["ignored"] as? Bool) == true
+          || (item["archived"] as? Bool) == true
+          || Self.intValue(item["folder_id"], fallback: 0) == 1
+          || Self.intValue(item["mute_until"], fallback: 0) > Int(Date().timeIntervalSince1970),
         topMessageId: Self.intValue(item["top_message_id"], fallback: 0),
         readOutboxMaxId: Self.intValue(item["read_outbox_max_id"], fallback: 0)
       )

@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:m3u8_client/models/models.dart';
 import 'package:m3u8_client/services/api_client.dart';
+import 'package:m3u8_client/services/tv_platform_service.dart';
 import 'package:m3u8_client/state/app_state.dart';
 import 'package:m3u8_client/ui/screens/login_screen.dart';
 import 'package:m3u8_client/ui/screens/settings_screen.dart';
@@ -278,6 +281,8 @@ void main() {
   testWidgets(
     'TelegramScreen group member count eliminates leavers, emoji pin duplicates, self double-counting, and respects official totalCount',
     (tester) async {
+      TelegramScreen.resetSessionCacheForTest();
+      addTearDown(TelegramScreen.resetSessionCacheForTest);
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -320,6 +325,271 @@ void main() {
       expect(find.textContaining('528 位成员'), findsWidgets);
     },
   );
+
+  testWidgets(
+    'TelegramScreen lists non-speaking group members from invites, [服务消息] joins, tg://user mentions, and unnamed user peers',
+    (tester) async {
+      TelegramScreen.resetSessionCacheForTest();
+      addTearDown(TelegramScreen.resetSessionCacheForTest);
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues({});
+      final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final fakeApi = _FakeSilentMembersAndMuteApi(nowSec: nowSec);
+      final state = AppState(customApi: fakeApi);
+      addTearDown(state.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: Scaffold(
+            body: TelegramScreen(appState: state),
+          ),
+        ),
+      );
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 80));
+      }
+
+      // Open the group member drawer via header "成员 (...)" chip
+      await tester.tap(find.textContaining('成员 (').first);
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 80));
+      }
+
+      // Non-speaking members from outgoing invite ("👤 我 邀请了 沉默小李、潜水老王 加入群组"),
+      // generic "[服务消息]" join (`sender: '静默新人'`), and WelcomeBot `tg://user?id=88809` mention (`被艾特静默君`)
+      expect(find.text('沉默小李'), findsOneWidget);
+      expect(find.text('潜水老王'), findsOneWidget);
+      expect(find.text('静默新人'), findsOneWidget);
+      expect(find.text('被艾特静默君'), findsOneWidget);
+      expect(find.text('未发言'), findsWidgets);
+    },
+  );
+
+  testWidgets(
+    'Muted and ignored Telegram groups preserve mute state across SSE updates and never show blue unread badges',
+    (tester) async {
+      TelegramScreen.resetSessionCacheForTest();
+      addTearDown(TelegramScreen.resetSessionCacheForTest);
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues({});
+      final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final fakeApi = _FakeSilentMembersAndMuteApi(nowSec: nowSec);
+      final state = AppState(customApi: fakeApi);
+      addTearDown(state.dispose);
+
+      // Verify TelegramChat.fromJson recognizes mute_until, notify_settings, folder_id=1, and ignored flags
+      expect(
+        TelegramChat.fromJson({
+          'peer': ':channel:9101',
+          'title': 'MuteUntil群',
+          'mute_until': nowSec + 86400,
+        }).muted,
+        isTrue,
+      );
+      expect(
+        TelegramChat.fromJson({
+          'peer': 'channel:9102',
+          'title': 'NotifySettings群',
+          'notify_settings': {'mute_until': 2147483647},
+        }).muted,
+        isTrue,
+      );
+      expect(
+        TelegramChat.fromJson({
+          'peer': 'channel:9103',
+          'title': '归档群',
+          'folder_id': 1,
+        }).muted,
+        isTrue,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: Scaffold(
+            body: TelegramScreen(appState: state),
+          ),
+        ),
+      );
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 80));
+      }
+
+      // Send an SSE newMessage event WITHOUT notificationMuted=true on an already muted group:
+      // it MUST NOT clobber the group's muted state back to unmuted!
+      state.telegramNotifications.injectSseEventForTesting(
+        'update',
+        jsonEncode({
+          'account_id': 'acc_mute_test',
+          'peer': ':channel:9902',
+          'chat_title': '已忽略水群A',
+          'new_message': true,
+          'notification_muted': false,
+          'message': {
+            'id': 305,
+            'date': nowSec,
+            'sender': '群友',
+            'text': '新水贴',
+            'outgoing': false,
+          },
+        }),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(
+        state.telegramNotifications.isPeerMuted('acc_mute_test', 'channel:9902'),
+        isTrue,
+      );
+      // Both muted groups ('channel:9902' via notify_settings and 'channel:9903' via archived folder=1)
+      // must render muted gray badges, never bright blue (0xFF3E99EE)!
+      final row9902 = find.byKey(
+        const ValueKey('tg_chat_row_acc_mute_test_channel:9902'),
+      );
+      final row9903 = find.byKey(
+        const ValueKey('tg_chat_row_acc_mute_test_channel:9903'),
+      );
+      expect(row9902, findsOneWidget);
+      expect(row9903, findsOneWidget);
+
+      bool hasBlueUnreadPill(Finder rowFinder) {
+        final containers = tester.widgetList<Container>(
+          find.descendant(of: rowFinder, matching: find.byType(Container)),
+        );
+        for (final c in containers) {
+          final dec = c.decoration;
+          if (dec is BoxDecoration && dec.color == const Color(0xFF3E99EE)) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      expect(hasBlueUnreadPill(row9902), isFalse);
+      expect(hasBlueUnreadPill(row9903), isFalse);
+    },
+  );
+
+  testWidgets(
+    'Windows local shell ConPTY mode displays prompt and echoes hardware keystrokes even without active IME connection',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues({});
+      TerminalScreen.debugForceNativeConPtyForTest = true;
+      addTearDown(() {
+        TerminalScreen.debugForceNativeConPtyForTest = false;
+      });
+
+      int startedSessionId = 0;
+      final writtenInputs = <String>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(NativeUtilsChannelHub.channel, (call) async {
+        if (call.method == 'startLocalPty') {
+          final args = Map<String, dynamic>.from(call.arguments as Map);
+          startedSessionId = args['sessionId'] as int;
+          return <String, dynamic>{
+            'ok': true,
+            'shell': 'powershell.exe',
+          };
+        }
+        if (call.method == 'writeLocalPty') {
+          final args = Map<String, dynamic>.from(call.arguments as Map);
+          final sid = args['sessionId'] as int;
+          final raw = args['data'] as Uint8List;
+          final text = utf8.decode(raw, allowMalformed: true);
+          writtenInputs.add(text);
+          // Echo back through ConPTY output stream just like Windows PseudoConsole
+          unawaited(
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+                .handlePlatformMessage(
+              NativeUtilsChannelHub.channel.name,
+              const StandardMethodCodec().encodeMethodCall(
+                MethodCall('onLocalPtyData', {
+                  'sessionId': sid,
+                  'data': Uint8List.fromList(utf8.encode(text)),
+                }),
+              ),
+              (_) {},
+            ),
+          );
+          return true;
+        }
+        if (call.method == 'resizeLocalPty' || call.method == 'closeLocalPty') {
+          return true;
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(NativeUtilsChannelHub.channel, null);
+      });
+
+      final state = AppState(customApi: _FakeServerSftpApi());
+      addTearDown(state.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: Scaffold(
+            body: TerminalScreen(appState: state),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('本机系统 Shell').last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(startedSessionId, greaterThan(0));
+
+      // Deliver initial PowerShell prompt from ConPTY
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(
+        NativeUtilsChannelHub.channel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          MethodCall('onLocalPtyData', {
+            'sessionId': startedSessionId,
+            'data': Uint8List.fromList(utf8.encode('PS C:\\Users\\Dev> ')),
+          }),
+        ),
+        (_) {},
+      );
+      await tester.pump();
+
+      // Detach IME connection to simulate Windows focus-token edge case, then press hardware keys 'd', 'i', 'r'
+      final termView = tester.widget<TerminalView>(find.byType(TerminalView));
+      final viewKey = termView.key as GlobalKey<TerminalViewState>;
+      viewKey.currentState?.closeKeyboard();
+      expect(viewKey.currentState?.hasInputConnection, isFalse);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyD, character: 'd');
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyD);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyI, character: 'i');
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyI);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyR, character: 'r');
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyR);
+      await tester.pump();
+
+      expect(writtenInputs.join(), 'dir');
+      expect(
+        termView.terminal.buffer.getText(),
+        contains('PS C:\\Users\\Dev> dir'),
+      );
+
+      await tester.tap(find.text('断开'));
+      await tester.pump();
+    },
+  );
 }
 
 class _FakeGroupMemberApi extends ApiClient {
@@ -347,6 +617,16 @@ class _FakeGroupMemberApi extends ApiClient {
   Future<TelegramAuthStatus> fetchTelegramStatus([String? accountId]) async {
     return const TelegramAuthStatus(configured: true, authorized: true);
   }
+
+  @override
+  Future<void> setActiveTelegramAccount(String accountId) async {}
+
+  @override
+  Future<void> markTelegramChatRead({
+    required String accountId,
+    required String peer,
+    int maxId = 0,
+  }) async {}
 
   @override
   Future<List<TelegramFolder>> fetchTelegramFolders([String? accountId]) async {
@@ -490,5 +770,170 @@ class _FakeGroupMemberApi extends ApiClient {
       );
     }
     return (members: const <TelegramGroupParticipant>[], totalCount: 0);
+  }
+}
+
+class _FakeSilentMembersAndMuteApi extends ApiClient {
+  _FakeSilentMembersAndMuteApi({required this.nowSec})
+      : super(const ServerConfig());
+
+  final int nowSec;
+
+  @override
+  Future<({String activeId, List<TelegramAccount> accounts})>
+      fetchTelegramAccounts() async {
+    return (
+      activeId: 'acc_mute_test',
+      accounts: const [
+        TelegramAccount(
+          id: 'acc_mute_test',
+          name: '测试主号',
+          username: 'tester_main',
+          userId: '88800',
+        ),
+      ],
+    );
+  }
+
+  @override
+  Future<TelegramAuthStatus> fetchTelegramStatus([String? accountId]) async {
+    return const TelegramAuthStatus(configured: true, authorized: true);
+  }
+
+  @override
+  Future<void> setActiveTelegramAccount(String accountId) async {}
+
+  @override
+  Future<void> markTelegramChatRead({
+    required String accountId,
+    required String peer,
+    int maxId = 0,
+  }) async {}
+
+  @override
+  Future<({List<TelegramGroupParticipant> members, int totalCount})>
+      fetchTelegramGroupMembers({
+    required String accountId,
+    required String peer,
+    int limit = 200,
+    int offset = 0,
+  }) async {
+    return (members: const <TelegramGroupParticipant>[], totalCount: 0);
+  }
+
+  @override
+  Future<List<TelegramFolder>> fetchTelegramFolders([String? accountId]) async {
+    return const [
+      TelegramFolder(key: '0', title: '全部会话'),
+      TelegramFolder(key: '1', title: '已归档'),
+    ];
+  }
+
+  @override
+  Future<({List<TelegramChat> chats, String nextCursor})> fetchTelegramChats({
+    required String accountId,
+    String folder = '0',
+    String cursor = '',
+    int limit = 50,
+  }) async {
+    if (folder == '1') {
+      return (
+        chats: [
+          TelegramChat.fromJson({
+            'peer': 'channel:9903',
+            'title': '已归档忽略群B',
+            'kind': '超级群',
+            'date': nowSec - 20,
+            'unread': 15,
+            'top_message_id': 401,
+          }),
+        ],
+        nextCursor: '',
+      );
+    }
+    return (
+      chats: [
+        TelegramChat(
+          peer: 'channel:9901',
+          title: '项目核心群',
+          kind: '超级群',
+          date: nowSec - 2,
+          unread: 0,
+          topMessageId: 205,
+        ),
+        TelegramChat.fromJson({
+          'peer': 'channel:9902',
+          'title': '已忽略水群A',
+          'kind': '超级群',
+          'date': nowSec - 10,
+          'unread': 8,
+          'top_message_id': 304,
+          'notify_settings': {'mute_until': 2147483647},
+        }),
+        TelegramChat.fromJson({
+          'peer': 'channel:9903',
+          'title': '已归档忽略群B',
+          'kind': '超级群',
+          'date': nowSec - 20,
+          'unread': 15,
+          'top_message_id': 401,
+        }),
+      ],
+      nextCursor: '',
+    );
+  }
+
+  @override
+  Future<({List<TelegramMessage> messages, int nextOffset})>
+      fetchTelegramMessages({
+    required String accountId,
+    required String peer,
+    int offsetId = 0,
+    int limit = 50,
+    bool markRead = false,
+  }) async {
+    if (peer == 'channel:9901') {
+      return (
+        messages: [
+          TelegramMessage(
+            id: 201,
+            date: nowSec - 300,
+            sender: '测试主号',
+            text: '👤 测试主号 邀请了 沉默小李、潜水老王 加入群组',
+            outgoing: true,
+          ),
+          TelegramMessage(
+            id: 202,
+            date: nowSec - 240,
+            sender: '静默新人',
+            text: '[服务消息]',
+            outgoing: false,
+          ),
+          TelegramMessage(
+            id: 203,
+            date: nowSec - 180,
+            sender: '欢迎机器人',
+            text: '欢迎 被艾特静默君 加入本群！',
+            outgoing: false,
+            textLinks: const [
+              TelegramTextLink(
+                offset: 3,
+                length: 6,
+                url: 'tg://user?id=88809',
+              ),
+            ],
+          ),
+          TelegramMessage(
+            id: 204,
+            date: nowSec - 60,
+            sender: '测试主号',
+            text: '大家都在群里了',
+            outgoing: true,
+          ),
+        ],
+        nextOffset: 0,
+      );
+    }
+    return (messages: const <TelegramMessage>[], nextOffset: 0);
   }
 }

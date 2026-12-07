@@ -13,6 +13,7 @@ import '../models/models.dart';
 import 'api_client.dart';
 import 'desktop_config_backup_service.dart';
 import 'm3u8_ad_remover.dart';
+import 'modern_proxy_protocols.dart';
 
 /// Default subscription URL requested by the user.
 const String kDefaultLiangxinSubscriptionUrl =
@@ -343,7 +344,7 @@ class ProxyNode {
   final String id;
   final String subscriptionId; // 'manual', 'server', or subscription ID
   final String name;
-  final String protocol; // ss, ssr, trojan, vmess, vless, socks5, http, https, hysteria2, tuic
+  final String protocol; // ss, ssr, trojan, vmess, vless, socks5, http, https, hysteria2, tuic, anytls
   final String server;
   final int port;
   final String username;
@@ -351,16 +352,25 @@ class ProxyNode {
   final String cipher;
   final String sni;
   final bool skipCertVerify;
-  final String network; // tcp, ws, grpc, h2
+  final String network; // tcp, ws, grpc, h2, quic
   final String wsPath;
   final String wsHost;
   final bool tls;
+  final String obfs; // salamander, http, tls, ''
+  final String obfsPassword;
+  final String alpn;
+  final String portHopping; // e.g. '20000-50000' for HY2 mport/ports
+  final String publicKey; // pbk for VLESS Reality
+  final String shortId; // sid for VLESS Reality
+  final String flow; // xtls-rprx-vision for VLESS
+  final String grpcServiceName;
+  final int alterId;
   final String rawUri;
   final bool enabled;
   final bool favorite;
   /// Real end-to-end proxy tunnel HTTP round-trip latency in ms (`null` = untested, `-1` = timeout/error, `>0` = verified tunnel RTT).
   final int? latencyMs;
-  /// Raw entry-hop TCP/TLS handshake ping in ms (for reference only; never used alone to claim tunnel connectivity).
+  /// Raw entry-hop TCP/TLS/QUIC handshake ping in ms (for reference only; never used alone to claim tunnel connectivity).
   final int? tcpPingMs;
   /// Measured real proxy tunnel transfer throughput in KB/s (`>0` when verified).
   final int? speedKbps;
@@ -382,6 +392,15 @@ class ProxyNode {
     this.wsPath = '',
     this.wsHost = '',
     this.tls = false,
+    this.obfs = '',
+    this.obfsPassword = '',
+    this.alpn = '',
+    this.portHopping = '',
+    this.publicKey = '',
+    this.shortId = '',
+    this.flow = '',
+    this.grpcServiceName = '',
+    this.alterId = 0,
     this.rawUri = '',
     this.enabled = true,
     this.favorite = false,
@@ -416,37 +435,40 @@ class ProxyNode {
       if (lowerName.contains(kw)) return true;
     }
     final h = server.trim().toLowerCase();
-    if (subscriptionId != 'manual' && subscriptionId != 'server') {
-      if (h == '127.0.0.1' || h == '0.0.0.0' || h == 'localhost' || port <= 1) {
-        return true;
-      }
+    if (h == '0.0.0.0' || port <= 1) {
+      return true;
     }
     return false;
   }
 
   /// Returns true if this node's protocol and security parameters are natively
-  /// supported by the built-in [LocalProxyTunnelBridge].
+  /// supported by the built-in [LocalProxyTunnelBridge] & [ModernProxyProtocols].
   bool get isSupportedByClientTunnel {
     if (isInfoNode) return false;
     final p = protocol.toLowerCase().trim();
-    final rawLower = rawUri.toLowerCase();
-    if (p == 'trojan' ||
+    if (p == 'hysteria2' ||
+        p == 'hy2' ||
+        p == 'tuic' ||
+        p == 'vless' ||
+        p == 'vmess' ||
+        p == 'trojan' ||
+        p == 'anytls' ||
         p == 'socks5' ||
         p == 'socks' ||
         p == 'http' ||
         p == 'https') {
       return true;
     }
-    if (p == 'vless') {
-      if (rawLower.contains('security=reality') || rawLower.contains('pbk=')) {
-        return false;
-      }
-      return true;
-    }
     if (p == 'ss' || p == 'shadowsocks') {
-      return LocalProxyTunnelBridge._resolveSsCipherSpec(cipher).supported;
+      return LocalProxyTunnelBridge._resolveSsCipherSpec(cipher).supported ||
+          ModernProxyProtocols.isShadowsocksCipherSupported(cipher);
     }
     return false;
+  }
+
+  bool get isQuicProtocol {
+    final p = protocol.toLowerCase().trim();
+    return p == 'hysteria2' || p == 'hy2' || p == 'tuic' || p == 'hysteria';
   }
 
   bool get isReachable =>
@@ -489,7 +511,7 @@ class ProxyNode {
       case 'vmess':
         return 'VMess';
       case 'vless':
-        return 'VLESS';
+        return publicKey.trim().isNotEmpty ? 'VLESS+R' : 'VLESS';
       case 'socks5':
       case 'socks':
         return 'SOCKS5';
@@ -500,8 +522,13 @@ class ProxyNode {
       case 'hysteria2':
       case 'hy2':
         return 'HY2';
+      case 'hysteria':
+      case 'hy':
+        return 'HY1';
       case 'tuic':
         return 'TUIC';
+      case 'anytls':
+        return 'AnyTLS';
       default:
         return protocol.toUpperCase();
     }
@@ -666,7 +693,43 @@ class ProxyNode {
         return 'vmess://$b64';
       case 'vless':
         final effectiveSni = sni.isNotEmpty ? sni : server;
-        return 'vless://${Uri.encodeComponent(password)}@$server:$port?security=${tls ? "tls" : "none"}&sni=$effectiveSni&type=$network#$tag';
+        final sec = publicKey.isNotEmpty ? 'reality' : (tls ? 'tls' : 'none');
+        final extras = <String>[
+          'security=$sec',
+          'sni=${Uri.encodeQueryComponent(effectiveSni)}',
+          'type=${Uri.encodeQueryComponent(network)}',
+          if (flow.isNotEmpty) 'flow=${Uri.encodeQueryComponent(flow)}',
+          if (publicKey.isNotEmpty) 'pbk=${Uri.encodeQueryComponent(publicKey)}',
+          if (shortId.isNotEmpty) 'sid=${Uri.encodeQueryComponent(shortId)}',
+          if (wsPath.isNotEmpty) 'path=${Uri.encodeQueryComponent(wsPath)}',
+          if (wsHost.isNotEmpty) 'host=${Uri.encodeQueryComponent(wsHost)}',
+          if (grpcServiceName.isNotEmpty)
+            'serviceName=${Uri.encodeQueryComponent(grpcServiceName)}',
+        ];
+        return 'vless://${Uri.encodeComponent(password)}@$server:$port?${extras.join('&')}#$tag';
+      case 'hysteria2':
+      case 'hy2':
+        final effectiveSni = sni.isNotEmpty ? sni : server;
+        final qp = <String>[
+          'sni=${Uri.encodeQueryComponent(effectiveSni)}',
+          'insecure=${skipCertVerify ? 1 : 0}',
+          if (obfs.isNotEmpty) 'obfs=${Uri.encodeQueryComponent(obfs)}',
+          if (obfsPassword.isNotEmpty)
+            'obfs-password=${Uri.encodeQueryComponent(obfsPassword)}',
+          if (portHopping.isNotEmpty)
+            'mport=${Uri.encodeQueryComponent(portHopping)}',
+          if (alpn.isNotEmpty) 'alpn=${Uri.encodeQueryComponent(alpn)}',
+        ];
+        return 'hy2://${Uri.encodeComponent(password)}@$server:$port?${qp.join('&')}#$tag';
+      case 'tuic':
+        final effectiveSni = sni.isNotEmpty ? sni : server;
+        final userPart = username.isNotEmpty
+            ? '${Uri.encodeComponent(username)}:${Uri.encodeComponent(password)}'
+            : Uri.encodeComponent(password);
+        return 'tuic://$userPart@$server:$port?sni=${Uri.encodeQueryComponent(effectiveSni)}&alpn=${Uri.encodeQueryComponent(alpn.isEmpty ? "h3" : alpn)}&allow_insecure=${skipCertVerify ? 1 : 0}#$tag';
+      case 'anytls':
+        final effectiveSni = sni.isNotEmpty ? sni : server;
+        return 'anytls://${Uri.encodeComponent(password)}@$server:$port?sni=${Uri.encodeQueryComponent(effectiveSni)}&insecure=${skipCertVerify ? 1 : 0}#$tag';
       case 'socks5':
         final auth = username.isNotEmpty
             ? '${Uri.encodeComponent(username)}:${Uri.encodeComponent(password)}@'
@@ -699,6 +762,15 @@ class ProxyNode {
     String? wsPath,
     String? wsHost,
     bool? tls,
+    String? obfs,
+    String? obfsPassword,
+    String? alpn,
+    String? portHopping,
+    String? publicKey,
+    String? shortId,
+    String? flow,
+    String? grpcServiceName,
+    int? alterId,
     String? rawUri,
     bool? enabled,
     bool? favorite,
@@ -724,6 +796,15 @@ class ProxyNode {
       wsPath: wsPath ?? this.wsPath,
       wsHost: wsHost ?? this.wsHost,
       tls: tls ?? this.tls,
+      obfs: obfs ?? this.obfs,
+      obfsPassword: obfsPassword ?? this.obfsPassword,
+      alpn: alpn ?? this.alpn,
+      portHopping: portHopping ?? this.portHopping,
+      publicKey: publicKey ?? this.publicKey,
+      shortId: shortId ?? this.shortId,
+      flow: flow ?? this.flow,
+      grpcServiceName: grpcServiceName ?? this.grpcServiceName,
+      alterId: alterId ?? this.alterId,
       rawUri: rawUri ?? this.rawUri,
       enabled: enabled ?? this.enabled,
       favorite: favorite ?? this.favorite,
@@ -750,6 +831,15 @@ class ProxyNode {
         'wsPath': wsPath,
         'wsHost': wsHost,
         'tls': tls,
+        if (obfs.isNotEmpty) 'obfs': obfs,
+        if (obfsPassword.isNotEmpty) 'obfsPassword': obfsPassword,
+        if (alpn.isNotEmpty) 'alpn': alpn,
+        if (portHopping.isNotEmpty) 'portHopping': portHopping,
+        if (publicKey.isNotEmpty) 'publicKey': publicKey,
+        if (shortId.isNotEmpty) 'shortId': shortId,
+        if (flow.isNotEmpty) 'flow': flow,
+        if (grpcServiceName.isNotEmpty) 'grpcServiceName': grpcServiceName,
+        if (alterId > 0) 'alterId': alterId,
         'rawUri': rawUri,
         'enabled': enabled,
         'favorite': favorite,
@@ -760,11 +850,13 @@ class ProxyNode {
       };
 
   factory ProxyNode.fromJson(Map<String, dynamic> json) {
+    var proto = (json['protocol'] ?? 'http').toString().toLowerCase().trim();
+    if (proto == 'hy2') proto = 'hysteria2';
     return ProxyNode(
       id: (json['id'] ?? '').toString(),
       subscriptionId: (json['subscriptionId'] ?? 'manual').toString(),
       name: (json['name'] ?? '未命名节点').toString(),
-      protocol: (json['protocol'] ?? 'http').toString().toLowerCase(),
+      protocol: proto,
       server: (json['server'] ?? '').toString(),
       port: int.tryParse((json['port'] ?? 1080).toString()) ?? 1080,
       username: (json['username'] ?? '').toString(),
@@ -776,6 +868,15 @@ class ProxyNode {
       wsPath: (json['wsPath'] ?? '').toString(),
       wsHost: (json['wsHost'] ?? '').toString(),
       tls: json['tls'] == true,
+      obfs: (json['obfs'] ?? '').toString(),
+      obfsPassword: (json['obfsPassword'] ?? '').toString(),
+      alpn: (json['alpn'] ?? '').toString(),
+      portHopping: (json['portHopping'] ?? '').toString(),
+      publicKey: (json['publicKey'] ?? '').toString(),
+      shortId: (json['shortId'] ?? '').toString(),
+      flow: (json['flow'] ?? '').toString(),
+      grpcServiceName: (json['grpcServiceName'] ?? '').toString(),
+      alterId: int.tryParse((json['alterId'] ?? 0).toString()) ?? 0,
       rawUri: (json['rawUri'] ?? '').toString(),
       enabled: json['enabled'] != false,
       favorite: json['favorite'] == true,
@@ -922,7 +1023,52 @@ class ProxySubscriptionParser {
     return nodes;
   }
 
-  /// Parse a single proxy URI (`ss://`, `ssr://`, `trojan://`, `vmess://`, `vless://`, `socks5://`, `http://`, `hy2://`, `tuic://`).
+  static String _safeDecodeUriComponent(String raw) {
+    if (raw.isEmpty || !raw.contains('%')) return raw;
+    try {
+      return Uri.decodeComponent(raw);
+    } catch (_) {
+      return raw.replaceAllMapped(RegExp(r'%([0-9A-Fa-f]{2})'), (m) {
+        final code = int.tryParse(m.group(1)!, radix: 16);
+        return code != null ? String.fromCharCode(code) : m.group(0)!;
+      });
+    }
+  }
+
+  static Map<String, String> _safeSplitQuery(String query) {
+    if (query.isEmpty) return const {};
+    final out = <String, String>{};
+    for (final seg in query.split('&')) {
+      if (seg.isEmpty) continue;
+      final eq = seg.indexOf('=');
+      if (eq < 0) {
+        out[_safeDecodeUriComponent(seg).trim()] = '1';
+      } else {
+        final k = _safeDecodeUriComponent(seg.substring(0, eq)).trim();
+        final v = _safeDecodeUriComponent(seg.substring(eq + 1)).trim();
+        if (k.isNotEmpty) out[k] = v;
+      }
+    }
+    return out;
+  }
+
+  static ({int port, String portHopping}) _extractPortAndHopping(String rawPort) {
+    final trimmed = rawPort.trim();
+    if (trimmed.isEmpty) return (port: 0, portHopping: '');
+    final direct = int.tryParse(trimmed);
+    if (direct != null && direct > 0 && direct <= 65535) {
+      return (port: direct, portHopping: '');
+    }
+    // Supports port hopping specifications such as `20000-50000` or `443,20000-40000`
+    final firstNum = RegExp(r'(\d{1,5})').firstMatch(trimmed);
+    final basePort = firstNum != null ? (int.tryParse(firstNum.group(1)!) ?? 443) : 443;
+    return (
+      port: (basePort > 0 && basePort <= 65535) ? basePort : 443,
+      portHopping: trimmed,
+    );
+  }
+
+  /// Parse a single proxy URI (`ss://`, `ssr://`, `trojan://`, `vmess://`, `vless://`, `socks5://`, `http://`, `hy2://`, `hysteria2://`, `tuic://`, `anytls://`).
   static ProxyNode? parseSingleProxyUri(
     String rawUri, {
     String subscriptionId = 'manual',
@@ -957,6 +1103,7 @@ class ProxySubscriptionParser {
           );
         case 'hysteria2':
         case 'hy2':
+        case 'hysteria':
           return _parseTrojanOrVlessUri(
             trimmed,
             protocol: 'hysteria2',
@@ -967,6 +1114,13 @@ class ProxySubscriptionParser {
           return _parseTrojanOrVlessUri(
             trimmed,
             protocol: 'tuic',
+            subscriptionId: subscriptionId,
+            indexHint: indexHint,
+          );
+        case 'anytls':
+          return _parseTrojanOrVlessUri(
+            trimmed,
+            protocol: 'anytls',
             subscriptionId: subscriptionId,
             indexHint: indexHint,
           );
@@ -997,13 +1151,52 @@ class ProxySubscriptionParser {
     String name = '';
     final hashIdx = body.indexOf('#');
     if (hashIdx >= 0) {
-      name = Uri.decodeComponent(body.substring(hashIdx + 1).trim());
+      name = _safeDecodeUriComponent(body.substring(hashIdx + 1).trim());
       body = body.substring(0, hashIdx).trim();
     }
-    // Strip optional ?plugin=... query for host/port extraction
+
+    // Parse optional SIP002 `?plugin=obfs-local;obfs=http;obfs-host=...` or `v2ray-plugin;mode=websocket;...`
+    String obfs = '';
+    String obfsHost = '';
+    String network = 'tcp';
+    bool tls = false;
+    String wsPath = '';
+    String wsHost = '';
+    String sni = '';
     final queryIdx = body.indexOf('?');
     if (queryIdx >= 0) {
+      final qp = _safeSplitQuery(body.substring(queryIdx + 1));
       body = body.substring(0, queryIdx).trim();
+      final pluginRaw = qp['plugin'] ?? '';
+      if (pluginRaw.isNotEmpty) {
+        final pluginSegs = pluginRaw.split(';');
+        final pName = pluginSegs.first.toLowerCase();
+        final pMap = <String, String>{};
+        for (final s in pluginSegs.skip(1)) {
+          final eq = s.indexOf('=');
+          if (eq < 0) {
+            pMap[s.trim().toLowerCase()] = 'true';
+          } else {
+            pMap[s.substring(0, eq).trim().toLowerCase()] =
+                s.substring(eq + 1).trim();
+          }
+        }
+        if (pName.contains('v2ray') || pMap['mode'] == 'websocket') {
+          network = 'ws';
+          tls = pMap.containsKey('tls') && pMap['tls'] != 'false';
+          wsHost = pMap['host'] ?? '';
+          wsPath = pMap['path'] ?? '/';
+          sni = pMap['sni'] ?? wsHost;
+        } else if (pName.contains('obfs') || pMap.containsKey('obfs')) {
+          obfs = (pMap['obfs'] ?? 'http').toLowerCase();
+          obfsHost = pMap['obfs-host'] ?? pMap['host'] ?? '';
+          wsHost = obfsHost;
+          if (obfs == 'tls') {
+            tls = true;
+            sni = obfsHost;
+          }
+        }
+      }
     }
 
     String cipher = 'aes-256-gcm';
@@ -1014,9 +1207,14 @@ class ProxySubscriptionParser {
     if (body.contains('@')) {
       final atIdx = body.lastIndexOf('@');
       final userPart = body.substring(0, atIdx);
-      final hostPart = body.substring(atIdx + 1);
-      final decodedUser = _tryDecodeBase64Text(userPart) ??
-          Uri.decodeComponent(userPart);
+      final hostPart = body.substring(atIdx + 1).replaceFirst(RegExp(r'/+$'), '');
+      final String decodedUser;
+      if (userPart.contains(':')) {
+        decodedUser = _safeDecodeUriComponent(userPart);
+      } else {
+        decodedUser =
+            _tryDecodeBase64Text(userPart) ?? _safeDecodeUriComponent(userPart);
+      }
       final colonIdx = decodedUser.indexOf(':');
       if (colonIdx > 0) {
         cipher = decodedUser.substring(0, colonIdx).trim();
@@ -1033,7 +1231,8 @@ class ProxySubscriptionParser {
       final atIdx = decodedAll.lastIndexOf('@');
       if (atIdx <= 0) return null;
       final userPart = decodedAll.substring(0, atIdx);
-      final hostPart = decodedAll.substring(atIdx + 1);
+      final hostPart =
+          decodedAll.substring(atIdx + 1).replaceFirst(RegExp(r'/+$'), '');
       final colonIdx = userPart.indexOf(':');
       if (colonIdx > 0) {
         cipher = userPart.substring(0, colonIdx).trim();
@@ -1054,6 +1253,13 @@ class ProxySubscriptionParser {
       port: port,
       password: password,
       cipher: cipher,
+      network: network,
+      tls: tls,
+      sni: sni,
+      wsHost: wsHost,
+      wsPath: wsPath,
+      obfs: obfs,
+      obfsPassword: obfsHost,
       rawUri: uriStr,
     );
   }
@@ -1071,25 +1277,34 @@ class ProxySubscriptionParser {
     if (mainSegs.length < 6) return null;
     final server = mainSegs[0].trim();
     final port = int.tryParse(mainSegs[1].trim()) ?? 0;
+    final ssrProto = mainSegs[2].trim().toLowerCase();
     final cipher = mainSegs[3].trim();
+    final ssrObfs = mainSegs[4].trim().toLowerCase();
     final password = _tryDecodeBase64Text(mainSegs[5].trim()) ?? mainSegs[5];
     String name = 'SSR $server:$port';
     if (parts.length > 1) {
-      final params = Uri.splitQueryString(parts[1]);
+      final params = _safeSplitQuery(parts[1]);
       if (params['remarks'] != null) {
         name = _tryDecodeBase64Text(params['remarks']!) ?? name;
       }
     }
     if (server.isEmpty || port <= 0) return null;
+    // Plain origin SSR (`origin` + `plain`) is wire-compatible with Shadowsocks!
+    final effectiveProto =
+        (ssrProto == 'origin' && (ssrObfs == 'plain' || ssrObfs == 'http_simple'))
+            ? 'ss'
+            : 'ssr';
     return ProxyNode(
-      id: _buildStableNodeId(subscriptionId, 'ssr', server, port, name, indexHint),
+      id: _buildStableNodeId(
+          subscriptionId, effectiveProto, server, port, name, indexHint),
       subscriptionId: subscriptionId,
       name: name,
-      protocol: 'ssr',
+      protocol: effectiveProto,
       server: server,
       port: port,
       password: password,
       cipher: cipher,
+      obfs: ssrObfs == 'http_simple' ? 'http' : '',
       rawUri: uriStr,
     );
   }
@@ -1099,9 +1314,17 @@ class ProxySubscriptionParser {
     String subscriptionId,
     int indexHint,
   ) {
-    final b64 = uriStr.substring(8).trim();
-    final decoded = _tryDecodeBase64Text(b64);
-    if (decoded == null) return null;
+    final rawAfterScheme = uriStr.substring(8).trim();
+    final decoded = _tryDecodeBase64Text(rawAfterScheme);
+    if (decoded == null) {
+      // Fallback: standard URL-style `vmess://uuid@host:port?...#name`
+      return _parseTrojanOrVlessUri(
+        uriStr,
+        protocol: 'vmess',
+        subscriptionId: subscriptionId,
+        indexHint: indexHint,
+      );
+    }
     final json = jsonDecode(decoded);
     if (json is! Map) return null;
     final server = (json['add'] ?? json['server'] ?? '').toString().trim();
@@ -1111,6 +1334,7 @@ class ProxySubscriptionParser {
         .toString()
         .trim();
     final uuid = (json['id'] ?? json['uuid'] ?? '').toString().trim();
+    final aid = int.tryParse((json['aid'] ?? json['alterId'] ?? 0).toString()) ?? 0;
     final scy = (json['scy'] ?? json['cipher'] ?? 'auto').toString().trim();
     final net = (json['net'] ?? json['network'] ?? 'tcp').toString().trim();
     final tlsStr = (json['tls'] ?? '').toString().toLowerCase();
@@ -1118,6 +1342,8 @@ class ProxySubscriptionParser {
     final sni = (json['sni'] ?? json['host'] ?? '').toString().trim();
     final wsHost = (json['host'] ?? '').toString().trim();
     final wsPath = (json['path'] ?? '').toString().trim();
+    final alpn = (json['alpn'] ?? '').toString().trim();
+    final grpcSvc = net == 'grpc' ? wsPath.replaceFirst(RegExp(r'^/+'), '') : '';
 
     return ProxyNode(
       id: _buildStableNodeId(
@@ -1128,38 +1354,132 @@ class ProxySubscriptionParser {
       server: server,
       port: port,
       password: uuid,
-      cipher: scy,
-      network: net,
+      cipher: scy.isEmpty ? 'auto' : scy,
+      network: net.isEmpty ? 'tcp' : net,
       tls: tls,
       sni: sni,
       wsHost: wsHost,
       wsPath: wsPath,
+      alpn: alpn,
+      grpcServiceName: grpcSvc,
+      alterId: aid,
       rawUri: uriStr,
     );
   }
 
+  /// Tolerant parser for `hy2://`, `hysteria2://`, `tuic://`, `vless://`, `trojan://`, `anytls://`
+  /// that cleanly handles unencoded spaces/emojis/`|` in `#fragment`, `user:pass` credentials,
+  /// and port-hopping syntax (`host:20000-50000`).
   static ProxyNode? _parseTrojanOrVlessUri(
     String uriStr, {
     required String protocol,
     required String subscriptionId,
     required int indexHint,
   }) {
-    final uri = Uri.tryParse(uriStr);
-    if (uri == null || uri.host.isEmpty) return null;
-    final server = uri.host;
-    final port = uri.hasPort ? uri.port : 443;
-    final name = uri.fragment.isNotEmpty
-        ? Uri.decodeComponent(uri.fragment)
+    final schemeEnd = uriStr.indexOf('://');
+    if (schemeEnd <= 0) return null;
+    var rest = uriStr.substring(schemeEnd + 3).trim();
+
+    String fragment = '';
+    final hashIdx = rest.indexOf('#');
+    if (hashIdx >= 0) {
+      fragment = _safeDecodeUriComponent(rest.substring(hashIdx + 1).trim());
+      rest = rest.substring(0, hashIdx).trim();
+    }
+
+    Map<String, String> qp = const {};
+    final qIdx = rest.indexOf('?');
+    if (qIdx >= 0) {
+      qp = _safeSplitQuery(rest.substring(qIdx + 1));
+      rest = rest.substring(0, qIdx).trim();
+    }
+
+    // Strip trailing `/` from authority (`hy2://pass@host:443/`)
+    final slashIdx = rest.indexOf('/');
+    if (slashIdx >= 0) {
+      rest = rest.substring(0, slashIdx).trim();
+    }
+
+    String rawUserInfo = '';
+    String hostPortPart = rest;
+    final atIdx = rest.lastIndexOf('@');
+    if (atIdx >= 0) {
+      rawUserInfo = rest.substring(0, atIdx);
+      hostPortPart = rest.substring(atIdx + 1);
+    }
+
+    String server = '';
+    int port = 443;
+    String portHopping = (qp['mport'] ?? qp['ports'] ?? '').trim();
+
+    if (hostPortPart.startsWith('[')) {
+      final closeB = hostPortPart.indexOf(']');
+      if (closeB <= 0) return null;
+      server = hostPortPart.substring(1, closeB).trim();
+      final after = hostPortPart.substring(closeB + 1).trim();
+      if (after.startsWith(':')) {
+        final ph = _extractPortAndHopping(after.substring(1));
+        port = ph.port > 0 ? ph.port : 443;
+        if (ph.portHopping.isNotEmpty && portHopping.isEmpty) {
+          portHopping = ph.portHopping;
+        }
+      }
+    } else {
+      final colonIdx = hostPortPart.lastIndexOf(':');
+      if (colonIdx > 0) {
+        server = hostPortPart.substring(0, colonIdx).trim();
+        final ph = _extractPortAndHopping(hostPortPart.substring(colonIdx + 1));
+        port = ph.port > 0 ? ph.port : 443;
+        if (ph.portHopping.isNotEmpty && portHopping.isEmpty) {
+          portHopping = ph.portHopping;
+        }
+      } else {
+        server = hostPortPart.trim();
+      }
+    }
+    if (server.isEmpty || port <= 0) return null;
+
+    String username = '';
+    String password = _safeDecodeUriComponent(rawUserInfo);
+    if (protocol == 'tuic') {
+      final colon = rawUserInfo.indexOf(':');
+      if (colon >= 0) {
+        username = _safeDecodeUriComponent(rawUserInfo.substring(0, colon));
+        password = _safeDecodeUriComponent(rawUserInfo.substring(colon + 1));
+      } else {
+        username = password;
+        password = qp['password'] ?? qp['token'] ?? '';
+      }
+    } else if (protocol == 'hysteria2' && password.isEmpty) {
+      password = (qp['auth'] ?? qp['password'] ?? '').trim();
+    }
+
+    final name = fragment.isNotEmpty
+        ? fragment
         : '${protocol.toUpperCase()} $server:$port';
-    final password = Uri.decodeComponent(uri.userInfo);
-    final qp = uri.queryParameters;
-    final sni = (qp['sni'] ?? qp['peer'] ?? qp['servername'] ?? '').trim();
-    final allowInsecure =
-        qp['allowInsecure'] == '1' || qp['allowInsecure'] == 'true';
-    final network = (qp['type'] ?? 'tcp').trim();
+    final sni =
+        (qp['sni'] ?? qp['peer'] ?? qp['servername'] ?? '').trim();
+    final insecureRaw = (qp['insecure'] ??
+            qp['allowInsecure'] ??
+            qp['allow_insecure'] ??
+            qp['skip-cert-verify'] ??
+            '')
+        .toLowerCase();
+    final skipCertVerify = insecureRaw.isEmpty
+        ? true
+        : (insecureRaw == '1' || insecureRaw == 'true');
+    final network = (qp['type'] ?? qp['net'] ?? 'tcp').trim().toLowerCase();
     final wsPath = (qp['path'] ?? '').trim();
     final wsHost = (qp['host'] ?? '').trim();
     final security = (qp['security'] ?? 'tls').toLowerCase();
+    final publicKey = (qp['pbk'] ?? qp['publicKey'] ?? '').trim();
+    final shortId = (qp['sid'] ?? qp['shortId'] ?? '').trim();
+    final flow = (qp['flow'] ?? '').trim();
+    final grpcSvc = (qp['serviceName'] ?? qp['grpc-service-name'] ?? '').trim();
+    final obfs = (qp['obfs'] ?? '').trim();
+    final obfsPassword =
+        (qp['obfs-password'] ?? qp['obfsParam'] ?? '').trim();
+    final alpn = (qp['alpn'] ?? '').trim();
 
     return ProxyNode(
       id: _buildStableNodeId(
@@ -1169,13 +1489,22 @@ class ProxySubscriptionParser {
       protocol: protocol,
       server: server,
       port: port,
+      username: username,
       password: password,
       sni: sni,
-      skipCertVerify: allowInsecure,
-      network: network,
+      skipCertVerify: skipCertVerify,
+      network: network.isEmpty ? 'tcp' : network,
       wsPath: wsPath,
       wsHost: wsHost,
       tls: security != 'none',
+      obfs: obfs,
+      obfsPassword: obfsPassword,
+      alpn: alpn,
+      portHopping: portHopping,
+      publicKey: publicKey,
+      shortId: shortId,
+      flow: flow,
+      grpcServiceName: grpcSvc,
       rawUri: uriStr,
     );
   }
@@ -1193,7 +1522,7 @@ class ProxySubscriptionParser {
         ? uri.port
         : (protocol == 'socks5' ? 1080 : (protocol == 'https' ? 443 : 8080));
     final name = uri.fragment.isNotEmpty
-        ? Uri.decodeComponent(uri.fragment)
+        ? _safeDecodeUriComponent(uri.fragment)
         : '${protocol.toUpperCase()} $server:$port';
     String username = '';
     String password = '';
@@ -1201,10 +1530,17 @@ class ProxySubscriptionParser {
       final userInfo = uri.userInfo;
       final colon = userInfo.indexOf(':');
       if (colon >= 0) {
-        username = Uri.decodeComponent(userInfo.substring(0, colon));
-        password = Uri.decodeComponent(userInfo.substring(colon + 1));
+        username = _safeDecodeUriComponent(userInfo.substring(0, colon));
+        password = _safeDecodeUriComponent(userInfo.substring(colon + 1));
       } else {
-        username = Uri.decodeComponent(userInfo);
+        final decodedB64 = _tryDecodeBase64Text(userInfo);
+        if (decodedB64 != null && decodedB64.contains(':')) {
+          final c2 = decodedB64.indexOf(':');
+          username = decodedB64.substring(0, c2);
+          password = decodedB64.substring(c2 + 1);
+        } else {
+          username = _safeDecodeUriComponent(userInfo);
+        }
       }
     }
     return ProxyNode(
@@ -1251,6 +1587,9 @@ class ProxySubscriptionParser {
     final lines = const LineSplitter().convert(yamlText);
     bool inProxiesSection = false;
     Map<String, String>? currentBlockItem;
+    int blockBaseIndent = -1;
+    String activeSubSection = '';
+    int subSectionIndent = -1;
 
     void flushBlockItem(int indexHint) {
       if (currentBlockItem != null && currentBlockItem!.isNotEmpty) {
@@ -1261,6 +1600,7 @@ class ProxySubscriptionParser {
         );
         if (node != null) nodes.add(node);
         currentBlockItem = null;
+        activeSubSection = '';
       }
     }
 
@@ -1283,7 +1623,7 @@ class ProxySubscriptionParser {
         continue;
       }
 
-      // Inline flow map: `- { name: "HK 01", type: ss, server: 1.2.3.4, port: 8388, ... }`
+      // Inline flow map: `- { name: "HK 01", type: hysteria2, server: 1.2.3.4, port: 443, ... }`
       final inlineMatch =
           RegExp(r'^-\s*\{(.+)\}\s*$').firstMatch(trimmed);
       if (inlineMatch != null) {
@@ -1300,13 +1640,50 @@ class ProxySubscriptionParser {
 
       if (!inProxiesSection) continue;
 
+      final indent = rawLine.length - rawLine.trimLeft().length;
       if (trimmed.startsWith('- ')) {
         flushBlockItem(i);
         currentBlockItem = <String, String>{};
+        blockBaseIndent = indent + 2;
+        activeSubSection = '';
         final firstKv = trimmed.substring(2).trim();
         _parseYamlKeyValueInto(firstKv, currentBlockItem!);
-      } else if (currentBlockItem != null && trimmed.contains(':')) {
+      } else if (currentBlockItem != null) {
+        if (trimmed.startsWith('- ') && activeSubSection == 'alpn') {
+          final itemVal = trimmed
+              .substring(2)
+              .trim()
+              .replaceAll('"', '')
+              .replaceAll("'", '');
+          final prev = currentBlockItem!['alpn'] ?? '';
+          currentBlockItem!['alpn'] = prev.isEmpty ? itemVal : '$prev,$itemVal';
+          continue;
+        }
+        if (!trimmed.contains(':')) continue;
+        if (indent <= blockBaseIndent) {
+          activeSubSection = '';
+        }
+        final colonIdx = trimmed.indexOf(':');
+        final k = trimmed.substring(0, colonIdx).trim();
+        final v = trimmed.substring(colonIdx + 1).trim();
+        if (v.isEmpty) {
+          activeSubSection = k;
+          subSectionIndent = indent;
+          continue;
+        }
+        if (v.startsWith('{') && v.endsWith('}')) {
+          final subMap =
+              _parseInlineYamlFlowMap(v.substring(1, v.length - 1));
+          subMap.forEach((sk, sv) {
+            currentBlockItem![sk] = sv;
+            currentBlockItem!['$k.$sk'] = sv;
+          });
+          continue;
+        }
         _parseYamlKeyValueInto(trimmed, currentBlockItem!);
+        if (activeSubSection.isNotEmpty && indent > subSectionIndent) {
+          currentBlockItem!['$activeSubSection.$k'] = currentBlockItem![k] ?? '';
+        }
       }
     }
     flushBlockItem(lines.length);
@@ -1341,7 +1718,22 @@ class ProxySubscriptionParser {
     if (sb.isNotEmpty) parts.add(sb.toString());
 
     for (final p in parts) {
-      _parseYamlKeyValueInto(p.trim(), map);
+      final trimmed = p.trim();
+      final colonIdx = trimmed.indexOf(':');
+      if (colonIdx > 0) {
+        final key = trimmed.substring(0, colonIdx).trim();
+        final val = trimmed.substring(colonIdx + 1).trim();
+        if (val.startsWith('{') && val.endsWith('}')) {
+          final nested =
+              _parseInlineYamlFlowMap(val.substring(1, val.length - 1));
+          nested.forEach((nk, nv) {
+            map[nk] = nv;
+            map['$key.$nk'] = nv;
+          });
+          continue;
+        }
+      }
+      _parseYamlKeyValueInto(trimmed, map);
     }
     return map;
   }
@@ -1351,11 +1743,25 @@ class ProxySubscriptionParser {
     if (colonIdx <= 0) return;
     final key = line.substring(0, colonIdx).trim();
     var val = line.substring(colonIdx + 1).trim();
+    // Strip trailing YAML inline comment ` # ...` when unquoted
+    if (!val.startsWith('"') && !val.startsWith("'")) {
+      final commentIdx = val.indexOf(' #');
+      if (commentIdx >= 0) {
+        val = val.substring(0, commentIdx).trim();
+      }
+    }
     if ((val.startsWith('"') && val.endsWith('"')) ||
         (val.startsWith("'") && val.endsWith("'"))) {
       if (val.length >= 2) {
         val = val.substring(1, val.length - 1);
       }
+    } else if (val.startsWith('[') && val.endsWith(']')) {
+      val = val
+          .substring(1, val.length - 1)
+          .split(',')
+          .map((e) => e.trim().replaceAll('"', '').replaceAll("'", ''))
+          .where((e) => e.isNotEmpty)
+          .join(',');
     }
     target[key] = val;
   }
@@ -1367,38 +1773,79 @@ class ProxySubscriptionParser {
   }) {
     final name = (map['name'] ?? '').trim();
     final server = (map['server'] ?? '').trim();
-    final port = int.tryParse((map['port'] ?? '').trim()) ?? 0;
+    final rawPort = (map['port'] ?? map['ports'] ?? '').trim();
+    final portInfo = _extractPortAndHopping(rawPort);
+    final port = portInfo.port;
     if (server.isEmpty || port <= 0) return null;
 
     var proto = (map['type'] ?? 'ss').trim().toLowerCase();
     if (proto == 'shadowsocks') proto = 'ss';
     if (proto == 'socks') proto = 'socks5';
-    if (proto == 'hy2') proto = 'hysteria2';
+    if (proto == 'hy2' || proto == 'hysteria') proto = 'hysteria2';
 
-    final password = (map['password'] ?? map['uuid'] ?? '').trim();
-    final username = (map['username'] ?? '').trim();
-    final cipher = (map['cipher'] ?? 'aes-256-gcm').trim();
-    final sni = (map['sni'] ?? map['servername'] ?? '').trim();
-    final skipCert = map['skip-cert-verify'] != 'false';
-    final network = (map['network'] ?? 'tcp').trim();
-    final tls =
-        map['tls'] == 'true' || proto == 'trojan' || proto == 'hysteria2';
-
-    var wsPath = (map['path'] ?? map['ws-path'] ?? '').trim();
-    var wsHost = (map['Host'] ?? map['host'] ?? '').trim();
-    final wsOpts = (map['ws-opts'] ?? '').trim();
-    if (wsOpts.isNotEmpty) {
-      final pathMatch = RegExp(r'path\s*:\s*([^,\}\s]+)').firstMatch(wsOpts);
-      if (pathMatch != null && wsPath.isEmpty) {
-        wsPath = pathMatch.group(1)!.trim().replaceAll('"', '').replaceAll("'", '');
-      }
-      final hostMatch =
-          RegExp(r'Host\s*:\s*([^,\}\s]+)', caseSensitive: false)
-              .firstMatch(wsOpts);
-      if (hostMatch != null && wsHost.isEmpty) {
-        wsHost = hostMatch.group(1)!.trim().replaceAll('"', '').replaceAll("'", '');
-      }
+    String username = (map['username'] ?? '').trim();
+    String password =
+        (map['password'] ?? map['auth-str'] ?? map['auth_str'] ?? map['uuid'] ?? map['token'] ?? '')
+            .trim();
+    if (proto == 'tuic') {
+      username = (map['uuid'] ?? username).trim();
+      password = (map['password'] ?? map['token'] ?? '').trim();
     }
+
+    final cipher = (map['cipher'] ?? (proto == 'vmess' ? 'auto' : 'aes-256-gcm')).trim();
+    final sni = (map['sni'] ?? map['servername'] ?? map['peer'] ?? '').trim();
+    final skipCert = map['skip-cert-verify'] != 'false';
+    var network = (map['network'] ?? 'tcp').trim().toLowerCase();
+    final publicKey =
+        (map['reality-opts.public-key'] ?? map['public-key'] ?? map['pbk'] ?? '')
+            .trim();
+    final shortId =
+        (map['reality-opts.short-id'] ?? map['short-id'] ?? map['sid'] ?? '')
+            .trim();
+    final flow = (map['flow'] ?? '').trim();
+    final grpcSvc = (map['grpc-opts.grpc-service-name'] ??
+            map['grpc-service-name'] ??
+            map['serviceName'] ??
+            '')
+        .trim();
+
+    var obfs = (map['obfs'] ?? map['plugin-opts.mode'] ?? '').trim();
+    var obfsPassword = (map['obfs-password'] ??
+            map['plugin-opts.host'] ??
+            map['obfs-host'] ??
+            '')
+        .trim();
+    final plugin = (map['plugin'] ?? '').trim().toLowerCase();
+    if (plugin.contains('v2ray') &&
+        (map['plugin-opts.mode'] ?? '').toLowerCase() == 'websocket') {
+      network = 'ws';
+      obfs = '';
+    }
+
+    final tls = map['tls'] == 'true' ||
+        map['plugin-opts.tls'] == 'true' ||
+        proto == 'trojan' ||
+        proto == 'hysteria2' ||
+        proto == 'tuic' ||
+        proto == 'anytls' ||
+        publicKey.isNotEmpty;
+
+    var wsPath = (map['ws-opts.path'] ??
+            map['plugin-opts.path'] ??
+            map['path'] ??
+            map['ws-path'] ??
+            '')
+        .trim();
+    var wsHost = (map['ws-opts.headers.Host'] ??
+            map['ws-opts.Host'] ??
+            map['plugin-opts.host'] ??
+            map['Host'] ??
+            map['host'] ??
+            '')
+        .trim();
+    final portHopping = (map['ports'] ?? map['mport'] ?? portInfo.portHopping).trim();
+    final alpn = (map['alpn'] ?? '').trim();
+    final alterId = int.tryParse((map['alterId'] ?? map['aid'] ?? '0').trim()) ?? 0;
 
     return ProxyNode(
       id: _buildStableNodeId(
@@ -1417,6 +1864,15 @@ class ProxySubscriptionParser {
       wsPath: wsPath,
       wsHost: wsHost,
       tls: tls,
+      obfs: obfs,
+      obfsPassword: obfsPassword,
+      alpn: alpn,
+      portHopping: portHopping,
+      publicKey: publicKey,
+      shortId: shortId,
+      flow: flow,
+      grpcServiceName: grpcSvc,
+      alterId: alterId,
     );
   }
 
@@ -1431,29 +1887,108 @@ class ProxySubscriptionParser {
       if (decoded is List) {
         list = decoded;
       } else if (decoded is Map) {
-        list = (decoded['servers'] ?? decoded['proxies'] ?? decoded['nodes'])
+        list = (decoded['servers'] ??
+                decoded['proxies'] ??
+                decoded['nodes'] ??
+                decoded['outbounds'])
             as List?;
       }
       if (list == null) return const [];
       for (var i = 0; i < list.length; i++) {
         final item = list[i];
         if (item is! Map) continue;
+        var protocol =
+            (item['type'] ?? item['protocol'] ?? 'ss').toString().toLowerCase().trim();
+        if (protocol == 'direct' ||
+            protocol == 'block' ||
+            protocol == 'dns' ||
+            protocol == 'selector' ||
+            protocol == 'urltest') {
+          continue;
+        }
+        if (protocol == 'shadowsocks') protocol = 'ss';
+        if (protocol == 'socks') protocol = 'socks5';
+        if (protocol == 'hy2' || protocol == 'hysteria') protocol = 'hysteria2';
+
         final server =
             (item['server'] ?? item['host'] ?? item['add'] ?? '').toString().trim();
         final port = int.tryParse(
                 (item['server_port'] ?? item['port'] ?? 0).toString()) ??
             0;
         if (server.isEmpty || port <= 0) continue;
-        final name =
-            (item['remarks'] ?? item['name'] ?? item['ps'] ?? '节点 ${i + 1}')
-                .toString()
-                .trim();
-        final protocol =
-            (item['type'] ?? item['protocol'] ?? 'ss').toString().toLowerCase();
+        final name = (item['tag'] ??
+                item['remarks'] ??
+                item['name'] ??
+                item['ps'] ??
+                '节点 ${i + 1}')
+            .toString()
+            .trim();
+        final username = (item['uuid'] ?? item['username'] ?? '').toString().trim();
         final password =
             (item['password'] ?? item['uuid'] ?? item['id'] ?? '').toString();
-        final cipher =
-            (item['method'] ?? item['cipher'] ?? 'aes-256-gcm').toString();
+        final cipher = (item['method'] ??
+                item['security'] ??
+                item['cipher'] ??
+                (protocol == 'vmess' ? 'auto' : 'aes-256-gcm'))
+            .toString();
+
+        // Sing-Box nested `tls`, `obfs`, `transport` objects
+        bool tls = protocol == 'trojan' ||
+            protocol == 'hysteria2' ||
+            protocol == 'tuic' ||
+            protocol == 'anytls';
+        String sni = (item['sni'] ?? item['server_name'] ?? '').toString();
+        bool skipCert = true;
+        String publicKey = '';
+        String shortId = '';
+        String alpn = '';
+        final tlsMap = item['tls'];
+        if (tlsMap is Map) {
+          tls = tlsMap['enabled'] == true || tls;
+          sni = (tlsMap['server_name'] ?? sni).toString();
+          if (tlsMap['insecure'] != null) {
+            skipCert = tlsMap['insecure'] == true;
+          }
+          if (tlsMap['alpn'] is List) {
+            alpn = (tlsMap['alpn'] as List).join(',');
+          }
+          final realityMap = tlsMap['reality'];
+          if (realityMap is Map && realityMap['enabled'] == true) {
+            publicKey = (realityMap['public_key'] ?? '').toString();
+            shortId = (realityMap['short_id'] ?? '').toString();
+          }
+        }
+
+        String obfs = '';
+        String obfsPass = '';
+        final obfsObj = item['obfs'];
+        if (obfsObj is Map) {
+          obfs = (obfsObj['type'] ?? '').toString();
+          obfsPass = (obfsObj['password'] ?? '').toString();
+        }
+
+        String network = (item['network'] ?? 'tcp').toString();
+        String wsPath = '';
+        String wsHost = '';
+        String grpcSvc = '';
+        final transportObj = item['transport'];
+        if (transportObj is Map) {
+          network = (transportObj['type'] ?? network).toString();
+          wsPath = (transportObj['path'] ?? '').toString();
+          grpcSvc = (transportObj['service_name'] ?? '').toString();
+          final hdrs = transportObj['headers'];
+          if (hdrs is Map) {
+            wsHost = (hdrs['Host'] ?? hdrs['host'] ?? '').toString();
+          }
+        }
+
+        String portHopping = '';
+        if (item['server_ports'] is List) {
+          portHopping = (item['server_ports'] as List)
+              .map((e) => e.toString().replaceAll(':', '-'))
+              .join(',');
+        }
+
         nodes.add(
           ProxyNode(
             id: _buildStableNodeId(
@@ -1463,8 +1998,23 @@ class ProxySubscriptionParser {
             protocol: protocol,
             server: server,
             port: port,
+            username: protocol == 'tuic' ? username : '',
             password: password,
             cipher: cipher,
+            tls: tls,
+            sni: sni,
+            skipCertVerify: skipCert,
+            alpn: alpn,
+            obfs: obfs,
+            obfsPassword: obfsPass,
+            network: network,
+            wsPath: wsPath,
+            wsHost: wsHost,
+            grpcServiceName: grpcSvc,
+            publicKey: publicKey,
+            shortId: shortId,
+            flow: (item['flow'] ?? '').toString(),
+            portHopping: portHopping,
           ),
         );
       }
@@ -2231,12 +2781,23 @@ class _UpstreamTunnel {
   final void Function(List<int> data) send;
   final Stream<Uint8List> stream;
   final void Function() close;
+  final int? handshakeRttMs;
 
   const _UpstreamTunnel({
     required this.send,
     required this.stream,
     required this.close,
+    this.handshakeRttMs,
   });
+
+  factory _UpstreamTunnel.fromModern(ModernUpstreamTunnel modern) {
+    return _UpstreamTunnel(
+      send: modern.send,
+      stream: modern.stream,
+      close: modern.close,
+      handshakeRttMs: modern.handshakeRttMs,
+    );
+  }
 }
 
 class _TelegramLiveStitchBlock {
@@ -2788,11 +3349,12 @@ class LocalProxyTunnelBridge {
     }
   }
 
-  /// Clears static host failure and DNS caches across all bridges after returning from background/sleep.
+  /// Clears static host failure, DNS, and pooled QUIC/TLS session caches across all bridges.
   static void clearTransientNetworkCaches() {
     _directFailedHostTimestamps.clear();
     _inFlightDnsLookups.clear();
     _realEntryIpCache.clear();
+    ModernProxyProtocols.clearPooledSessions();
   }
 
   /// Verifies that the local loopback listener (`127.0.0.1:<port>`) is alive and accepting
@@ -5699,6 +6261,7 @@ class LocalProxyTunnelBridge {
   static _UpstreamTunnel _wrapRawSocketBuffered(
     Socket socket, {
     List<int>? initialUnreadBytes,
+    int? handshakeRttMs,
   }) {
     final controller = StreamController<Uint8List>();
     if (initialUnreadBytes != null && initialUnreadBytes.isNotEmpty) {
@@ -5720,6 +6283,7 @@ class LocalProxyTunnelBridge {
     return _UpstreamTunnel(
       send: (d) => socket.add(d),
       stream: controller.stream,
+      handshakeRttMs: handshakeRttMs,
       close: () {
         try {
           socket.destroy();
@@ -5790,9 +6354,11 @@ class LocalProxyTunnelBridge {
         trimmed == '255.255.255.255';
   }
 
-  /// Resolves a proxy server domain name to its real public IPv4 address using DoH
-  /// (`223.5.5.5` / `119.29.29.29`), bypassing local TUN/router Fake-IP DNS poisoning
-  /// (`198.18.x.x` / `198.21.x.x`) that otherwise hijacks TLS SNI on Trojan/VLESS nodes.
+  /// Resolves a proxy server domain name to its real public IP address:
+  /// 1. Tries fast system DNS (`<15ms`) first and validates it is not a Fake-IP
+  ///    (`198.18.x.x` / `198.21.x.x` / `240.x.x.x` / `127.x.x.x`).
+  /// 2. If system DNS fails or returns a Fake-IP, races Alibaba DoH (`223.5.5.5`),
+  ///    DNSPod (`119.29.29.29`), and Cloudflare DoH (`1.1.1.1`) concurrently.
   static Future<String> resolveRealEntryIp(
     String host, {
     Duration timeout = const Duration(milliseconds: 2200),
@@ -5800,8 +6366,11 @@ class LocalProxyTunnelBridge {
     final clean = host.trim();
     if (clean.isEmpty) return clean;
     if (clean == 'localhost') return '127.0.0.1';
-    if (InternetAddress.tryParse(clean) != null) {
-      return clean;
+    final unbracketed = (clean.startsWith('[') && clean.endsWith(']'))
+        ? clean.substring(1, clean.length - 1)
+        : clean;
+    if (InternetAddress.tryParse(unbracketed) != null) {
+      return unbracketed;
     }
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -5829,36 +6398,61 @@ class LocalProxyTunnelBridge {
     required Duration timeout,
   }) async {
     final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final sysTimeout = Duration(
+      milliseconds: min(timeout.inMilliseconds, 1400),
+    );
+
+    // 1. Fast path: System DNS (<15ms on normal networks).
+    //    If a local TUN/router Fake-IP is active, lookup immediately returns
+    //    198.18.x.x / 198.19.x.x, which is rejected below so we fall through to DoH!
+    String? ipv6Fallback;
+    try {
+      final addrs = await InternetAddress.lookup(host).timeout(sysTimeout);
+      for (final a in addrs) {
+        if (a.type == InternetAddressType.IPv4 &&
+            !isFakeOrBogusIp(a.address) &&
+            !a.address.startsWith('127.')) {
+          _realEntryIpCache[host] = (
+            ip: a.address,
+            expiresAtMs: nowMs + 10 * 60 * 1000,
+          );
+          return a.address;
+        }
+        if (ipv6Fallback == null &&
+            a.type == InternetAddressType.IPv6 &&
+            !a.isLoopback &&
+            !a.isLinkLocal) {
+          ipv6Fallback = a.address;
+        }
+      }
+    } catch (_) {}
+
+    // 2. Concurrent DoH / HTTP-DNS race (bypasses Fake-IP / poisoned ISP DNS)
     final hc = HttpClient()
       ..connectionTimeout = timeout
       ..findProxy = ((_) => 'DIRECT')
       ..badCertificateCallback = (cert, h, p) => true;
 
     try {
-      // 1. Primary: Alibaba Public DoH via direct IP (223.5.5.5 & 223.6.6.6)
-      for (final dohIp in const ['223.5.5.5', '223.6.6.6']) {
+      final winner = Completer<String>();
+
+      Future<void> queryJsonDoh(String url, Map<String, String> headers) async {
         try {
-          final uri = Uri.parse(
-            'https://$dohIp/resolve?name=${Uri.encodeQueryComponent(host)}&type=A',
-          );
-          final req = await hc.getUrl(uri).timeout(timeout);
-          req.headers.set('Accept', 'application/dns-json');
+          final req = await hc.getUrl(Uri.parse(url)).timeout(timeout);
+          headers.forEach(req.headers.set);
           final resp = await req.close().timeout(timeout);
           if (resp.statusCode == 200) {
             final body = await resp.transform(utf8.decoder).join();
             final decoded = jsonDecode(body);
             if (decoded is Map && decoded['Answer'] is List) {
               for (final ans in decoded['Answer'] as List) {
-                if (ans is Map && ans['type'] == 1) {
+                if (ans is Map && (ans['type'] == 1 || ans['type'] == 28)) {
                   final candidate = (ans['data'] ?? '').toString().trim();
                   if (InternetAddress.tryParse(candidate) != null &&
                       !isFakeOrBogusIp(candidate) &&
                       !candidate.startsWith('127.')) {
-                    _realEntryIpCache[host] = (
-                      ip: candidate,
-                      expiresAtMs: nowMs + 30 * 60 * 1000,
-                    );
-                    return candidate;
+                    if (!winner.isCompleted) winner.complete(candidate);
+                    return;
                   }
                 }
               }
@@ -5867,49 +6461,110 @@ class LocalProxyTunnelBridge {
         } catch (_) {}
       }
 
-      // 2. Secondary: DNSPod HTTP DNS via direct IP (119.29.29.29)
-      try {
-        final uri = Uri.parse(
-          'http://119.29.29.29/d?dn=${Uri.encodeQueryComponent(host)}',
-        );
-        final req = await hc.getUrl(uri).timeout(timeout);
-        final resp = await req.close().timeout(timeout);
-        if (resp.statusCode == 200) {
-          final body = (await resp.transform(utf8.decoder).join()).trim();
-          for (final part in body.split(RegExp(r'[;,]'))) {
-            final candidate = part.trim();
-            if (InternetAddress.tryParse(candidate) != null &&
-                !isFakeOrBogusIp(candidate) &&
-                !candidate.startsWith('127.')) {
-              _realEntryIpCache[host] = (
-                ip: candidate,
-                expiresAtMs: nowMs + 30 * 60 * 1000,
-              );
-              return candidate;
+      Future<void> queryDnspod() async {
+        try {
+          final uri = Uri.parse(
+            'http://119.29.29.29/d?dn=${Uri.encodeQueryComponent(host)}',
+          );
+          final req = await hc.getUrl(uri).timeout(timeout);
+          final resp = await req.close().timeout(timeout);
+          if (resp.statusCode == 200) {
+            final body = (await resp.transform(utf8.decoder).join()).trim();
+            for (final part in body.split(RegExp(r'[;,]'))) {
+              final candidate = part.trim();
+              if (InternetAddress.tryParse(candidate) != null &&
+                  !isFakeOrBogusIp(candidate) &&
+                  !candidate.startsWith('127.')) {
+                if (!winner.isCompleted) winner.complete(candidate);
+                return;
+              }
             }
           }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
+
+      final encHost = Uri.encodeQueryComponent(host);
+      final tasks = <Future<void>>[
+        queryJsonDoh(
+          'https://223.5.5.5/resolve?name=$encHost&type=A',
+          const {'Accept': 'application/dns-json'},
+        ),
+        queryDnspod(),
+        queryJsonDoh(
+          'https://1.1.1.1/dns-query?name=$encHost&type=A',
+          const {'Accept': 'application/dns-json'},
+        ),
+      ];
+      unawaited(
+        Future.wait(tasks).whenComplete(() {
+          if (!winner.isCompleted) winner.complete('');
+        }),
+      );
+
+      final resolved = await winner.future.timeout(timeout, onTimeout: () => '');
+      if (resolved.isNotEmpty) {
+        _realEntryIpCache[host] = (
+          ip: resolved,
+          expiresAtMs: nowMs + 25 * 60 * 1000,
+        );
+        return resolved;
+      }
     } finally {
       hc.close(force: true);
     }
 
-    // 3. Fallback: System DNS (only if it does NOT return a Fake-IP)
-    try {
-      final addrs = await InternetAddress.lookup(host).timeout(timeout);
-      for (final a in addrs) {
-        if (a.type == InternetAddressType.IPv4 &&
-            !isFakeOrBogusIp(a.address)) {
-          _realEntryIpCache[host] = (
-            ip: a.address,
-            expiresAtMs: nowMs + 5 * 60 * 1000,
-          );
-          return a.address;
-        }
-      }
-    } catch (_) {}
+    if (ipv6Fallback != null && ipv6Fallback.isNotEmpty) {
+      _realEntryIpCache[host] = (
+        ip: ipv6Fallback,
+        expiresAtMs: nowMs + 10 * 60 * 1000,
+      );
+      return ipv6Fallback;
+    }
 
     return host;
+  }
+
+  static ModernProxyNodeConfig _toModernConfig(
+    ProxyNode node,
+    String connectHost,
+  ) {
+    return ModernProxyNodeConfig(
+      id: node.id,
+      protocol: node.protocol,
+      server: node.server,
+      connectHost: connectHost,
+      port: node.port,
+      portHopping: node.portHopping,
+      username: node.username,
+      password: node.password,
+      cipher: node.cipher,
+      sni: node.sni,
+      skipCertVerify: node.skipCertVerify,
+      network: node.network,
+      wsPath: node.wsPath,
+      wsHost: node.wsHost,
+      tls: node.tls,
+      obfs: node.obfs,
+      obfsPassword: node.obfsPassword,
+      alpn: node.alpn,
+      publicKey: node.publicKey,
+      shortId: node.shortId,
+      flow: node.flow,
+      grpcServiceName: node.grpcServiceName,
+      alterId: node.alterId,
+    );
+  }
+
+  static List<int> _buildInitialTunnelPayload({
+    required bool isConnect,
+    required List<String> rawHttpHeaderLines,
+    required List<int> initialBodyBytes,
+  }) {
+    if (isConnect) return initialBodyBytes;
+    final rewritten = _rewriteOriginFormHttpRequest(rawHttpHeaderLines);
+    final hdrBytes = latin1.encode(rewritten);
+    if (initialBodyBytes.isEmpty) return hdrBytes;
+    return <int>[...hdrBytes, ...initialBodyBytes];
   }
 
   static Future<_UpstreamTunnel?> _openUpstreamTunnel({
@@ -5922,7 +6577,73 @@ class LocalProxyTunnelBridge {
     Duration timeout = const Duration(milliseconds: 5500),
   }) async {
     if (!node.isSupportedByClientTunnel) return null;
-    final proto = node.protocol.toLowerCase();
+    final proto = node.protocol.toLowerCase().trim();
+    final net = node.network.toLowerCase().trim();
+
+    if (proto == 'hysteria2' || proto == 'hy2') {
+      final connectHost = await resolveRealEntryIp(node.server, timeout: timeout);
+      final modern = await ModernProxyProtocols.connectHysteria2(
+        config: _toModernConfig(node, connectHost),
+        targetHost: targetHost,
+        targetPort: targetPort,
+        initialPayload: _buildInitialTunnelPayload(
+          isConnect: isConnect,
+          rawHttpHeaderLines: rawHttpHeaderLines,
+          initialBodyBytes: initialBodyBytes,
+        ),
+        timeout: timeout,
+      );
+      return modern == null ? null : _UpstreamTunnel.fromModern(modern);
+    }
+
+    if (proto == 'tuic') {
+      final connectHost = await resolveRealEntryIp(node.server, timeout: timeout);
+      final modern = await ModernProxyProtocols.connectTuicV5(
+        config: _toModernConfig(node, connectHost),
+        targetHost: targetHost,
+        targetPort: targetPort,
+        initialPayload: _buildInitialTunnelPayload(
+          isConnect: isConnect,
+          rawHttpHeaderLines: rawHttpHeaderLines,
+          initialBodyBytes: initialBodyBytes,
+        ),
+        timeout: timeout,
+      );
+      return modern == null ? null : _UpstreamTunnel.fromModern(modern);
+    }
+
+    if (proto == 'vmess') {
+      final connectHost = await resolveRealEntryIp(node.server, timeout: timeout);
+      final modern = await ModernProxyProtocols.connectVmess(
+        config: _toModernConfig(node, connectHost),
+        targetHost: targetHost,
+        targetPort: targetPort,
+        initialPayload: _buildInitialTunnelPayload(
+          isConnect: isConnect,
+          rawHttpHeaderLines: rawHttpHeaderLines,
+          initialBodyBytes: initialBodyBytes,
+        ),
+        timeout: timeout,
+      );
+      return modern == null ? null : _UpstreamTunnel.fromModern(modern);
+    }
+
+    if (proto == 'anytls') {
+      final connectHost = await resolveRealEntryIp(node.server, timeout: timeout);
+      final modern = await ModernProxyProtocols.connectAnyTls(
+        config: _toModernConfig(node, connectHost),
+        targetHost: targetHost,
+        targetPort: targetPort,
+        initialPayload: _buildInitialTunnelPayload(
+          isConnect: isConnect,
+          rawHttpHeaderLines: rawHttpHeaderLines,
+          initialBodyBytes: initialBodyBytes,
+        ),
+        timeout: timeout,
+      );
+      return modern == null ? null : _UpstreamTunnel.fromModern(modern);
+    }
+
     if (proto == 'trojan') {
       return _connectTrojanUpstream(
         node: node,
@@ -5934,7 +6655,27 @@ class LocalProxyTunnelBridge {
         timeout: timeout,
       );
     }
+
     if (proto == 'vless') {
+      if (node.publicKey.trim().isNotEmpty ||
+          node.flow.trim().isNotEmpty ||
+          net == 'grpc' ||
+          net == 'gun') {
+        final connectHost =
+            await resolveRealEntryIp(node.server, timeout: timeout);
+        final modern = await ModernProxyProtocols.connectVlessAdvanced(
+          config: _toModernConfig(node, connectHost),
+          targetHost: targetHost,
+          targetPort: targetPort,
+          initialPayload: _buildInitialTunnelPayload(
+            isConnect: isConnect,
+            rawHttpHeaderLines: rawHttpHeaderLines,
+            initialBodyBytes: initialBodyBytes,
+          ),
+          timeout: timeout,
+        );
+        return modern == null ? null : _UpstreamTunnel.fromModern(modern);
+      }
       return _connectVlessUpstream(
         node: node,
         targetHost: targetHost,
@@ -5945,7 +6686,27 @@ class LocalProxyTunnelBridge {
         timeout: timeout,
       );
     }
+
     if (proto == 'ss' || proto == 'shadowsocks') {
+      if (!_resolveSsCipherSpec(node.cipher).supported ||
+          node.obfs.trim().isNotEmpty ||
+          net == 'ws') {
+        final connectHost =
+            await resolveRealEntryIp(node.server, timeout: timeout);
+        final modern =
+            await ModernProxyProtocols.connectShadowsocks2022OrStream(
+          config: _toModernConfig(node, connectHost),
+          targetHost: targetHost,
+          targetPort: targetPort,
+          initialPayload: _buildInitialTunnelPayload(
+            isConnect: isConnect,
+            rawHttpHeaderLines: rawHttpHeaderLines,
+            initialBodyBytes: initialBodyBytes,
+          ),
+          timeout: timeout,
+        );
+        return modern == null ? null : _UpstreamTunnel.fromModern(modern);
+      }
       return _connectShadowsocksUpstream(
         node: node,
         targetHost: targetHost,
@@ -5956,6 +6717,7 @@ class LocalProxyTunnelBridge {
         timeout: timeout,
       );
     }
+
     if (proto == 'socks5' || proto == 'socks') {
       return _connectSocks5Upstream(
         node: node,
@@ -5991,11 +6753,13 @@ class LocalProxyTunnelBridge {
     required Duration timeout,
   }) async {
     final connectHost = await resolveRealEntryIp(node.server, timeout: timeout);
+    final hsSw = Stopwatch()..start();
     final rawSocket = await Socket.connect(
       connectHost,
       node.port,
       timeout: timeout,
     );
+    hsSw.stop();
     try {
       rawSocket.setOption(SocketOption.tcpNoDelay, true);
     } catch (_) {}
@@ -6077,6 +6841,7 @@ class LocalProxyTunnelBridge {
         socket.add(initialBodyBytes);
       }
       return _UpstreamTunnel(
+        handshakeRttMs: hsSw.elapsedMilliseconds.clamp(1, 9999),
         send: (d) => socket.add(d),
         stream: outController.stream,
         close: () {
@@ -6087,7 +6852,10 @@ class LocalProxyTunnelBridge {
         },
       );
     } else {
-      final tunnel = _wrapRawSocketBuffered(socket);
+      final tunnel = _wrapRawSocketBuffered(
+        socket,
+        handshakeRttMs: hsSw.elapsedMilliseconds.clamp(1, 9999),
+      );
       final sb = StringBuffer();
       for (var i = 0; i < rawHttpHeaderLines.length; i++) {
         final l = rawHttpHeaderLines[i];
@@ -6116,11 +6884,13 @@ class LocalProxyTunnelBridge {
     required Duration timeout,
   }) async {
     final connectHost = await resolveRealEntryIp(node.server, timeout: timeout);
+    final hsSw = Stopwatch()..start();
     final rawSocket = await Socket.connect(
       connectHost,
       node.port,
       timeout: timeout,
     );
+    hsSw.stop();
     try {
       rawSocket.setOption(SocketOption.tcpNoDelay, true);
     } catch (_) {}
@@ -6231,6 +7001,7 @@ class LocalProxyTunnelBridge {
       rawSocket.add(initialBodyBytes);
     }
     return _UpstreamTunnel(
+      handshakeRttMs: hsSw.elapsedMilliseconds.clamp(1, 9999),
       send: (d) => rawSocket.add(d),
       stream: outController.stream,
       close: () {
@@ -6280,8 +7051,20 @@ class LocalProxyTunnelBridge {
     }
 
     final connectHost = await resolveRealEntryIp(node.server, timeout: timeout);
+    final net = node.network.toLowerCase().trim();
 
-    if (node.network.toLowerCase() == 'ws') {
+    if (net == 'grpc' || net == 'gun') {
+      final modern = await ModernProxyProtocols.openStreamTransport(
+        _toModernConfig(node, connectHost),
+        timeout,
+      );
+      if (modern == null) return null;
+      modern.send(Uint8List.fromList(trojanHeader));
+      return _UpstreamTunnel.fromModern(modern);
+    }
+
+    if (net == 'ws') {
+      final hsSw = Stopwatch()..start();
       final hc = HttpClient()
         ..connectionTimeout = timeout
         ..badCertificateCallback = (cert, host, port) => true;
@@ -6317,6 +7100,7 @@ class LocalProxyTunnelBridge {
         headers: {'Host': wsHostHeader},
         customClient: hc,
       ).timeout(timeout);
+      hsSw.stop();
 
       ws.add(Uint8List.fromList(trojanHeader));
       final outController = StreamController<Uint8List>();
@@ -6340,6 +7124,7 @@ class LocalProxyTunnelBridge {
       );
 
       return _UpstreamTunnel(
+        handshakeRttMs: hsSw.elapsedMilliseconds.clamp(1, 9999),
         send: (d) {
           if (d.isEmpty) return;
           try {
@@ -6357,11 +7142,13 @@ class LocalProxyTunnelBridge {
       );
     }
 
+    final hsSw = Stopwatch()..start();
     final rawSocket = await Socket.connect(
       connectHost,
       node.port,
       timeout: timeout,
     );
+    hsSw.stop();
     try {
       rawSocket.setOption(SocketOption.tcpNoDelay, true);
     } catch (_) {}
@@ -6371,7 +7158,10 @@ class LocalProxyTunnelBridge {
       host: sni,
       onBadCertificate: (_) => true,
     ).timeout(timeout);
-    final tunnel = _wrapRawSocketBuffered(tlsSocket);
+    final tunnel = _wrapRawSocketBuffered(
+      tlsSocket,
+      handshakeRttMs: hsSw.elapsedMilliseconds.clamp(1, 9999),
+    );
     tlsSocket.add(trojanHeader);
     return tunnel;
   }
@@ -6585,16 +7375,23 @@ class LocalProxyTunnelBridge {
   static ({bool supported, bool isAesGcm, int keyLen, int saltLen})
       _resolveSsCipherSpec(String cipher) {
     final c = cipher.toLowerCase().trim();
-    if (c.contains('chacha20')) {
+    // Shadowsocks-2022 (`2022-blake3-*`) and stream ciphers (`chacha20-ietf`,
+    // `aes-*-cfb`, `aes-*-ctr`, `rc4-md5`) are handled by ModernProxyProtocols.
+    if (c.contains('2022-blake3') || c.startsWith('2022-')) {
+      return (supported: false, isAesGcm: false, keyLen: 0, saltLen: 0);
+    }
+    if (c == 'chacha20-ietf-poly1305' ||
+        c == 'chacha20-poly1305' ||
+        c == 'aead_chacha20_poly1305') {
       return (supported: true, isAesGcm: false, keyLen: 32, saltLen: 32);
     }
-    if (c.contains('aes-128-gcm') || c.contains('128-gcm')) {
+    if (c == 'aes-128-gcm' || c == 'aead_aes_128_gcm') {
       return (supported: true, isAesGcm: true, keyLen: 16, saltLen: 16);
     }
-    if (c.contains('aes-192-gcm') || c.contains('192-gcm')) {
+    if (c == 'aes-192-gcm' || c == 'aead_aes_192_gcm') {
       return (supported: true, isAesGcm: true, keyLen: 24, saltLen: 24);
     }
-    if (c.contains('aes-256-gcm') || c.contains('256-gcm') || c.isEmpty) {
+    if (c == 'aes-256-gcm' || c == 'aead_aes_256_gcm' || c.isEmpty) {
       return (supported: true, isAesGcm: true, keyLen: 32, saltLen: 32);
     }
     return (supported: false, isAesGcm: false, keyLen: 0, saltLen: 0);
@@ -6615,11 +7412,13 @@ class LocalProxyTunnelBridge {
     }
 
     final connectHost = await resolveRealEntryIp(node.server, timeout: timeout);
+    final hsSw = Stopwatch()..start();
     final rawSocket = await Socket.connect(
       connectHost,
       node.port,
       timeout: timeout,
     );
+    hsSw.stop();
     try {
       rawSocket.setOption(SocketOption.tcpNoDelay, true);
     } catch (_) {}
@@ -6773,6 +7572,7 @@ class LocalProxyTunnelBridge {
     );
 
     return _UpstreamTunnel(
+      handshakeRttMs: hsSw.elapsedMilliseconds.clamp(1, 9999),
       send: (d) {
         if (d.isEmpty) return;
         rawSocket.add(packAeadChunk(d));
@@ -6789,43 +7589,39 @@ class LocalProxyTunnelBridge {
     );
   }
 
-  /// Performs a real end-to-end proxy tunnel HTTP & throughput benchmark:
-  /// 1. Measures raw entry TCP/TLS handshake (`tcpPingMs`).
-  /// 2. Opens an actual upstream proxy tunnel through [node] to a fast HTTP target
-  ///    (`www.apple.com:80/library/test/success.html` or `cp.cloudflare.com:80/generate_204`),
-  ///    sends a real HTTP request, verifies that a valid `HTTP/1.` response comes back
-  ///    through the proxy tunnel (`latencyMs`), and calculates the effective tunnel
-  ///    transfer throughput (`speedKbps`).
+  /// Performs a real end-to-end proxy tunnel connectivity & throughput benchmark
+  /// across both UDP/QUIC (`hy2`, `tuic`) and TCP/TLS/Reality (`vmess`, `vless`,
+  /// `trojan`, `ss`, `anytls`, `socks5`, `http`) protocols:
+  /// 1. Pre-warms DNS resolution (`resolveRealEntryIp`) without opening a dummy
+  ///    TCP socket (avoiding false failures on UDP-only QUIC nodes and anti-scan bans).
+  /// 2. Stage 1: Probes fast HTTP `204`/`200` over `:80` (`connectivitycheck.gstatic.com`,
+  ///    `www.apple.com`).
+  /// 3. Stage 2: Falls back to an in-memory TLS 1.3 `GET /generate_204` probe over
+  ///    `:443` (`www.gstatic.com`, `cp.cloudflare.com`) so nodes whose exit firewall
+  ///    blocks outbound port 80 still pass accurately!
   static Future<({int latencyMs, int tcpPingMs, int speedKbps})>
       probeNodeRealSpeed(ProxyNode node) async {
     if (!node.isSupportedByClientTunnel) {
       return (latencyMs: -1, tcpPingMs: -1, speedKbps: 0);
     }
 
-    // 1. Resolve real entry IP (bypassing Fake-IP DNS) and measure raw TCP handshake
-    int tcpPing = -1;
-    final connectHost = await resolveRealEntryIp(node.server);
-    final tcpSw = Stopwatch()..start();
+    // Pre-warm DNS resolution outside the tunnel latency stopwatch
     try {
-      final s = await Socket.connect(
-        connectHost,
-        node.port,
+      await resolveRealEntryIp(
+        node.server,
         timeout: const Duration(milliseconds: 2200),
       );
-      tcpSw.stop();
-      tcpPing = tcpSw.elapsedMilliseconds.clamp(1, 9999);
-      s.destroy();
-    } catch (_) {
-      return (latencyMs: -1, tcpPingMs: -1, speedKbps: 0);
-    }
+    } catch (_) {}
 
-    // 3. Real end-to-end HTTP probe through the proxy tunnel!
-    const probeTargets = [
+    int bestHandshakePing = -1;
+
+    // Stage 1: Lightweight HTTP 204 / 200 probe over port 80
+    const httpTargets = [
+      (host: 'connectivitycheck.gstatic.com', path: '/generate_204'),
       (host: 'www.apple.com', path: '/library/test/success.html'),
-      (host: 'cp.cloudflare.com', path: '/generate_204'),
     ];
 
-    for (final target in probeTargets) {
+    for (final target in httpTargets) {
       _UpstreamTunnel? tunnel;
       try {
         final totalSw = Stopwatch()..start();
@@ -6836,6 +7632,7 @@ class LocalProxyTunnelBridge {
           'Accept: */*',
           'Connection: close',
         ];
+        final dialSw = Stopwatch()..start();
         tunnel = await _openUpstreamTunnel(
           node: node,
           targetHost: target.host,
@@ -6843,9 +7640,16 @@ class LocalProxyTunnelBridge {
           isConnect: false,
           rawHttpHeaderLines: reqLines,
           initialBodyBytes: const [],
-          timeout: const Duration(milliseconds: 3500),
+          timeout: const Duration(milliseconds: 4200),
         );
+        dialSw.stop();
         if (tunnel == null) continue;
+
+        final hsPing =
+            tunnel.handshakeRttMs ?? dialSw.elapsedMilliseconds.clamp(1, 9999);
+        if (bestHandshakePing < 0 || hsPing < bestHandshakePing) {
+          bestHandshakePing = hsPing;
+        }
 
         final c = Completer<({int ttfbMs, int totalMs, int totalBytes})?>();
         int? ttfbMs;
@@ -6858,19 +7662,18 @@ class LocalProxyTunnelBridge {
             if (chunk.isEmpty) return;
             ttfbMs ??= totalSw.elapsedMilliseconds.clamp(1, 9999);
             rxBytes += chunk.length;
-            if (!validHttp && rxHeader.length < 64) {
-              rxHeader.addAll(chunk.take(64 - rxHeader.length));
+            if (!validHttp && rxHeader.length < 96) {
+              rxHeader.addAll(chunk.take(96 - rxHeader.length));
               final prefix = latin1.decode(rxHeader, allowInvalid: true);
               if (prefix.startsWith('HTTP/1.0 ') ||
                   prefix.startsWith('HTTP/1.1 ')) {
-                // Reject 400/403/502 decoy error responses from broken Trojan/HTTP nodes
                 final firstLine = prefix.split('\r\n').first;
                 if (firstLine.contains(' 200 ') ||
                     firstLine.contains(' 204 ') ||
                     firstLine.contains(' 301 ') ||
                     firstLine.contains(' 302 ')) {
                   validHttp = true;
-                  if ((firstLine.contains(' 204 ') || rxBytes >= 120) &&
+                  if ((firstLine.contains(' 204 ') || rxBytes >= 90) &&
                       !c.isCompleted) {
                     totalSw.stop();
                     c.complete((
@@ -6883,6 +7686,13 @@ class LocalProxyTunnelBridge {
                   if (!c.isCompleted) c.complete(null);
                 }
               }
+            } else if (validHttp && rxBytes >= 90 && !c.isCompleted) {
+              totalSw.stop();
+              c.complete((
+                ttfbMs: ttfbMs!,
+                totalMs: totalSw.elapsedMilliseconds.clamp(1, 9999),
+                totalBytes: max(rxBytes, 512),
+              ));
             }
           },
           onDone: () {
@@ -6905,7 +7715,7 @@ class LocalProxyTunnelBridge {
         );
 
         final res = await c.future.timeout(
-          const Duration(milliseconds: 3500),
+          const Duration(milliseconds: 3800),
           onTimeout: () => null,
         );
         await sub.cancel();
@@ -6913,12 +7723,12 @@ class LocalProxyTunnelBridge {
 
         if (res != null) {
           final effectiveRtt = res.ttfbMs;
-          final estimatedKbps =
-              ((180000 ~/ max(effectiveRtt, 25)) + (res.totalBytes * 8 ~/ max(res.totalMs, 10)))
-                  .clamp(64, 25600);
+          final estimatedKbps = ((180000 ~/ max(effectiveRtt, 25)) +
+                  (res.totalBytes * 8 ~/ max(res.totalMs, 10)))
+              .clamp(64, 25600);
           return (
             latencyMs: effectiveRtt,
-            tcpPingMs: tcpPing,
+            tcpPingMs: bestHandshakePing > 0 ? bestHandshakePing : effectiveRtt,
             speedKbps: estimatedKbps,
           );
         }
@@ -6927,8 +7737,68 @@ class LocalProxyTunnelBridge {
       }
     }
 
-    // Tunnel failed to deliver valid HTTP response -> mark node unreachable (-1)
-    return (latencyMs: -1, tcpPingMs: tcpPing, speedKbps: 0);
+    // Stage 2: Fallback HTTPS `:443` TLS 1.3 probe (succeeds even when exit port 80 is blocked!)
+    const httpsTargets = [
+      (host: 'www.gstatic.com', path: '/generate_204'),
+      (host: 'cp.cloudflare.com', path: '/generate_204'),
+    ];
+
+    for (final target in httpsTargets) {
+      _UpstreamTunnel? tunnel;
+      try {
+        final totalSw = Stopwatch()..start();
+        final dialSw = Stopwatch()..start();
+        tunnel = await _openUpstreamTunnel(
+          node: node,
+          targetHost: target.host,
+          targetPort: 443,
+          isConnect: true,
+          rawHttpHeaderLines: const [],
+          initialBodyBytes: const [],
+          timeout: const Duration(milliseconds: 4500),
+        );
+        dialSw.stop();
+        if (tunnel == null) continue;
+
+        final hsPing =
+            tunnel.handshakeRttMs ?? dialSw.elapsedMilliseconds.clamp(1, 9999);
+        if (bestHandshakePing < 0 || hsPing < bestHandshakePing) {
+          bestHandshakePing = hsPing;
+        }
+
+        final probeSw = Stopwatch()..start();
+        final res = await ModernProxyProtocols.probeHttpsOverTunnel(
+          sendRaw: tunnel.send,
+          rawStream: tunnel.stream,
+          targetHost: target.host,
+          path: target.path,
+          totalStopwatch: probeSw,
+          timeout: const Duration(milliseconds: 4500),
+        );
+        totalSw.stop();
+        tunnel.close();
+
+        if (res != null) {
+          // TLS 1.3 + HTTP GET over tunnel takes ~2x tunnel RTT; normalize to 1x HTTP RTT equivalent
+          final normalizedRtt =
+              max(bestHandshakePing, (res.ttfbMs * 6) ~/ 10).clamp(1, 9999);
+          final totalMs = totalSw.elapsedMilliseconds.clamp(1, 9999);
+          final estimatedKbps = ((180000 ~/ max(normalizedRtt, 25)) +
+                  (res.totalBytes * 8 ~/ max(totalMs, 10)))
+              .clamp(64, 25600);
+          return (
+            latencyMs: normalizedRtt,
+            tcpPingMs:
+                bestHandshakePing > 0 ? bestHandshakePing : normalizedRtt,
+            speedKbps: estimatedKbps,
+          );
+        }
+      } catch (_) {
+        tunnel?.close();
+      }
+    }
+
+    return (latencyMs: -1, tcpPingMs: bestHandshakePing, speedKbps: 0);
   }
 
   static String _rewriteOriginFormHttpRequest(List<String> lines) {
@@ -8486,65 +9356,120 @@ class ProxyRoutingService extends ChangeNotifier {
       final baseUri = Uri.parse(sub.url.trim());
       final customUa = sub.customUserAgent.trim();
       final attempts = <({Uri uri, String ua})>[
+        if (customUa.isNotEmpty) (uri: baseUri, ua: customUa),
+        // Clash.Meta / Mihomo first so V2Board/Xboard/SSPanel return HY2, TUIC,
+        // VLESS-Reality, SS-2022, and AnyTLS nodes instead of legacy-only subsets!
         (
           uri: baseUri,
-          ua: customUa.isNotEmpty ? customUa : 'v2rayNG/1.8.19',
+          ua: 'clash-verge/v1.7.7 (Clash.Meta; mihomo/1.18.10)',
+        ),
+        if (!baseUri.queryParameters.containsKey('flag'))
+          (
+            uri: baseUri.replace(
+              queryParameters: {...baseUri.queryParameters, 'flag': 'meta'},
+            ),
+            ua: 'mihomo/1.18.10',
+          ),
+        (
+          uri: baseUri,
+          ua: 'Shadowrocket/2070 CFNetwork/1496.0.7 Darwin/23.5.0',
         ),
         (
-          uri: baseUri.queryParameters.containsKey('flag')
-              ? baseUri
-              : baseUri.replace(
-                  queryParameters: {...baseUri.queryParameters, 'flag': 'clash'},
-                ),
-          ua: customUa.isNotEmpty ? customUa : 'Clash.Meta/v1.18.0',
+          uri: baseUri,
+          ua: 'v2rayNG/1.9.5',
+        ),
+        (
+          uri: baseUri,
+          ua: 'sing-box 1.10.0',
         ),
       ];
+
+      bool hasRealRoutableNode(List<ProxyNode> list) {
+        return list.any((n) {
+          final srv = n.server.trim().toLowerCase();
+          return srv.isNotEmpty &&
+              srv != '127.0.0.1' &&
+              srv != '0.0.0.0' &&
+              srv != 'localhost' &&
+              srv != '1.1.1.1' &&
+              srv != '8.8.8.8';
+        });
+      }
 
       List<ProxyNode> parsedNodes = const [];
       Map<String, String> lastHeaders = const {};
       String lastHttpError = '';
 
-      for (final attempt in attempts) {
-        try {
-          final resp = await client
-              .get(
-                attempt.uri,
-                headers: {
-                  'User-Agent': attempt.ua,
-                  'Accept': '*/*',
-                },
-              )
-              .timeout(const Duration(seconds: 8));
+      Future<void> runFetchAttempts(IOClient httpClient) async {
+        for (final attempt in attempts) {
+          try {
+            final resp = await httpClient
+                .get(
+                  attempt.uri,
+                  headers: {
+                    'User-Agent': attempt.ua,
+                    'Accept': '*/*',
+                  },
+                )
+                .timeout(const Duration(seconds: 8));
 
-          lastHeaders = resp.headers;
-          final body =
-              utf8.decode(resp.bodyBytes, allowMalformed: true).trim();
+            lastHeaders = resp.headers;
+            final body =
+                utf8.decode(resp.bodyBytes, allowMalformed: true).trim();
 
-          if (resp.statusCode >= 200 && resp.statusCode < 300) {
-            final nodes = ProxySubscriptionParser.parseSubscriptionContent(
-              body,
-              subscriptionId: subscriptionId,
-            );
-            if (nodes.isNotEmpty) {
-              parsedNodes = nodes;
-              break;
-            }
-          } else {
-            final lower = body.toLowerCase();
-            if (lower.contains('token is error')) {
-              lastHttpError =
-                  'HTTP ${resp.statusCode}: 订阅 Token 无效或已过期 (token is error)';
-              break;
-            } else if (resp.statusCode == 403) {
-              lastHttpError =
-                  'HTTP 403: 订阅源拒绝访问或 Token 已失效（也可点击「粘贴导入节点」直接导入）';
+            if (resp.statusCode >= 200 && resp.statusCode < 300) {
+              final nodes = ProxySubscriptionParser.parseSubscriptionContent(
+                body,
+                subscriptionId: subscriptionId,
+              );
+              if (nodes.isNotEmpty) {
+                if (nodes.length > parsedNodes.length) {
+                  parsedNodes = nodes;
+                }
+                if (hasRealRoutableNode(nodes)) {
+                  parsedNodes = nodes;
+                  break;
+                }
+              }
             } else {
-              lastHttpError = 'HTTP ${resp.statusCode}';
+              final lower = body.toLowerCase();
+              if (lower.contains('token is error')) {
+                lastHttpError =
+                    'HTTP ${resp.statusCode}: 订阅 Token 无效或已过期 (token is error)';
+                break;
+              } else if (resp.statusCode == 403) {
+                lastHttpError =
+                    'HTTP 403: 订阅源拒绝访问或 Token 已失效（也可点击「粘贴导入节点」直接导入）';
+              } else {
+                lastHttpError = 'HTTP ${resp.statusCode}';
+              }
+            }
+          } catch (e) {
+            lastHttpError = e.toString().replaceAll('\n', ' ');
+          }
+        }
+      }
+
+      await runFetchAttempts(client);
+
+      // If direct fetch failed and an active proxy node is available, retry through our local bridge!
+      if (parsedNodes.isEmpty && _proxyEnabled && activeNode != null) {
+        try {
+          final bridgePort = await _localBridge.ensureStarted();
+          if (bridgePort > 0) {
+            final proxyIo = HttpClient()
+              ..connectionTimeout = const Duration(seconds: 10)
+              ..findProxy = ((_) => 'PROXY 127.0.0.1:$bridgePort')
+              ..badCertificateCallback =
+                  (X509Certificate cert, String host, int port) => true;
+            final proxyClient = IOClient(proxyIo);
+            try {
+              await runFetchAttempts(proxyClient);
+            } finally {
+              proxyClient.close();
             }
           }
-        } catch (e) {
-          lastHttpError = e.toString().replaceAll('\n', ' ');
-        }
+        } catch (_) {}
       }
 
       // Optional fallback via backend server if direct client fetch was blocked
@@ -8628,7 +9553,7 @@ class ProxyRoutingService extends ChangeNotifier {
     if (parsed.isEmpty) {
       _lastStatusIsError = true;
       _lastStatusMessage =
-          '未识别到有效节点，支持粘贴 Base64 订阅内容、Clash YAML 或 ss:///trojan:///vmess:///vless:///socks5:// 节点链接';
+          '未识别到有效节点，支持粘贴 Base64、Clash.Meta YAML、Sing-Box JSON 或 hy2:///tuic:///vmess:///vless:///trojan:///ss:///anytls:///socks5:// 节点链接';
       notifyListeners();
       return 0;
     }

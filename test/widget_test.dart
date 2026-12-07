@@ -24,6 +24,7 @@ import 'package:m3u8_client/ui/screens/media_library_screen.dart';
 import 'package:m3u8_client/ui/screens/peer_mesh_screen.dart';
 import 'package:m3u8_client/ui/screens/proxy_server_screen.dart';
 import 'package:m3u8_client/ui/screens/telegram_screen.dart';
+import 'package:m3u8_client/ui/screens/vod_detail_player_screen.dart';
 import 'package:m3u8_client/ui/theme.dart';
 import 'package:m3u8_client/ui/widgets/mobile_edge_swipe_back.dart';
 import 'package:m3u8_client/ui/widgets/source_picker_sheet.dart';
@@ -311,12 +312,94 @@ class _FakeTelegramApiClient extends ApiClient {
   @override
   Future<List<VodSource>> fetchAllVodSources() async => const [];
 
+  List<LibraryItem> serverLibraryHistory = [];
+  List<LibraryItem> serverLibraryFavorites = [];
+  final List<String> deletedServerHistoryKeys = [];
+  Map<String, dynamic> mockServerSettingsRaw = {};
+
   @override
   Future<({List<LibraryItem> favorites, List<LibraryItem> history})>
       fetchLibrary() async => (
-            favorites: const <LibraryItem>[],
-            history: const <LibraryItem>[],
+            favorites: List<LibraryItem>.from(serverLibraryFavorites),
+            history: List<LibraryItem>.from(serverLibraryHistory),
           );
+
+  @override
+  Future<void> upsertLibraryItem(String kind, LibraryItem item) async {
+    if (kind == 'history' &&
+        allowHistoryWriteGuard != null &&
+        !allowHistoryWriteGuard!()) {
+      return;
+    }
+    if (kind == 'history') {
+      serverLibraryHistory.removeWhere(
+        (h) => h.source == item.source && h.vodId == item.vodId,
+      );
+      serverLibraryHistory.insert(0, item);
+    } else {
+      serverLibraryFavorites.removeWhere(
+        (f) => f.source == item.source && f.vodId == item.vodId,
+      );
+      serverLibraryFavorites.insert(0, item);
+    }
+  }
+
+  @override
+  Future<void> deleteLibraryItem(
+    String kind, {
+    String? source,
+    String? vodId,
+  }) async {
+    if (kind == 'history') {
+      deletedServerHistoryKeys.add('${source ?? ""}|${vodId ?? ""}');
+      serverLibraryHistory.removeWhere(
+        (h) =>
+            (source == null || h.source == source) &&
+            (vodId == null || h.vodId == vodId),
+      );
+    }
+  }
+
+  @override
+  Future<VodDetail> fetchVodDetail(VodSource source, String vodId) async {
+    return VodDetail(
+      vodId: vodId,
+      vodName: '星际穿越 4K HDR 导演剪辑超长版',
+      vodPic: '',
+      typeName: '科幻',
+      vodRemarks: '第01集',
+      playGroups: const [
+        PlayGroup(
+          name: '超清线路1',
+          episodes: [
+            Episode(
+              title: '第01集',
+              rawUrl: 'https://example.test/video/ep1.mp4',
+              groupName: '超清线路1',
+              index: 0,
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  @override
+  Future<ResolvedPlayback> resolveVodPlayback(
+    VodSource source, {
+    required String playGroup,
+    required String episodeUrl,
+    bool forceServerResolve = false,
+  }) async {
+    return ResolvedPlayback(
+      directUrl: episodeUrl,
+      proxyUrl: episodeUrl,
+      serverProxyUrl: episodeUrl,
+      headers: const {},
+      parseVia: '测试直连',
+      backendProxyPlayback: false,
+    );
+  }
 
   @override
   Future<List<DownloadTask>> fetchDownloadTasks() async => const [];
@@ -340,7 +423,13 @@ class _FakeTelegramApiClient extends ApiClient {
   Future<void> uploadTaskTo115(String id) async {}
 
   @override
-  Future<ServerSettings> fetchServerSettings() async => const ServerSettings({});
+  Future<ServerSettings> fetchServerSettings() async =>
+      ServerSettings(Map<String, dynamic>.from(mockServerSettingsRaw));
+
+  @override
+  Future<void> saveServerSettings(Map<String, dynamic> settings) async {
+    mockServerSettingsRaw = Map<String, dynamic>.from(settings);
+  }
 
   @override
   Future<({List<ProxyServiceConfig> services, List<ProxyRuntimeStatus> statuses})>
@@ -363,6 +452,38 @@ class _PlaybackIndicatorPlayer extends PlatformPlayer {
       buffering: buffering,
     );
     positionController.add(position);
+  }
+
+  @override
+  Future<void> open(Playable playable, {bool play = true}) async {}
+
+  @override
+  Future<void> stop({bool synchronized = true}) async {}
+
+  @override
+  Future<void> play({bool synchronized = true}) async {}
+
+  @override
+  Future<void> pause({bool synchronized = true}) async {}
+
+  @override
+  Future<void> playOrPause({
+    bool notify = true,
+    bool synchronized = true,
+  }) async {}
+
+  @override
+  Future<void> seek(Duration duration, {bool synchronized = true}) async {}
+
+  @override
+  Future<void> setRate(double rate, {bool synchronized = true}) async {}
+
+  @override
+  Future<void> setVolume(double volume, {bool synchronized = true}) async {}
+
+  @override
+  Future<void> dispose({bool synchronized = true}) async {
+    await super.dispose();
   }
 }
 
@@ -5042,6 +5163,213 @@ proxies:
       expect(okDefault, isTrue);
       expect(recordedCalls.length, 2);
       expect(recordedCalls.last['showChooser'], isFalse);
+    },
+  );
+
+  testWidgets(
+    'Watch history stays strictly unrecorded across local playback, server auto-log refresh, and cross-device settings when watchHistoryEnabled is false',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final fakeApi = _FakeTelegramApiClient();
+      final appState = AppState(customApi: fakeApi);
+      addTearDown(appState.dispose);
+
+      const src = VodSource(
+        id: 'custom_0',
+        name: '量子资源',
+        api: 'https://example.test/api.php/provide/vod/',
+      );
+      const oldDetail = VodDetail(
+        vodId: 'vod_old_1',
+        vodName: '旧记录影片',
+        vodPic: '',
+        typeName: '剧情',
+        vodRemarks: 'HD',
+      );
+
+      // 1. Record 1 pre-existing watch history item while enabled
+      await appState.recordWatchHistory(
+        source: src,
+        detail: oldDetail,
+        episodeTitle: '第01集',
+        lineName: '线路A',
+        positionSeconds: 95,
+        durationSeconds: 3600,
+      );
+      expect(appState.history, hasLength(1));
+      expect(fakeApi.serverLibraryHistory, hasLength(1));
+
+      // 2. Disable watch history via LibraryHistoryScreen toggle switch (verify single clean toggle on both tabs)
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: Scaffold(
+            body: LibraryHistoryScreen(appState: appState),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Tap directly at the center of the Switch inside library_watch_history_toggle_btn
+      await tester.tapAt(tester.getCenter(find.byType(Switch)));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(appState.watchHistoryEnabled, isFalse);
+      expect(find.text('记录已关闭'), findsOneWidget);
+
+      // Switch to Tab 1 ('我的收藏') and confirm the toggle badge remains visible and says '记录已关闭'
+      await tester.tap(find.textContaining('我的收藏'));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('记录已关闭'), findsOneWidget);
+
+      // 3. Direct API upsertLibraryItem('history', ...) is physically blocked by allowHistoryWriteGuard
+      final blockedItem = LibraryItem(
+        source: src.librarySourceKey,
+        vodId: 'vod_blocked_2',
+        title: '不应记录的影片',
+        poster: '',
+        remark: '4K',
+        episode: '第02集',
+        line: '线路A',
+        position: 200,
+        duration: 4000,
+        updated: DateTime.now().millisecondsSinceEpoch + 1000,
+      );
+      await fakeApi.upsertLibraryItem('history', blockedItem);
+      expect(
+        fakeApi.serverLibraryHistory.any((h) => h.vodId == 'vod_blocked_2'),
+        isFalse,
+      );
+
+      // 4. Even if backend server / another device inserted a new history item on server after disabling,
+      //    refreshLibrary() rejects it, preserves only pre-incognito snapshot, and deletes the intruder from server!
+      final intruderTs = DateTime.now().millisecondsSinceEpoch + 5000;
+      fakeApi.serverLibraryHistory.insert(
+        0,
+        LibraryItem(
+          source: src.librarySourceKey,
+          vodId: 'vod_server_intruder_3',
+          title: '服务端自动写入的无痕影片',
+          poster: '',
+          remark: 'HD',
+          episode: '第03集',
+          line: '线路B',
+          position: 500,
+          duration: 3600,
+          updated: intruderTs,
+        ),
+      );
+      await appState.refreshLibrary();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(appState.history.map((h) => h.vodId).toList(), ['vod_old_1']);
+      expect(
+        fakeApi.deletedServerHistoryKeys,
+        contains('${src.librarySourceKey}|vod_server_intruder_3'),
+      );
+      expect(appState.findHistoryItem(src, 'vod_old_1'), isNull);
+      expect(appState.getVodProgress(src.id, 'vod_old_1'), isNull);
+    },
+  );
+
+  testWidgets(
+    'Mobile VodDetailPlayerScreen renders 115 accelerate button cleanly on 360x780 and 320x640 without AppBar or stage layout overflow',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final fakeApi = _FakeTelegramApiClient();
+      final appState = AppState(customApi: fakeApi);
+      addTearDown(appState.dispose);
+
+      const src = VodSource(
+        id: 'custom_0',
+        name: '量子资源',
+        api: 'https://example.test/api.php/provide/vod/',
+      );
+
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(360, 780);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final testPlatform1 = _PlaybackIndicatorPlayer();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: VodDetailPlayerScreen(
+            appState: appState,
+            source: src,
+            vodId: 'vod_mobile_115',
+            initialTitle: '星际穿越 4K HDR 导演剪辑超长版',
+            initialPoster: '',
+            testPlayer: Player(platformPlayer: testPlatform1),
+          ),
+        ),
+      );
+      for (int i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 80));
+      }
+      expect(tester.takeException(), isNull);
+
+      // Verify exactly 1 clean Video115AccelerateButton on portrait mobile (in the quick action row, not triply stacked/crushed)
+      final btnFinder = find.byType(Video115AccelerateButton);
+      expect(btnFinder, findsOneWidget);
+
+      final btnSize = tester.getSize(btnFinder);
+      expect(btnSize.width, greaterThanOrEqualTo(85.0));
+      expect(btnSize.height, lessThanOrEqualTo(40.0));
+
+      // Verify AppBar title still has generous readable width on 360px phone
+      final appBarTitleSize = tester.getSize(
+        find.descendant(
+          of: find.byType(AppBar),
+          matching: find.textContaining('星际穿越'),
+        ),
+      );
+      expect(appBarTitleSize.width, greaterThan(90.0));
+
+      // Unmount first player before mounting second
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Also test ultra-narrow 320x640 phone at 1.2x font scale with watchHistoryEnabled=false: zero overflow & zero history recorded!
+      await appState.setWatchHistoryEnabled(false);
+      final testPlatform2 = _PlaybackIndicatorPlayer();
+      tester.view.physicalSize = const Size(320, 640);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: const TextScaler.linear(1.2),
+            ),
+            child: child!,
+          ),
+          home: VodDetailPlayerScreen(
+            key: const ValueKey('narrow_320_player'),
+            appState: appState,
+            source: src,
+            vodId: 'vod_incognito_mobile',
+            initialTitle: '星际穿越 4K HDR 导演剪辑超长版',
+            initialPoster: '',
+            testPlayer: Player(platformPlayer: testPlatform2),
+          ),
+        ),
+      );
+      for (int i = 0; i < 4; i++) {
+        await tester.pump(const Duration(milliseconds: 80));
+      }
+      expect(tester.takeException(), isNull);
+
+      // Simulate playback progress ticks while watchHistoryEnabled == false, then exit player
+      testPlatform2.showPosition(
+        Media('https://example.test/video/ep1.mp4'),
+        const Duration(seconds: 120),
+      );
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(appState.history, isEmpty);
+      expect(fakeApi.serverLibraryHistory, isEmpty);
     },
   );
 }

@@ -32,6 +32,8 @@ class VodDetailPlayerScreen extends StatefulWidget {
   final double initialResumeSeconds;
   final int? initialGroupIndex;
   final int? initialEpisodeIndex;
+  @visibleForTesting
+  final Player? testPlayer;
 
   const VodDetailPlayerScreen({
     super.key,
@@ -45,6 +47,7 @@ class VodDetailPlayerScreen extends StatefulWidget {
     this.initialResumeSeconds = 0,
     this.initialGroupIndex,
     this.initialEpisodeIndex,
+    this.testPlayer,
   });
 
   @override
@@ -53,7 +56,7 @@ class VodDetailPlayerScreen extends StatefulWidget {
 
 class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
   late final Player _player;
-  late final VideoController _videoController;
+  VideoController? _videoController;
 
   late VodSource _activeSource;
   late String _activeVodId;
@@ -402,21 +405,25 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       });
     }
     _useServerProxy = !widget.appState.serverConfig.preferDirectPlayback;
-    _player = Player(
-      configuration: PlayerConfiguration(
-        bufferSize: (Platform.isAndroid || Platform.isIOS)
-            ? 96 * 1024 * 1024
-            : 160 * 1024 * 1024,
-      ),
-    );
-    _videoController = VideoController(
-      _player,
-      configuration: VideoControllerConfiguration(
-        hwdec: Platform.isAndroid ? 'mediacodec-copy' : null,
-        enableHardwareAcceleration: true,
-      ),
-    );
-    _configureVodNativePlayer();
+    if (widget.testPlayer != null) {
+      _player = widget.testPlayer!;
+    } else {
+      _player = Player(
+        configuration: PlayerConfiguration(
+          bufferSize: (Platform.isAndroid || Platform.isIOS)
+              ? 96 * 1024 * 1024
+              : 160 * 1024 * 1024,
+        ),
+      );
+      _videoController = VideoController(
+        _player,
+        configuration: VideoControllerConfiguration(
+          hwdec: Platform.isAndroid ? 'mediacodec-copy' : null,
+          enableHardwareAcceleration: true,
+        ),
+      );
+      _configureVodNativePlayer();
+    }
 
     _positionSub = _player.stream.position.listen(_onPositionUpdate);
     _completedSub = _player.stream.completed.listen((completed) {
@@ -1649,11 +1656,13 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       }
     }
 
-    final now = DateTime.now();
-    if (now.difference(_lastHistorySync).inSeconds >= 5 &&
-        pos.inSeconds > 2) {
-      _lastHistorySync = now;
-      _syncHistoryNow();
+    if (widget.appState.watchHistoryEnabled) {
+      final now = DateTime.now();
+      if (now.difference(_lastHistorySync).inSeconds >= 5 &&
+          pos.inSeconds > 2) {
+        _lastHistorySync = now;
+        _syncHistoryNow();
+      }
     }
   }
 
@@ -1669,6 +1678,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
   }
 
   void _syncHistoryNow() {
+    if (!widget.appState.watchHistoryEnabled) return;
     final detail = _detail;
     final ep = _currentEpisode;
     if (detail == null || ep == null) return;
@@ -1895,6 +1905,14 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         playGroup: episode.groupName,
         episodeUrl: episode.rawUrl,
       );
+      if (!widget.appState.watchHistoryEnabled) {
+        unawaited(
+          widget.appState.suppressIncognitoServerHistoryIfNeeded(
+            _activeSource,
+            _activeVodId,
+          ),
+        );
+      }
       if (!mounted || attemptId != _playAttemptSessionId) return;
 
       final shouldProxy = _useServerProxy ||
@@ -3860,63 +3878,66 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                     Builder(
                       builder: (ctx) {
                         final w = MediaQuery.sizeOf(ctx).width;
-                        final isNarrow = w < 600;
+                        final isNarrow = w < 680;
                         final isWide =
                             w >= 860 || (widget.appState.tvMode && w >= 680);
                         return Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Center(
-                              child: Padding(
-                                padding: const EdgeInsets.only(right: 4),
-                                child: Video115AccelerateButton(
-                                  api: widget.appState.api,
-                                  downloadUrlBuilder:
-                                      _resolveCurrent115DownloadUrl,
-                                  fallbackUrlsBuilder:
-                                      _resolveFallback115DownloadUrls,
-                                  videoNameBuilder: _resolveCurrent115VideoName,
-                                  headersBuilder: () => _activeStreamHeaders,
-                                  player: _player,
-                                  selected115Url: _using115Direct
-                                      ? _activeStreamUrl
-                                      : null,
-                                  overlayStyle: false,
-                                  compact: isNarrow,
-                                  onResolved: _applyResolved115Stream,
+                            if (!isNarrow) ...[
+                              Center(
+                                child: Padding(
+                                  padding: const EdgeInsets.only(right: 4),
+                                  child: Video115AccelerateButton(
+                                    api: widget.appState.api,
+                                    downloadUrlBuilder:
+                                        _resolveCurrent115DownloadUrl,
+                                    fallbackUrlsBuilder:
+                                        _resolveFallback115DownloadUrls,
+                                    videoNameBuilder:
+                                        _resolveCurrent115VideoName,
+                                    headersBuilder: () => _activeStreamHeaders,
+                                    player: _player,
+                                    selected115Url: _using115Direct
+                                        ? _activeStreamUrl
+                                        : null,
+                                    overlayStyle: false,
+                                    compact: w < 820,
+                                    onResolved: _applyResolved115Stream,
+                                  ),
                                 ),
                               ),
-                            ),
-                            Center(
-                              child: Padding(
-                                padding: const EdgeInsets.only(right: 4),
-                                child: VideoProxyNodeSelector(
-                                  proxyService: widget.appState.proxyService,
-                                  scenario: RequestScenario.vodStream,
-                                  overlayStyle: false,
-                                  compact: isNarrow,
-                                  onProxyChanged: _onProxyNodeSwitched,
+                              Center(
+                                child: Padding(
+                                  padding: const EdgeInsets.only(right: 4),
+                                  child: VideoProxyNodeSelector(
+                                    proxyService: widget.appState.proxyService,
+                                    scenario: RequestScenario.vodStream,
+                                    overlayStyle: false,
+                                    compact: w < 820,
+                                    onProxyChanged: _onProxyNodeSwitched,
+                                  ),
                                 ),
                               ),
-                            ),
-                            Center(
-                              child: Padding(
-                                padding: const EdgeInsets.only(right: 4),
-                                child: VideoProxyStatsButton(
-                                  proxyService: widget.appState.proxyService,
-                                  scenario: RequestScenario.vodStream,
-                                  isShowingStats: _showProxyStatsOverlay,
-                                  overlayStyle: false,
-                                  compact: isNarrow,
-                                  onToggle: () {
-                                    setState(() {
-                                      _showProxyStatsOverlay =
-                                          !_showProxyStatsOverlay;
-                                    });
-                                  },
+                              Center(
+                                child: Padding(
+                                  padding: const EdgeInsets.only(right: 4),
+                                  child: VideoProxyStatsButton(
+                                    proxyService: widget.appState.proxyService,
+                                    scenario: RequestScenario.vodStream,
+                                    isShowingStats: _showProxyStatsOverlay,
+                                    overlayStyle: false,
+                                    compact: w < 820,
+                                    onToggle: () {
+                                      setState(() {
+                                        _showProxyStatsOverlay =
+                                            !_showProxyStatsOverlay;
+                                      });
+                                    },
+                                  ),
                                 ),
                               ),
-                            ),
+                            ],
                             TextButton.icon(
                               style: TextButton.styleFrom(
                                 visualDensity: VisualDensity.compact,
@@ -5289,21 +5310,24 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 8),
-                              PlayerVolumeControl(
-                                player: _player,
-                                compact: true,
-                                overlayStyle: useOverlay,
-                                sliderWidth:
-                                    MediaQuery.sizeOf(context).width < 720
-                                        ? 52
-                                        : 76,
-                                onVolumeChanged: (val) {
-                                  if (mounted) {
-                                    setState(() => _volumePercent = val);
-                                  }
-                                },
-                              ),
+                              if (MediaQuery.sizeOf(context).width >= 480 ||
+                                  widget.appState.tvMode) ...[
+                                const SizedBox(width: 8),
+                                PlayerVolumeControl(
+                                  player: _player,
+                                  compact: true,
+                                  overlayStyle: useOverlay,
+                                  sliderWidth:
+                                      MediaQuery.sizeOf(context).width < 720
+                                          ? 52
+                                          : 76,
+                                  onVolumeChanged: (val) {
+                                    if (mounted) {
+                                      setState(() => _volumePercent = val);
+                                    }
+                                  },
+                                ),
+                              ],
                               if (hasBarFocus) ...[
                                 const SizedBox(width: 8),
                                 Container(
@@ -5487,45 +5511,49 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                   onPressed: _toggleFullscreenOrientation,
                                 ),
                               ],
-                              const SizedBox(width: 8),
-                              Video115AccelerateButton(
-                                api: widget.appState.api,
-                                downloadUrlBuilder:
-                                    _resolveCurrent115DownloadUrl,
-                                fallbackUrlsBuilder:
-                                    _resolveFallback115DownloadUrls,
-                                videoNameBuilder: _resolveCurrent115VideoName,
-                                headersBuilder: () => _activeStreamHeaders,
-                                player: _player,
-                                selected115Url: _using115Direct
-                                    ? _activeStreamUrl
-                                    : null,
-                                overlayStyle: useOverlay,
-                                compact: true,
-                                onResolved: _applyResolved115Stream,
-                              ),
-                              const SizedBox(width: 8),
-                              VideoProxyNodeSelector(
-                                proxyService: widget.appState.proxyService,
-                                scenario: RequestScenario.vodStream,
-                                overlayStyle: useOverlay,
-                                compact: true,
-                                onProxyChanged: _onProxyNodeSwitched,
-                              ),
-                              const SizedBox(width: 8),
-                              VideoProxyStatsButton(
-                                proxyService: widget.appState.proxyService,
-                                scenario: RequestScenario.vodStream,
-                                isShowingStats: _showProxyStatsOverlay,
-                                overlayStyle: useOverlay,
-                                compact: true,
-                                onToggle: () {
-                                  setState(() {
-                                    _showProxyStatsOverlay =
-                                        !_showProxyStatsOverlay;
-                                  });
-                                },
-                              ),
+                              if (isFullscreen ||
+                                  MediaQuery.sizeOf(context).width >= 680) ...[
+                                const SizedBox(width: 8),
+                                Video115AccelerateButton(
+                                  api: widget.appState.api,
+                                  downloadUrlBuilder:
+                                      _resolveCurrent115DownloadUrl,
+                                  fallbackUrlsBuilder:
+                                      _resolveFallback115DownloadUrls,
+                                  videoNameBuilder:
+                                      _resolveCurrent115VideoName,
+                                  headersBuilder: () => _activeStreamHeaders,
+                                  player: _player,
+                                  selected115Url: _using115Direct
+                                      ? _activeStreamUrl
+                                      : null,
+                                  overlayStyle: useOverlay,
+                                  compact: true,
+                                  onResolved: _applyResolved115Stream,
+                                ),
+                                const SizedBox(width: 8),
+                                VideoProxyNodeSelector(
+                                  proxyService: widget.appState.proxyService,
+                                  scenario: RequestScenario.vodStream,
+                                  overlayStyle: useOverlay,
+                                  compact: true,
+                                  onProxyChanged: _onProxyNodeSwitched,
+                                ),
+                                const SizedBox(width: 8),
+                                VideoProxyStatsButton(
+                                  proxyService: widget.appState.proxyService,
+                                  scenario: RequestScenario.vodStream,
+                                  isShowingStats: _showProxyStatsOverlay,
+                                  overlayStyle: useOverlay,
+                                  compact: true,
+                                  onToggle: () {
+                                    setState(() {
+                                      _showProxyStatsOverlay =
+                                          !_showProxyStatsOverlay;
+                                    });
+                                  },
+                                ),
+                              ],
                             ],
                           ),
                         ),
@@ -5751,18 +5779,21 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
               return Stack(
                 fit: StackFit.expand,
                 children: [
-                  Video(
-                    key: _videoPlayerWidgetKey,
-                    controller: _videoController,
-                    width: stageConstraints.maxWidth,
-                    height: stageConstraints.maxHeight,
-                    fill: Colors.black,
-                    fit: videoFit,
-                    aspectRatio: effectiveAspectRatio,
-                    controls: NoVideoControls,
-                    pauseUponEnteringBackgroundMode: false,
-                    resumeUponEnteringForegroundMode: true,
-                  ),
+                  if (_videoController != null)
+                    Video(
+                      key: _videoPlayerWidgetKey,
+                      controller: _videoController!,
+                      width: stageConstraints.maxWidth,
+                      height: stageConstraints.maxHeight,
+                      fill: Colors.black,
+                      fit: videoFit,
+                      aspectRatio: effectiveAspectRatio,
+                      controls: NoVideoControls,
+                      pauseUponEnteringBackgroundMode: false,
+                      resumeUponEnteringForegroundMode: true,
+                    )
+                  else
+                    const ColoredBox(color: Colors.black),
                   if (_brightnessPercent < 99.5)
                     IgnorePointer(
                       child: Container(
@@ -6048,8 +6079,12 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               ),
                               const SizedBox(width: 6),
                               ConstrainedBox(
-                                constraints:
-                                    const BoxConstraints(maxWidth: 240),
+                                constraints: BoxConstraints(
+                                  maxWidth: (screenSize.width * 0.34).clamp(
+                                    96.0,
+                                    240.0,
+                                  ),
+                                ),
                                 child: Text(
                                   [
                                     _detail?.vodName ?? widget.initialTitle,
@@ -6118,55 +6153,62 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                           ),
                         ),
                       ),
-                    const Spacer(),
-                    Flexible(
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Video115AccelerateButton(
-                              api: widget.appState.api,
-                              downloadUrlBuilder: _resolveCurrent115DownloadUrl,
-                              fallbackUrlsBuilder:
-                                  _resolveFallback115DownloadUrls,
-                              videoNameBuilder: _resolveCurrent115VideoName,
-                              headersBuilder: () => _activeStreamHeaders,
-                              player: _player,
-                              selected115Url: _using115Direct
-                                  ? _activeStreamUrl
-                                  : null,
-                              overlayStyle: true,
-                              compact: screenSize.width < 520,
-                              onResolved: _applyResolved115Stream,
-                            ),
-                            const SizedBox(width: 6),
-                            VideoProxyNodeSelector(
-                              proxyService: widget.appState.proxyService,
-                              scenario: RequestScenario.vodStream,
-                              overlayStyle: true,
-                              compact: screenSize.width < 520,
-                              onProxyChanged: _onProxyNodeSwitched,
-                            ),
-                            const SizedBox(width: 6),
-                            VideoProxyStatsButton(
-                              proxyService: widget.appState.proxyService,
-                              scenario: RequestScenario.vodStream,
-                              isShowingStats: _showProxyStatsOverlay,
-                              overlayStyle: true,
-                              compact: screenSize.width < 520,
-                              onToggle: () {
-                                setState(() {
-                                  _showProxyStatsOverlay =
-                                      !_showProxyStatsOverlay;
-                                });
-                              },
-                            ),
-                            if (_playError == null &&
-                                !_isResolvingPlay &&
-                                _currentEpisode != null) ...[
-                              const SizedBox(width: 6),
-                              Container(
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerRight,
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (isFullscreen || screenSize.width >= 680) ...[
+                                Video115AccelerateButton(
+                                  api: widget.appState.api,
+                                  downloadUrlBuilder:
+                                      _resolveCurrent115DownloadUrl,
+                                  fallbackUrlsBuilder:
+                                      _resolveFallback115DownloadUrls,
+                                  videoNameBuilder:
+                                      _resolveCurrent115VideoName,
+                                  headersBuilder: () => _activeStreamHeaders,
+                                  player: _player,
+                                  selected115Url: _using115Direct
+                                      ? _activeStreamUrl
+                                      : null,
+                                  overlayStyle: true,
+                                  compact: screenSize.width < 680,
+                                  onResolved: _applyResolved115Stream,
+                                ),
+                                const SizedBox(width: 6),
+                                VideoProxyNodeSelector(
+                                  proxyService: widget.appState.proxyService,
+                                  scenario: RequestScenario.vodStream,
+                                  overlayStyle: true,
+                                  compact: screenSize.width < 680,
+                                  onProxyChanged: _onProxyNodeSwitched,
+                                ),
+                                const SizedBox(width: 6),
+                                VideoProxyStatsButton(
+                                  proxyService: widget.appState.proxyService,
+                                  scenario: RequestScenario.vodStream,
+                                  isShowingStats: _showProxyStatsOverlay,
+                                  overlayStyle: true,
+                                  compact: screenSize.width < 680,
+                                  onToggle: () {
+                                    setState(() {
+                                      _showProxyStatsOverlay =
+                                          !_showProxyStatsOverlay;
+                                    });
+                                  },
+                                ),
+                              ],
+                              if (_playError == null &&
+                                  !_isResolvingPlay &&
+                                  _currentEpisode != null) ...[
+                                if (isFullscreen || screenSize.width >= 680)
+                                  const SizedBox(width: 6),
+                                Container(
                                 decoration: BoxDecoration(
                                   color: const Color(0xAA000000),
                                   borderRadius: BorderRadius.circular(18),
@@ -6264,6 +6306,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                           ],
                         ),
                       ),
+                      ),
                     ),
                   ],
                 ),
@@ -6276,12 +6319,14 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                     _player.state.buffering))
               IgnorePointer(
                 child: Center(
-                  child: Container(
-                    margin: const EdgeInsets.symmetric(horizontal: 24),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 20,
-                      vertical: 16,
-                    ),
+                  child: SingleChildScrollView(
+                    physics: const NeverScrollableScrollPhysics(),
+                    child: Container(
+                      margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 6),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 18,
+                        vertical: 12,
+                      ),
                     decoration: BoxDecoration(
                       color: const Color(0xD80A111A),
                       borderRadius: BorderRadius.circular(14),
@@ -6377,6 +6422,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                           ],
                         ),
                       ],
+                    ),
                     ),
                   ),
                 ),
@@ -7151,10 +7197,50 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     }
 
     return SizedBox(
-      height: 34,
+      height: 36,
       child: ListView(
         scrollDirection: Axis.horizontal,
         children: [
+          Center(
+            child: Video115AccelerateButton(
+              api: widget.appState.api,
+              downloadUrlBuilder: _resolveCurrent115DownloadUrl,
+              fallbackUrlsBuilder: _resolveFallback115DownloadUrls,
+              videoNameBuilder: _resolveCurrent115VideoName,
+              headersBuilder: () => _activeStreamHeaders,
+              player: _player,
+              selected115Url: _using115Direct ? _activeStreamUrl : null,
+              overlayStyle: false,
+              compact: false,
+              onResolved: _applyResolved115Stream,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Center(
+            child: VideoProxyNodeSelector(
+              proxyService: widget.appState.proxyService,
+              scenario: RequestScenario.vodStream,
+              overlayStyle: false,
+              compact: true,
+              onProxyChanged: _onProxyNodeSwitched,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Center(
+            child: VideoProxyStatsButton(
+              proxyService: widget.appState.proxyService,
+              scenario: RequestScenario.vodStream,
+              isShowingStats: _showProxyStatsOverlay,
+              overlayStyle: false,
+              compact: true,
+              onToggle: () {
+                setState(() {
+                  _showProxyStatsOverlay = !_showProxyStatsOverlay;
+                });
+              },
+            ),
+          ),
+          const SizedBox(width: 8),
           if (Platform.isAndroid) ...[
             buildActionPill(
               icon: Icons.bolt_rounded,
@@ -8578,17 +8664,22 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                 color: VideoPlatformTheme.accent,
               ),
               const SizedBox(width: 6),
-              Text(
-                '选集与片源线路 (${currentGroup.episodes.length}集)',
-                style: TextStyle(
-                  fontSize: 14.5,
-                  fontWeight: FontWeight.w800,
-                  color: VideoPlatformTheme.textPrimary,
+              Expanded(
+                child: Text(
+                  '选集与片源线路 (${currentGroup.episodes.length}集)',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w800,
+                    color: VideoPlatformTheme.textPrimary,
+                  ),
                 ),
               ),
-              const Spacer(),
               IconButton(
                 visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                padding: const EdgeInsets.all(4),
                 tooltip: '搜索剧集',
                 icon: Icon(
                   Icons.search_rounded,
@@ -8608,6 +8699,13 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                 },
               ),
               TextButton.icon(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
                 onPressed: () =>
                     setState(() => _episodesReversed = !_episodesReversed),
                 icon: Icon(

@@ -323,12 +323,44 @@ class TelegramScreen extends StatefulWidget {
     required this.appState,
   });
 
+  @visibleForTesting
+  static void resetSessionCacheForTest() {
+    _TelegramScreenState._resetSessionCacheForTest();
+  }
+
   @override
   State<TelegramScreen> createState() => _TelegramScreenState();
 }
 
 class _TelegramScreenState extends State<TelegramScreen> {
   final _inlinePlaybackOwner = ValueNotifier<Object?>(null);
+
+  static void _resetSessionCacheForTest() {
+    _cachedAccounts = [];
+    _cachedActiveAccountId = 'default';
+    _cachedAuthStatus = const TelegramAuthStatus();
+    _cachedSelectedFolderKey = '0';
+    _cachedFoldersByAccount.clear();
+    _cachedChatsByAccountFolder.clear();
+    _cachedMessagesByPeer.clear();
+    _cachedSelectedChatByAccount.clear();
+    _cachedChatListScrollOffsetByFolder.clear();
+    _cachedDiscoveredGroupMembersByPeer.clear();
+    _cachedAuthoritativeGroupMembersByPeer.clear();
+    _cachedAuthoritativeMemberCountByPeer.clear();
+    _cachedAuthoritativeOnlineCountByPeer.clear();
+    _nextServerMemberOffsetByPeer.clear();
+    _deepestScannedMemberHistoryOffsetByPeer.clear();
+    _leftGroupMemberTimestampsByPeer.clear();
+    _learnedSelfRealNameByAccount.clear();
+    _recordedGroupMemberMsgIdsByPeer.clear();
+    _fetchingGroupMembersPeers.clear();
+    _editedMessageIds.clear();
+    _replacedOldMessageIds.clear();
+    _localEditedMessageTexts.clear();
+    _savedLocalPathsByKey.clear();
+    _syncedArchivedMuteAccounts.clear();
+  }
   // Static in-memory session cache so switching between chats, folders, or app
   // tabs restores the conversation and scroll position in 0ms without re-fetching.
   static List<TelegramAccount> _cachedAccounts = [];
@@ -643,6 +675,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _chatListScrollController.addListener(_onChatListScroll);
     _messageScrollController.addListener(_onMessageScroll);
     widget.appState.addListener(_onAppStateChanged);
+    widget.appState.telegramNotifications.addListener(
+      _onTelegramNotificationsChanged,
+    );
     NativeUtilsChannelHub.addListener(_handleNativeUtilsMethodCall);
     _notifEventSub = widget.appState.telegramNotifications.eventStream.listen(
       _onRealtimeNotificationEvent,
@@ -842,6 +877,62 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
   }
 
+  static final Set<String> _syncedArchivedMuteAccounts = {};
+
+  void _onTelegramNotificationsChanged() {
+    if (!mounted || _isDisposing) return;
+    setState(() {});
+  }
+
+  bool _isChatMuted(TelegramChat chat) {
+    if (_selectedFolderKey == '1') return true;
+    final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
+    if (widget.appState.telegramNotifications.isPeerMuted(
+      _activeAccountId,
+      normPeer,
+    )) {
+      return true;
+    }
+    if (widget.appState.api.learnedTelegramChatMuted.contains(
+      '$_activeAccountId|$normPeer',
+    )) {
+      return true;
+    }
+    return chat.muted;
+  }
+
+  Future<void> _syncArchivedFolderMutesInBackground(String accountId) async {
+    final cleanAcc = accountId.trim().isEmpty ? 'default' : accountId.trim();
+    if (!_syncedArchivedMuteAccounts.add(cleanAcc)) return;
+    try {
+      final archived = await widget.appState.api
+          .fetchTelegramChats(
+            accountId: cleanAcc,
+            folder: '1',
+            limit: 100,
+          )
+          .timeout(const Duration(seconds: 12));
+      if (!mounted || _isDisposing || archived.chats.isEmpty) return;
+      for (final c in archived.chats) {
+        widget.appState.telegramNotifications.recordServerChatMuteState(
+          cleanAcc,
+          c.peer,
+          true,
+        );
+      }
+      if (mounted && _activeAccountId == cleanAcc) {
+        setState(() {
+          _chats = _applyReadStateToChats(
+            _chats,
+            activeSelectedPeer: _selectedChat?.peer,
+          );
+        });
+      }
+    } catch (_) {
+      _syncedArchivedMuteAccounts.remove(cleanAcc);
+    }
+  }
+
   void _onRealtimeNotificationEvent(TelegramNotificationEvent event) {
     if (!mounted) return;
     if (event.accountId != _activeAccountId) {
@@ -869,29 +960,31 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
     final msg = event.message;
     final activeChat = _selectedChat;
+    final normEventPeer = TelegramChat.normalizePeerIdentifier(event.peer);
 
-    // 0a. Sync official Telegram per-peer mute state from SSE event
-    if (event.peer.isNotEmpty &&
-        (event.notificationSettingsChanged ||
-            event.newMessage ||
-            event.notificationMuted)) {
+    // 0a. Sync official Telegram per-peer mute state from SSE event without clobbering existing mute state
+    if (normEventPeer.isNotEmpty &&
+        (event.notificationSettingsChanged || event.notificationMuted)) {
       widget.appState.telegramNotifications.recordServerChatMuteState(
         _activeAccountId,
-        event.peer,
-        event.notificationMuted,
+        normEventPeer,
+        event.notificationSettingsChanged ? event.notificationMuted : true,
+        explicitChange: event.notificationSettingsChanged,
       );
-      if (event.notificationSettingsChanged) {
-        final mIdx = _chats.indexWhere((c) => c.peer == event.peer);
-        if (mIdx >= 0 && _chats[mIdx].muted != event.notificationMuted) {
-          setState(() {
-            _chats[mIdx] =
-                _chats[mIdx].copyWith(muted: event.notificationMuted);
-            if (_selectedChat?.peer == event.peer) {
-              _selectedChat =
-                  _selectedChat!.copyWith(muted: event.notificationMuted);
-            }
-          });
-        }
+      final targetMuted =
+          event.notificationSettingsChanged ? event.notificationMuted : true;
+      final mIdx = _chats.indexWhere(
+        (c) => TelegramChat.normalizePeerIdentifier(c.peer) == normEventPeer,
+      );
+      if (mIdx >= 0 && _chats[mIdx].muted != targetMuted) {
+        setState(() {
+          _chats[mIdx] = _chats[mIdx].copyWith(muted: targetMuted);
+          if (_selectedChat != null &&
+              TelegramChat.normalizePeerIdentifier(_selectedChat!.peer) ==
+                  normEventPeer) {
+            _selectedChat = _selectedChat!.copyWith(muted: targetMuted);
+          }
+        });
       }
     }
 
@@ -1003,6 +1096,11 @@ class _TelegramScreenState extends State<TelegramScreen> {
           final isStrictlyNewTopMessage =
               event.newMessage &&
               (existing.topMessageId <= 0 || msg.id > existing.topMessageId);
+          final effectiveMuted = event.notificationSettingsChanged
+              ? event.notificationMuted
+              : (existing.muted ||
+                  event.notificationMuted ||
+                  _isChatMuted(existing));
           final updatedChat = existing.copyWith(
             title: resolvedChatTitle,
             topMessageId: msg.id > existing.topMessageId
@@ -1011,7 +1109,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
             preview: preview,
             date: msg.date > existing.date ? msg.date : existing.date,
             unread: nextUnread,
-            muted: event.notificationMuted,
+            muted: effectiveMuted,
             pinned: existing.pinned,
           );
           setState(() {
@@ -1601,6 +1699,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
       }
     }
 
+    if (normSenderPeer.startsWith('user:')) {
+      return '用户 ${normSenderPeer.substring(5)}';
+    }
+
     return chatTitle;
   }
 
@@ -1735,6 +1837,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
     return false;
   }
 
+  static final RegExp _fallbackUserNameRegex = RegExp(r'^用户\s+\d+$');
+
   void _upsertGroupMemberEntry(
     Map<String, _TelegramGroupMember> map, {
     required String name,
@@ -1748,20 +1852,47 @@ class _TelegramScreenState extends State<TelegramScreen> {
     String customTitle = '',
     String? accountId,
   }) {
-    final cleanName = _stripLeadingServiceDecorations(name);
+    final accId = accountId ?? _activeAccountId;
+    var resolvedPeer = TelegramChat.normalizePeerIdentifier(peer.trim());
+    if (resolvedPeer.isEmpty && TelegramChat.isRawPeerIdentifier(name)) {
+      resolvedPeer = TelegramChat.normalizePeerIdentifier(name);
+    }
+    if (resolvedPeer.startsWith('channel:') ||
+        resolvedPeer.startsWith('chat:')) {
+      return;
+    }
+    final cleanUsername = username.trim().replaceFirst(RegExp(r'^@+'), '');
+    var cleanName = _stripLeadingServiceDecorations(name);
+    if (cleanName.isEmpty &&
+        name.trim().isNotEmpty &&
+        !TelegramChat.isRawPeerIdentifier(name.trim())) {
+      // Preserve emoji-only Telegram display names (e.g. "✨", "👤")
+      cleanName = name.trim();
+    }
+    if (cleanName.isEmpty || TelegramChat.isRawPeerIdentifier(cleanName)) {
+      if (resolvedPeer.startsWith('user:')) {
+        final fromTitle = widget.appState
+            .resolveTelegramChatTitle(accId, resolvedPeer)
+            .trim();
+        if (fromTitle.isNotEmpty &&
+            fromTitle != '收藏夹' &&
+            !TelegramChat.isRawPeerIdentifier(fromTitle)) {
+          cleanName = fromTitle;
+        } else if (cleanUsername.isNotEmpty) {
+          cleanName = cleanUsername;
+        } else {
+          cleanName = '用户 ${resolvedPeer.substring(5)}';
+        }
+      } else if (cleanUsername.isNotEmpty) {
+        cleanName = cleanUsername;
+      }
+    }
     if (cleanName.isEmpty ||
         cleanName == '收藏夹' ||
         TelegramChat.isRawPeerIdentifier(cleanName)) {
       return;
     }
-    final accId = accountId ?? _activeAccountId;
-    var resolvedPeer = TelegramChat.normalizePeerIdentifier(peer.trim());
-    if (resolvedPeer.startsWith('channel:') ||
-        resolvedPeer.startsWith('chat:')) {
-      return;
-    }
     var resolvedAvatar = avatar.trim();
-    final cleanUsername = username.trim().replaceFirst(RegExp(r'^@+'), '');
     final nameLower = cleanName.toLowerCase();
 
     if (resolvedPeer.isEmpty) {
@@ -1775,15 +1906,26 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
     if (resolvedPeer.isEmpty || resolvedAvatar.isEmpty) {
       for (final c in _chats) {
-        if (c.peer.startsWith('user:') &&
-            _resolveDisplayChatTitle(c).toLowerCase() == nameLower) {
-          if (resolvedPeer.isEmpty) {
-            resolvedPeer = TelegramChat.normalizePeerIdentifier(c.peer);
+        if (c.peer.startsWith('user:')) {
+          final cPeerNorm = TelegramChat.normalizePeerIdentifier(c.peer);
+          if ((resolvedPeer.isNotEmpty && cPeerNorm == resolvedPeer) ||
+              _resolveDisplayChatTitle(c).toLowerCase() == nameLower) {
+            if (resolvedPeer.isEmpty) {
+              resolvedPeer = cPeerNorm;
+            }
+            if (resolvedAvatar.isEmpty && c.avatar.isNotEmpty) {
+              resolvedAvatar = c.avatar;
+            }
+            if (_fallbackUserNameRegex.hasMatch(cleanName)) {
+              final cTitle = _resolveDisplayChatTitle(c).trim();
+              if (cTitle.isNotEmpty &&
+                  cTitle != '收藏夹' &&
+                  !TelegramChat.isRawPeerIdentifier(cTitle)) {
+                cleanName = cTitle;
+              }
+            }
+            break;
           }
-          if (resolvedAvatar.isEmpty && c.avatar.isNotEmpty) {
-            resolvedAvatar = c.avatar;
-          }
-          break;
         }
       }
     }
@@ -1845,9 +1987,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
         customTitle: customTitle,
       );
     } else {
-      final preferNewName = date >= existing.lastActiveDate &&
+      final existingIsFallback = _fallbackUserNameRegex.hasMatch(existing.name);
+      final incomingIsFallback = _fallbackUserNameRegex.hasMatch(cleanName);
+      final preferNewName = !incomingIsFallback &&
           cleanName != '我' &&
-          cleanName.isNotEmpty;
+          cleanName.isNotEmpty &&
+          (existingIsFallback || date >= existing.lastActiveDate);
       map[targetKey] = _TelegramGroupMember(
         key: targetKey,
         name: preferNewName ? cleanName : existing.name,
@@ -1963,19 +2108,118 @@ class _TelegramScreenState extends State<TelegramScreen> {
       return eventDate > 0 ? eventDate <= leftAt : true;
     }
 
+    void recordSilentCandidate({
+      required String name,
+      String peer = '',
+      String username = '',
+      String avatar = '',
+      required int eventDate,
+      bool isCreatorOrAdmin = false,
+      String customTitle = '',
+    }) {
+      final normCandidatePeer = TelegramChat.normalizePeerIdentifier(peer.trim());
+      if (normCandidatePeer == normPeer ||
+          normCandidatePeer.startsWith('channel:') ||
+          normCandidatePeer.startsWith('chat:')) {
+        return;
+      }
+      final cName = _stripLeadingServiceDecorations(name);
+      final effectiveName =
+          (cName.isEmpty &&
+                  name.trim().isNotEmpty &&
+                  !TelegramChat.isRawPeerIdentifier(name.trim()))
+              ? name.trim()
+              : cName;
+      if (effectiveName.isEmpty && normCandidatePeer.isEmpty && username.trim().isEmpty) {
+        return;
+      }
+      if (effectiveName.length > 48 ||
+          effectiveName.toLowerCase() == chatTitleLower ||
+          _isEntryMatchingSelf(
+            selfIdentity,
+            name: effectiveName,
+            peer: normCandidatePeer,
+            username: username,
+          )) {
+        return;
+      }
+      if (effectiveName.isNotEmpty) {
+        final prevLeft = leftMap[effectiveName.toLowerCase()];
+        if (prevLeft != null && eventDate > prevLeft) {
+          leftMap.remove(effectiveName.toLowerCase());
+        }
+        if (isCurrentlyLeft(effectiveName, eventDate)) {
+          return;
+        }
+      }
+      _upsertGroupMemberEntry(
+        map,
+        name: effectiveName.isNotEmpty ? effectiveName : normCandidatePeer,
+        username: username,
+        peer: normCandidatePeer,
+        avatar: avatar,
+        date: eventDate,
+        messageCountDelta: 0,
+        isCreatorOrAdmin: isCreatorOrAdmin,
+        customTitle: customTitle,
+        accountId: accId,
+      );
+    }
+
     for (final m in poolList) {
       final isNewMsg = m.id > 0 && recordedMsgIds.add(m.id);
 
-      // Handle service messages first (joins, invites, leaves, kicks, pins)
-      if (m.isServiceMessage && m.text.trim().isNotEmpty) {
+      // Extract mentioned silent group members from `tg://user?id=...` and `@username` entities
+      if (m.textLinks.isNotEmpty && m.text.isNotEmpty) {
+        for (final tl in m.textLinks) {
+          final urlTrim = tl.url.trim();
+          final tgUserMatch =
+              RegExp(r'^tg://user\?id=(\d+)', caseSensitive: false)
+                  .firstMatch(urlTrim);
+          if (tgUserMatch != null) {
+            final uid = tgUserMatch.group(1) ?? '';
+            String mentionLabel = '';
+            if (tl.offset >= 0 &&
+                tl.length > 0 &&
+                tl.offset + tl.length <= m.text.length) {
+              mentionLabel = m.text
+                  .substring(tl.offset, tl.offset + tl.length)
+                  .replaceFirst(RegExp(r'^@+'), '')
+                  .trim();
+            }
+            if (uid.isNotEmpty && uid != '0') {
+              if (mentionLabel.isNotEmpty &&
+                  !TelegramChat.isRawPeerIdentifier(mentionLabel)) {
+                widget.appState.registerTelegramChatTitle(
+                  accId,
+                  'user:$uid',
+                  mentionLabel,
+                );
+              }
+              recordSilentCandidate(
+                name: mentionLabel,
+                peer: 'user:$uid',
+                eventDate: m.date,
+              );
+            }
+          }
+        }
+      }
+
+      // Handle service messages first (joins, invites, group creation, leaves, kicks, pins, `[服务消息]`)
+      if (m.isServiceMessage) {
         final cleanServiceText = _stripLeadingServiceDecorations(m.text);
 
         final kickedByMatch = RegExp(
-          r'^.+?\s+将\s+(.+?)\s+移出了群组',
+          r'^(.+?)\s+将\s+(.+?)\s+移出了群组',
         ).firstMatch(cleanServiceText);
         if (kickedByMatch != null) {
-          final removedRaw = kickedByMatch.group(1)?.trim() ?? '';
-          for (final part in removedRaw.split(RegExp(r'[、,，]'))) {
+          final kickerName = kickedByMatch.group(1)?.trim() ?? '';
+          if (kickerName.isNotEmpty && !m.outgoing) {
+            recordSilentCandidate(name: kickerName, eventDate: m.date);
+          }
+          final removedRaw = kickedByMatch.group(2)?.trim() ?? '';
+          for (final part in removedRaw.split(RegExp(r'[、,，]|\s+和\s+|\s+与\s+'))) {
             _markGroupMemberLeft(peerKey, map, part, m.date);
           }
           continue;
@@ -1995,70 +2239,82 @@ class _TelegramScreenState extends State<TelegramScreen> {
           continue;
         }
 
-        final invitedMatch = RegExp(
-          r'^(.+?)\s+邀请了\s+(.+?)\s+加入(?:了)?群组',
-        ).firstMatch(cleanServiceText);
-        if (invitedMatch != null) {
-          final inviter = _stripLeadingServiceDecorations(
-            invitedMatch.group(1) ?? '',
+        // Also record the service-message actor (`m.sender`, e.g. on `[服务消息]` join/invite/create events!)
+        final rawSvcSender = m.sender.trim();
+        if (rawSvcSender.isNotEmpty && !(m.outgoing && !chat.broadcast)) {
+          String svcSenderPeer = '';
+          String svcSenderName = rawSvcSender;
+          if (TelegramChat.isRawPeerIdentifier(rawSvcSender)) {
+            svcSenderPeer = TelegramChat.normalizePeerIdentifier(rawSvcSender);
+            svcSenderName = _resolveDisplaySenderName(
+              chat,
+              m,
+              messagePool: poolList,
+            );
+          }
+          recordSilentCandidate(
+            name: svcSenderName,
+            peer: svcSenderPeer,
+            avatar: m.senderAvatar,
+            eventDate: m.date,
           );
-          final inviteesRaw = invitedMatch.group(2)?.trim() ?? '';
+        }
+
+        final invitedMatch = RegExp(
+          r'^(?:(.+?)\s+)?(?:邀请(?:了)?|批准了)\s+(.+?)\s+加入(?:了)?(?:群组|本群)',
+        ).firstMatch(cleanServiceText);
+        final addedMatch = invitedMatch == null
+            ? RegExp(
+                r'^(?:(.+?)\s+)?(?:将|把)\s+(.+?)\s+(?:添加到|拉进|邀请到)(?:了)?(?:群组|本群)',
+              ).firstMatch(cleanServiceText)
+            : null;
+        final enAddedMatch = (invitedMatch == null && addedMatch == null)
+            ? RegExp(
+                r'^(.+?)\s+(?:added|invited)\s+(.+?)(?:\s+to the group)?$',
+                caseSensitive: false,
+              ).firstMatch(cleanServiceText)
+            : null;
+        final activeInviteMatch = invitedMatch ?? addedMatch ?? enAddedMatch;
+        if (activeInviteMatch != null) {
+          final inviter = activeInviteMatch.group(1)?.trim() ?? '';
+          final inviteesRaw = activeInviteMatch.group(2)?.trim() ?? '';
           for (final candidate in [
-            inviter,
-            ...inviteesRaw.split(RegExp(r'[、,，]')),
+            if (inviter.isNotEmpty) inviter,
+            ...inviteesRaw.split(
+              RegExp(r'[、,，]|\s+和\s+|\s+与\s+|\s+and\s+', caseSensitive: false),
+            ),
           ]) {
-            final cName = _stripLeadingServiceDecorations(candidate);
-            if (cName.isEmpty ||
-                cName.length > 40 ||
-                cName.toLowerCase() == chatTitleLower ||
-                _isEntryMatchingSelf(selfIdentity, name: cName)) {
-              continue;
-            }
-            final prevLeft = leftMap[cName.toLowerCase()];
-            if (prevLeft != null && m.date > prevLeft) {
-              leftMap.remove(cName.toLowerCase());
-            }
-            if (!isCurrentlyLeft(cName, m.date)) {
-              _upsertGroupMemberEntry(
-                map,
-                name: cName,
-                date: m.date,
-                messageCountDelta: 0,
-                accountId: accId,
-              );
-            }
+            recordSilentCandidate(name: candidate, eventDate: m.date);
           }
           continue;
         }
 
+        final createMatch = RegExp(
+          r'^(.+?)\s+(?:创建了群组|created the group)',
+          caseSensitive: false,
+        ).firstMatch(cleanServiceText);
+        if (createMatch != null) {
+          recordSilentCandidate(
+            name: createMatch.group(1) ?? '',
+            eventDate: m.date,
+            isCreatorOrAdmin: true,
+            customTitle: '群主',
+          );
+          continue;
+        }
+
         final joinOrPinMatch = RegExp(
-          r'^(.+?)\s+(?:加入了群组|通过邀请链接加入了群组|置顶了一条消息|joined the group)',
+          r'^(.+?)\s+(?:加入了群组|加入了本群|通过邀请链接加入(?:了)?群组|置顶了一条消息|修改了群名称|修改了群头像|joined the group)',
           caseSensitive: false,
         ).firstMatch(cleanServiceText);
         if (joinOrPinMatch != null) {
-          final actorName = _stripLeadingServiceDecorations(
-            joinOrPinMatch.group(1) ?? '',
+          recordSilentCandidate(
+            name: joinOrPinMatch.group(1) ?? '',
+            eventDate: m.date,
           );
-          if (actorName.isNotEmpty &&
-              actorName.length <= 40 &&
-              actorName.toLowerCase() != chatTitleLower &&
-              !_isEntryMatchingSelf(selfIdentity, name: actorName)) {
-            final prevLeft = leftMap[actorName.toLowerCase()];
-            if (prevLeft != null && m.date > prevLeft) {
-              leftMap.remove(actorName.toLowerCase());
-            }
-            if (!isCurrentlyLeft(actorName, m.date)) {
-              _upsertGroupMemberEntry(
-                map,
-                name: actorName,
-                date: m.date,
-                messageCountDelta: 0,
-                accountId: accId,
-              );
-            }
-          }
           continue;
         }
+        continue;
       }
 
       if (!(m.outgoing && !chat.broadcast) && !m.isServiceMessage) {
@@ -2457,12 +2713,14 @@ class _TelegramScreenState extends State<TelegramScreen> {
           replaceExisting: apiRes.members.isNotEmpty,
         );
         _nextServerMemberOffsetByPeer[peerKey] = apiRes.members.length;
-        // For medium groups (201..600 members), fetch remaining participant pages automatically
+        // Fetch remaining participant pages automatically when the group has > 200 members
         if (apiRes.members.isNotEmpty &&
-            apiRes.totalCount > apiRes.members.length &&
-            apiRes.totalCount <= 600) {
+            (apiRes.totalCount > apiRes.members.length ||
+                apiRes.members.length >= 200)) {
           var offset = apiRes.members.length;
-          for (var pageIdx = 0; pageIdx < 2 && offset < apiRes.totalCount; pageIdx++) {
+          var knownTotal = apiRes.totalCount;
+          for (var pageIdx = 0; pageIdx < 10; pageIdx++) {
+            if (knownTotal > 0 && offset >= knownTotal) break;
             final nextPage =
                 await widget.appState.api.fetchTelegramGroupMembers(
               accountId: reqAccountId,
@@ -2471,15 +2729,22 @@ class _TelegramScreenState extends State<TelegramScreen> {
               offset: offset,
             );
             if (nextPage.members.isEmpty) break;
+            if (nextPage.totalCount > knownTotal) {
+              knownTotal = nextPage.totalCount;
+            }
             _ingestServerParticipants(
               reqAccountId,
               chat,
               nextPage.members,
-              nextPage.totalCount,
+              knownTotal,
               replaceExisting: false,
             );
             offset += nextPage.members.length;
             _nextServerMemberOffsetByPeer[peerKey] = offset;
+            if (nextPage.members.length < 200 &&
+                (knownTotal <= 0 || offset >= knownTotal)) {
+              break;
+            }
           }
         }
         if (mounted) setState(() {});
@@ -2496,11 +2761,11 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final peerKey = '$_activeAccountId|$normPeer';
     if (_cachedAuthoritativeGroupMembersByPeer.containsKey(peerKey)) return;
     if (_deepestScannedMemberHistoryOffsetByPeer[peerKey] == 0) return;
-    if (_nextMessageOffset <= 0) return;
+    if (_nextMessageOffset <= 0 && _messages.isNotEmpty) return;
     _autoMemberScanTimer = Timer(const Duration(milliseconds: 260), () {
       if (!mounted || _isDisposing) return;
       if (_selectedChat?.peer != chat.peer) return;
-      unawaited(_ensureGroupMembersPopulated(chat, maxHistoryPages: 12));
+      unawaited(_ensureGroupMembersPopulated(chat, maxHistoryPages: 25));
     });
   }
 
@@ -2508,7 +2773,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
   /// automatically scans history pages in the background to discover all group members.
   Future<void> _ensureGroupMembersPopulated(
     TelegramChat chat, {
-    int maxHistoryPages = 12,
+    int maxHistoryPages = 25,
   }) async {
     if (!_isGroupConversation(chat)) return;
     _autoMemberScanTimer?.cancel();
@@ -2538,7 +2803,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
   /// otherwise from `/api/telegram/messages` history without mutating `_messages` scroll state).
   Future<void> _scanMoreGroupMembers({
     TelegramChat? targetChat,
-    int maxPages = 12,
+    int maxPages = 25,
   }) async {
     final chat = targetChat ?? _selectedChat;
     if (_isScanningMoreMembers || chat == null || !_isGroupConversation(chat)) {
@@ -2553,7 +2818,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       final total = _cachedAuthoritativeMemberCountByPeer[peerKey] ?? 0;
       var curOffset = _nextServerMemberOffsetByPeer[peerKey] ??
           (_cachedAuthoritativeGroupMembersByPeer[peerKey]?.length ?? 0);
-      if (curOffset >= total) return;
+      if (total > 0 && curOffset >= total) return;
       if (mounted) setState(() => _isScanningMoreMembers = true);
       try {
         final nextPage = await widget.appState.api.fetchTelegramGroupMembers(
@@ -2583,14 +2848,21 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
 
     // Case B: Non-destructive background history scan for member discovery
-    var scanOffset = _deepestScannedMemberHistoryOffsetByPeer[peerKey] ??
+    final prevDeepest = _deepestScannedMemberHistoryOffsetByPeer[peerKey];
+    if (prevDeepest == 0) return;
+    var scanOffset = prevDeepest ??
         (_selectedChat?.peer == chat.peer ? _nextMessageOffset : 0);
-    if (scanOffset <= 0) return;
+    final startFromTop =
+        scanOffset <= 0 &&
+        prevDeepest == null &&
+        (_selectedChat?.peer != chat.peer || _messages.isEmpty);
+    if (scanOffset <= 0 && !startFromTop) return;
 
     if (mounted) setState(() => _isScanningMoreMembers = true);
     try {
       for (int i = 0; i < maxPages; i++) {
-        if (!mounted || _isDisposing || scanOffset <= 0) break;
+        if (!mounted || _isDisposing) break;
+        if (i > 0 && scanOffset <= 0) break;
         final prevOffset = scanOffset;
         final res = await widget.appState.api.fetchTelegramMessages(
           accountId: reqAccountId,
@@ -2599,6 +2871,17 @@ class _TelegramScreenState extends State<TelegramScreen> {
           limit: 100,
           markRead: false,
         );
+        final inlineMembers =
+            widget.appState.api.learnedTelegramGroupParticipants[peerKey];
+        if (inlineMembers != null && inlineMembers.isNotEmpty) {
+          _ingestServerParticipants(
+            reqAccountId,
+            chat,
+            inlineMembers,
+            0,
+            replaceExisting: false,
+          );
+        }
         if (res.messages.isNotEmpty) {
           final normalized = res.messages
               .map(
@@ -2618,7 +2901,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         }
         if (res.messages.isEmpty ||
             res.nextOffset <= 1 ||
-            res.nextOffset >= prevOffset) {
+            (prevOffset > 0 && res.nextOffset >= prevOffset)) {
           scanOffset = 0;
           _deepestScannedMemberHistoryOffsetByPeer[peerKey] = 0;
           break;
@@ -2698,7 +2981,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
       msg,
       messagePool: messagePool,
     );
-    if (resolved.isNotEmpty && !TelegramChat.isRawPeerIdentifier(resolved)) {
+    if (resolved.isNotEmpty &&
+        !TelegramChat.isRawPeerIdentifier(resolved) &&
+        !(TelegramChat.isRawPeerIdentifier(rawSender) &&
+            _fallbackUserNameRegex.hasMatch(resolved))) {
       return msg.copyWith(sender: resolved);
     }
     return msg;
@@ -2791,17 +3077,20 @@ class _TelegramScreenState extends State<TelegramScreen> {
           }
         }
       }
-      if (chat.muted) {
+      if (chat.muted ||
+          widget.appState.api.learnedTelegramChatMuted.contains(
+            '$_activeAccountId|${TelegramChat.normalizePeerIdentifier(chat.peer)}',
+          )) {
         widget.appState.telegramNotifications.recordServerChatMuteState(
           _activeAccountId,
           chat.peer,
           true,
         );
-      } else if (widget.appState.telegramNotifications.isServerPeerMuted(
-        _activeAccountId,
-        chat.peer,
-      )) {
+      }
+      if (_isChatMuted(chat) && !chat.muted) {
         chat = chat.copyWith(muted: true);
+      } else if (!_isChatMuted(chat) && chat.muted) {
+        chat = chat.copyWith(muted: false);
       }
 
       if (chat.hasSharpAvatar) {
@@ -3101,6 +3390,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
       widget.appState.activeChildBackHandler = null;
     }
     widget.appState.removeListener(_onAppStateChanged);
+    widget.appState.telegramNotifications.removeListener(
+      _onTelegramNotificationsChanged,
+    );
     _notifEventSub?.cancel();
     _saveCurrentChatToMemoryCache();
     _stopOutgoingTyping();
@@ -4271,6 +4563,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
           _activeAccountId != cleanTarget) {
         return;
       }
+      unawaited(_syncArchivedFolderMutesInBackground(cleanTarget));
       _startLivePolling();
     } catch (e) {
       if (!mounted ||
@@ -4369,6 +4662,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         silent: hasWarmCache && !switchedAccount,
       );
       if (!mounted || _accountSwitchEpoch != epoch) return;
+      unawaited(_syncArchivedFolderMutesInBackground(_activeAccountId));
       _startLivePolling();
     } catch (e) {
       if (!mounted || _accountSwitchEpoch != epoch) return;
@@ -4826,8 +5120,18 @@ class _TelegramScreenState extends State<TelegramScreen> {
         }
         if (_messages.isNotEmpty) {
           final lastMsg = _messages.last;
+          final normChatPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
+          if (widget.appState.api.learnedTelegramChatMuted.contains(
+            '$reqAccountId|$normChatPeer',
+          )) {
+            widget.appState.telegramNotifications.recordServerChatMuteState(
+              reqAccountId,
+              normChatPeer,
+              true,
+            );
+          }
           final fallbackPreview = lastMsg.resolvedPreviewText(
-            isPrivateUserChat: chat.peer.startsWith('user:'),
+            isPrivateUserChat: normChatPeer.startsWith('user:'),
           );
           final chatIdx = _chats.indexWhere((c) => c.peer == chat.peer);
           if (chatIdx >= 0 &&
@@ -4837,6 +5141,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
               preview: fallbackPreview.isNotEmpty
                   ? fallbackPreview.characters.take(120).toString()
                   : _chats[chatIdx].preview,
+              muted: _isChatMuted(_chats[chatIdx]),
             );
           }
         }
@@ -9456,11 +9761,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final overlay =
         Overlay.of(context).context.findRenderObject() as RenderBox?;
     if (overlay == null) return;
-    final isMuted = chat.muted ||
-        widget.appState.telegramNotifications.isPeerMuted(
-          _activeAccountId,
-          chat.peer,
-        );
+    final isMuted = _isChatMuted(chat);
     final actionLabel = chat.conversationActionLabel;
     final isDeleteContact = chat.conversationActionType == 'delete_contact';
 
@@ -9579,11 +9880,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
   }
 
   void _showMobileChatRowContextSheet(_TgPalette tg, TelegramChat chat) {
-    final isMuted = chat.muted ||
-        widget.appState.telegramNotifications.isPeerMuted(
-          _activeAccountId,
-          chat.peer,
-        );
+    final isMuted = _isChatMuted(chat);
     final actionLabel = chat.conversationActionLabel;
     final isDeleteContact = chat.conversationActionType == 'delete_contact';
     showModalBottomSheet<void>(
@@ -9727,6 +10024,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
           c.preview.toLowerCase().contains(kw);
     }).toList();
     final totalUnreadChats = _chats.where((c) => c.unread > 0).length;
+    final unmutedUnreadChats =
+        _chats.where((c) => c.unread > 0 && !_isChatMuted(c)).length;
     final showMobileSearchBar =
         isMobile && (_isMobileChatSearchOpen || _chatFilter.isNotEmpty);
 
@@ -9853,7 +10152,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                   ),
                                 ),
                               ),
-                              if (totalUnreadChats > 0) ...[
+                              if (unmutedUnreadChats > 0) ...[
                                 const SizedBox(width: 8),
                                 Container(
                                   padding: const EdgeInsets.symmetric(
@@ -9865,7 +10164,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                     borderRadius: BorderRadius.circular(10),
                                   ),
                                   child: Text(
-                                    '$totalUnreadChats',
+                                    '$unmutedUnreadChats',
                                     style: const TextStyle(
                                       fontSize: 11.5,
                                       fontWeight: FontWeight.w700,
@@ -9897,7 +10196,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
                             icon: Icon(
                               Icons.done_all_rounded,
                               size: 21,
-                              color: tg.tgBlueBright,
+                              color: unmutedUnreadChats > 0
+                                  ? tg.tgBlueBright
+                                  : tg.textMuted,
                             ),
                           ),
                         IconButton(
@@ -9966,14 +10267,16 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     ),
                   ),
                   const SizedBox(width: 4),
-                  if (_chats.any((c) => c.unread > 0))
+                  if (totalUnreadChats > 0)
                     IconButton(
                       visualDensity: VisualDensity.compact,
                       onPressed: _markAllChatsAsRead,
                       icon: Icon(
                         Icons.done_all_rounded,
                         size: 19,
-                        color: tg.tgBlueBright,
+                        color: unmutedUnreadChats > 0
+                            ? tg.tgBlueBright
+                            : tg.textMuted,
                       ),
                     ),
                   IconButton(
@@ -10276,14 +10579,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                                         ),
                                                       ),
                                                     ),
-                                                    if (chat.muted ||
-                                                        widget
-                                                            .appState
-                                                            .telegramNotifications
-                                                            .isPeerMuted(
-                                                              _activeAccountId,
-                                                              chat.peer,
-                                                            )) ...[
+                                                    if (_isChatMuted(chat)) ...[
                                                       const SizedBox(width: 4),
                                                       Icon(
                                                         Icons
@@ -10391,14 +10687,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                                     Builder(
                                                       builder: (_) {
                                                         final isChatMuted =
-                                                            chat.muted ||
-                                                            widget
-                                                                .appState
-                                                                .telegramNotifications
-                                                                .isPeerMuted(
-                                                                  _activeAccountId,
-                                                                  chat.peer,
-                                                                );
+                                                            _isChatMuted(chat);
                                                         return Container(
                                                           constraints:
                                                               const BoxConstraints(
@@ -10555,7 +10844,14 @@ class _TelegramScreenState extends State<TelegramScreen> {
               bottom: BorderSide(color: tg.borderLine),
             ),
           ),
-          child: Row(
+          child: LayoutBuilder(
+            builder: (context, hdrConstraints) {
+              final maxDesktopActionsWidth = max(
+                80.0,
+                hdrConstraints.maxWidth -
+                    min(190.0, hdrConstraints.maxWidth * 0.48),
+              );
+              return Row(
             children: [
               if (isMobile)
                 IconButton(
@@ -10763,11 +11059,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     ),
                     Builder(
                       builder: (_) {
-                        final isMuted = chat.muted ||
-                            widget.appState.telegramNotifications.isPeerMuted(
-                              _activeAccountId,
-                              chat.peer,
-                            );
+                        final isMuted = _isChatMuted(chat);
                         return PopupMenuButton<String>(
                           color: tg.sidebarBg,
                           tooltip: '更多操作',
@@ -11018,8 +11310,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   ],
                 )
               else
-                Flexible(
-                  flex: 0,
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: maxDesktopActionsWidth,
+                  ),
                   child: SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
                     child: Row(
@@ -11101,12 +11395,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                           ),
                         Builder(
                           builder: (_) {
-                            final isMuted = chat.muted ||
-                                widget.appState.telegramNotifications
-                                    .isPeerMuted(
-                                  _activeAccountId,
-                                  chat.peer,
-                                );
+                            final isMuted = _isChatMuted(chat);
                             return IconButton(
                               visualDensity: VisualDensity.compact,
                               icon: Icon(
@@ -11306,6 +11595,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   ),
                 ),
             ],
+          );
+            },
           ),
         ),
 
@@ -21495,6 +21786,14 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 fontSize: 11,
                                 color: tg.textMuted,
                               ),
+                            )
+                          else if (!member.isSelf)
+                            Text(
+                              '未发言',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: tg.textMuted.withValues(alpha: 0.78),
+                              ),
                             ),
                         ],
                       ),
@@ -28920,6 +29219,7 @@ class _TelegramPhotoGalleryDialogState
                               proxyService: widget.appState.proxyService,
                               scenario: RequestScenario.telegram,
                               overlayStyle: true,
+                              compact: isMobileDialog,
                               onProxyChanged: _switchGalleryProxy,
                             ),
                             const SizedBox(width: 6),

@@ -10,6 +10,7 @@ import 'package:xterm/xterm.dart';
 
 import '../../models/models.dart';
 import '../../services/remote_storage_service.dart';
+import '../../services/tv_platform_service.dart';
 import '../../state/app_state.dart';
 import '../theme.dart';
 
@@ -259,6 +260,8 @@ class _TerminalTabSession {
   String label;
   TerminalHostProfile hostProfile;
   late final Terminal terminal;
+  final GlobalKey<TerminalViewState> terminalViewKey =
+      GlobalKey<TerminalViewState>();
   final TerminalController controller = TerminalController();
   final FocusNode focusNode = FocusNode();
   final List<TerminalHighlight> searchHighlights = [];
@@ -274,10 +277,13 @@ class _TerminalTabSession {
   StreamSubscription<Uint8List>? sshStdoutSub;
   StreamSubscription<Uint8List>? sshStderrSub;
 
-  // 3) Local Shell mode (Process + POSIX PTY / Pipe bridge)
+  // 3) Local Shell mode (Win32 ConPTY / POSIX PTY / Pipe bridge)
   Process? localProcess;
   StreamSubscription<String>? localStdoutSub;
   StreamSubscription<String>? localStderrSub;
+  int? winPtySessionId;
+  StreamController<List<int>>? winPtyByteStreamCtrl;
+  StreamSubscription<String>? winPtyDecodedSub;
   bool localUsesPty = false;
   String? localPtyTtyPath;
   final StringBuffer localLineBuffer = StringBuffer();
@@ -363,6 +369,18 @@ class _TerminalTabSession {
     } catch (_) {}
     sshClient = null;
 
+    final activeWinPtyId = winPtySessionId;
+    winPtySessionId = null;
+    await winPtyDecodedSub?.cancel();
+    winPtyDecodedSub = null;
+    try {
+      await winPtyByteStreamCtrl?.close();
+    } catch (_) {}
+    winPtyByteStreamCtrl = null;
+    if (activeWinPtyId != null) {
+      unawaited(NativeUtilsChannelHub.closeLocalPty(activeWinPtyId));
+    }
+
     await localStdoutSub?.cancel();
     localStdoutSub = null;
     await localStderrSub?.cancel();
@@ -393,6 +411,9 @@ class _TerminalTabSession {
 
 class TerminalScreen extends StatefulWidget {
   final AppState appState;
+
+  @visibleForTesting
+  static bool debugForceNativeConPtyForTest = false;
 
   const TerminalScreen({
     super.key,
@@ -735,20 +756,76 @@ class _TerminalScreenState extends State<TerminalScreen> {
         kind: TerminalHostKind.backendWs,
         initialSftpPath: '',
       ),
-      if (Platform.isMacOS || Platform.isLinux || Platform.isWindows)
+      if (Platform.isMacOS ||
+          Platform.isLinux ||
+          Platform.isWindows ||
+          TerminalScreen.debugForceNativeConPtyForTest)
         TerminalHostProfile(
           id: 'builtin_local_shell',
           name: '本机系统 Shell',
           group: '内置终端',
           kind: TerminalHostKind.localShell,
-          initialSftpPath: Platform.environment['HOME'] ?? '/',
+          initialSftpPath: Platform.environment['HOME'] ??
+              Platform.environment['USERPROFILE'] ??
+              '/',
         ),
     ];
+  }
+
+  static int _nextWinPtySessionId = 1;
+
+  Future<dynamic> _handleNativePtyMethodCall(MethodCall call) async {
+    if (!mounted) return null;
+    if (call.method == 'onLocalPtyData') {
+      final args = call.arguments;
+      if (args is Map) {
+        final sid = int.tryParse((args['sessionId'] ?? 0).toString()) ?? 0;
+        final rawData = args['data'];
+        if (sid > 0 && rawData != null) {
+          for (final tab in _tabs) {
+            if (tab.winPtySessionId == sid) {
+              if (rawData is Uint8List) {
+                tab.winPtyByteStreamCtrl?.add(rawData);
+              } else if (rawData is List) {
+                tab.winPtyByteStreamCtrl?.add(rawData.cast<int>());
+              } else if (rawData is String) {
+                tab.terminal.write(rawData);
+              }
+              break;
+            }
+          }
+        }
+      }
+      return null;
+    }
+    if (call.method == 'onLocalPtyExit') {
+      final args = call.arguments;
+      if (args is Map) {
+        final sid = int.tryParse((args['sessionId'] ?? 0).toString()) ?? 0;
+        final code = int.tryParse((args['exitCode'] ?? 0).toString()) ?? 0;
+        if (sid > 0) {
+          for (final tab in _tabs) {
+            if (tab.winPtySessionId == sid) {
+              tab.winPtySessionId = null;
+              setState(() {
+                tab.isConnected = false;
+                tab.isConnecting = false;
+                tab.statusText = '本机 Shell 已退出 ($code)';
+              });
+              break;
+            }
+          }
+        }
+      }
+      return null;
+    }
+    return null;
   }
 
   @override
   void initState() {
     super.initState();
+    NativeUtilsChannelHub.addListener(_handleNativePtyMethodCall);
     _hostProfiles = _buildBuiltInHostProfiles();
     // 重要：打开终端页面时默认不自动连接！仅初始化待连接标签页，由用户主动点击连接或选择主机连接。
     _createNewTab(
@@ -762,6 +839,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
   @override
   void dispose() {
+    NativeUtilsChannelHub.removeListener(_handleNativePtyMethodCall);
     _searchCtrl.dispose();
     _sftpPathCtrl.dispose();
     _sftpFilterCtrl.dispose();
@@ -1174,19 +1252,128 @@ class _TerminalScreenState extends State<TerminalScreen> {
   void _requestTabTerminalFocus(_TerminalTabSession tab) {
     if (!mounted || tab != _activeTab) return;
     tab.focusNode.requestFocus();
+    tab.terminalViewKey.currentState?.requestKeyboard();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && tab == _activeTab) {
         tab.focusNode.requestFocus();
+        tab.terminalViewKey.currentState?.requestKeyboard();
       }
     });
+  }
+
+  KeyEventResult _handleTerminalHardwareKeyFallback(
+    _TerminalTabSession tab,
+    KeyEvent event,
+  ) {
+    if (!tab.isConnected) return KeyEventResult.ignored;
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final isWindowsConPty =
+        Platform.isWindows || TerminalScreen.debugForceNativeConPtyForTest;
+    // On macOS/Linux/mobile, when CustomTextEdit's TextInputConnection is
+    // already attached, let xterm and the OS IME handle printable keys normally.
+    // On Windows desktop, hardware printable ASCII keys can bypass TextInputPlugin
+    // or stall when focus tokens change; xterm only invokes `onKeyEvent` when
+    // IME `composing.isCollapsed` is true (never mid-CJK composition), and
+    // returning `KeyEventResult.handled` tells `flutter_windows.dll` not to
+    // re-dispatch `WM_CHAR`, preventing duplicate input.
+    if (!isWindowsConPty &&
+        tab.terminalViewKey.currentState?.hasInputConnection == true) {
+      return KeyEventResult.ignored;
+    }
+    if (HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isAltPressed ||
+        HardwareKeyboard.instance.isMetaPressed) {
+      return KeyEventResult.ignored;
+    }
+    final ch = event.character;
+    if (ch != null && ch.isNotEmpty) {
+      final code = ch.codeUnitAt(0);
+      final isPrintable = isWindowsConPty
+          ? (code >= 0x20 && code < 0x7f && ch.length == 1)
+          : (code >= 0x20 && code != 0x7f);
+      if (isPrintable) {
+        if (tab.terminalViewKey.currentState?.hasInputConnection != true) {
+          tab.terminalViewKey.currentState?.requestKeyboard();
+        }
+        tab.terminal.textInput(ch);
+        return KeyEventResult.handled;
+      }
+    }
+    return KeyEventResult.ignored;
   }
 
   Future<void> _connectLocalShellTab(_TerminalTabSession tab) async {
     File? ttyPathFile;
     try {
+      final homeDir = Platform.environment['HOME'] ??
+          Platform.environment['USERPROFILE'] ??
+          Directory.current.path;
+      final initCols = tab.lastCols.clamp(40, 500);
+      final initRows = tab.lastRows.clamp(12, 200);
+
+      // 1. Windows Native Win32 ConPTY (`CreatePseudoConsole`) for full interactive PowerShell/CMD
+      if (Platform.isWindows || TerminalScreen.debugForceNativeConPtyForTest) {
+        final ptyId = _nextWinPtySessionId++;
+        final byteCtrl = StreamController<List<int>>();
+        final decodedSub = byteCtrl.stream
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .listen((String chunk) {
+          if (!mounted) return;
+          tab.terminal.write(chunk);
+        });
+        tab.winPtySessionId = ptyId;
+        tab.winPtyByteStreamCtrl = byteCtrl;
+        tab.winPtyDecodedSub = decodedSub;
+        tab.localUsesPty = true;
+        tab.localPtyTtyPath = null;
+        tab.localLineBuffer.clear();
+
+        final ptyRes = await NativeUtilsChannelHub.startLocalPty(
+          sessionId: ptyId,
+          workingDirectory: homeDir,
+          cols: initCols,
+          rows: initRows,
+        );
+        if (ptyRes.ok) {
+          if (!mounted) {
+            tab.winPtySessionId = null;
+            await decodedSub.cancel();
+            await byteCtrl.close();
+            unawaited(NativeUtilsChannelHub.closeLocalPty(ptyId));
+            return;
+          }
+          final winShellName = ptyRes.shell;
+          setState(() {
+            tab.isConnecting = false;
+            tab.isConnected = true;
+            tab.sessionCount += 1;
+            tab.statusText = '已启动本机 Shell ($winShellName)';
+            tab.sessionMeta = '$winShellName · $homeDir';
+          });
+          if (tab.hostProfile.startupCommand.trim().isNotEmpty) {
+            _sendToSingleTab(
+              tab,
+              '${tab.hostProfile.startupCommand.trim()}\r\n',
+            );
+          }
+          _requestTabTerminalFocus(tab);
+          unawaited(_loadSftpDirectory(tab, homeDir));
+          return;
+        }
+        // Clean up unused ConPTY stream before falling back to pipe shell
+        tab.winPtySessionId = null;
+        tab.localUsesPty = false;
+        await decodedSub.cancel();
+        tab.winPtyDecodedSub = null;
+        await byteCtrl.close();
+        tab.winPtyByteStreamCtrl = null;
+      }
+
       String shellBin;
       if (Platform.isWindows) {
-        shellBin = 'powershell.exe';
+        shellBin = Platform.environment['ComSpec'] ?? 'cmd.exe';
       } else {
         final envShell = (Platform.environment['SHELL'] ?? '').trim();
         if (envShell.isNotEmpty && await File(envShell).exists()) {
@@ -1200,11 +1387,6 @@ class _TerminalScreenState extends State<TerminalScreen> {
         }
       }
 
-      final homeDir = Platform.environment['HOME'] ??
-          Platform.environment['USERPROFILE'] ??
-          Directory.current.path;
-      final initCols = tab.lastCols.clamp(40, 500);
-      final initRows = tab.lastRows.clamp(12, 200);
       final currentLang = (Platform.environment['LANG'] ?? '').trim();
       final env = <String, String>{
         ...Platform.environment,
@@ -1264,12 +1446,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
       } else if (Platform.isWindows) {
         proc = await Process.start(
           shellBin,
-          const [
-            '-NoLogo',
-            '-NoExit',
-            '-Command',
-            '[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(\$false)',
-          ],
+          const ['/Q', '/K', 'chcp 65001 >nul && prompt \$P\$G'],
           workingDirectory: homeDir,
           environment: env,
         );
@@ -1473,6 +1650,16 @@ echo "KERN:$(uname -sr 2>/dev/null)"
       return;
     }
 
+    if (tab.winPtySessionId != null) {
+      unawaited(
+        NativeUtilsChannelHub.writeLocalPty(
+          tab.winPtySessionId!,
+          Uint8List.fromList(bytes),
+        ),
+      );
+      return;
+    }
+
     if (tab.localProcess != null) {
       if (tab.localUsesPty) {
         tab.localProcess!.stdin.add(bytes);
@@ -1584,6 +1771,14 @@ echo "KERN:$(uname -sr 2>/dev/null)"
       );
     } else if (tab.sshShellSession != null) {
       tab.sshShellSession!.resizeTerminal(safeCols, safeRows);
+    } else if (tab.winPtySessionId != null) {
+      unawaited(
+        NativeUtilsChannelHub.resizeLocalPty(
+          tab.winPtySessionId!,
+          safeCols,
+          safeRows,
+        ),
+      );
     } else if (tab.localUsesPty &&
         tab.localPtyTtyPath != null &&
         (Platform.isMacOS || Platform.isLinux)) {
@@ -4577,18 +4772,23 @@ echo "KERN:$(uname -sr 2>/dev/null)"
             children: [
               for (final t in _tabs)
                 Listener(
+                  key: ValueKey('term_tab_${t.id}'),
                   behavior: HitTestBehavior.translucent,
                   onPointerDown: (_) {
                     if (!t.focusNode.hasFocus) {
                       t.focusNode.requestFocus();
                     }
+                    t.terminalViewKey.currentState?.requestKeyboard();
                   },
                   child: TerminalView(
                     t.terminal,
-                    key: ValueKey('term_tab_${t.id}'),
+                    key: t.terminalViewKey,
                     controller: t.controller,
                     focusNode: t.focusNode,
                     autofocus: true,
+                    keyboardType: TextInputType.text,
+                    onKeyEvent: (node, event) =>
+                        _handleTerminalHardwareKeyFallback(t, event),
                     theme: _activeXtermTheme,
                     padding: EdgeInsets.all(isMobile ? 8 : 12),
                     cursorType: _cursorType,

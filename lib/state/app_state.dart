@@ -158,6 +158,10 @@ class AppState extends ChangeNotifier {
   static const _prefAiBaseUrlKey = 'm3u8_ai_base_url_v1';
   static const _prefAiModelKey = 'm3u8_ai_model_v1';
   static const _prefWatchHistoryEnabledKey = 'm3u8_watch_history_enabled_v1';
+  static const _prefWatchHistoryDisabledSinceMsKey =
+      'm3u8_watch_history_disabled_since_ms_v1';
+  static const _prefWatchHistoryToggledAtMsKey =
+      'm3u8_watch_history_toggled_at_ms_v1';
 
   ServerConfig _serverConfig = const ServerConfig();
   late final ApiClient api;
@@ -168,6 +172,9 @@ class AppState extends ChangeNotifier {
   String _aiBaseUrl = '';
   String _aiModel = '';
   bool _watchHistoryEnabled = true;
+  int _watchHistoryDisabledSinceMs = 0;
+  int _watchHistoryToggledAtMs = 0;
+  Map<String, LibraryItem> _preIncognitoHistoryByKey = {};
   bool _vodFilterM3u8Ads = true;
   int _vodSkipIntroSeconds = 0;
   int _vodSkipOutroSeconds = 0;
@@ -334,6 +341,7 @@ class AppState extends ChangeNotifier {
     proxyService = ProxyRoutingService();
     proxyService.addListener(notifyListeners);
     api = customApi ?? ApiClient(_serverConfig, proxyService: proxyService);
+    api.allowHistoryWriteGuard = () => _watchHistoryEnabled;
     telegramNotifications = TelegramNotificationService(
       apiProvider: () => api,
       isReadingPeer: (accountId, peer) =>
@@ -764,6 +772,11 @@ class AppState extends ChangeNotifier {
       }
       _aggregatedSearch = prefs.getBool(_prefAggregatedSearchKey) ?? false;
       _watchHistoryEnabled = prefs.getBool(_prefWatchHistoryEnabledKey) ?? true;
+      _watchHistoryDisabledSinceMs =
+          prefs.getInt(_prefWatchHistoryDisabledSinceMsKey) ??
+          (!_watchHistoryEnabled ? DateTime.now().millisecondsSinceEpoch : 0);
+      _watchHistoryToggledAtMs =
+          prefs.getInt(_prefWatchHistoryToggledAtMsKey) ?? 0;
       _vodFilterM3u8Ads = prefs.getBool(_prefVodFilterM3u8AdsKey) ?? true;
       _vodSkipIntroSeconds = prefs.getInt(_prefVodSkipIntroSecKey) ?? 0;
       _vodSkipOutroSeconds = prefs.getInt(_prefVodSkipOutroSecKey) ?? 0;
@@ -960,12 +973,88 @@ class AppState extends ChangeNotifier {
 
   Future<void> setWatchHistoryEnabled(bool value) async {
     if (_watchHistoryEnabled == value) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
     _watchHistoryEnabled = value;
+    _watchHistoryToggledAtMs = nowMs;
+    if (!value) {
+      _watchHistoryDisabledSinceMs = nowMs;
+      _preIncognitoHistoryByKey = {
+        for (final h in _history) _libraryItemKey(h.source, h.vodId): h,
+      };
+    } else {
+      _watchHistoryDisabledSinceMs = 0;
+      _preIncognitoHistoryByKey = {};
+    }
     notifyListeners();
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_prefWatchHistoryEnabledKey, value);
+      await prefs.setInt(
+        _prefWatchHistoryDisabledSinceMsKey,
+        _watchHistoryDisabledSinceMs,
+      );
+      await prefs.setInt(_prefWatchHistoryToggledAtMsKey, _watchHistoryToggledAtMs);
+      unawaited(DesktopConfigBackupService.syncBackupNow());
     } catch (_) {}
+    if (_isAuthenticated) {
+      unawaited(_syncWatchHistorySettingToServer());
+    }
+  }
+
+  Future<void> _syncWatchHistorySettingToServer() async {
+    try {
+      final current = _serverSettings ?? await api.fetchServerSettings();
+      final payload = <String, dynamic>{
+        ...current.raw,
+        'watch_history_enabled': _watchHistoryEnabled,
+        'watch_history_disabled_since_ms': _watchHistoryDisabledSinceMs,
+        'watch_history_toggled_at_ms': _watchHistoryToggledAtMs,
+      };
+      await api.saveServerSettings(payload);
+      _serverSettings = ServerSettings(payload);
+    } catch (_) {}
+  }
+
+  Future<void> _adoptServerWatchHistorySettingIfNewer(
+    ServerSettings settings,
+  ) async {
+    final raw = settings.raw;
+    if (!raw.containsKey('watch_history_enabled')) return;
+    final srvVal = raw['watch_history_enabled'];
+    if (srvVal is! bool) return;
+    final srvToggledAt =
+        int.tryParse((raw['watch_history_toggled_at_ms'] ?? 0).toString()) ?? 0;
+    final srvDisabledSince = int.tryParse(
+          (raw['watch_history_disabled_since_ms'] ?? 0).toString(),
+        ) ??
+        0;
+    if (srvToggledAt > _watchHistoryToggledAtMs) {
+      _watchHistoryEnabled = srvVal;
+      _watchHistoryToggledAtMs = srvToggledAt;
+      _watchHistoryDisabledSinceMs = !srvVal
+          ? (srvDisabledSince > 0 ? srvDisabledSince : srvToggledAt)
+          : 0;
+      if (!srvVal && _preIncognitoHistoryByKey.isEmpty) {
+        _preIncognitoHistoryByKey = {
+          for (final h in _history) _libraryItemKey(h.source, h.vodId): h,
+        };
+      } else if (srvVal) {
+        _preIncognitoHistoryByKey = {};
+      }
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool(_prefWatchHistoryEnabledKey, _watchHistoryEnabled);
+        await prefs.setInt(
+          _prefWatchHistoryDisabledSinceMsKey,
+          _watchHistoryDisabledSinceMs,
+        );
+        await prefs.setInt(
+          _prefWatchHistoryToggledAtMsKey,
+          _watchHistoryToggledAtMs,
+        );
+        unawaited(DesktopConfigBackupService.syncBackupNow());
+      } catch (_) {}
+    }
   }
 
   Future<bool> connectAndBootstrap({String? preferredSourceId}) async {
@@ -1008,9 +1097,10 @@ class AppState extends ChangeNotifier {
       if (_selectedSource != null) {
         unawaited(loadVodCatalog(resetCategories: true));
       }
-      unawaited(refreshLibrary());
+      unawaited(
+        refreshServerSettings().whenComplete(() => refreshLibrary()),
+      );
       unawaited(refreshDownloadTasks(silent: true));
-      unawaited(refreshServerSettings());
       return true;
     } catch (e) {
       if (e is ApiException && (e.statusCode == 401 || e.statusCode == 403)) {
@@ -1761,16 +1851,44 @@ class AppState extends ChangeNotifier {
 
       final staleHistory = <LibraryItem>[];
       final validHistory = <LibraryItem>[];
+      bool addedNewTombstone = false;
       for (final h in data.history) {
         if (_isLibraryItemDeleted('history', h)) {
           staleHistory.add(h);
-        } else {
-          validHistory.add(h);
+          continue;
         }
+        if (!_watchHistoryEnabled) {
+          final hKey = _libraryItemKey(h.source, h.vodId);
+          final hSec = h.updated > 0 && h.updated < 100000000000
+              ? h.updated * 1000
+              : h.updated;
+          final recordedWhileDisabled = _watchHistoryDisabledSinceMs > 0 &&
+              (hSec == 0 || hSec >= _watchHistoryDisabledSinceMs);
+          if (recordedWhileDisabled) {
+            final preExisting = _preIncognitoHistoryByKey[hKey];
+            if (preExisting != null) {
+              validHistory.add(preExisting);
+            } else {
+              _deletedHistoryKeys.add(hKey);
+              addedNewTombstone = true;
+              staleHistory.add(h);
+            }
+            continue;
+          }
+        }
+        validHistory.add(h);
       }
 
       _favorites = validFavorites;
       _history = validHistory;
+      if (!_watchHistoryEnabled && _preIncognitoHistoryByKey.isEmpty) {
+        _preIncognitoHistoryByKey = {
+          for (final h in _history) _libraryItemKey(h.source, h.vodId): h,
+        };
+      }
+      if (addedNewTombstone) {
+        unawaited(_persistLibraryTombstones());
+      }
 
       if (staleFavorites.isNotEmpty) {
         unawaited(_deleteItemsFromServer('favorites', staleFavorites));
@@ -1794,6 +1912,7 @@ class AppState extends ChangeNotifier {
   }
 
   LibraryItem? findHistoryItem(VodSource source, String vodId) {
+    if (!_watchHistoryEnabled) return null;
     final key = source.librarySourceKey;
     for (final h in _history) {
       if (h.vodId == vodId && (h.source == key || h.source == source.id)) {
@@ -1801,6 +1920,31 @@ class AppState extends ChangeNotifier {
       }
     }
     return null;
+  }
+
+  /// Ensures that if the backend server auto-inserted a history entry during `/api/vod/play`
+  /// while incognito mode (`!watchHistoryEnabled`) is active, it is immediately suppressed & deleted.
+  Future<void> suppressIncognitoServerHistoryIfNeeded(
+    VodSource source,
+    String vodId,
+  ) async {
+    if (_watchHistoryEnabled || vodId.isEmpty) return;
+    final libKey = source.librarySourceKey;
+    final k1 = _libraryItemKey(libKey, vodId);
+    final k2 = _libraryItemKey(source.id, vodId);
+    final existedBefore = _preIncognitoHistoryByKey.containsKey(k1) ||
+        _preIncognitoHistoryByKey.containsKey(k2) ||
+        _history.any(
+          (h) => h.vodId == vodId && (h.source == libKey || h.source == source.id),
+        );
+    if (!existedBefore) {
+      _deletedHistoryKeys.add(k1);
+      _deletedHistoryKeys.add(k2);
+      unawaited(_persistLibraryTombstones());
+      try {
+        await api.deleteLibraryItem('history', source: libKey, vodId: vodId);
+      } catch (_) {}
+    }
   }
 
   Future<void> toggleFavorite({
@@ -1900,6 +2044,7 @@ class AppState extends ChangeNotifier {
           .toList();
     } else {
       _deletedHistoryKeys.add(itemKey);
+      _preIncognitoHistoryByKey.remove(itemKey);
       _history = _history
           .where((h) => !(h.vodId == item.vodId && h.source == item.source))
           .toList();
@@ -1939,6 +2084,7 @@ class AppState extends ChangeNotifier {
       _favorites = const [];
     } else {
       _historyClearedAtMs = nowMs;
+      _preIncognitoHistoryByKey.clear();
       for (final item in snapshot) {
         _deletedHistoryKeys.add(_libraryItemKey(item.source, item.vodId));
       }
@@ -2283,7 +2429,9 @@ class AppState extends ChangeNotifier {
   // Server Settings
   Future<void> refreshServerSettings() async {
     try {
-      _serverSettings = await api.fetchServerSettings();
+      final fetched = await api.fetchServerSettings();
+      _serverSettings = fetched;
+      await _adoptServerWatchHistorySettingIfNewer(fetched);
       notifyListeners();
     } catch (_) {}
   }
@@ -2350,6 +2498,7 @@ class AppState extends ChangeNotifier {
 
   // Exact VOD Playback Progress Management
   VodPlaybackProgress? getVodProgress(String sourceKey, String vodId) {
+    if (!_watchHistoryEnabled) return null;
     if (sourceKey.isEmpty || vodId.isEmpty) return null;
     return _vodProgressMap['$sourceKey::$vodId'];
   }

@@ -255,6 +255,36 @@ class DesktopConfigBackupService {
       }
 
       if (merged.isEmpty) return;
+
+      // Always honor the most recently toggled watch-history setting across all files
+      // so an older high-score backup never reverts "记录已关闭" back to "记录已开启".
+      const enabledKey = 'flutter.m3u8_watch_history_enabled_v1';
+      const disabledSinceKey = 'flutter.m3u8_watch_history_disabled_since_ms_v1';
+      const toggledAtKey = 'flutter.m3u8_watch_history_toggled_at_ms_v1';
+      int bestToggleTs = -1;
+      DateTime bestToggleMtime = DateTime.fromMillisecondsSinceEpoch(0);
+      Map<String, dynamic>? newestHistoryPrefMap;
+      for (final entry in validMaps) {
+        if (!entry.map.containsKey(enabledKey)) continue;
+        final ts = int.tryParse((entry.map[toggledAtKey] ?? 0).toString()) ?? 0;
+        if (newestHistoryPrefMap == null ||
+            ts > bestToggleTs ||
+            (ts == bestToggleTs && entry.mtime.isAfter(bestToggleMtime))) {
+          bestToggleTs = ts;
+          bestToggleMtime = entry.mtime;
+          newestHistoryPrefMap = entry.map;
+        }
+      }
+      if (newestHistoryPrefMap != null) {
+        merged[enabledKey] = newestHistoryPrefMap[enabledKey];
+        if (newestHistoryPrefMap.containsKey(disabledSinceKey)) {
+          merged[disabledSinceKey] = newestHistoryPrefMap[disabledSinceKey];
+        }
+        if (newestHistoryPrefMap.containsKey(toggledAtKey)) {
+          merged[toggledAtKey] = newestHistoryPrefMap[toggledAtKey];
+        }
+      }
+
       final encoded = jsonEncode(merged);
 
       // Write the merged configuration to all active candidate paths so whichever

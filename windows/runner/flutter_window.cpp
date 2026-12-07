@@ -20,7 +20,9 @@ using std::min;
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -34,6 +36,90 @@ namespace {
 constexpr UINT kWmFileDragDelta = WM_APP + 0x41;
 constexpr UINT kWmFilesDropped = WM_APP + 0x42;
 constexpr UINT kWmPickFilesDone = WM_APP + 0x43;
+constexpr UINT kWmLocalPtyOutput = WM_APP + 0x44;
+constexpr UINT kWmLocalPtyExit = WM_APP + 0x45;
+
+using WinPtyHandle = void*;
+using PFN_CreatePseudoConsole =
+    HRESULT(WINAPI*)(COORD, HANDLE, HANDLE, DWORD, WinPtyHandle*);
+using PFN_ResizePseudoConsole = HRESULT(WINAPI*)(WinPtyHandle, COORD);
+using PFN_ClosePseudoConsole = void(WINAPI*)(WinPtyHandle);
+constexpr DWORD_PTR kWinProcThreadAttrPseudoConsole = 0x00020016;
+
+struct LocalPtyOutputPayload {
+  int session_id = 0;
+  std::vector<uint8_t> bytes;
+};
+
+struct WinLocalPtySession {
+  int session_id = 0;
+  std::mutex io_mutex;
+  WinPtyHandle hpc = nullptr;
+  PFN_ResizePseudoConsole resize_fn = nullptr;
+  PFN_ClosePseudoConsole close_fn = nullptr;
+  HANDLE app_write_pipe = INVALID_HANDLE_VALUE;
+  HANDLE app_read_pipe = INVALID_HANDLE_VALUE;
+  HANDLE process_handle = INVALID_HANDLE_VALUE;
+  std::atomic<bool> closed{false};
+};
+
+std::mutex g_pty_sessions_mutex;
+std::map<int, std::shared_ptr<WinLocalPtySession>> g_pty_sessions;
+
+std::wstring WideFromUtf8String(const std::string& utf8) {
+  if (utf8.empty()) {
+    return std::wstring();
+  }
+  int wlen = ::MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+  if (wlen <= 1) {
+    return std::wstring();
+  }
+  std::wstring out(static_cast<size_t>(wlen) - 1, L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, out.data(), wlen);
+  return out;
+}
+
+void ShutdownWinLocalPtySession(const std::shared_ptr<WinLocalPtySession>& s,
+                                bool terminate_proc) {
+  if (!s || s->closed.exchange(true)) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(s->io_mutex);
+  if (s->app_write_pipe != INVALID_HANDLE_VALUE) {
+    ::CloseHandle(s->app_write_pipe);
+    s->app_write_pipe = INVALID_HANDLE_VALUE;
+  }
+  if (s->hpc != nullptr && s->close_fn != nullptr) {
+    s->close_fn(s->hpc);
+    s->hpc = nullptr;
+  }
+  if (s->process_handle != INVALID_HANDLE_VALUE) {
+    if (terminate_proc) {
+      ::TerminateProcess(s->process_handle, 0);
+    }
+    ::CloseHandle(s->process_handle);
+    s->process_handle = INVALID_HANDLE_VALUE;
+  }
+  if (s->app_read_pipe != INVALID_HANDLE_VALUE) {
+    ::CancelIoEx(s->app_read_pipe, nullptr);
+    ::CloseHandle(s->app_read_pipe);
+    s->app_read_pipe = INVALID_HANDLE_VALUE;
+  }
+}
+
+void CloseAllWinLocalPtySessions() {
+  std::vector<std::shared_ptr<WinLocalPtySession>> list;
+  {
+    std::lock_guard<std::mutex> lock(g_pty_sessions_mutex);
+    for (auto& kv : g_pty_sessions) {
+      list.push_back(kv.second);
+    }
+    g_pty_sessions.clear();
+  }
+  for (const auto& s : list) {
+    ShutdownWinLocalPtySession(s, true);
+  }
+}
 
 WNDPROC g_prev_child_wndproc = nullptr;
 HWND g_hooked_child_hwnd = nullptr;
@@ -1351,6 +1437,395 @@ bool FlutterWindow::OnCreate() {
           result->Success(flutter::EncodableValue(true));
           return;
         }
+        if (call.method_name() == "startLocalPty") {
+          int session_id = 0;
+          int cols = 120;
+          int rows = 36;
+          std::string cwd_utf8;
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it_id = map->find(flutter::EncodableValue("sessionId"));
+            if (it_id != map->end()) {
+              if (const auto* v = std::get_if<int32_t>(&it_id->second)) {
+                session_id = *v;
+              } else if (const auto* v64 =
+                             std::get_if<int64_t>(&it_id->second)) {
+                session_id = static_cast<int>(*v64);
+              }
+            }
+            auto it_cols = map->find(flutter::EncodableValue("cols"));
+            if (it_cols != map->end()) {
+              if (const auto* v = std::get_if<int32_t>(&it_cols->second)) {
+                cols = *v;
+              }
+            }
+            auto it_rows = map->find(flutter::EncodableValue("rows"));
+            if (it_rows != map->end()) {
+              if (const auto* v = std::get_if<int32_t>(&it_rows->second)) {
+                rows = *v;
+              }
+            }
+            auto it_cwd =
+                map->find(flutter::EncodableValue("workingDirectory"));
+            if (it_cwd != map->end()) {
+              if (const auto* s = std::get_if<std::string>(&it_cwd->second)) {
+                cwd_utf8 = *s;
+              }
+            }
+          }
+
+          HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll");
+          auto create_pcon = kernel32
+              ? reinterpret_cast<PFN_CreatePseudoConsole>(
+                    reinterpret_cast<void*>(
+                        ::GetProcAddress(kernel32, "CreatePseudoConsole")))
+              : nullptr;
+          auto resize_pcon = kernel32
+              ? reinterpret_cast<PFN_ResizePseudoConsole>(
+                    reinterpret_cast<void*>(
+                        ::GetProcAddress(kernel32, "ResizePseudoConsole")))
+              : nullptr;
+          auto close_pcon = kernel32
+              ? reinterpret_cast<PFN_ClosePseudoConsole>(
+                    reinterpret_cast<void*>(
+                        ::GetProcAddress(kernel32, "ClosePseudoConsole")))
+              : nullptr;
+
+          if (!create_pcon || !resize_pcon || !close_pcon || session_id <= 0) {
+            flutter::EncodableMap err_resp;
+            err_resp[flutter::EncodableValue("ok")] =
+                flutter::EncodableValue(false);
+            result->Success(flutter::EncodableValue(err_resp));
+            return;
+          }
+
+          HANDLE pipe_pty_in = INVALID_HANDLE_VALUE;
+          HANDLE pipe_app_write = INVALID_HANDLE_VALUE;
+          HANDLE pipe_app_read = INVALID_HANDLE_VALUE;
+          HANDLE pipe_pty_out = INVALID_HANDLE_VALUE;
+
+          if (!::CreatePipe(&pipe_pty_in, &pipe_app_write, nullptr, 0) ||
+              !::CreatePipe(&pipe_app_read, &pipe_pty_out, nullptr, 0)) {
+            if (pipe_pty_in != INVALID_HANDLE_VALUE) ::CloseHandle(pipe_pty_in);
+            if (pipe_app_write != INVALID_HANDLE_VALUE)
+              ::CloseHandle(pipe_app_write);
+            if (pipe_app_read != INVALID_HANDLE_VALUE)
+              ::CloseHandle(pipe_app_read);
+            if (pipe_pty_out != INVALID_HANDLE_VALUE)
+              ::CloseHandle(pipe_pty_out);
+            flutter::EncodableMap err_resp;
+            err_resp[flutter::EncodableValue("ok")] =
+                flutter::EncodableValue(false);
+            result->Success(flutter::EncodableValue(err_resp));
+            return;
+          }
+
+          short safe_cols =
+              static_cast<short>(cols < 20 ? 20 : (cols > 500 ? 500 : cols));
+          short safe_rows =
+              static_cast<short>(rows < 8 ? 8 : (rows > 200 ? 200 : rows));
+          COORD pty_size = {safe_cols, safe_rows};
+          WinPtyHandle hpc = nullptr;
+          HRESULT hr =
+              create_pcon(pty_size, pipe_pty_in, pipe_pty_out, 0, &hpc);
+          if (FAILED(hr) || hpc == nullptr) {
+            ::CloseHandle(pipe_pty_in);
+            ::CloseHandle(pipe_app_write);
+            ::CloseHandle(pipe_app_read);
+            ::CloseHandle(pipe_pty_out);
+            flutter::EncodableMap err_resp;
+            err_resp[flutter::EncodableValue("ok")] =
+                flutter::EncodableValue(false);
+            result->Success(flutter::EncodableValue(err_resp));
+            return;
+          }
+
+          SIZE_T attr_size = 0;
+          ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+          std::vector<uint8_t> attr_buf(attr_size > 0 ? attr_size : 64, 0);
+          auto* attr_list =
+              reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+          if (!::InitializeProcThreadAttributeList(attr_list, 1, 0,
+                                                   &attr_size) ||
+              !::UpdateProcThreadAttribute(
+                  attr_list, 0, kWinProcThreadAttrPseudoConsole, hpc,
+                  sizeof(WinPtyHandle), nullptr, nullptr)) {
+            close_pcon(hpc);
+            ::CloseHandle(pipe_pty_in);
+            ::CloseHandle(pipe_app_write);
+            ::CloseHandle(pipe_app_read);
+            ::CloseHandle(pipe_pty_out);
+            flutter::EncodableMap err_resp;
+            err_resp[flutter::EncodableValue("ok")] =
+                flutter::EncodableValue(false);
+            result->Success(flutter::EncodableValue(err_resp));
+            return;
+          }
+
+          ::SetEnvironmentVariableW(L"TERM", L"xterm-256color");
+          ::SetEnvironmentVariableW(L"COLORTERM", L"truecolor");
+
+          std::wstring cwd_wide = WideFromUtf8String(cwd_utf8);
+          const wchar_t* cwd_ptr = nullptr;
+          if (!cwd_wide.empty()) {
+            DWORD cwd_attr = ::GetFileAttributesW(cwd_wide.c_str());
+            if (cwd_attr != INVALID_FILE_ATTRIBUTES &&
+                (cwd_attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+              cwd_ptr = cwd_wide.c_str();
+            }
+          }
+
+          STARTUPINFOEXW si_ex = {};
+          si_ex.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+          si_ex.lpAttributeList = attr_list;
+          PROCESS_INFORMATION pi = {};
+
+          std::string shell_label = "powershell.exe";
+          std::wstring cmd_ps = L"powershell.exe -NoLogo";
+          BOOL spawned = ::CreateProcessW(
+              nullptr, cmd_ps.data(), nullptr, nullptr, FALSE,
+              EXTENDED_STARTUPINFO_PRESENT, nullptr, cwd_ptr,
+              &si_ex.StartupInfo, &pi);
+          if (!spawned) {
+            shell_label = "cmd.exe";
+            std::wstring cmd_fallback = L"cmd.exe";
+            spawned = ::CreateProcessW(
+                nullptr, cmd_fallback.data(), nullptr, nullptr, FALSE,
+                EXTENDED_STARTUPINFO_PRESENT, nullptr, cwd_ptr,
+                &si_ex.StartupInfo, &pi);
+          }
+
+          ::DeleteProcThreadAttributeList(attr_list);
+          ::CloseHandle(pipe_pty_in);
+          ::CloseHandle(pipe_pty_out);
+
+          if (!spawned) {
+            close_pcon(hpc);
+            ::CloseHandle(pipe_app_write);
+            ::CloseHandle(pipe_app_read);
+            flutter::EncodableMap err_resp;
+            err_resp[flutter::EncodableValue("ok")] =
+                flutter::EncodableValue(false);
+            result->Success(flutter::EncodableValue(err_resp));
+            return;
+          }
+
+          ::CloseHandle(pi.hThread);
+
+          auto session = std::make_shared<WinLocalPtySession>();
+          session->session_id = session_id;
+          session->hpc = hpc;
+          session->resize_fn = resize_pcon;
+          session->close_fn = close_pcon;
+          session->app_write_pipe = pipe_app_write;
+          session->app_read_pipe = pipe_app_read;
+          session->process_handle = pi.hProcess;
+
+          {
+            std::lock_guard<std::mutex> lock(g_pty_sessions_mutex);
+            auto prev = g_pty_sessions.find(session_id);
+            if (prev != g_pty_sessions.end()) {
+              ShutdownWinLocalPtySession(prev->second, true);
+            }
+            g_pty_sessions[session_id] = session;
+          }
+
+          HWND target_hwnd = GetHandle();
+          auto alive_flag = window_alive_;
+          HANDLE read_handle = pipe_app_read;
+          HANDLE proc_handle = pi.hProcess;
+
+          std::thread([session, read_handle, target_hwnd, alive_flag]() {
+            uint8_t buf[8192];
+            while (!session->closed.load()) {
+              DWORD n_read = 0;
+              BOOL ok =
+                  ::ReadFile(read_handle, buf, sizeof(buf), &n_read, nullptr);
+              if (!ok || n_read == 0) {
+                break;
+              }
+              if (alive_flag && alive_flag->load() && target_hwnd &&
+                  ::IsWindow(target_hwnd)) {
+                auto* payload = new LocalPtyOutputPayload();
+                payload->session_id = session->session_id;
+                payload->bytes.assign(buf, buf + n_read);
+                if (!::PostMessageW(target_hwnd, kWmLocalPtyOutput, 0,
+                                    reinterpret_cast<LPARAM>(payload))) {
+                  delete payload;
+                  break;
+                }
+              } else {
+                break;
+              }
+            }
+          }).detach();
+
+          std::thread([session, proc_handle, target_hwnd, alive_flag]() {
+            ::WaitForSingleObject(proc_handle, INFINITE);
+            DWORD exit_code = 0;
+            if (!session->closed.load()) {
+              ::GetExitCodeProcess(proc_handle, &exit_code);
+            }
+            bool already_closed = session->closed.load();
+            {
+              std::lock_guard<std::mutex> lock(g_pty_sessions_mutex);
+              auto it = g_pty_sessions.find(session->session_id);
+              if (it != g_pty_sessions.end() && it->second == session) {
+                g_pty_sessions.erase(it);
+              }
+            }
+            ShutdownWinLocalPtySession(session, false);
+            if (!already_closed && alive_flag && alive_flag->load() &&
+                target_hwnd && ::IsWindow(target_hwnd)) {
+              ::PostMessageW(target_hwnd, kWmLocalPtyExit,
+                             static_cast<WPARAM>(session->session_id),
+                             static_cast<LPARAM>(exit_code));
+            }
+          }).detach();
+
+          flutter::EncodableMap resp;
+          resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(true);
+          resp[flutter::EncodableValue("shell")] =
+              flutter::EncodableValue(shell_label);
+          result->Success(flutter::EncodableValue(resp));
+          return;
+        }
+        if (call.method_name() == "writeLocalPty") {
+          int session_id = 0;
+          std::vector<uint8_t> data_bytes;
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it_id = map->find(flutter::EncodableValue("sessionId"));
+            if (it_id != map->end()) {
+              if (const auto* v = std::get_if<int32_t>(&it_id->second)) {
+                session_id = *v;
+              } else if (const auto* v64 =
+                             std::get_if<int64_t>(&it_id->second)) {
+                session_id = static_cast<int>(*v64);
+              }
+            }
+            auto it_data = map->find(flutter::EncodableValue("data"));
+            if (it_data != map->end()) {
+              if (const auto* vec =
+                      std::get_if<std::vector<uint8_t>>(&it_data->second)) {
+                data_bytes = *vec;
+              } else if (const auto* s =
+                             std::get_if<std::string>(&it_data->second)) {
+                data_bytes.assign(s->begin(), s->end());
+              }
+            }
+          }
+          std::shared_ptr<WinLocalPtySession> session;
+          {
+            std::lock_guard<std::mutex> lock(g_pty_sessions_mutex);
+            auto it = g_pty_sessions.find(session_id);
+            if (it != g_pty_sessions.end()) {
+              session = it->second;
+            }
+          }
+          bool ok = false;
+          if (session && !session->closed.load() && !data_bytes.empty()) {
+            std::lock_guard<std::mutex> io_lock(session->io_mutex);
+            if (session->app_write_pipe != INVALID_HANDLE_VALUE) {
+              DWORD total_written = 0;
+              const DWORD total_len = static_cast<DWORD>(data_bytes.size());
+              ok = true;
+              while (total_written < total_len) {
+                DWORD written = 0;
+                if (!::WriteFile(session->app_write_pipe,
+                                 data_bytes.data() + total_written,
+                                 total_len - total_written, &written,
+                                 nullptr) ||
+                    written == 0) {
+                  ok = false;
+                  break;
+                }
+                total_written += written;
+              }
+            }
+          }
+          result->Success(flutter::EncodableValue(ok));
+          return;
+        }
+        if (call.method_name() == "resizeLocalPty") {
+          int session_id = 0;
+          int cols = 120;
+          int rows = 36;
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it_id = map->find(flutter::EncodableValue("sessionId"));
+            if (it_id != map->end()) {
+              if (const auto* v = std::get_if<int32_t>(&it_id->second)) {
+                session_id = *v;
+              } else if (const auto* v64 =
+                             std::get_if<int64_t>(&it_id->second)) {
+                session_id = static_cast<int>(*v64);
+              }
+            }
+            auto it_c = map->find(flutter::EncodableValue("cols"));
+            if (it_c != map->end()) {
+              if (const auto* v = std::get_if<int32_t>(&it_c->second)) {
+                cols = *v;
+              }
+            }
+            auto it_r = map->find(flutter::EncodableValue("rows"));
+            if (it_r != map->end()) {
+              if (const auto* v = std::get_if<int32_t>(&it_r->second)) {
+                rows = *v;
+              }
+            }
+          }
+          std::shared_ptr<WinLocalPtySession> session;
+          {
+            std::lock_guard<std::mutex> lock(g_pty_sessions_mutex);
+            auto it = g_pty_sessions.find(session_id);
+            if (it != g_pty_sessions.end()) {
+              session = it->second;
+            }
+          }
+          if (session && !session->closed.load()) {
+            std::lock_guard<std::mutex> io_lock(session->io_mutex);
+            if (session->hpc != nullptr && session->resize_fn != nullptr) {
+              short sc = static_cast<short>(
+                  cols < 2 ? 2 : (cols > 500 ? 500 : cols));
+              short sr = static_cast<short>(
+                  rows < 2 ? 2 : (rows > 200 ? 200 : rows));
+              COORD sz = {sc, sr};
+              session->resize_fn(session->hpc, sz);
+            }
+          }
+          result->Success(flutter::EncodableValue(true));
+          return;
+        }
+        if (call.method_name() == "closeLocalPty") {
+          int session_id = 0;
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it_id = map->find(flutter::EncodableValue("sessionId"));
+            if (it_id != map->end()) {
+              if (const auto* v = std::get_if<int32_t>(&it_id->second)) {
+                session_id = *v;
+              } else if (const auto* v64 =
+                             std::get_if<int64_t>(&it_id->second)) {
+                session_id = static_cast<int>(*v64);
+              }
+            }
+          }
+          std::shared_ptr<WinLocalPtySession> session;
+          {
+            std::lock_guard<std::mutex> lock(g_pty_sessions_mutex);
+            auto it = g_pty_sessions.find(session_id);
+            if (it != g_pty_sessions.end()) {
+              session = it->second;
+              g_pty_sessions.erase(it);
+            }
+          }
+          if (session) {
+            ShutdownWinLocalPtySession(session, true);
+          }
+          result->Success(flutter::EncodableValue(true));
+          return;
+        }
         result->NotImplemented();
       });
 
@@ -1392,6 +1867,7 @@ void FlutterWindow::OnDestroy() {
   if (window_alive_) {
     window_alive_->store(false);
   }
+  CloseAllWinLocalPtySessions();
   if (g_active_flutter_window == this) {
     g_active_flutter_window = nullptr;
   }
@@ -1482,6 +1958,38 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         payload->result->Success(flutter::EncodableValue(payload->items));
       }
       delete payload;
+    }
+    return 0;
+  }
+
+  if (message == kWmLocalPtyOutput) {
+    auto* payload = reinterpret_cast<LocalPtyOutputPayload*>(lparam);
+    if (payload) {
+      if (utils_channel_ && !payload->bytes.empty()) {
+        flutter::EncodableMap args;
+        args[flutter::EncodableValue("sessionId")] =
+            flutter::EncodableValue(payload->session_id);
+        args[flutter::EncodableValue("data")] =
+            flutter::EncodableValue(payload->bytes);
+        utils_channel_->InvokeMethod(
+            "onLocalPtyData",
+            std::make_unique<flutter::EncodableValue>(args));
+      }
+      delete payload;
+    }
+    return 0;
+  }
+
+  if (message == kWmLocalPtyExit) {
+    if (utils_channel_) {
+      flutter::EncodableMap args;
+      args[flutter::EncodableValue("sessionId")] =
+          flutter::EncodableValue(static_cast<int>(wparam));
+      args[flutter::EncodableValue("exitCode")] =
+          flutter::EncodableValue(static_cast<int>(lparam));
+      utils_channel_->InvokeMethod(
+          "onLocalPtyExit",
+          std::make_unique<flutter::EncodableValue>(args));
     }
     return 0;
   }

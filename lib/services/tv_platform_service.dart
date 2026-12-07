@@ -1241,5 +1241,64 @@ if (\$null -ne \$res) { [Console]::Out.WriteLine(\$res.Text) }
       await channel.invokeMethod<dynamic>('endSystemCall');
     } catch (_) {}
   }
+
+  /// Starts a native Windows Win32 ConPTY (`CreatePseudoConsole`) local shell session.
+  static Future<({bool ok, String shell})> startLocalPty({
+    required int sessionId,
+    required String workingDirectory,
+    int cols = 120,
+    int rows = 36,
+  }) async {
+    try {
+      final res = await channel.invokeMapMethod<String, dynamic>(
+        'startLocalPty',
+        {
+          'sessionId': sessionId,
+          'workingDirectory': workingDirectory,
+          'cols': cols,
+          'rows': rows,
+        },
+      );
+      if (res != null && res['ok'] == true) {
+        final sh = (res['shell'] ?? 'powershell.exe').toString().trim();
+        return (ok: true, shell: sh.isNotEmpty ? sh : 'powershell.exe');
+      }
+    } catch (_) {}
+    return (ok: false, shell: '');
+  }
+
+  /// Writes raw UTF-8 input bytes to an active native Win32 ConPTY session.
+  static Future<bool> writeLocalPty(int sessionId, Uint8List data) async {
+    if (data.isEmpty) return true;
+    try {
+      final ok = await channel.invokeMethod<bool>('writeLocalPty', {
+        'sessionId': sessionId,
+        'data': data,
+      });
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Resizes an active native Win32 ConPTY session (`ResizePseudoConsole`).
+  static Future<void> resizeLocalPty(int sessionId, int cols, int rows) async {
+    try {
+      await channel.invokeMethod<dynamic>('resizeLocalPty', {
+        'sessionId': sessionId,
+        'cols': cols,
+        'rows': rows,
+      });
+    } catch (_) {}
+  }
+
+  /// Closes and terminates an active native Win32 ConPTY session (`ClosePseudoConsole`).
+  static Future<void> closeLocalPty(int sessionId) async {
+    try {
+      await channel.invokeMethod<dynamic>('closeLocalPty', {
+        'sessionId': sessionId,
+      });
+    } catch (_) {}
+  }
 }
 

@@ -1785,55 +1785,121 @@ class TelegramGroupParticipant {
   });
 
   factory TelegramGroupParticipant.fromJson(Map<String, dynamic> json) {
+    final nestedUser = json['user'] is Map
+        ? Map<String, dynamic>.from(json['user'] as Map)
+        : const <String, dynamic>{};
+    final rawUserId =
+        json['user_id'] ??
+        json['userId'] ??
+        nestedUser['user_id'] ??
+        nestedUser['id'] ??
+        json['id'];
     final rawPeer = (json['peer'] ??
             json['user_peer'] ??
-            (json['user_id'] != null ? 'user:${json['user_id']}' : '') ??
-            (json['id'] != null ? 'user:${json['id']}' : ''))
+            nestedUser['peer'] ??
+            (rawUserId != null ? 'user:$rawUserId' : ''))
         .toString()
         .trim();
     final normPeer = TelegramChat.normalizePeerIdentifier(rawPeer);
-    final firstName = (json['first_name'] ?? '').toString().trim();
-    final lastName = (json['last_name'] ?? '').toString().trim();
-    final fullName = [if (firstName.isNotEmpty) firstName, if (lastName.isNotEmpty) lastName]
-        .join(' ')
+    final firstName = (json['first_name'] ??
+            json['firstName'] ??
+            nestedUser['first_name'] ??
+            nestedUser['firstName'] ??
+            '')
+        .toString()
+        .trim();
+    final lastName = (json['last_name'] ??
+            json['lastName'] ??
+            nestedUser['last_name'] ??
+            nestedUser['lastName'] ??
+            '')
+        .toString()
+        .trim();
+    final fullName = [
+      if (firstName.isNotEmpty) firstName,
+      if (lastName.isNotEmpty) lastName,
+    ].join(' ').trim();
+    final username = (json['username'] ??
+            json['user_name'] ??
+            json['userName'] ??
+            nestedUser['username'] ??
+            nestedUser['userName'] ??
+            '')
+        .toString()
         .trim();
     final rawName = (json['name'] ??
             json['title'] ??
             json['display_name'] ??
-            (fullName.isNotEmpty ? fullName : json['username']) ??
+            json['displayName'] ??
+            json['full_name'] ??
+            json['fullName'] ??
+            json['nick'] ??
+            nestedUser['name'] ??
+            nestedUser['display_name'] ??
+            (fullName.isNotEmpty ? fullName : (username.isNotEmpty ? username : null)) ??
             '')
         .toString()
         .trim();
+    final fallbackUserLabel = normPeer.startsWith('user:')
+        ? '用户 ${normPeer.substring(5)}'
+        : normPeer;
     final role = (json['role'] ?? json['rank'] ?? '').toString().trim().toLowerCase();
     final isAdmin = json['is_admin'] == true ||
+        json['isAdmin'] == true ||
         json['is_creator'] == true ||
+        json['isCreator'] == true ||
         json['admin'] == true ||
         json['creator'] == true ||
         role == 'creator' ||
         role == 'owner' ||
         role == 'admin' ||
         role == 'administrator';
-    final rawTitle = (json['custom_title'] ?? json['rank_title'] ?? '').toString().trim();
+    final rawTitle =
+        (json['custom_title'] ?? json['customTitle'] ?? json['rank_title'] ?? '')
+            .toString()
+            .trim();
     return TelegramGroupParticipant(
       peer: normPeer,
-      name: rawName.isNotEmpty ? rawName : normPeer,
-      username: (json['username'] ?? '').toString().trim(),
-      avatar: (json['avatar'] ?? json['photo'] ?? json['avatar_url'] ?? '')
+      name: rawName.isNotEmpty ? rawName : fallbackUserLabel,
+      username: username,
+      avatar: (json['avatar'] ??
+              json['photo'] ??
+              json['avatar_url'] ??
+              nestedUser['avatar'] ??
+              nestedUser['photo'] ??
+              '')
           .toString()
           .trim(),
-      avatarPhotoId: (json['avatar_photo_id'] ?? '').toString().trim(),
-      avatarDcId: int.tryParse((json['avatar_dc_id'] ?? 0).toString()) ?? 0,
+      avatarPhotoId: (json['avatar_photo_id'] ??
+              nestedUser['avatar_photo_id'] ??
+              '')
+          .toString()
+          .trim(),
+      avatarDcId: int.tryParse(
+            (json['avatar_dc_id'] ?? nestedUser['avatar_dc_id'] ?? 0).toString(),
+          ) ??
+          0,
       lastActiveDate: int.tryParse(
             (json['last_active_date'] ??
+                    json['lastActiveDate'] ??
                     json['last_seen'] ??
                     json['was_online'] ??
+                    nestedUser['last_seen'] ??
+                    nestedUser['was_online'] ??
                     json['date'] ??
                     0)
                 .toString(),
           ) ??
           0,
-      isOnline: json['online'] == true || json['is_online'] == true,
-      isSelf: json['self'] == true || json['is_self'] == true,
+      isOnline: json['online'] == true ||
+          json['is_online'] == true ||
+          json['isOnline'] == true ||
+          nestedUser['online'] == true ||
+          nestedUser['is_online'] == true,
+      isSelf: json['self'] == true ||
+          json['is_self'] == true ||
+          json['isSelf'] == true ||
+          nestedUser['self'] == true,
       isCreatorOrAdmin: isAdmin,
       customTitle: rawTitle.isNotEmpty
           ? rawTitle
@@ -2030,9 +2096,62 @@ class TelegramChat {
     return 0;
   }
 
+  static bool _isTruthyMuteFlag(dynamic value) {
+    if (value == true || value == 1) return true;
+    if (value is String) {
+      final lower = value.trim().toLowerCase();
+      return lower == 'true' || lower == '1' || lower == 'yes' || lower == 'muted';
+    }
+    return false;
+  }
+
+  static bool parseMutedFromMap(Map<String, dynamic> json) {
+    if (_isTruthyMuteFlag(json['muted']) ||
+        _isTruthyMuteFlag(json['is_muted']) ||
+        _isTruthyMuteFlag(json['isMuted']) ||
+        _isTruthyMuteFlag(json['notification_muted']) ||
+        _isTruthyMuteFlag(json['notifications_muted']) ||
+        _isTruthyMuteFlag(json['silent']) ||
+        _isTruthyMuteFlag(json['ignored']) ||
+        _isTruthyMuteFlag(json['ignore']) ||
+        _isTruthyMuteFlag(json['archived']) ||
+        _isTruthyMuteFlag(json['is_archived'])) {
+      return true;
+    }
+    final folderId = int.tryParse(
+      (json['folder_id'] ?? json['folder'] ?? '').toString().trim(),
+    );
+    if (folderId == 1) {
+      return true;
+    }
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final muteUntil = int.tryParse(
+      (json['mute_until'] ?? json['muteUntil'] ?? 0).toString().trim(),
+    );
+    if (muteUntil != null && muteUntil > nowSec) {
+      return true;
+    }
+    final rawNotify = json['notify_settings'] ?? json['peer_notify_settings'];
+    if (rawNotify is Map) {
+      final notify = Map<String, dynamic>.from(rawNotify);
+      if (_isTruthyMuteFlag(notify['muted']) ||
+          _isTruthyMuteFlag(notify['silent']) ||
+          _isTruthyMuteFlag(notify['ignored'])) {
+        return true;
+      }
+      final nestedUntil = int.tryParse(
+        (notify['mute_until'] ?? notify['muteUntil'] ?? 0).toString().trim(),
+      );
+      if (nestedUntil != null && nestedUntil > nowSec) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   factory TelegramChat.fromJson(Map<String, dynamic> json) {
     return TelegramChat(
-      peer: (json['peer'] ?? '').toString(),
+      peer: normalizePeerIdentifier((json['peer'] ?? '').toString()),
       title: (json['title'] ?? '未命名会话').toString(),
       kind: (json['kind'] ?? '').toString(),
       preview: (json['preview'] ?? '').toString(),
@@ -2052,9 +2171,7 @@ class TelegramChat {
       self: json['self'] == true,
       contact: json['contact'] == true,
       pinned: json['pinned'] == true || json['is_pinned'] == true,
-      muted: json['muted'] == true ||
-          json['notification_muted'] == true ||
-          json['silent'] == true,
+      muted: parseMutedFromMap(json),
       topMessageId: int.tryParse((json['top_message_id'] ?? 0).toString()) ?? 0,
       readOutboxMaxId:
           int.tryParse((json['read_outbox_max_id'] ?? 0).toString()) ?? 0,
@@ -2489,14 +2606,14 @@ class TelegramMessage {
     return t.contains('视频通话') || t.startsWith('📹');
   }
 
-  /// True if this message is a Telegram service/system notification (`[服务消息]`, pin message, member join/leave, etc.).
+  /// True if this message is a Telegram service/system notification (`[服务消息]`, pin message, member join/leave/invite/create, etc.).
   bool get isServiceMessage {
     if (isPhoneCall) return false;
     final act = actionType.trim().toLowerCase();
     if (act.isNotEmpty && act != 'message') return true;
     final t = text.trim();
     if (t == '[服务消息]') return true;
-    if (attachment == null && sender.trim().isEmpty) {
+    if (attachment == null && t.isNotEmpty && !t.contains('\n')) {
       if (t.startsWith('📌') ||
           t.startsWith('👤') ||
           t.startsWith('✏️') ||
@@ -2504,12 +2621,21 @@ class TelegramMessage {
           t.startsWith('✨') ||
           t.startsWith('🧹') ||
           t.startsWith('📸') ||
-          t.startsWith('👋') ||
-          t.contains('置顶了一条消息') ||
-          t.contains('加入了群组') ||
-          t.contains('退出了群组') ||
-          t.contains('清空了聊天记录') ||
-          t.contains('截取了聊天屏幕')) {
+          t.startsWith('👋')) {
+        return true;
+      }
+      if (sender.trim().isEmpty &&
+          (t.contains('置顶了一条消息') ||
+              t.contains('加入了群组') ||
+              t.contains('退出了群组') ||
+              t.contains('清空了聊天记录') ||
+              t.contains('截取了聊天屏幕'))) {
+        return true;
+      }
+      if (RegExp(
+        r'^(?:.+?\s+)?(?:邀请(?:了)?\s+.+?\s+加入(?:了)?(?:群组|本群)|加入了群组|通过邀请链接加入(?:了)?群组|批准了\s+.+?\s+加入(?:了)?群组|将\s+.+?\s+(?:移出了|添加到(?:了)?|拉进(?:了)?)群组|退出了群组|离开了群组|被移出了群组|创建了群组|置顶了一条消息|清空了聊天记录|截取了聊天屏幕|joined the group|left the group|was removed|added\s+.+?\s+to the group)$',
+        caseSensitive: false,
+      ).hasMatch(t)) {
         return true;
       }
     }
@@ -2981,11 +3107,16 @@ class TelegramNotificationEvent {
     }
     final rawMsg = json['message'];
     return TelegramNotificationEvent(
-      accountId: (json['account_id'] ?? 'default').toString(),
-      peer: (json['peer'] ?? '').toString(),
+      accountId: (json['account_id'] ?? 'default').toString().trim().isEmpty
+          ? 'default'
+          : (json['account_id'] ?? 'default').toString().trim(),
+      peer: TelegramChat.normalizePeerIdentifier(
+        (json['peer'] ?? '').toString(),
+      ),
       chatTitle: (json['chat_title'] ?? '').toString(),
       newMessage: json['new_message'] == true,
-      notificationMuted: json['notification_muted'] == true,
+      notificationMuted:
+          json['notification_muted'] == true || TelegramChat.parseMutedFromMap(json),
       notificationSettingsChanged:
           json['notification_settings_changed'] == true,
       foldersChanged: json['folders_changed'] == true,

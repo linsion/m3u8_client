@@ -109,7 +109,8 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
   // Node filtering & sorting state
   final TextEditingController _nodeSearchCtrl = TextEditingController();
   String _nodeSearchQuery = '';
-  String _protocolFilter = 'all'; // all, ss, trojan, vmess, vless, socks5, http
+  String _protocolFilter =
+      'all'; // all, hysteria2, tuic, vless, vmess, trojan, ss, anytls, socks5, http
   String _nodeSortBy = 'latency'; // default, latency, name
 
   // Server listener (/api/proxy) state
@@ -348,7 +349,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  '支持识别机场订阅链接二维码 (HTTP/HTTPS、sub://、clash://) 以及单节点二维码 (ss://、trojan://、vmess://、vless://、socks5://)',
+                  '支持识别机场订阅链接二维码 (HTTP/HTTPS、sub://、clash://) 以及单节点二维码 (hy2://、tuic://、vless://、vmess://、trojan://、ss://、anytls://、socks5://)',
                   style: TextStyle(
                     fontSize: 12,
                     color: VideoPlatformTheme.textSecondary,
@@ -1453,14 +1454,25 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
     final allNodes = _proxySvc.nodes;
     final isCompact = MediaQuery.sizeOf(context).width < 680;
     final filtered = allNodes.where((n) {
-      if (_protocolFilter != 'all' &&
-          n.protocol.toLowerCase() != _protocolFilter) {
-        return false;
+      if (_protocolFilter != 'all') {
+        final p = n.protocol.toLowerCase();
+        if (_protocolFilter == 'hysteria2') {
+          if (p != 'hysteria2' && p != 'hy2') return false;
+        } else if (_protocolFilter == 'ss') {
+          if (p != 'ss' && p != 'shadowsocks') return false;
+        } else if (_protocolFilter == 'socks5') {
+          if (p != 'socks5' && p != 'socks') return false;
+        } else if (_protocolFilter == 'http') {
+          if (p != 'http' && p != 'https') return false;
+        } else if (p != _protocolFilter) {
+          return false;
+        }
       }
       if (_nodeSearchQuery.isNotEmpty) {
         final q = _nodeSearchQuery.toLowerCase();
-        final hay = '${n.name} ${n.server} ${n.protocol} ${n.regionCategory}'
-            .toLowerCase();
+        final hay =
+            '${n.name} ${n.server} ${n.protocol} ${n.protocolBadge} ${n.regionCategory}'
+                .toLowerCase();
         if (!hay.contains(q)) return false;
       }
       return true;
@@ -1593,10 +1605,13 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
               ),
               ...const [
                 ('all', '全部协议'),
-                ('ss', 'SS'),
-                ('trojan', 'Trojan'),
-                ('vmess', 'VMess'),
+                ('hysteria2', 'HY2'),
+                ('tuic', 'TUIC'),
                 ('vless', 'VLESS'),
+                ('vmess', 'VMess'),
+                ('trojan', 'Trojan'),
+                ('ss', 'SS'),
+                ('anytls', 'AnyTLS'),
                 ('socks5', 'SOCKS5'),
                 ('http', 'HTTP'),
               ].map((pair) {
@@ -1847,7 +1862,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
               children: [
                 Expanded(
                   child: Text(
-                    '${node.server}:${node.port}${node.tcpPingMs != null && node.tcpPingMs! > 0 ? " · 入口TCP ${node.tcpPingMs}ms" : ""}',
+                    '${node.server}:${node.port}${node.portHopping.isNotEmpty ? " (${node.portHopping})" : ""}${node.tcpPingMs != null && node.tcpPingMs! > 0 ? " · 入口${node.isQuicProtocol ? "QUIC" : "TCP"} ${node.tcpPingMs}ms" : ""}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -3660,7 +3675,7 @@ class _PasteImportNodesDialogState extends State<_PasteImportNodesDialog> {
           const SizedBox(width: 8),
           const Expanded(
             child: Text(
-              '粘贴导入订阅内容 / 节点链接 / Clash YAML',
+              '粘贴导入订阅内容 / 节点链接 / Clash.Meta / Sing-Box',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
@@ -3676,7 +3691,7 @@ class _PasteImportNodesDialogState extends State<_PasteImportNodesDialog> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                '支持直接粘贴：Base64 订阅全文、Clash 配置 (含 proxies:)、或多行 ss:// / trojan:// / vmess:// / vless:// / socks5:// / http:// 节点分享链接',
+                '支持直接粘贴：Base64 订阅全文、Clash.Meta 配置 (proxies:)、Sing-Box JSON (outbounds)、或多行 hy2:// / tuic:// / vless:// / vmess:// / trojan:// / ss:// / anytls:// / socks5:// 节点链接',
                 style: TextStyle(
                   fontSize: 12,
                   color: VideoPlatformTheme.textSecondary,
@@ -3688,7 +3703,7 @@ class _PasteImportNodesDialogState extends State<_PasteImportNodesDialog> {
                 maxLines: 7,
                 decoration: InputDecoration(
                   hintText:
-                      'ss://...\ntrojan://...\nvmess://...\n或粘贴 Clash proxies: 配置片段',
+                      'hy2://...\ntuic://...\nvless://... (支持 Reality)\nvmess://...\nss://... (支持 2022-blake3)\n或粘贴 Clash.Meta proxies: / Sing-Box JSON',
                   filled: true,
                   fillColor: VideoPlatformTheme.bgCard,
                 ),
@@ -3746,14 +3761,33 @@ class _ManualProxyNodeDialog extends StatefulWidget {
 }
 
 class _ManualProxyNodeDialogState extends State<_ManualProxyNodeDialog> {
+  static const List<String> _clientSsCiphers = [
+    'aes-256-gcm',
+    'aes-128-gcm',
+    'chacha20-ietf-poly1305',
+    '2022-blake3-aes-128-gcm',
+    '2022-blake3-aes-256-gcm',
+    '2022-blake3-chacha20-poly1305',
+    'aes-256-cfb',
+    'aes-128-cfb',
+    'aes-256-ctr',
+    'rc4-md5',
+  ];
+
   late final TextEditingController _nameCtrl;
   late final TextEditingController _serverCtrl;
   late final TextEditingController _portCtrl;
+  late final TextEditingController _portHoppingCtrl;
   late final TextEditingController _userCtrl;
   late final TextEditingController _passCtrl;
   late final TextEditingController _sniCtrl;
+  late final TextEditingController _obfsPassCtrl;
+  late final TextEditingController _publicKeyCtrl;
+  late final TextEditingController _shortIdCtrl;
+  late final TextEditingController _flowCtrl;
   late String _proto;
   late String _cipher;
+  late bool _tls;
 
   @override
   void initState() {
@@ -3762,15 +3796,22 @@ class _ManualProxyNodeDialogState extends State<_ManualProxyNodeDialog> {
     _nameCtrl = TextEditingController(text: existing?.name ?? '');
     _serverCtrl = TextEditingController(text: existing?.server ?? '');
     _portCtrl = TextEditingController(
-      text: (existing?.port ?? 1080).toString(),
+      text: (existing?.port ?? 443).toString(),
     );
+    _portHoppingCtrl = TextEditingController(text: existing?.portHopping ?? '');
     _userCtrl = TextEditingController(text: existing?.username ?? '');
     _passCtrl = TextEditingController(text: existing?.password ?? '');
     _sniCtrl = TextEditingController(text: existing?.sni ?? '');
-    _proto = existing?.protocol ?? 'socks5';
+    _obfsPassCtrl = TextEditingController(text: existing?.obfsPassword ?? '');
+    _publicKeyCtrl = TextEditingController(text: existing?.publicKey ?? '');
+    _shortIdCtrl = TextEditingController(text: existing?.shortId ?? '');
+    _flowCtrl = TextEditingController(text: existing?.flow ?? '');
+    final rawProto = (existing?.protocol ?? 'hysteria2').toLowerCase();
+    _proto = rawProto == 'hy2' ? 'hysteria2' : rawProto;
     _cipher = existing?.cipher.isNotEmpty == true
         ? existing!.cipher
         : 'aes-256-gcm';
+    _tls = existing?.tls ?? true;
   }
 
   @override
@@ -3778,9 +3819,14 @@ class _ManualProxyNodeDialogState extends State<_ManualProxyNodeDialog> {
     _nameCtrl.dispose();
     _serverCtrl.dispose();
     _portCtrl.dispose();
+    _portHoppingCtrl.dispose();
     _userCtrl.dispose();
     _passCtrl.dispose();
     _sniCtrl.dispose();
+    _obfsPassCtrl.dispose();
+    _publicKeyCtrl.dispose();
+    _shortIdCtrl.dispose();
+    _flowCtrl.dispose();
     super.dispose();
   }
 
@@ -3788,10 +3834,29 @@ class _ManualProxyNodeDialogState extends State<_ManualProxyNodeDialog> {
   Widget build(BuildContext context) {
     final existing = widget.existing;
     final isSs = _proto == 'ss';
-    final isTrojanOrVless =
-        _proto == 'trojan' || _proto == 'vless' || _proto == 'vmess';
+    final isHy2 = _proto == 'hysteria2';
+    final isTuic = _proto == 'tuic';
+    final isVless = _proto == 'vless';
+    final isVmess = _proto == 'vmess';
+    final isAnyTls = _proto == 'anytls';
+    final isTrojan = _proto == 'trojan';
+    final hasSni =
+        isHy2 || isTuic || isVless || isVmess || isTrojan || isAnyTls;
     final isHttpOrSocks =
         _proto == 'http' || _proto == 'https' || _proto == 'socks5';
+
+    const supportedProtos = [
+      'hysteria2',
+      'tuic',
+      'vless',
+      'vmess',
+      'trojan',
+      'ss',
+      'anytls',
+      'socks5',
+      'http',
+      'https',
+    ];
 
     return AlertDialog(
       backgroundColor: VideoPlatformTheme.bgElevated,
@@ -3803,7 +3868,7 @@ class _ManualProxyNodeDialogState extends State<_ManualProxyNodeDialog> {
         style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
       ),
       content: SizedBox(
-        width: 480,
+        width: 500,
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -3816,7 +3881,7 @@ class _ManualProxyNodeDialogState extends State<_ManualProxyNodeDialog> {
                       controller: _nameCtrl,
                       decoration: const InputDecoration(
                         labelText: '节点名称',
-                        hintText: '例如：香港 BGP 01',
+                        hintText: '例如：香港 HY2 01',
                       ),
                     ),
                   ),
@@ -3825,22 +3890,54 @@ class _ManualProxyNodeDialogState extends State<_ManualProxyNodeDialog> {
                     flex: 2,
                     child: DropdownButtonFormField<String>(
                       isExpanded: true,
-                      value: [
-                        'socks5',
-                        'http',
-                        'https',
-                        'ss',
-                        'trojan',
-                        'vmess',
-                        'vless',
-                      ].contains(_proto)
+                      value: supportedProtos.contains(_proto)
                           ? _proto
-                          : 'socks5',
+                          : 'hysteria2',
                       dropdownColor: VideoPlatformTheme.bgElevated,
                       decoration: const InputDecoration(
                         labelText: '协议类型',
                       ),
                       items: const [
+                        DropdownMenuItem(
+                          value: 'hysteria2',
+                          child: Text(
+                            'HY2 (Hysteria2)',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        DropdownMenuItem(
+                          value: 'tuic',
+                          child: Text(
+                            'TUIC v5',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        DropdownMenuItem(
+                          value: 'vless',
+                          child: Text(
+                            'VLESS / Reality',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        DropdownMenuItem(
+                          value: 'vmess',
+                          child: Text('VMess', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: 'trojan',
+                          child: Text('Trojan', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: 'ss',
+                          child: Text(
+                            'SS / SS-2022',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        DropdownMenuItem(
+                          value: 'anytls',
+                          child: Text('AnyTLS', overflow: TextOverflow.ellipsis),
+                        ),
                         DropdownMenuItem(
                           value: 'socks5',
                           child: Text('SOCKS5', overflow: TextOverflow.ellipsis),
@@ -3852,22 +3949,6 @@ class _ManualProxyNodeDialogState extends State<_ManualProxyNodeDialog> {
                         DropdownMenuItem(
                           value: 'https',
                           child: Text('HTTPS', overflow: TextOverflow.ellipsis),
-                        ),
-                        DropdownMenuItem(
-                          value: 'ss',
-                          child: Text('SS', overflow: TextOverflow.ellipsis),
-                        ),
-                        DropdownMenuItem(
-                          value: 'trojan',
-                          child: Text('Trojan', overflow: TextOverflow.ellipsis),
-                        ),
-                        DropdownMenuItem(
-                          value: 'vmess',
-                          child: Text('VMess', overflow: TextOverflow.ellipsis),
-                        ),
-                        DropdownMenuItem(
-                          value: 'vless',
-                          child: Text('VLESS', overflow: TextOverflow.ellipsis),
                         ),
                       ],
                       onChanged: (v) {
@@ -3927,13 +4008,39 @@ class _ManualProxyNodeDialogState extends State<_ManualProxyNodeDialog> {
                     ),
                   ],
                 ),
+              ] else if (isTuic) ...[
+                Row(
+                  children: [
+                    Expanded(
+                      flex: 3,
+                      child: TextField(
+                        controller: _userCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'UUID',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      flex: 2,
+                      child: TextField(
+                        controller: _passCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'TUIC 密码',
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ] else ...[
                 TextField(
                   controller: _passCtrl,
                   decoration: InputDecoration(
-                    labelText: isTrojanOrVless
-                        ? '密码 / UUID'
-                        : '连接密码 (Password)',
+                    labelText: (isVless || isVmess)
+                        ? 'UUID'
+                        : (isHy2
+                            ? '认证密码 (Auth Password)'
+                            : '连接密码 / 密钥 (Password)'),
                   ),
                 ),
               ],
@@ -3941,14 +4048,14 @@ class _ManualProxyNodeDialogState extends State<_ManualProxyNodeDialog> {
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(
                   isExpanded: true,
-                  value: widget.ssCiphers.contains(_cipher)
+                  value: _clientSsCiphers.contains(_cipher)
                       ? _cipher
                       : 'aes-256-gcm',
                   dropdownColor: VideoPlatformTheme.bgElevated,
                   decoration: const InputDecoration(
                     labelText: '加密算法 (Cipher)',
                   ),
-                  items: widget.ssCiphers
+                  items: _clientSsCiphers
                       .map((c) => DropdownMenuItem(value: c, child: Text(c)))
                       .toList(),
                   onChanged: (v) {
@@ -3956,7 +4063,74 @@ class _ManualProxyNodeDialogState extends State<_ManualProxyNodeDialog> {
                   },
                 ),
               ],
-              if (isTrojanOrVless) ...[
+              if (isHy2) ...[
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _portHoppingCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '端口跳跃 (可选)',
+                          hintText: '例如 20000-50000',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: TextField(
+                        controller: _obfsPassCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Salamander 混淆密码 (可选)',
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+              if (isVless) ...[
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _publicKeyCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Reality PublicKey / pbk (可选)',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _shortIdCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Reality ShortId / sid (可选)',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: TextField(
+                        controller: _flowCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Flow (可选)',
+                          hintText: 'xtls-rprx-vision',
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+              if (isVmess) ...[
+                const SizedBox(height: 8),
+                SwitchListTile.adaptive(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: const Text('启用 TLS 加密传输', style: TextStyle(fontSize: 13)),
+                  value: _tls,
+                  onChanged: (v) => setState(() => _tls = v),
+                ),
+              ],
+              if (hasSni) ...[
                 const SizedBox(height: 12),
                 TextField(
                   controller: _sniCtrl,
@@ -3983,6 +4157,15 @@ class _ManualProxyNodeDialogState extends State<_ManualProxyNodeDialog> {
             final prt = int.tryParse(_portCtrl.text.trim()) ?? 0;
             if (srv.isEmpty || prt <= 0) return;
             FocusManager.instance.primaryFocus?.unfocus();
+            final obfsPass = _obfsPassCtrl.text.trim();
+            final pbk = _publicKeyCtrl.text.trim();
+            final effectiveTls = isHy2 ||
+                isTuic ||
+                isTrojan ||
+                isAnyTls ||
+                _proto == 'https' ||
+                (isVless && (pbk.isNotEmpty || (existing?.tls ?? true))) ||
+                (isVmess && _tls);
             final node = ProxyNode(
               id: existing?.id ??
                   'manual_${DateTime.now().millisecondsSinceEpoch}',
@@ -3993,11 +4176,26 @@ class _ManualProxyNodeDialogState extends State<_ManualProxyNodeDialog> {
               protocol: _proto,
               server: srv,
               port: prt,
+              portHopping: isHy2 ? _portHoppingCtrl.text.trim() : '',
               username: _userCtrl.text.trim(),
               password: _passCtrl.text.trim(),
-              cipher: _cipher,
+              cipher: isVmess ? 'auto' : _cipher,
               sni: _sniCtrl.text.trim(),
-              tls: _proto == 'trojan' || _proto == 'https',
+              skipCertVerify: existing?.skipCertVerify ?? true,
+              network: existing?.network ?? 'tcp',
+              wsPath: existing?.wsPath ?? '',
+              wsHost: existing?.wsHost ?? '',
+              tls: effectiveTls,
+              obfs: isHy2 && obfsPass.isNotEmpty
+                  ? 'salamander'
+                  : (existing?.obfs ?? ''),
+              obfsPassword: isHy2 ? obfsPass : (existing?.obfsPassword ?? ''),
+              alpn: existing?.alpn ?? ((isHy2 || isTuic) ? 'h3' : ''),
+              publicKey: isVless ? pbk : '',
+              shortId: isVless ? _shortIdCtrl.text.trim() : '',
+              flow: isVless ? _flowCtrl.text.trim() : '',
+              grpcServiceName: existing?.grpcServiceName ?? '',
+              alterId: existing?.alterId ?? 0,
               favorite: existing?.favorite ?? false,
             );
             Navigator.of(context).pop(node);

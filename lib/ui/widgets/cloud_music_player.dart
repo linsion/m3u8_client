@@ -10,8 +10,10 @@ import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../models/models.dart';
+import '../../services/api_client.dart';
 import '../../services/desktop_config_backup_service.dart';
 import '../../services/local_115_direct_service.dart';
+import '../../services/open_music_sources_service.dart';
 import '../../services/proxy_routing_service.dart';
 import '../../services/remote_storage_service.dart';
 import '../../services/smb_client_service.dart';
@@ -816,11 +818,35 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   AppState? _boundAppState;
 
   @visibleForTesting
+  set customEndpointResolver(CloudEndpointResolver? value) {
+    _customEndpointResolver = value;
+  }
+
+  @visibleForTesting
   Future<List<FileEntry>> Function(StorageMount mount, String path)?
       customDirectoryLister;
 
   @visibleForTesting
+  Future<List<FileEntry>> Function(
+    StorageMount mount,
+    String path,
+    String keyword,
+  )? customMountSearcher;
+
+  @visibleForTesting
   Future<String> Function(String prompt)? customAiCompletionHandler;
+
+  final Map<String, ({DateTime cachedAt, List<FileEntry> tracks})>
+      _sourceTracksScanCache = {};
+  final Map<String, ({DateTime cachedAt, List<FileEntry> tracks})>
+      _quickSearchResultCache = {};
+  DateTime _lastMountsRefreshAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  void invalidateMusicSearchCache() {
+    _sourceTracksScanCache.clear();
+    _quickSearchResultCache.clear();
+    Local115DirectService.instance.clear115SearchCache();
+  }
 
   AppState? get boundAppState => _boundAppState;
 
@@ -895,8 +921,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   CloudMusicController._internal() {
     try {
       WidgetsBinding.instance.addObserver(this);
+      _initNativeMediaSessionHandler();
     } catch (_) {}
-    _initNativeMediaSessionHandler();
     _initialLoadFuture =
         _loadSavedMusicFoldersAndMounts(restorePlaylists: true).whenComplete(() {
           _initialLoadDone = true;
@@ -1180,6 +1206,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     } catch (_) {
       _availableMounts = builtIn;
     }
+    _lastMountsRefreshAt = DateTime.now();
     notifyListeners();
   }
 
@@ -1412,8 +1439,14 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<void> refreshAvailableMounts() async {
+  Future<void> refreshAvailableMounts({bool force = true}) async {
     await _initialLoad;
+    if (!force &&
+        _availableMounts.isNotEmpty &&
+        DateTime.now().difference(_lastMountsRefreshAt) <
+            const Duration(seconds: 20)) {
+      return;
+    }
     await _loadSavedMusicFoldersAndMounts();
   }
 
@@ -1448,6 +1481,11 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       try {
         return await _customEndpointResolver!(entry);
       } catch (_) {}
+    }
+
+    if (OpenMusicSourcesService.isOnlineTrack(entry)) {
+      return await OpenMusicSourcesService.instance
+          .resolveOnlineTrackEndpoint(entry);
     }
 
     var mount = _availableMounts.where((m) => m.id == entry.mountId).firstOrNull;
@@ -1610,10 +1648,33 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  static const Set<String> _fastScanAudioAndArchiveExts = {
+    '.mp3',
+    '.flac',
+    '.wav',
+    '.wave',
+    '.ape',
+    '.m4a',
+    '.aac',
+    '.ogg',
+    '.opus',
+    '.alac',
+    '.aiff',
+    '.aif',
+    '.wma',
+    '.dsf',
+    '.dff',
+    '.wv',
+    '.tta',
+    '.zip',
+    '.tar',
+  };
+
   Future<List<FileEntry>> _listLocalDirectory(
     String rawDirPath,
-    String mountId,
-  ) async {
+    String mountId, {
+    bool musicFastScan = false,
+  }) async {
     final targetPath = rawDirPath.trim().isEmpty
         ? RemoteStorageService.defaultLocalDownloadsRoot()
         : rawDirPath;
@@ -1628,14 +1689,35 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
               .lastOrNull ??
           '';
       if (name.isEmpty || name.startsWith('.')) continue;
+      final isDir = entity is Directory;
+      if (!isDir && entity is! File) continue;
+      String ext = '';
+      if (!isDir) {
+        final dot = name.lastIndexOf('.');
+        if (dot > 0) ext = name.substring(dot).toLowerCase();
+        if (musicFastScan && !_fastScanAudioAndArchiveExts.contains(ext)) {
+          continue;
+        }
+      }
+      if (musicFastScan && isDir) {
+        entries.add(
+          FileEntry(
+            name: name,
+            path: entity.path,
+            size: 0,
+            modTime: '',
+            isDir: true,
+            isMp4: false,
+            ext: '',
+            mountId: mountId,
+            sourceKind: StorageSourceKind.localCache,
+            rawDownloadUrl: Uri.file(entity.path).toString(),
+          ),
+        );
+        continue;
+      }
       try {
         final stat = await entity.stat();
-        final isDir = stat.type == FileSystemEntityType.directory;
-        String ext = '';
-        if (!isDir) {
-          final dot = name.lastIndexOf('.');
-          if (dot > 0) ext = name.substring(dot).toLowerCase();
-        }
         final dt = stat.modified;
         final modTime =
             '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')} '
@@ -1665,20 +1747,61 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     required List<SavedMusicFolderItem> sources,
     bool includeSubfolders = true,
     bool includeArchives = true,
+    List<String>? archiveMatchKeywords,
+    int maxDepth = 5,
+    int maxTracks = 3000,
+    int maxVisitedDirs = 400,
+    bool musicFastScan = false,
+    bool Function()? isCancelled,
     void Function(String statusText, int foundCount)? onProgress,
   }) async {
     if (sources.isEmpty) return const [];
-    await refreshAvailableMounts();
+    await refreshAvailableMounts(force: false);
     final collectedTracks = <FileEntry>[];
     final seenTrackKeys = <String>{};
     final visitedDirs = <String>{};
+    int lastProgressMs = 0;
+
+    void reportThrottledProgress(String text, {bool force = false}) {
+      if (onProgress == null || (isCancelled?.call() ?? false)) return;
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (force || nowMs - lastProgressMs >= 160) {
+        lastProgressMs = nowMs;
+        onProgress(text, collectedTracks.length);
+      }
+    }
 
     void addTrackIfNew(FileEntry track) {
       final trackKey =
-          '${track.mountId}::${track.path}::${track.archiveInnerPath}';
+          '${track.mountId}::${track.path}::${track.pickcode115}::${track.archiveInnerPath}';
       if (seenTrackKeys.add(trackKey)) {
         collectedTracks.add(track);
       }
+    }
+
+    Future<void> inspectArchiveIfAudio(FileEntry archiveEntry) async {
+      if (isCancelled?.call() ?? false) return;
+      reportThrottledProgress(
+        '正在解析压缩包「${archiveEntry.name}」内的音乐... (已发现 ${collectedTracks.length} 首)',
+      );
+      try {
+        final archiveEntries =
+            await CloudArchiveMusicService.instance.inspectArchiveEntries(
+          archiveEntry: archiveEntry,
+          endpointResolver: resolveEntryEndpoint,
+        );
+        if (archiveEntries.isNotEmpty) {
+          registerDirectoryContext(
+            mounts: _availableMounts,
+            directoryEntries: archiveEntries,
+          );
+          for (final inner in archiveEntries) {
+            if (inner.isAudio) {
+              addTrackIfNew(inner);
+            }
+          }
+        }
+      } catch (_) {}
     }
 
     Future<void> scanFolderRecursive(
@@ -1687,22 +1810,35 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       String folderTitle,
       int depth,
     ) async {
+      if ((isCancelled?.call() ?? false) ||
+          visitedDirs.length >= maxVisitedDirs ||
+          collectedTracks.length >= maxTracks) {
+        return;
+      }
       final key = '${mount.id}::$folderPath';
-      if (visitedDirs.contains(key)) return;
-      visitedDirs.add(key);
+      if (!visitedDirs.add(key)) return;
 
-      onProgress?.call(
+      reportThrottledProgress(
         '正在扫描「${mount.name} / $folderTitle」... (已发现 ${collectedTracks.length} 首)',
-        collectedTracks.length,
       );
 
       List<FileEntry> entries = const [];
       try {
-        entries = await listDirectoryForMount(mount, folderPath);
+        if (musicFastScan &&
+            mount.kind == StorageSourceKind.localCache &&
+            customDirectoryLister == null) {
+          entries = await _listLocalDirectory(
+            folderPath.isEmpty ? mount.rootPath : folderPath,
+            mount.id,
+            musicFastScan: true,
+          );
+        } else {
+          entries = await listDirectoryForMount(mount, folderPath);
+        }
       } catch (_) {
         return;
       }
-      if (entries.isEmpty) return;
+      if (entries.isEmpty || (isCancelled?.call() ?? false)) return;
 
       registerDirectoryContext(
         mounts: _availableMounts,
@@ -1710,49 +1846,54 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       );
 
       final subfolders = <FileEntry>[];
+      final matchingArchives = <FileEntry>[];
       for (final e in entries) {
         if (e.isDir) {
           subfolders.add(e);
         } else if (e.isAudio) {
           addTrackIfNew(e);
-        } else if (includeArchives && e.isStreamableMusicArchive) {
-          onProgress?.call(
-            '正在解析压缩包「${e.name}」内的音乐... (已发现 ${collectedTracks.length} 首)',
-            collectedTracks.length,
-          );
-          try {
-            final archiveEntries =
-                await CloudArchiveMusicService.instance.inspectArchiveEntries(
-              archiveEntry: e,
-              endpointResolver: resolveEntryEndpoint,
-            );
-            if (archiveEntries.isNotEmpty) {
-              registerDirectoryContext(
-                mounts: _availableMounts,
-                directoryEntries: archiveEntries,
-              );
-              for (final inner in archiveEntries) {
-                if (inner.isAudio) {
-                  addTrackIfNew(inner);
-                }
-              }
-            }
-          } catch (_) {}
+        } else if (e.isStreamableMusicArchive) {
+          final lowerArchive = '${e.name} ${e.path}'.toLowerCase();
+          final shouldInspect = includeArchives ||
+              (archiveMatchKeywords != null &&
+                  archiveMatchKeywords.isNotEmpty &&
+                  archiveMatchKeywords.any(lowerArchive.contains));
+          if (shouldInspect) {
+            matchingArchives.add(e);
+          }
         }
       }
 
+      for (final arc in matchingArchives) {
+        if (isCancelled?.call() ?? false) break;
+        await inspectArchiveIfAudio(arc);
+      }
+
       if (includeSubfolders &&
-          depth < 5 &&
+          depth < maxDepth &&
           subfolders.isNotEmpty &&
-          collectedTracks.length < 3000) {
-        for (final sub in subfolders) {
-          if (collectedTracks.length >= 3000) break;
-          await scanFolderRecursive(mount, sub.path, sub.name, depth + 1);
+          visitedDirs.length < maxVisitedDirs &&
+          collectedTracks.length < maxTracks &&
+          !(isCancelled?.call() ?? false)) {
+        const batchSize = 6;
+        for (var i = 0; i < subfolders.length; i += batchSize) {
+          if (collectedTracks.length >= maxTracks ||
+              visitedDirs.length >= maxVisitedDirs ||
+              (isCancelled?.call() ?? false)) {
+            break;
+          }
+          final batch = subfolders.skip(i).take(batchSize);
+          await Future.wait(
+            batch.map(
+              (sub) => scanFolderRecursive(mount, sub.path, sub.name, depth + 1),
+            ),
+          );
         }
       }
     }
 
     for (final src in sources) {
+      if (isCancelled?.call() ?? false) break;
       final mount =
           _availableMounts.where((m) => m.id == src.mountId).firstOrNull ??
               StorageMount(
@@ -1763,9 +1904,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
               );
 
       if (src.isArchive) {
-        onProgress?.call(
+        reportThrottledProgress(
           '正在读取压缩包「${src.title}」曲目列表...',
-          collectedTracks.length,
+          force: true,
         );
         final archiveFile = FileEntry(
           name: src.title,
@@ -1779,24 +1920,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           sourceKind: src.sourceKind,
           pickcode115: src.pickcode115,
         );
-        try {
-          final archiveEntries =
-              await CloudArchiveMusicService.instance.inspectArchiveEntries(
-            archiveEntry: archiveFile,
-            endpointResolver: resolveEntryEndpoint,
-          );
-          if (archiveEntries.isNotEmpty) {
-            registerDirectoryContext(
-              mounts: _availableMounts,
-              directoryEntries: archiveEntries,
-            );
-            for (final inner in archiveEntries) {
-              if (inner.isAudio) {
-                addTrackIfNew(inner);
-              }
-            }
-          }
-        } catch (_) {}
+        await inspectArchiveIfAudio(archiveFile);
       } else {
         final lowerTitle = src.title.toLowerCase();
         final lowerPath = src.path.toLowerCase();
@@ -1821,6 +1945,76 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
               r'\.(ape|wav|wave|flac|mp3|m4a|aac|ogg|opus|alac|aiff|aif|wma|dsf|dff|wv|tta)$',
             ).hasMatch(lowerPath)) {
           addTrackIfNew(potentialTrack);
+        } else if (src.sourceKind == StorageSourceKind.cloud115 &&
+            includeSubfolders &&
+            customDirectoryLister == null) {
+          final targetCid =
+              (src.path.trim().isEmpty || src.path.trim() == '/')
+                  ? '0'
+                  : src.path.trim();
+          reportThrottledProgress(
+            '⚡ 正在通过 115 快速索引获取「${src.title}」曲目... (已发现 ${collectedTracks.length} 首)',
+            force: true,
+          );
+          bool fast115Loaded = false;
+          try {
+            final max115Pages = ((maxTracks - collectedTracks.length) / 115)
+                .ceil()
+                .clamp(1, 15);
+            final needArchives = includeArchives ||
+                (archiveMatchKeywords != null &&
+                    archiveMatchKeywords.isNotEmpty);
+            final fastLists = await Future.wait<List<FileEntry>>([
+              Local115DirectService.instance.list115FilesByTypeFast(
+                cid: targetCid,
+                fileType: 3, // Audio / Music category index
+                mountId: mount.id,
+                folderHintName: src.title,
+                maxPages: max115Pages,
+                maxItems: maxTracks - collectedTracks.length,
+                fallbackServerApi: _boundAppState?.api,
+              ),
+              if (needArchives)
+                Local115DirectService.instance.list115FilesByTypeFast(
+                  cid: targetCid,
+                  fileType: 5, // Archive category index
+                  mountId: mount.id,
+                  folderHintName: src.title,
+                  maxPages: 2,
+                  maxItems: 120,
+                  fallbackServerApi: _boundAppState?.api,
+                ),
+            ]);
+            fast115Loaded = true;
+            final audioEntries = fastLists.first;
+            if (audioEntries.isNotEmpty) {
+              registerDirectoryContext(
+                mounts: _availableMounts,
+                directoryEntries: audioEntries,
+              );
+              for (final a in audioEntries) {
+                if (collectedTracks.length >= maxTracks) break;
+                if (a.isAudio) addTrackIfNew(a);
+              }
+            }
+            if (needArchives && fastLists.length > 1) {
+              for (final arc in fastLists[1]) {
+                if (isCancelled?.call() ?? false) break;
+                if (!arc.isStreamableMusicArchive) continue;
+                final lowerArchive = '${arc.name} ${arc.path}'.toLowerCase();
+                final shouldInspect = includeArchives ||
+                    (archiveMatchKeywords != null &&
+                        archiveMatchKeywords.isNotEmpty &&
+                        archiveMatchKeywords.any(lowerArchive.contains));
+                if (shouldInspect) {
+                  await inspectArchiveIfAudio(arc);
+                }
+              }
+            }
+          } catch (_) {}
+          if (!fast115Loaded) {
+            await scanFolderRecursive(mount, src.path, src.title, 0);
+          }
         } else {
           await scanFolderRecursive(mount, src.path, src.title, 0);
         }
@@ -1840,7 +2034,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   /// Filters [tracks] by artist name or keywords (matching song title, parsed artist,
-  /// filename, parent directory path, or archive inner path).
+  /// filename, parent directory path, 115 ancestor folder name, or archive inner path).
   static List<FileEntry> filterTracksByArtistOrKeywords({
     required List<FileEntry> tracks,
     required String query,
@@ -1852,11 +2046,16 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     final matched = <FileEntry>[];
     for (final track in tracks) {
       final meta = parseTrackMetadata(track);
+      final folderChain115 = track.sourceKind == StorageSourceKind.cloud115
+          ? Local115DirectService.instance.folderNameChainForCid(track.cid115)
+          : '';
       final haystack = [
         track.name,
         meta.title,
         meta.artist,
         track.path,
+        folderChain115,
+        track.archiveContainerName,
         track.archiveInnerPath,
       ].join(' ').toLowerCase();
 
@@ -1870,7 +2069,694 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     return matched;
   }
 
-  /// Scans specified directories [sources] for songs matching [query] (artist name or keywords),
+  /// Returns default search sources for global Quick Search when no explicit directory is chosen:
+  /// prioritizes 115 entire drive (`cid='0'`) when logged in, custom AList mounts, saved music folders, and local cache.
+  List<SavedMusicFolderItem> buildDefaultQuickSearchSources() {
+    final out = <SavedMusicFolderItem>[];
+    final seenKeys = <String>{};
+    var coversFull115 = false;
+
+    void addSource(SavedMusicFolderItem item) {
+      if (item.sourceKind == StorageSourceKind.cloud115 &&
+          coversFull115 &&
+          !item.isArchive) {
+        return;
+      }
+      if (seenKeys.add(item.uniqueKey)) {
+        out.add(item);
+        if (item.sourceKind == StorageSourceKind.cloud115 &&
+            !item.isArchive &&
+            (item.path.isEmpty || item.path == '0' || item.path == '/')) {
+          coversFull115 = true;
+        }
+      }
+    }
+
+    if (Local115DirectService.instance.hasLocalCookie) {
+      final mount115 = _availableMounts
+          .where((m) => m.kind == StorageSourceKind.cloud115)
+          .firstOrNull;
+      addSource(
+        SavedMusicFolderItem(
+          mountId: mount115?.id ?? 'builtin_115',
+          mountName: mount115?.name ?? '115 网盘直连',
+          sourceKind: StorageSourceKind.cloud115,
+          path: '0',
+          title: '115 全盘',
+        ),
+      );
+    }
+
+    for (final fav in _savedMusicFolders) {
+      addSource(fav);
+    }
+
+    for (final m in _availableMounts) {
+      if (m.kind == StorageSourceKind.alist) {
+        addSource(
+          SavedMusicFolderItem(
+            mountId: m.id,
+            mountName: m.name,
+            sourceKind: m.kind,
+            path: m.rootPath,
+            title: m.name,
+          ),
+        );
+      }
+    }
+
+    final localMount = _availableMounts
+        .where((m) => m.kind == StorageSourceKind.localCache)
+        .firstOrNull;
+    if (localMount != null) {
+      addSource(
+        SavedMusicFolderItem(
+          mountId: localMount.id,
+          mountName: localMount.name,
+          sourceKind: StorageSourceKind.localCache,
+          path: localMount.rootPath,
+          title: localMount.name,
+        ),
+      );
+    }
+
+    return out;
+  }
+
+  /// Human-readable parent folder / mount label for displaying search results cleanly.
+  String displayLocationForTrack(FileEntry track) {
+    final mountLabel = mountNameFor(track);
+    if (OpenMusicSourcesService.isOnlineTrack(track)) {
+      final albumOrDesc = track.modTime.trim();
+      return albumOrDesc.isNotEmpty ? '$mountLabel · $albumOrDesc' : mountLabel;
+    }
+    if (track.isInsideArchive) {
+      return mountLabel;
+    }
+    if (track.sourceKind == StorageSourceKind.cloud115) {
+      final folderChain =
+          Local115DirectService.instance.folderNameChainForCid(track.cid115);
+      return folderChain.isNotEmpty ? '$mountLabel · $folderChain' : mountLabel;
+    }
+    final normPath = track.path.replaceAll('\\', '/');
+    final slash = normPath.lastIndexOf('/');
+    if (slash > 0) {
+      final dirPart = normPath.substring(0, slash);
+      final segs = dirPart.split('/').where((s) => s.isNotEmpty).toList();
+      final tail = segs.length > 2
+          ? segs.sublist(segs.length - 2).join('/')
+          : segs.join('/');
+      if (tail.isNotEmpty) {
+        return '$mountLabel · $tail';
+      }
+    }
+    return mountLabel;
+  }
+
+  /// Synchronous `<1ms` search over tracks already loaded in RAM (active queue, saved playlists,
+  /// browsed directory contexts, and cached folder scans) so known songs appear on frame 1!
+  List<FileEntry> searchInMemoryKnownTracks({
+    required String query,
+    List<SavedMusicFolderItem>? sources,
+    bool matchAllKeywords = false,
+    bool includeOnline = false,
+  }) {
+    final cleanQuery = query.trim();
+    if (parseSearchKeywords(cleanQuery).isEmpty) return const [];
+
+    bool matchesSourceScope(FileEntry t) {
+      if (!includeOnline && OpenMusicSourcesService.isOnlineTrack(t)) {
+        return false;
+      }
+      if (sources == null || sources.isEmpty) return true;
+      for (final s in sources) {
+        if (s.mountId != t.mountId) continue;
+        if (t.sourceKind == StorageSourceKind.cloud115) {
+          if (s.path.isEmpty ||
+              s.path == '0' ||
+              s.path == '/' ||
+              t.cid115 == s.path ||
+              t.archiveContainerPath == s.path) {
+            return true;
+          }
+        } else {
+          final normSrc = s.path.replaceAll('\\', '/');
+          final normTrk = t.path.replaceAll('\\', '/');
+          if (normSrc.isEmpty ||
+              normSrc == '/' ||
+              normTrk.startsWith(normSrc)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    final pool = <FileEntry>[];
+    final seen = <String>{};
+    void collect(Iterable<FileEntry> list) {
+      for (final t in list) {
+        if (!t.isAudio || !matchesSourceScope(t)) continue;
+        final k =
+            '${t.mountId}::${t.path}::${t.pickcode115}::${t.archiveInnerPath}';
+        if (seen.add(k)) {
+          pool.add(t);
+        }
+      }
+    }
+
+    collect(_queue);
+    for (final pl in _savedPlaylists) {
+      collect(pl.tracks);
+    }
+    for (final cached in _sourceTracksScanCache.values) {
+      collect(cached.tracks);
+    }
+    for (final entries in _directoryContextByMountAndDir.values) {
+      collect(entries);
+    }
+    if (pool.isEmpty) return const [];
+    return filterTracksByArtistOrKeywords(
+      tracks: pool,
+      query: cleanQuery,
+      matchAllKeywords: matchAllKeywords,
+    );
+  }
+
+  /// Fast hybrid music search engine:
+  /// - Emits instant in-memory hits + incremental `onPartialResults` as each source completes concurrently.
+  /// - Uses 115's server-side inverted index (`/files/search` with `type=3` audio, 1st RTT ~150-250ms).
+  /// - Uses AList's `/api/fs/search` (4s fast timeout, skips root crawl when unindexed in auto-all mode).
+  /// - Supports `isCancelled` token + 2-minute query cache so rapid typing never piles up zombie searches.
+  Future<List<FileEntry>> fastSearchMusicTracks({
+    required String query,
+    List<SavedMusicFolderItem>? sources,
+    bool matchAllKeywords = false,
+    bool includeSubfolders = true,
+    bool deepScanArchives = false,
+    bool forceRefresh = false,
+    int max115SearchPages = 1,
+    int max115FolderExpansions = 3,
+    bool Function()? isCancelled,
+    void Function(List<FileEntry> partialTracks)? onPartialResults,
+    void Function(String statusText, int foundCount)? onProgress,
+  }) async {
+    final cleanQuery = query.trim();
+    final keywords = parseSearchKeywords(cleanQuery);
+    if (keywords.isEmpty) return const [];
+
+    await refreshAvailableMounts(force: false);
+    if (isCancelled?.call() ?? false) return const [];
+
+    if (forceRefresh) {
+      _sourceTracksScanCache.clear();
+      _quickSearchResultCache.clear();
+      Local115DirectService.instance.clear115SearchCache();
+    }
+
+    final isAutoAllMode = sources == null || sources.isEmpty;
+    final effectiveSources =
+        !isAutoAllMode ? sources : buildDefaultQuickSearchSources();
+
+    final sourceSig = effectiveSources.map((s) => s.uniqueKey).join('|');
+    final queryCacheKey =
+        '${cleanQuery.toLowerCase()}::all=$matchAllKeywords::sub=$includeSubfolders::arc=$deepScanArchives::p=$max115SearchPages::f=$max115FolderExpansions::$sourceSig';
+    if (!forceRefresh &&
+        customDirectoryLister == null &&
+        customMountSearcher == null) {
+      final cachedHit = _quickSearchResultCache[queryCacheKey];
+      if (cachedHit != null &&
+          DateTime.now().difference(cachedHit.cachedAt) <
+              const Duration(minutes: 2)) {
+        return cachedHit.tracks;
+      }
+    }
+
+    final candidateTracks = <FileEntry>[];
+    final seenTrackKeys = <String>{};
+    int lastEmittedCandidateCount = 0;
+    int lastProgressUiMs = 0;
+
+    void reportProgress(String statusText, {bool force = false}) {
+      if (onProgress == null || (isCancelled?.call() ?? false)) return;
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (force || nowMs - lastProgressUiMs >= 160) {
+        lastProgressUiMs = nowMs;
+        onProgress(statusText, candidateTracks.length);
+      }
+    }
+
+    void addCandidate(FileEntry track) {
+      if (!track.isAudio) return;
+      final key =
+          '${track.mountId}::${track.path}::${track.pickcode115}::${track.archiveInnerPath}';
+      if (seenTrackKeys.add(key)) {
+        candidateTracks.add(track);
+      }
+    }
+
+    void emitPartialIfUpdated() {
+      if (onPartialResults == null ||
+          (isCancelled?.call() ?? false) ||
+          candidateTracks.length == lastEmittedCandidateCount) {
+        return;
+      }
+      lastEmittedCandidateCount = candidateTracks.length;
+      final partialMatched = filterTracksByArtistOrKeywords(
+        tracks: candidateTracks,
+        query: cleanQuery,
+        matchAllKeywords: matchAllKeywords,
+      );
+      if (partialMatched.isNotEmpty && !(isCancelled?.call() ?? false)) {
+        onPartialResults(partialMatched);
+      }
+    }
+
+    // Seed with 0ms in-memory tracks (only when not running isolated unit mock hooks)
+    if (customDirectoryLister == null && customMountSearcher == null) {
+      final ramHits = searchInMemoryKnownTracks(
+        query: cleanQuery,
+        sources: sources,
+        matchAllKeywords: matchAllKeywords,
+      );
+      for (final t in ramHits) {
+        addCandidate(t);
+      }
+      emitPartialIfUpdated();
+    }
+
+    if (effectiveSources.isEmpty) {
+      return filterTracksByArtistOrKeywords(
+        tracks: candidateTracks,
+        query: cleanQuery,
+        matchAllKeywords: matchAllKeywords,
+      );
+    }
+
+    Future<void> expandMatchedFolders(
+      StorageMount mount,
+      List<FileEntry> folders, {
+      int maxFolders = 4,
+      int maxDepth = 1,
+      int max115Pages = 1,
+    }) async {
+      var frontier = folders.take(maxFolders).toList();
+      final visitedFolderPaths = <String>{};
+      for (var depth = 0;
+          depth < maxDepth &&
+              frontier.isNotEmpty &&
+              !(isCancelled?.call() ?? false);
+          depth++) {
+        final nextFrontier = <FileEntry>[];
+        await Future.wait(
+          frontier.map((dir) async {
+            if (isCancelled?.call() ?? false) return;
+            final dirPath = mount.kind == StorageSourceKind.cloud115
+                ? (dir.cid115.isNotEmpty ? dir.cid115 : dir.path)
+                : dir.path;
+            if (dirPath.isEmpty || !visitedFolderPaths.add(dirPath)) return;
+            try {
+              final children = mount.kind == StorageSourceKind.cloud115
+                  ? (await Local115DirectService.instance.list115Directory(
+                      cid: dirPath,
+                      mountId: mount.id,
+                      maxPages: max115Pages,
+                      fallbackServerApi: _boundAppState?.api,
+                    ))
+                      .entries
+                  : await listDirectoryForMount(mount, dirPath);
+              if (children.isEmpty || (isCancelled?.call() ?? false)) return;
+              registerDirectoryContext(
+                mounts: _availableMounts,
+                directoryEntries: children,
+              );
+              for (final child in children) {
+                if (child.isAudio) {
+                  addCandidate(child);
+                } else if (child.isDir && nextFrontier.length < 6) {
+                  nextFrontier.add(child);
+                }
+              }
+            } catch (_) {}
+          }),
+        );
+        emitPartialIfUpdated();
+        frontier = nextFrontier;
+      }
+    }
+
+    Future<void> expandMatchedArchives(List<FileEntry> archives) async {
+      for (final arc in archives.take(3)) {
+        if (isCancelled?.call() ?? false) break;
+        reportProgress(
+          '正在读取匹配压缩包「${arc.name}」曲目... (已找到 ${candidateTracks.length} 首)',
+        );
+        try {
+          final inner =
+              await CloudArchiveMusicService.instance.inspectArchiveEntries(
+            archiveEntry: arc,
+            endpointResolver: resolveEntryEndpoint,
+          );
+          if (inner.isNotEmpty) {
+            registerDirectoryContext(
+              mounts: _availableMounts,
+              directoryEntries: inner,
+            );
+            for (final e in inner) {
+              if (e.isAudio) addCandidate(e);
+            }
+            emitPartialIfUpdated();
+          }
+        } catch (_) {}
+      }
+    }
+
+    final List<String> serverSearchTerms;
+    if (matchAllKeywords && keywords.length > 1) {
+      final sortedByLen = List<String>.of(keywords)
+        ..sort((a, b) => b.length.compareTo(a.length));
+      final fullPhrase = keywords.join(' ');
+      serverSearchTerms = <String>{
+        sortedByLen.first,
+        if (fullPhrase.length <= 40) fullPhrase,
+      }.toList();
+    } else {
+      serverSearchTerms = keywords.take(4).toList();
+    }
+
+    Future<void> searchSingleSource(SavedMusicFolderItem src) async {
+      if (isCancelled?.call() ?? false) return;
+      final mount =
+          _availableMounts.where((m) => m.id == src.mountId).firstOrNull ??
+              StorageMount(
+                id: src.mountId,
+                name: src.mountName,
+                kind: src.sourceKind,
+                rootPath: src.path,
+              );
+
+      // 0. Optional test hook for unit/widget testing native search path
+      if (customMountSearcher != null && !src.isArchive && includeSubfolders) {
+        reportProgress('正在快速检索「${mount.name} / ${src.title}」...');
+        final matchedDirs = <FileEntry>[];
+        final matchedArchives = <FileEntry>[];
+        for (final term in serverSearchTerms) {
+          if (isCancelled?.call() ?? false) return;
+          final hits = await customMountSearcher!(mount, src.path, term);
+          for (final h in hits) {
+            if (h.isAudio) {
+              addCandidate(h);
+            } else if (h.isDir) {
+              matchedDirs.add(h);
+            } else if (h.isStreamableMusicArchive) {
+              matchedArchives.add(h);
+            }
+          }
+        }
+        emitPartialIfUpdated();
+        if (matchedDirs.isNotEmpty) {
+          await expandMatchedFolders(mount, matchedDirs, maxFolders: 6, maxDepth: 2);
+        }
+        if (matchedArchives.isNotEmpty) {
+          await expandMatchedArchives(matchedArchives);
+        }
+        return;
+      }
+
+      // 1. Fast 115 Cloud Drive Server-Side Index Search (`webapi.115.com/files/search` + `type=3` subtree index)
+      if (src.sourceKind == StorageSourceKind.cloud115 &&
+          !src.isArchive &&
+          customDirectoryLister == null) {
+        final targetCid =
+            (src.path.trim().isEmpty || src.path.trim() == '/') ? '0' : src.path.trim();
+        if (targetCid != '0' && src.title.trim().isNotEmpty) {
+          Local115DirectService.instance.registerKnownFolderName(
+            targetCid,
+            src.title,
+          );
+        }
+        reportProgress(
+          '⚡ 正在通过 115 快速接口秒搜「${src.title}」...',
+        );
+        bool used115Search = false;
+        try {
+          final matchedDirs = <FileEntry>[];
+          final matchedArchives = <FileEntry>[];
+          final seenDirCids = <String>{};
+          final seenArchivePaths = <String>{};
+
+          await Future.wait(
+            serverSearchTerms.map((term) async {
+              if (isCancelled?.call() ?? false) return;
+              final results = await Future.wait<List<FileEntry>>([
+                Local115DirectService.instance.search115Files(
+                  keyword: term,
+                  cid: targetCid,
+                  mountId: mount.id,
+                  fileType: 3, // 115 Audio/Music index (1 page = 115 songs in 1 single RTT!)
+                  showFolders: false,
+                  maxPages: max115SearchPages.clamp(1, 8),
+                  forceRefresh: forceRefresh,
+                  fallbackServerApi: _boundAppState?.api,
+                ),
+                if (includeSubfolders || deepScanArchives)
+                  Local115DirectService.instance.search115Files(
+                    keyword: term,
+                    cid: targetCid,
+                    mountId: mount.id,
+                    fileType: 0, // Catch artist/album folders & archives in parallel
+                    showFolders: includeSubfolders,
+                    maxPages: 1,
+                    forceRefresh: forceRefresh,
+                    fallbackServerApi: _boundAppState?.api,
+                  ),
+              ]);
+              for (final list in results) {
+                for (final item in list) {
+                  if (!includeSubfolders &&
+                      targetCid != '0' &&
+                      item.cid115 != targetCid) {
+                    continue;
+                  }
+                  if (item.isAudio) {
+                    addCandidate(item);
+                  } else if (includeSubfolders &&
+                      item.isDir &&
+                      item.cid115 != targetCid &&
+                      seenDirCids.add(item.cid115)) {
+                    matchedDirs.add(item);
+                  } else if (item.isStreamableMusicArchive &&
+                      seenArchivePaths.add(item.path)) {
+                    matchedArchives.add(item);
+                  }
+                }
+              }
+            }),
+          );
+          used115Search = true;
+          emitPartialIfUpdated();
+
+          // Expand matched 115 artist/album folders via 115's fast flat audio index (`type=3`),
+          // so nested album tracks like `周杰伦/范特西/01.爱在西元前.flac` are fetched in 1 single RTT per folder!
+          if (includeSubfolders &&
+              matchedDirs.isNotEmpty &&
+              max115FolderExpansions > 0 &&
+              !(isCancelled?.call() ?? false)) {
+            final targetDirs =
+                matchedDirs.take(max115FolderExpansions).toList();
+            reportProgress(
+              '⚡ 正在通过 115 快速接口拉取匹配歌手/专辑目录 (${targetDirs.length} 个)...',
+            );
+            await Future.wait(
+              targetDirs.map((dir) async {
+                if (isCancelled?.call() ?? false) return;
+                final dirCid =
+                    dir.cid115.isNotEmpty ? dir.cid115 : dir.path.trim();
+                if (dirCid.isEmpty || dirCid == '0') return;
+                try {
+                  final subAudio =
+                      await Local115DirectService.instance.list115FilesByTypeFast(
+                    cid: dirCid,
+                    fileType: 3,
+                    mountId: mount.id,
+                    folderHintName: dir.name,
+                    maxPages: max115SearchPages.clamp(1, 4),
+                    maxItems: 600,
+                    forceRefresh: forceRefresh,
+                    fallbackServerApi: _boundAppState?.api,
+                  );
+                  if (subAudio.isEmpty || (isCancelled?.call() ?? false)) {
+                    return;
+                  }
+                  registerDirectoryContext(
+                    mounts: _availableMounts,
+                    directoryEntries: subAudio,
+                  );
+                  for (final track in subAudio) {
+                    if (track.isAudio) {
+                      addCandidate(track);
+                    }
+                  }
+                  emitPartialIfUpdated();
+                } catch (_) {}
+              }),
+            );
+          }
+          if (deepScanArchives &&
+              matchedArchives.isNotEmpty &&
+              !(isCancelled?.call() ?? false)) {
+            await expandMatchedArchives(matchedArchives);
+          }
+        } catch (e) {
+          if (effectiveSources.length == 1 && e is ApiException) {
+            rethrow;
+          }
+        }
+        if (used115Search) {
+          return;
+        }
+      }
+
+      // 2. Fast AList / OpenList Server-Side Search (`/api/fs/search`)
+      if (src.sourceKind == StorageSourceKind.alist &&
+          !src.isArchive &&
+          includeSubfolders &&
+          customDirectoryLister == null &&
+          !deepScanArchives) {
+        reportProgress('⚡ 正在通过 AList 索引快速检索「${src.title}」...');
+        bool alistIndexSupported = true;
+        final matchedDirs = <FileEntry>[];
+        for (final term in serverSearchTerms) {
+          if (isCancelled?.call() ?? false) return;
+          final hits = await RemoteStorageService.instance.searchAlistFiles(
+            mount,
+            keyword: term,
+            parentPath: src.path,
+            maxPages: 1,
+            forceRefresh: forceRefresh,
+          );
+          if (hits == null) {
+            alistIndexSupported = false;
+            break;
+          }
+          for (final item in hits) {
+            if (item.isAudio) {
+              addCandidate(item);
+            } else if (item.isDir) {
+              matchedDirs.add(item);
+            }
+          }
+        }
+        if (alistIndexSupported) {
+          emitPartialIfUpdated();
+          if (matchedDirs.isNotEmpty && !(isCancelled?.call() ?? false)) {
+            await expandMatchedFolders(mount, matchedDirs, maxFolders: 3, maxDepth: 1);
+          }
+          return;
+        }
+        // CRITICAL: In auto-all mode, NEVER recursively crawl an entire unindexed AList root ('/')!
+        final normAlistPath = src.path.trim();
+        if (isAutoAllMode &&
+            (normAlistPath.isEmpty ||
+                normAlistPath == '/' ||
+                normAlistPath == mount.rootPath)) {
+          return;
+        }
+      }
+
+      // 3. Fallback / Local / WebDAV / SMB / Server: Bounded concurrent scan + 3-minute track cache
+      final cacheKey =
+          '${src.uniqueKey}::sub=$includeSubfolders::arc=$deepScanArchives';
+      final now = DateTime.now();
+      final cached = (customDirectoryLister == null && !forceRefresh)
+          ? _sourceTracksScanCache[cacheKey]
+          : null;
+      if (cached != null &&
+          now.difference(cached.cachedAt) < const Duration(minutes: 3)) {
+        for (final t in cached.tracks) {
+          addCandidate(t);
+        }
+        emitPartialIfUpdated();
+        return;
+      }
+
+      final scanned = await collectTracksFromSources(
+        sources: [src],
+        includeSubfolders: includeSubfolders,
+        includeArchives: deepScanArchives,
+        archiveMatchKeywords: deepScanArchives ? keywords : null,
+        maxDepth: customDirectoryLister != null ? 5 : 2,
+        maxTracks: customDirectoryLister != null ? 3000 : 600,
+        maxVisitedDirs: customDirectoryLister != null ? 400 : 20,
+        musicFastScan: true,
+        isCancelled: isCancelled,
+        onProgress: onProgress,
+      );
+      if (customDirectoryLister == null &&
+          !deepScanArchives &&
+          !(isCancelled?.call() ?? false)) {
+        _sourceTracksScanCache[cacheKey] = (cachedAt: now, tracks: scanned);
+      }
+      for (final t in scanned) {
+        addCandidate(t);
+      }
+      emitPartialIfUpdated();
+    }
+
+    // Run all active sources concurrently so slow mounts never block fast mounts!
+    await Future.wait(effectiveSources.map(searchSingleSource));
+
+    if (isCancelled?.call() ?? false) return const [];
+
+    final finalMatched = filterTracksByArtistOrKeywords(
+      tracks: candidateTracks,
+      query: cleanQuery,
+      matchAllKeywords: matchAllKeywords,
+    );
+
+    if (customDirectoryLister == null && customMountSearcher == null) {
+      if (_quickSearchResultCache.length >= 40) {
+        _quickSearchResultCache.remove(_quickSearchResultCache.keys.first);
+      }
+      _quickSearchResultCache[queryCacheKey] = (
+        cachedAt: DateTime.now(),
+        tracks: List<FileEntry>.unmodifiable(finalMatched),
+      );
+    }
+    return finalMatched;
+  }
+
+  /// Loads [tracks] from search results into the active playback queue and starts playing [startIndex] immediately.
+  Future<void> playSearchResults({
+    required List<FileEntry> tracks,
+    int startIndex = 0,
+    bool shuffle = false,
+  }) async {
+    if (tracks.isEmpty) return;
+    await _initialLoad;
+    final ordered = List<FileEntry>.of(tracks);
+    final safeStart = startIndex.clamp(0, ordered.length - 1);
+    if (shuffle && ordered.length > 1) {
+      _playMode = 'shuffle';
+      final firstTrack = ordered.removeAt(safeStart);
+      ordered.shuffle(math.Random());
+      ordered.insert(0, firstTrack);
+      _queue = ordered;
+      _currentIndex = 0;
+    } else {
+      if (_playMode == 'shuffle') {
+        _playMode = 'repeatAll';
+      }
+      _queue = ordered;
+      _currentIndex = safeStart;
+    }
+    unawaited(_syncActivePlaylist());
+    notifyListeners();
+    await _openCurrentTrack(forceRefreshUrl: _needsFreshOpenAfterBackground);
+  }
+
+  /// Searches specified directories [sources] for songs matching [query] (artist name or keywords)
+  /// using native fast search (`115 /files/search`, `AList /api/fs/search`, or concurrent scan),
   /// and creates a new [SavedMusicPlaylist] from the matched songs.
   Future<SavedMusicPlaylist?> searchSourcesAndCreatePlaylist({
     required List<SavedMusicFolderItem> sources,
@@ -1878,22 +2764,21 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     String? playlistName,
     bool matchAllKeywords = false,
     bool includeSubfolders = true,
-    bool includeArchives = true,
+    bool includeArchives = false,
     bool switchToPlaylist = true,
     bool autoPlay = false,
     bool shuffle = false,
     void Function(String statusText, int foundCount)? onProgress,
   }) async {
-    final allTracks = await collectTracksFromSources(
+    final matched = await fastSearchMusicTracks(
       sources: sources,
-      includeSubfolders: includeSubfolders,
-      includeArchives: includeArchives,
-      onProgress: onProgress,
-    );
-    final matched = filterTracksByArtistOrKeywords(
-      tracks: allTracks,
       query: query,
       matchAllKeywords: matchAllKeywords,
+      includeSubfolders: includeSubfolders,
+      deepScanArchives: includeArchives,
+      max115SearchPages: 4,
+      max115FolderExpansions: 8,
+      onProgress: onProgress,
     );
     if (matched.isEmpty) return null;
 
@@ -2793,6 +3678,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   String mountNameFor(FileEntry entry) {
+    if (OpenMusicSourcesService.isOnlineTrack(entry)) {
+      return OpenMusicSourcesService.instance.sourceDisplayName(entry.mountId);
+    }
     final baseMount = _mountNameById[entry.mountId] ?? entry.sourceKind.badge;
     if (entry.isInsideArchive && entry.archiveContainerName.isNotEmpty) {
       return '$baseMount · 📦 ${entry.archiveContainerName}';
@@ -3377,6 +4265,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
             lowerUrl.startsWith('http://') || lowerUrl.startsWith('https://');
         if (isRemoteHttpUrl &&
             !lowerUrl.contains('.m3u8') &&
+            !OpenMusicSourcesService.isOnlineTrack(track) &&
             track.sourceKind != StorageSourceKind.localCache &&
             (track.sourceKind == StorageSourceKind.cloud115 ||
                 isLosslessNeedsExtensionProxy ||
@@ -3475,21 +4364,40 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _loadCoverAndLyricsForTrack(FileEntry track, int seq) async {
-    _coverImageUrl = track.thumbUrl.isNotEmpty ? track.thumbUrl : null;
+    final isOnline = OpenMusicSourcesService.isOnlineTrack(track);
+    final isLiveRadio = OpenMusicSourcesService.isLiveStreamTrack(track);
+    final needsDeferredCover = track.thumbUrl.startsWith('online-pic://') ||
+        track.thumbUrl.startsWith('online_pic://');
+    _coverImageUrl = (track.thumbUrl.isNotEmpty && !needsDeferredCover)
+        ? track.thumbUrl
+        : null;
     _coverImageHeaders = const {};
     _coverIsLocalFile = false;
     _coverImageBytes = null;
     _lyrics = const [];
     _lyricsSourceLabel = '';
-    _isLoadingLyrics = true;
+    _isLoadingLyrics = !isLiveRadio;
     notifyListeners();
+
+    if (isOnline && needsDeferredCover) {
+      try {
+        final resolvedCover =
+            await OpenMusicSourcesService.instance.resolveTrackCoverUrl(track);
+        if (seq == _openSeq &&
+            resolvedCover != null &&
+            resolvedCover.isNotEmpty) {
+          _coverImageUrl = resolvedCover;
+          notifyListeners();
+        }
+      } catch (_) {}
+    }
 
     final dirKey = _dirKeyForEntry(track);
     final siblings = _directoryContextByMountAndDir[dirKey] ?? const [];
     final baseName = _stripExt(track.name).toLowerCase();
 
     // 1. Discover cover art in same folder or inside the same `.zip` / `.tar` archive!
-    if (siblings.isNotEmpty) {
+    if (!isOnline && siblings.isNotEmpty) {
       FileEntry? coverEntry;
       for (final s in siblings) {
         if (!s.isImage) continue;
@@ -3551,14 +4459,42 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
 
     // 1b. If no local/directory cover image was found, try extracting embedded cover art (ID3v2 APIC / FLAC METADATA_BLOCK_PICTURE)
     if (seq == _openSeq &&
+        !isOnline &&
         (_coverImageBytes == null || _coverImageBytes!.isEmpty)) {
       await _tryExtractEmbeddedCoverArt(track, seq);
     }
 
     // 1c. If still no cover image, search iTunes Search API by song title + artist for high-res 600x600 album cover!
     if (seq == _openSeq &&
+        !isLiveRadio &&
         (_coverImageBytes == null || _coverImageBytes!.isEmpty)) {
       await _tryFetchOnlineCoverArtFromItunes(track, seq);
+    }
+
+    if (isLiveRadio) {
+      if (seq == _openSeq) {
+        _isLoadingLyrics = false;
+        notifyListeners();
+      }
+      return;
+    }
+
+    // 2a. Online music source native synchronized LRC lyrics (GDStudio / Meting / NetEase)
+    if (isOnline) {
+      try {
+        final rawLrc =
+            await OpenMusicSourcesService.instance.fetchTrackRawLrc(track);
+        if (seq == _openSeq && rawLrc != null && rawLrc.trim().isNotEmpty) {
+          final parsed = parseLrcContent(rawLrc);
+          if (parsed.isNotEmpty) {
+            _lyrics = parsed;
+            _lyricsSourceLabel = '${mountNameFor(track)} 同步歌词';
+            _isLoadingLyrics = false;
+            notifyListeners();
+            return;
+          }
+        }
+      } catch (_) {}
     }
 
     // 2. Discover `.lrc` sidecar file in the same directory or inside the same `.zip` / `.tar` archive!
@@ -4364,6 +5300,8 @@ class _CloudMusicFolderPickerDialogState
   String _currentTitle = '根目录';
   final List<({String path, String title})> _breadcrumbs = [];
   List<FileEntry> _entries = const [];
+  List<FileEntry>? _cloudSearchEntries;
+  bool _isCloudSearching = false;
   final TextEditingController _searchCtrl = TextEditingController();
   String _searchQuery = '';
   bool _isLoading = false;
@@ -4381,9 +5319,102 @@ class _CloudMusicFolderPickerDialogState
   }
 
   List<FileEntry> get _filteredEntries {
+    if (_cloudSearchEntries != null) return _cloudSearchEntries!;
     final kw = _searchQuery.trim().toLowerCase();
     if (kw.isEmpty) return _entries;
     return _entries.where((e) => e.name.toLowerCase().contains(kw)).toList();
+  }
+
+  bool get _supportsFastCloudSearch {
+    final kind = _activeMount?.kind;
+    return kind == StorageSourceKind.cloud115 || kind == StorageSourceKind.alist;
+  }
+
+  Future<void> _runCloudSubtreeSearch() async {
+    final mount = _activeMount;
+    final kw = _searchQuery.trim();
+    if (mount == null || kw.isEmpty) return;
+    setState(() {
+      _isCloudSearching = true;
+      _error = null;
+    });
+    try {
+      List<FileEntry> hits = const [];
+      if (mount.kind == StorageSourceKind.cloud115) {
+        final cid = (_currentPath.trim().isEmpty || _currentPath.trim() == '/')
+            ? '0'
+            : _currentPath.trim();
+        final pair = await Future.wait<List<FileEntry>>([
+          Local115DirectService.instance.search115Files(
+            keyword: kw,
+            cid: cid,
+            mountId: mount.id,
+            fileType: 3,
+            showFolders: false,
+            maxPages: 2,
+            fallbackServerApi: _ctrl.boundAppState?.api,
+          ),
+          Local115DirectService.instance.search115Files(
+            keyword: kw,
+            cid: cid,
+            mountId: mount.id,
+            fileType: 0,
+            showFolders: true,
+            maxPages: 1,
+            fallbackServerApi: _ctrl.boundAppState?.api,
+          ),
+        ]);
+        final seen = <String>{};
+        hits = [
+          for (final list in pair)
+            for (final item in list)
+              if ((item.isDir ||
+                      item.isAudio ||
+                      item.isStreamableMusicArchive) &&
+                  seen.add('${item.isDir}::${item.path}::${item.pickcode115}'))
+                item,
+        ];
+      } else if (mount.kind == StorageSourceKind.alist) {
+        final alistHits = await RemoteStorageService.instance.searchAlistFiles(
+          mount,
+          keyword: kw,
+          parentPath: _currentPath,
+          maxPages: 2,
+        );
+        if (alistHits != null) {
+          hits = alistHits
+              .where((e) => e.isDir || e.isAudio || e.isStreamableMusicArchive)
+              .toList();
+        } else {
+          hits = await _ctrl.fastSearchMusicTracks(
+            query: kw,
+            sources: [_currentDirectoryAsItem()],
+            includeSubfolders: true,
+          );
+        }
+      } else {
+        hits = await _ctrl.fastSearchMusicTracks(
+          query: kw,
+          sources: [_currentDirectoryAsItem()],
+          includeSubfolders: true,
+        );
+      }
+      hits.sort((a, b) {
+        if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+        return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      });
+      if (!mounted) return;
+      setState(() {
+        _cloudSearchEntries = hits;
+        _isCloudSearching = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isCloudSearching = false;
+        _error = '$e';
+      });
+    }
   }
 
   @override
@@ -4443,6 +5474,8 @@ class _CloudMusicFolderPickerDialogState
     if (mount == null) return;
     setState(() {
       _isLoading = true;
+      _isCloudSearching = false;
+      _cloudSearchEntries = null;
       _error = null;
       _currentPath = path;
       _currentTitle = title;
@@ -4870,15 +5903,23 @@ class _CloudMusicFolderPickerDialogState
                           if (!isMobile && activeMount != null) ...[
                             const SizedBox(width: 8),
                             SizedBox(
-                              width: 185,
+                              width: 210,
                               height: 28,
                               child: TextField(
                                 controller: _searchCtrl,
-                                onChanged: (v) =>
-                                    setState(() => _searchQuery = v),
+                                textInputAction: TextInputAction.search,
+                                onChanged: (v) => setState(() {
+                                  _searchQuery = v;
+                                  if (v.trim().isEmpty) {
+                                    _cloudSearchEntries = null;
+                                  }
+                                }),
+                                onSubmitted: (_) => _runCloudSubtreeSearch(),
                                 style: const TextStyle(fontSize: 12),
                                 decoration: InputDecoration(
-                                  hintText: '快速筛选文件夹或音乐...',
+                                  hintText: _supportsFastCloudSearch
+                                      ? '筛选或回车云端秒搜...'
+                                      : '快速筛选文件夹或音乐...',
                                   prefixIcon: const Icon(
                                     Icons.search_rounded,
                                     size: 15,
@@ -4891,7 +5932,10 @@ class _CloudMusicFolderPickerDialogState
                                           ),
                                           onPressed: () {
                                             _searchCtrl.clear();
-                                            setState(() => _searchQuery = '');
+                                            setState(() {
+                                              _searchQuery = '';
+                                              _cloudSearchEntries = null;
+                                            });
                                           },
                                         )
                                       : null,
@@ -4904,6 +5948,21 @@ class _CloudMusicFolderPickerDialogState
                                 ),
                               ),
                             ),
+                            if (_searchQuery.trim().isNotEmpty) ...[
+                              const SizedBox(width: 4),
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                tooltip: '在当前目录及子目录中云端快搜',
+                                onPressed: _isCloudSearching
+                                    ? null
+                                    : _runCloudSubtreeSearch,
+                                icon: Icon(
+                                  Icons.travel_explore_rounded,
+                                  size: 16,
+                                  color: VideoPlatformTheme.accent,
+                                ),
+                              ),
+                            ],
                             const SizedBox(width: 6),
                             OutlinedButton.icon(
                               onPressed: () {
@@ -4962,15 +6021,23 @@ class _CloudMusicFolderPickerDialogState
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
                             SizedBox(
-                              width: 150,
+                              width: 165,
                               height: 28,
                               child: TextField(
                                 controller: _searchCtrl,
-                                onChanged: (v) =>
-                                    setState(() => _searchQuery = v),
+                                textInputAction: TextInputAction.search,
+                                onChanged: (v) => setState(() {
+                                  _searchQuery = v;
+                                  if (v.trim().isEmpty) {
+                                    _cloudSearchEntries = null;
+                                  }
+                                }),
+                                onSubmitted: (_) => _runCloudSubtreeSearch(),
                                 style: const TextStyle(fontSize: 11.5),
                                 decoration: InputDecoration(
-                                  hintText: '筛选目录/音乐...',
+                                  hintText: _supportsFastCloudSearch
+                                      ? '筛选/回车云端搜...'
+                                      : '筛选目录/音乐...',
                                   prefixIcon: const Icon(
                                     Icons.search_rounded,
                                     size: 14,
@@ -4984,6 +6051,19 @@ class _CloudMusicFolderPickerDialogState
                                 ),
                               ),
                             ),
+                            if (_searchQuery.trim().isNotEmpty)
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                tooltip: '云端快搜子目录',
+                                onPressed: _isCloudSearching
+                                    ? null
+                                    : _runCloudSubtreeSearch,
+                                icon: Icon(
+                                  Icons.travel_explore_rounded,
+                                  size: 15,
+                                  color: VideoPlatformTheme.accent,
+                                ),
+                              ),
                             OutlinedButton.icon(
                               onPressed: () {
                                 final item = _currentDirectoryAsItem();
@@ -5040,6 +6120,46 @@ class _CloudMusicFolderPickerDialogState
                   ),
                 ),
                 const SizedBox(height: 8),
+                if (_cloudSearchEntries != null) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.bolt_rounded,
+                          size: 15,
+                          color: VideoPlatformTheme.accent,
+                        ),
+                        const SizedBox(width: 4),
+                        Expanded(
+                          child: Text(
+                            '子目录/云端快搜「${_searchQuery.trim()}」结果：共 ${_cloudSearchEntries!.length} 项',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: VideoPlatformTheme.accent,
+                            ),
+                          ),
+                        ),
+                        TextButton.icon(
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          onPressed: () =>
+                              setState(() => _cloudSearchEntries = null),
+                          icon: const Icon(Icons.undo_rounded, size: 14),
+                          label: const Text(
+                            '返回当前层级',
+                            style: TextStyle(fontSize: 11.5),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 // 3. Directory & Archive Browser List
                 Expanded(
                   child: Container(
@@ -5048,7 +6168,7 @@ class _CloudMusicFolderPickerDialogState
                       borderRadius: BorderRadius.circular(10),
                       border: Border.all(color: VideoPlatformTheme.borderSubtle),
                     ),
-                    child: _isLoading
+                    child: (_isLoading || _isCloudSearching)
                         ? Center(
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
@@ -5058,7 +6178,9 @@ class _CloudMusicFolderPickerDialogState
                                 ),
                                 const SizedBox(height: 10),
                                 Text(
-                                  '正在完整加载目录与全部分页文件夹...',
+                                  _isCloudSearching
+                                      ? '⚡ 正在快速检索子目录与云端索引...'
+                                      : '正在完整加载目录与全部分页文件夹...',
                                   style: TextStyle(
                                     fontSize: 12.5,
                                     color: VideoPlatformTheme.textSecondary,
@@ -5134,13 +6256,40 @@ class _CloudMusicFolderPickerDialogState
                               )
                             : (filteredEntries.isEmpty
                                 ? Center(
-                                    child: Text(
-                                      _searchQuery.isEmpty
-                                          ? '当前目录下暂无子文件夹或音频文件'
-                                          : '未找到匹配「$_searchQuery」的文件夹或音频',
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        color: VideoPlatformTheme.textMuted,
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(16),
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            _searchQuery.isEmpty
+                                                ? '当前目录下暂无子文件夹或音频文件'
+                                                : (_cloudSearchEntries != null
+                                                    ? '在当前目录及全部子目录中均未找到「$_searchQuery」'
+                                                    : '当前层级未找到匹配「$_searchQuery」的文件夹或音频'),
+                                            textAlign: TextAlign.center,
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              color: VideoPlatformTheme.textMuted,
+                                            ),
+                                          ),
+                                          if (_searchQuery.trim().isNotEmpty &&
+                                              _cloudSearchEntries == null) ...[
+                                            const SizedBox(height: 12),
+                                            FilledButton.icon(
+                                              onPressed: _runCloudSubtreeSearch,
+                                              icon: const Icon(
+                                                Icons.bolt_rounded,
+                                                size: 17,
+                                              ),
+                                              label: Text(
+                                                _supportsFastCloudSearch
+                                                    ? '在子目录与云端引擎中秒搜「${_searchQuery.trim()}」'
+                                                    : '在全部子目录中搜索「${_searchQuery.trim()}」',
+                                              ),
+                                            ),
+                                          ],
+                                        ],
                                       ),
                                     ),
                                   )
@@ -7152,6 +8301,8 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
   bool _showGestureVolumeHud = false;
   bool _isDraggingRightEdgeVolume = false;
   Timer? _gestureVolumeHudTimer;
+  int _activeOverlayDialogCount = 0;
+  Widget? _cachedBackgroundChildWhileDialogOpen;
 
   CloudMusicController get _ctrl => widget.controller;
 
@@ -7170,6 +8321,12 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
 
   void _onControllerUpdated() {
     if (!mounted) return;
+    if (_activeOverlayDialogCount > 0) {
+      if (_vinylController.isAnimating) {
+        _vinylController.stop();
+      }
+      return;
+    }
     if (_ctrl.isPlaying && !_vinylController.isAnimating) {
       _vinylController.repeat();
     } else if (!_ctrl.isPlaying && _vinylController.isAnimating) {
@@ -7214,11 +8371,55 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
     super.dispose();
   }
 
+  Future<T?> _showHallOverlayDialog<T>({
+    required WidgetBuilder builder,
+  }) async {
+    _activeOverlayDialogCount++;
+    if (_vinylController.isAnimating) {
+      _vinylController.stop();
+    }
+    try {
+      return await showDialog<T>(
+        context: context,
+        builder: builder,
+      );
+    } finally {
+      _activeOverlayDialogCount = math.max(0, _activeOverlayDialogCount - 1);
+      if (_activeOverlayDialogCount == 0 && mounted) {
+        _cachedBackgroundChildWhileDialogOpen = null;
+        if (_ctrl.isPlaying && !_vinylController.isAnimating) {
+          _vinylController.repeat();
+        }
+        setState(() {});
+      }
+    }
+  }
+
   Future<void> _openFolderAndArchivePicker() async {
-    await showDialog<void>(
-      context: context,
+    await _showHallOverlayDialog<void>(
       builder: (_) => CloudMusicFolderPickerDialog(controller: _ctrl),
     );
+  }
+
+  Future<void> _openQuickSearchDialog({String initialQuery = ''}) async {
+    final switchedQueue = await _showHallOverlayDialog<bool>(
+      builder: (_) => CloudMusicQuickSearchDialog(
+        controller: _ctrl,
+        initialQuery: initialQuery,
+      ),
+    );
+    if (switchedQueue == true && mounted) {
+      _showPlaylistQueue();
+    }
+  }
+
+  Future<void> _openOnlineMusicBrowserDialog() async {
+    final switchedQueue = await _showHallOverlayDialog<bool>(
+      builder: (_) => CloudOnlineMusicBrowserDialog(controller: _ctrl),
+    );
+    if (switchedQueue == true && mounted) {
+      _showPlaylistQueue();
+    }
   }
 
   Future<void> _openSmartPlaylistDialog({
@@ -7229,8 +8430,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
     if (managerContext != null && managerContext.mounted) {
       Navigator.of(managerContext).pop();
     }
-    final created = await showDialog<bool>(
-      context: context,
+    final created = await _showHallOverlayDialog<bool>(
       builder: (_) => CloudMusicSmartPlaylistDialog(
         controller: _ctrl,
         initialTab: initialTab,
@@ -7549,6 +8749,12 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
+    final hw = HardwareKeyboard.instance;
+    if (key == LogicalKeyboardKey.keyF &&
+        (hw.isMetaPressed || hw.isControlPressed)) {
+      _openQuickSearchDialog();
+      return KeyEventResult.handled;
+    }
     if (key == LogicalKeyboardKey.mediaPlayPause) {
       _ctrl.togglePlayPause();
       return KeyEventResult.handled;
@@ -7582,6 +8788,10 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
       child: ListenableBuilder(
         listenable: _ctrl,
         builder: (context, _) {
+          if (_activeOverlayDialogCount > 0 &&
+              _cachedBackgroundChildWhileDialogOpen != null) {
+            return _cachedBackgroundChildWhileDialogOpen!;
+          }
           final track = _ctrl.currentTrack;
           final meta = track != null
               ? CloudMusicController.parseTrackMetadata(
@@ -7635,58 +8845,62 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
             content = _buildMobileActivePaneBody(track, meta);
           }
 
-          return Container(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [
-                  VideoPlatformTheme.bgPrimary,
-                  VideoPlatformTheme.bgElevated,
-                  VideoPlatformTheme.bgCard,
+          final builtHall = RepaintBoundary(
+            child: Container(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    VideoPlatformTheme.bgPrimary,
+                    VideoPlatformTheme.bgElevated,
+                    VideoPlatformTheme.bgCard,
+                  ],
+                ),
+              ),
+              child: Stack(
+                children: [
+                  Column(
+                    children: [
+                      _buildHeaderBar(track, meta, isWide: isWide),
+                      if (!showMobileQueue &&
+                          ((isWide && _ctrl.savedPlaylists.isNotEmpty) ||
+                              _ctrl.savedMusicFolders.isNotEmpty))
+                        _buildSavedMusicFoldersStrip(isWide: isWide),
+                      if (!isWide && track != null && !_ctrl.isScanningFolders)
+                        _buildMobileThreePaneSwitcherBar(),
+                      Divider(height: 1, color: VideoPlatformTheme.borderSubtle),
+                      Expanded(child: content),
+                      if (track != null && !queueKeyboardVisible) ...[
+                        Divider(
+                          height: 1,
+                          color: VideoPlatformTheme.borderSubtle,
+                        ),
+                        _buildBottomControlDeck(progress, isWide: isWide),
+                      ],
+                    ],
+                  ),
+                  // Right-edge vertical swipe gesture zone for volume adjustment on mobile / touch screens
+                  if (!isWide && track != null && !queueKeyboardVisible)
+                    _buildRightEdgeVolumeGestureZone(),
+                  if (_showGestureVolumeHud)
+                    _buildGestureVolumeHudOverlay(),
+                  // Floating movable / hideable / closable real-time speed tag on Music Hall modal
+                  if (!widget.isStandalonePage)
+                    Positioned(
+                      top: isWide ? 56 : null,
+                      bottom: isWide ? null : 96,
+                      right: 14,
+                      child: const GlobalFloatingSpeedBadge(
+                        compact: true,
+                      ),
+                    ),
                 ],
               ),
             ),
-            child: Stack(
-              children: [
-                Column(
-                  children: [
-                    _buildHeaderBar(track, meta, isWide: isWide),
-                    if (!showMobileQueue &&
-                        ((isWide && _ctrl.savedPlaylists.isNotEmpty) ||
-                            _ctrl.savedMusicFolders.isNotEmpty))
-                      _buildSavedMusicFoldersStrip(isWide: isWide),
-                    if (!isWide && track != null && !_ctrl.isScanningFolders)
-                      _buildMobileThreePaneSwitcherBar(),
-                    Divider(height: 1, color: VideoPlatformTheme.borderSubtle),
-                    Expanded(child: content),
-                    if (track != null && !queueKeyboardVisible) ...[
-                      Divider(
-                        height: 1,
-                        color: VideoPlatformTheme.borderSubtle,
-                      ),
-                      _buildBottomControlDeck(progress, isWide: isWide),
-                    ],
-                  ],
-                ),
-                // Right-edge vertical swipe gesture zone for volume adjustment on mobile / touch screens
-                if (!isWide && track != null && !queueKeyboardVisible)
-                  _buildRightEdgeVolumeGestureZone(),
-                if (_showGestureVolumeHud)
-                  _buildGestureVolumeHudOverlay(),
-                // Floating movable / hideable / closable real-time speed tag on Music Hall modal
-                if (!widget.isStandalonePage)
-                  Positioned(
-                    top: isWide ? 56 : null,
-                    bottom: isWide ? null : 96,
-                    right: 14,
-                    child: const GlobalFloatingSpeedBadge(
-                      compact: true,
-                    ),
-                  ),
-              ],
-            ),
           );
+          _cachedBackgroundChildWhileDialogOpen = builtHall;
+          return builtHall;
         },
       ),
     );
@@ -8004,78 +9218,80 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                             ],
                           ),
                         ),
-                        RotationTransition(
-                          turns: _vinylController,
-                          child: Container(
-                            width: discSize,
-                            height: discSize,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              gradient: const SweepGradient(
-                                colors: [
-                                  Color(0xFF111318),
-                                  Color(0xFF282C37),
-                                  Color(0xFF111318),
-                                  Color(0xFF282C37),
-                                  Color(0xFF111318),
+                        RepaintBoundary(
+                          child: RotationTransition(
+                            turns: _vinylController,
+                            child: Container(
+                              width: discSize,
+                              height: discSize,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                gradient: const SweepGradient(
+                                  colors: [
+                                    Color(0xFF111318),
+                                    Color(0xFF282C37),
+                                    Color(0xFF111318),
+                                    Color(0xFF282C37),
+                                    Color(0xFF111318),
+                                  ],
+                                ),
+                                border: Border.all(
+                                  color: VideoPlatformTheme.accent
+                                      .withValues(alpha: 0.45),
+                                  width: 2.5,
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Colors.black.withValues(alpha: 0.5),
+                                    blurRadius: 16,
+                                  ),
                                 ],
                               ),
-                              border: Border.all(
-                                color: VideoPlatformTheme.accent
-                                    .withValues(alpha: 0.45),
-                                width: 2.5,
-                              ),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: Colors.black.withValues(alpha: 0.5),
-                                  blurRadius: 16,
-                                ),
-                              ],
-                            ),
-                            child: Stack(
-                              alignment: Alignment.center,
-                              children: [
-                                for (final factor in const [0.88, 0.76, 0.64])
+                              child: Stack(
+                                alignment: Alignment.center,
+                                children: [
+                                  for (final factor in const [0.88, 0.76, 0.64])
+                                    Container(
+                                      width: discSize * factor,
+                                      height: discSize * factor,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color:
+                                              Colors.white.withValues(alpha: 0.06),
+                                          width: 1,
+                                        ),
+                                      ),
+                                    ),
                                   Container(
-                                    width: discSize * factor,
-                                    height: discSize * factor,
+                                    width: discSize * 0.48,
+                                    height: discSize * 0.48,
                                     decoration: BoxDecoration(
                                       shape: BoxShape.circle,
                                       border: Border.all(
-                                        color:
-                                            Colors.white.withValues(alpha: 0.06),
-                                        width: 1,
+                                        color: VideoPlatformTheme.accent
+                                            .withValues(alpha: 0.75),
+                                        width: 2,
+                                      ),
+                                    ),
+                                    child: ClipOval(
+                                      child: _buildAlbumCoverWidget(),
+                                    ),
+                                  ),
+                                  Container(
+                                    width: 12,
+                                    height: 12,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: VideoPlatformTheme.bgPrimary,
+                                      border: Border.all(
+                                        color: Colors.white38,
+                                        width: 1.5,
                                       ),
                                     ),
                                   ),
-                                Container(
-                                  width: discSize * 0.48,
-                                  height: discSize * 0.48,
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                      color: VideoPlatformTheme.accent
-                                          .withValues(alpha: 0.75),
-                                      width: 2,
-                                    ),
-                                  ),
-                                  child: ClipOval(
-                                    child: _buildAlbumCoverWidget(),
-                                  ),
-                                ),
-                                Container(
-                                  width: 12,
-                                  height: 12,
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    color: VideoPlatformTheme.bgPrimary,
-                                    border: Border.all(
-                                      color: Colors.white38,
-                                      width: 1.5,
-                                    ),
-                                  ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -8177,6 +9393,11 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
     required bool isWide,
   }) {
     if (!isWide) {
+      const compactIconConstraints = BoxConstraints(
+        minWidth: 30,
+        minHeight: 32,
+      );
+      const compactIconPadding = EdgeInsets.all(4);
       return Padding(
         padding: const EdgeInsets.fromLTRB(6, 4, 6, 4),
         child: Row(
@@ -8184,6 +9405,8 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
             if (!widget.isStandalonePage)
               IconButton(
                 visualDensity: VisualDensity.compact,
+                constraints: compactIconConstraints,
+                padding: compactIconPadding,
                 tooltip: '收起播放器',
                 icon: const Icon(Icons.keyboard_arrow_down_rounded),
                 onPressed: () => Navigator.of(context).pop(),
@@ -8201,31 +9424,62 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
             ),
             IconButton(
               visualDensity: VisualDensity.compact,
-              focusNode: _topPickerBtnFocusNode,
-              tooltip: '选择音乐',
-              onPressed: _openFolderAndArchivePicker,
-              icon: const Icon(Icons.create_new_folder_outlined, size: 20),
+              constraints: compactIconConstraints,
+              padding: compactIconPadding,
+              tooltip: '开源在线音源',
+              onPressed: _openOnlineMusicBrowserDialog,
+              icon: Icon(
+                Icons.public_rounded,
+                size: 19,
+                color: VideoPlatformTheme.success,
+              ),
             ),
             IconButton(
               visualDensity: VisualDensity.compact,
+              constraints: compactIconConstraints,
+              padding: compactIconPadding,
+              tooltip: '快速搜歌',
+              onPressed: _openQuickSearchDialog,
+              icon: Icon(
+                Icons.search_rounded,
+                size: 19,
+                color: VideoPlatformTheme.accent,
+              ),
+            ),
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              constraints: compactIconConstraints,
+              padding: compactIconPadding,
+              focusNode: _topPickerBtnFocusNode,
+              tooltip: '选择音乐',
+              onPressed: _openFolderAndArchivePicker,
+              icon: const Icon(Icons.create_new_folder_outlined, size: 19),
+            ),
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              constraints: compactIconConstraints,
+              padding: compactIconPadding,
               tooltip: '指定目录搜歌 / AI 智能建表',
               onPressed: () => _openSmartPlaylistDialog(initialTab: 0),
-              icon: const Icon(Icons.auto_awesome_rounded, size: 20),
+              icon: const Icon(Icons.auto_awesome_rounded, size: 19),
             ),
             TextButton(
               style: TextButton.styleFrom(
                 visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                minimumSize: const Size(44, 30),
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
               ),
               onPressed: _openPlaylistManagerDialog,
-              child: const Text('列表管理', style: TextStyle(fontSize: 13)),
+              child: const Text('列表管理', style: TextStyle(fontSize: 12.5)),
             ),
             if (track != null)
               IconButton(
                 visualDensity: VisualDensity.compact,
+                constraints: compactIconConstraints,
+                padding: compactIconPadding,
                 tooltip: '退出播放',
                 onPressed: _exitMusicPlayer,
-                icon: const Icon(Icons.power_settings_new_rounded, size: 20),
+                icon: const Icon(Icons.power_settings_new_rounded, size: 19),
               ),
           ],
         ),
@@ -8276,6 +9530,40 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   fontSize: 12,
                   fontWeight: FontWeight.w700,
                 ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.tonalIcon(
+              style: FilledButton.styleFrom(
+                backgroundColor:
+                    VideoPlatformTheme.accent.withValues(alpha: 0.22),
+                foregroundColor: VideoPlatformTheme.accent,
+                side: BorderSide(
+                  color: VideoPlatformTheme.accent.withValues(alpha: 0.65),
+                ),
+              ),
+              onPressed: _openQuickSearchDialog,
+              icon: const Icon(Icons.bolt_rounded, size: 16),
+              label: const Text(
+                '快速搜歌',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.tonalIcon(
+              style: FilledButton.styleFrom(
+                backgroundColor:
+                    VideoPlatformTheme.success.withValues(alpha: 0.18),
+                foregroundColor: VideoPlatformTheme.success,
+                side: BorderSide(
+                  color: VideoPlatformTheme.success.withValues(alpha: 0.58),
+                ),
+              ),
+              onPressed: _openOnlineMusicBrowserDialog,
+              icon: const Icon(Icons.public_rounded, size: 15),
+              label: const Text(
+                '开源在线音源',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
               ),
             ),
             const SizedBox(width: 8),
@@ -8824,6 +10112,56 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                       ),
                     ),
                   ),
+                  FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(160, 40),
+                      backgroundColor:
+                          VideoPlatformTheme.accent.withValues(alpha: 0.22),
+                      foregroundColor: VideoPlatformTheme.accent,
+                      side: BorderSide(
+                        color: VideoPlatformTheme.accent.withValues(alpha: 0.65),
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 18,
+                        vertical: 10,
+                      ),
+                    ),
+                    onPressed: _openQuickSearchDialog,
+                    icon: const Icon(Icons.bolt_rounded, size: 18),
+                    label: const Text(
+                      '快速搜索云端音乐 (115秒搜)',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        height: 1.2,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(160, 40),
+                      backgroundColor:
+                          VideoPlatformTheme.success.withValues(alpha: 0.18),
+                      foregroundColor: VideoPlatformTheme.success,
+                      side: BorderSide(
+                        color: VideoPlatformTheme.success.withValues(alpha: 0.6),
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 18,
+                        vertical: 10,
+                      ),
+                    ),
+                    onPressed: _openOnlineMusicBrowserDialog,
+                    icon: const Icon(Icons.public_rounded, size: 18),
+                    label: const Text(
+                      '开源在线音源 (免配置直连)',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        height: 1.2,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
                   OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(
                       minimumSize: const Size(160, 40),
@@ -8960,78 +10298,80 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                           ],
                         ),
                       ),
-                      RotationTransition(
-                        turns: _vinylController,
-                        child: Container(
-                          width: discSize,
-                          height: discSize,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            gradient: const SweepGradient(
-                              colors: [
-                                Color(0xFF111318),
-                                Color(0xFF282C37),
-                                Color(0xFF111318),
-                                Color(0xFF282C37),
-                                Color(0xFF111318),
+                      RepaintBoundary(
+                        child: RotationTransition(
+                          turns: _vinylController,
+                          child: Container(
+                            width: discSize,
+                            height: discSize,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              gradient: const SweepGradient(
+                                colors: [
+                                  Color(0xFF111318),
+                                  Color(0xFF282C37),
+                                  Color(0xFF111318),
+                                  Color(0xFF282C37),
+                                  Color(0xFF111318),
+                                ],
+                              ),
+                              border: Border.all(
+                                color: VideoPlatformTheme.accent
+                                    .withValues(alpha: 0.45),
+                                width: 3,
+                              ),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.55),
+                                  blurRadius: 20,
+                                ),
                               ],
                             ),
-                            border: Border.all(
-                              color: VideoPlatformTheme.accent
-                                  .withValues(alpha: 0.45),
-                              width: 3,
-                            ),
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.black.withValues(alpha: 0.55),
-                                blurRadius: 20,
-                              ),
-                            ],
-                          ),
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              for (final factor in const [0.88, 0.76, 0.64])
+                            child: Stack(
+                              alignment: Alignment.center,
+                              children: [
+                                for (final factor in const [0.88, 0.76, 0.64])
+                                  Container(
+                                    width: discSize * factor,
+                                    height: discSize * factor,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color:
+                                            Colors.white.withValues(alpha: 0.06),
+                                        width: 1,
+                                      ),
+                                    ),
+                                  ),
                                 Container(
-                                  width: discSize * factor,
-                                  height: discSize * factor,
+                                  width: discSize * 0.48,
+                                  height: discSize * 0.48,
                                   decoration: BoxDecoration(
                                     shape: BoxShape.circle,
                                     border: Border.all(
-                                      color:
-                                          Colors.white.withValues(alpha: 0.06),
-                                      width: 1,
+                                      color: VideoPlatformTheme.accent
+                                          .withValues(alpha: 0.75),
+                                      width: 2.5,
+                                    ),
+                                  ),
+                                  child: ClipOval(
+                                    child: _buildAlbumCoverWidget(),
+                                  ),
+                                ),
+                                Container(
+                                  width: 14,
+                                  height: 14,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: VideoPlatformTheme.bgPrimary,
+                                    border: Border.all(
+                                      color: Colors.white38,
+                                      width: 2,
                                     ),
                                   ),
                                 ),
-                              Container(
-                                width: discSize * 0.48,
-                                height: discSize * 0.48,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: VideoPlatformTheme.accent
-                                        .withValues(alpha: 0.75),
-                                    width: 2.5,
-                                  ),
-                                ),
-                                child: ClipOval(
-                                  child: _buildAlbumCoverWidget(),
-                                ),
-                              ),
-                              Container(
-                                width: 14,
-                                height: 14,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: VideoPlatformTheme.bgPrimary,
-                                  border: Border.all(
-                                    color: Colors.white38,
-                                    width: 2,
-                                  ),
-                                ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -9508,7 +10848,27 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   child:
                       count == 0
                           ? _buildEmptyPlaylistState()
-                          : const Text('未找到匹配的歌曲'),
+                          : Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Text('未找到匹配的歌曲'),
+                                if (_queueSearch.trim().isNotEmpty) ...[
+                                  const SizedBox(height: 12),
+                                  FilledButton.tonalIcon(
+                                    onPressed: () => _openQuickSearchDialog(
+                                      initialQuery: _queueSearch.trim(),
+                                    ),
+                                    icon: const Icon(
+                                      Icons.bolt_rounded,
+                                      size: 16,
+                                    ),
+                                    label: Text(
+                                      '去云端快速搜索「${_queueSearch.trim()}」',
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
                 ),
               ),
             )
@@ -9689,12 +11049,50 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
             ),
           ),
         Expanded(
-          child: ListView.separated(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            itemCount: pageItems.length,
-            separatorBuilder: (_, __) => const SizedBox(height: 4),
-            itemBuilder: (_, index) => _buildQueueTrackCard(pageItems[index]),
-          ),
+          child: pageItems.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: _ctrl.queue.isEmpty
+                        ? _buildEmptyPlaylistState()
+                        : Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '当前播放队列中未找到「${_queueSearch.trim()}」',
+                                style: TextStyle(
+                                  color: VideoPlatformTheme.textSecondary,
+                                ),
+                              ),
+                              if (_queueSearch.trim().isNotEmpty) ...[
+                                const SizedBox(height: 12),
+                                FilledButton.tonalIcon(
+                                  onPressed: () => _openQuickSearchDialog(
+                                    initialQuery: _queueSearch.trim(),
+                                  ),
+                                  icon: const Icon(
+                                    Icons.bolt_rounded,
+                                    size: 16,
+                                  ),
+                                  label: Text(
+                                    '去云端全盘秒搜「${_queueSearch.trim()}」',
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                  ),
+                )
+              : ListView.separated(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  itemCount: pageItems.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 4),
+                  itemBuilder: (_, index) =>
+                      _buildQueueTrackCard(pageItems[index]),
+                ),
         ),
       ],
     );
@@ -10640,6 +12038,2365 @@ class _AnimatedAudioSpectrumBars extends StatelessWidget {
 }
 
 // =============================================================================
+// 5b. Instant Cloud Music Quick Search Dialog (流光音乐快速搜索 · 115 / AList 秒搜即播)
+// =============================================================================
+
+class _QuickSearchRowVm {
+  final FileEntry track;
+  final String identityKey;
+  final String title;
+  final String qualityTag;
+  final String subtitleText;
+  final bool isLive;
+
+  const _QuickSearchRowVm({
+    required this.track,
+    required this.identityKey,
+    required this.title,
+    required this.qualityTag,
+    required this.subtitleText,
+    required this.isLive,
+  });
+
+  static String keyFor(FileEntry t) =>
+      '${t.mountId}::${t.path}::${t.archiveInnerPath}';
+}
+
+class CloudMusicQuickSearchDialog extends StatefulWidget {
+  final CloudMusicController controller;
+  final String initialQuery;
+  final List<SavedMusicFolderItem>? initialSources;
+
+  const CloudMusicQuickSearchDialog({
+    super.key,
+    required this.controller,
+    this.initialQuery = '',
+    this.initialSources,
+  });
+
+  @override
+  State<CloudMusicQuickSearchDialog> createState() =>
+      _CloudMusicQuickSearchDialogState();
+}
+
+class _CloudMusicQuickSearchDialogState
+    extends State<CloudMusicQuickSearchDialog> {
+  late final TextEditingController _queryCtrl;
+  final FocusNode _inputFocusNode = FocusNode();
+  late final ValueNotifier<({String key, bool isPlaying})> _playIdentityNotifier;
+  Timer? _debounceTimer;
+
+  // Scope mode: 'all' | 'online_all' | 'saved' | 'custom' | 'mount:<mountId>'
+  String _scopeMode = 'all';
+  bool _includeOnlineInAll = false;
+  List<SavedMusicFolderItem> _customSources = [];
+  bool _matchAllKeywords = false;
+  bool _deepScanArchives = false;
+
+  int _searchSeq = 0;
+  bool _isSearching = false;
+  String _progressText = '';
+  String? _errorText;
+  int _elapsedMs = 0;
+  bool _hasSearchedOnce = false;
+  List<FileEntry> _results = const [];
+  List<_QuickSearchRowVm> _rowVms = const [];
+  int _displayLimit = 200;
+  String _lastSubmittedInput = '';
+
+  CloudMusicController get _ctrl => widget.controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _queryCtrl = TextEditingController(text: widget.initialQuery);
+    final cur = _ctrl.currentTrack;
+    _playIdentityNotifier = ValueNotifier((
+      key: cur != null ? _QuickSearchRowVm.keyFor(cur) : '',
+      isPlaying: _ctrl.isPlaying,
+    ));
+    _ctrl.addListener(_onControllerPlayStateCheck);
+    if (widget.initialSources != null && widget.initialSources!.isNotEmpty) {
+      _scopeMode = 'custom';
+      _customSources = List<SavedMusicFolderItem>.of(widget.initialSources!);
+    }
+    _initMountsAndInitialQuery();
+  }
+
+  void _onControllerPlayStateCheck() {
+    final cur = _ctrl.currentTrack;
+    final next = (
+      key: cur != null ? _QuickSearchRowVm.keyFor(cur) : '',
+      isPlaying: _ctrl.isPlaying,
+    );
+    if (_playIdentityNotifier.value != next) {
+      _playIdentityNotifier.value = next;
+    }
+  }
+
+  Future<void> _initMountsAndInitialQuery() async {
+    await _ctrl.refreshAvailableMounts(force: false);
+    if (!mounted) return;
+    setState(() {});
+    if (_queryCtrl.text.trim().isNotEmpty) {
+      await _executeSearch();
+    }
+  }
+
+  @override
+  void dispose() {
+    _searchSeq++; // Immediately cancels any in-flight search loops
+    _debounceTimer?.cancel();
+    _ctrl.removeListener(_onControllerPlayStateCheck);
+    _playIdentityNotifier.dispose();
+    _queryCtrl.dispose();
+    _inputFocusNode.dispose();
+    super.dispose();
+  }
+
+  List<_QuickSearchRowVm> _buildRowVms(List<FileEntry> tracks) {
+    return List<_QuickSearchRowVm>.generate(tracks.length, (i) {
+      final track = tracks[i];
+      final meta = CloudMusicController.parseTrackMetadata(
+        track,
+        fallbackArtist: _ctrl.mountNameFor(track),
+      );
+      final loc = _ctrl.displayLocationForTrack(track);
+      final isLive = OpenMusicSourcesService.isLiveStreamTrack(track);
+      final sizePart = track.size > 0 ? ' · ${track.formattedSize}' : '';
+      return _QuickSearchRowVm(
+        track: track,
+        identityKey: _QuickSearchRowVm.keyFor(track),
+        title: meta.title,
+        qualityTag: isLive ? 'LIVE 电台' : meta.qualityTag,
+        subtitleText: '${meta.artist} · $loc$sizePart',
+        isLive: isLive,
+      );
+    }, growable: false);
+  }
+
+  void _applyResultsList(List<FileEntry> tracks, {bool resetLimit = false}) {
+    _results = tracks;
+    _rowVms = _buildRowVms(tracks);
+    if (resetLimit) {
+      _displayLimit = 200;
+    }
+  }
+
+  List<SavedMusicFolderItem>? _resolveActiveSources() {
+    if (_scopeMode == 'all') {
+      return null; // Uses buildDefaultQuickSearchSources()
+    }
+    if (_scopeMode == 'saved') {
+      return _ctrl.savedMusicFolders;
+    }
+    if (_scopeMode == 'custom') {
+      return _customSources;
+    }
+    if (_scopeMode.startsWith('mount:')) {
+      final mountId = _scopeMode.substring('mount:'.length);
+      final m = _ctrl.availableMounts.where((x) => x.id == mountId).firstOrNull;
+      if (m != null) {
+        return [
+          SavedMusicFolderItem(
+            mountId: m.id,
+            mountName: m.name,
+            sourceKind: m.kind,
+            path: m.kind == StorageSourceKind.cloud115 ? '0' : m.rootPath,
+            title: m.name,
+          ),
+        ];
+      }
+    }
+    return null;
+  }
+
+  void _cancelActiveSearch() {
+    _debounceTimer?.cancel();
+    _searchSeq++;
+    if (_isSearching && mounted) {
+      setState(() {
+        _isSearching = false;
+        _progressText = '';
+        _hasSearchedOnce = true;
+      });
+    }
+  }
+
+  void _onQueryChanged(String value) {
+    _debounceTimer?.cancel();
+    // Skip intermediate Chinese/Japanese IME Pinyin composition events to prevent lag & half-typed queries
+    final composing = _queryCtrl.value.composing;
+    if (composing.isValid && !composing.isCollapsed) {
+      return;
+    }
+
+    final trimmed = value.trim();
+    if (trimmed == _lastSubmittedInput && _hasSearchedOnce) {
+      return;
+    }
+
+    if (trimmed.isEmpty) {
+      _searchSeq++;
+      _lastSubmittedInput = '';
+      if (_isSearching ||
+          _errorText != null ||
+          _results.isNotEmpty ||
+          _hasSearchedOnce) {
+        setState(() {
+          _isSearching = false;
+          _errorText = null;
+          _applyResultsList(const [], resetLimit: true);
+          _hasSearchedOnce = false;
+        });
+      }
+      return;
+    }
+
+    // 0ms instant preview from in-memory playlists & cached folders while waiting for debounce
+    if (_scopeMode != 'online_all' &&
+        _ctrl.customDirectoryLister == null &&
+        _ctrl.customMountSearcher == null) {
+      final instantHits = _ctrl.searchInMemoryKnownTracks(
+        query: trimmed,
+        sources: _resolveActiveSources(),
+        matchAllKeywords: _matchAllKeywords,
+        includeOnline: _scopeMode == 'all' && _includeOnlineInAll,
+      );
+      if (instantHits.isNotEmpty) {
+        setState(() {
+          _errorText = null;
+          _applyResultsList(instantHits, resetLimit: true);
+        });
+      }
+    }
+
+    _debounceTimer = Timer(const Duration(milliseconds: 420), () {
+      if (!mounted) return;
+      final comp = _queryCtrl.value.composing;
+      if (comp.isValid && !comp.isCollapsed) return;
+      if (_queryCtrl.text.trim().isNotEmpty) {
+        _executeSearch();
+      }
+    });
+  }
+
+  Future<void> _executeSearch({bool forceRefresh = false}) async {
+    _debounceTimer?.cancel();
+    final query = _queryCtrl.text.trim();
+    if (query.isEmpty) {
+      setState(() {
+        _errorText = '请输入歌名、歌手人名或专辑关键词';
+      });
+      return;
+    }
+
+    _lastSubmittedInput = query;
+    final seq = ++_searchSeq;
+    final sw = Stopwatch()..start();
+
+    // Seed 0ms in-memory results immediately so the UI never flashes blank if songs are already known!
+    List<FileEntry> initialRamHits = const [];
+    if (!forceRefresh &&
+        _scopeMode != 'online_all' &&
+        _ctrl.customDirectoryLister == null &&
+        _ctrl.customMountSearcher == null) {
+      initialRamHits = _ctrl.searchInMemoryKnownTracks(
+        query: query,
+        sources: _resolveActiveSources(),
+        matchAllKeywords: _matchAllKeywords,
+        includeOnline: _scopeMode == 'all' && _includeOnlineInAll,
+      );
+    }
+
+    setState(() {
+      _isSearching = true;
+      _errorText = null;
+      _progressText = '⚡ 正在快速检索「$query」...';
+      _applyResultsList(initialRamHits, resetLimit: true);
+    });
+
+    try {
+      final List<FileEntry> matched;
+      if (_scopeMode == 'online_all') {
+        matched = await OpenMusicSourcesService.instance.searchAllOnlineSources(
+          query: query,
+          perSourceLimit: 18,
+        );
+      } else {
+        final sources = _resolveActiveSources();
+        List<FileEntry> latestLocalPartial = initialRamHits;
+        List<FileEntry> latestOnlinePartial = const [];
+
+        void pushMergedPartial() {
+          if (!mounted || seq != _searchSeq) return;
+          final merged = <FileEntry>[
+            ...latestLocalPartial,
+            ...latestOnlinePartial,
+          ];
+          if (merged.length != _results.length) {
+            setState(() {
+              _elapsedMs = sw.elapsedMilliseconds;
+              _applyResultsList(merged);
+            });
+          }
+        }
+
+        final futures = <Future<List<FileEntry>>>[
+          _ctrl.fastSearchMusicTracks(
+            query: query,
+            sources: sources,
+            matchAllKeywords: _matchAllKeywords,
+            includeSubfolders: true,
+            deepScanArchives: _deepScanArchives,
+            forceRefresh: forceRefresh,
+            isCancelled: () => !mounted || seq != _searchSeq,
+            onPartialResults: (partial) {
+              latestLocalPartial = partial;
+              pushMergedPartial();
+            },
+            onProgress: (status, count) {
+              if (mounted && seq == _searchSeq && _progressText != status) {
+                setState(() => _progressText = status);
+              }
+            },
+          ),
+          if (_scopeMode == 'all' && _includeOnlineInAll)
+            OpenMusicSourcesService.instance
+                .searchAllOnlineSources(
+                  query: query,
+                  perSourceLimit: 12,
+                )
+                .then((onlineList) {
+              latestOnlinePartial = onlineList;
+              pushMergedPartial();
+              return onlineList;
+            }),
+        ];
+        final lists = await Future.wait(futures);
+        matched = [
+          for (final l in lists) ...l,
+        ];
+      }
+      sw.stop();
+      if (!mounted || seq != _searchSeq) return;
+      setState(() {
+        _applyResultsList(matched);
+        _elapsedMs = sw.elapsedMilliseconds;
+        _isSearching = false;
+        _progressText = '';
+        _hasSearchedOnce = true;
+      });
+    } catch (e) {
+      sw.stop();
+      if (!mounted || seq != _searchSeq) return;
+      setState(() {
+        _isSearching = false;
+        _progressText = '';
+        _hasSearchedOnce = true;
+        _errorText = '$e';
+      });
+    }
+  }
+
+  Future<void> _pickCustomDirectories() async {
+    await _ctrl.refreshAvailableMounts();
+    if (!mounted) return;
+    final picked = await showDialog<List<SavedMusicFolderItem>>(
+      context: context,
+      builder: (_) => _SmartPlaylistDirectoryPickerDialog(
+        controller: _ctrl,
+        initialSelected: _customSources,
+      ),
+    );
+    if (picked != null && picked.isNotEmpty && mounted) {
+      setState(() {
+        _customSources = picked;
+        _scopeMode = 'custom';
+      });
+      if (_queryCtrl.text.trim().isNotEmpty) {
+        await _executeSearch();
+      }
+    }
+  }
+
+  Future<void> _saveResultsAsPlaylist() async {
+    if (_results.isEmpty) return;
+    final defaultName = _queryCtrl.text.trim().isNotEmpty
+        ? _queryCtrl.text.trim()
+        : '搜索精选歌单';
+    final sources =
+        _resolveActiveSources() ?? _ctrl.buildDefaultQuickSearchSources();
+    final created = await _ctrl.createPlaylistWithTracks(
+      name: defaultName,
+      tracks: _results,
+      sources: sources,
+      switchToPlaylist: true,
+      autoPlay: true,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '已保存并播放列表「${created.name}」（共 ${created.tracks.length} 首）',
+        ),
+      ),
+    );
+    Navigator.of(context).pop(true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final screenSize = MediaQuery.sizeOf(context);
+    final viewInsets = MediaQuery.viewInsetsOf(context);
+    final isMobile = screenSize.width < 760;
+    final availableHeight =
+        (screenSize.height - viewInsets.bottom - (isMobile ? 76 : 112))
+            .clamp(240.0, isMobile ? 640.0 : 680.0);
+    final has115Cookie = Local115DirectService.instance.hasLocalCookie;
+    final elapsedSecStr = (_elapsedMs / 1000.0).toStringAsFixed(2);
+    final visibleCount = math.min(_rowVms.length, _displayLimit);
+    final hasMoreRows = _rowVms.length > visibleCount;
+
+    return AlertDialog(
+      backgroundColor: VideoPlatformTheme.bgElevated,
+      insetPadding: EdgeInsets.symmetric(
+        horizontal: isMobile ? 8 : 24,
+        vertical: isMobile ? 10 : 20,
+      ),
+      titlePadding: EdgeInsets.fromLTRB(
+        isMobile ? 14 : 20,
+        isMobile ? 10 : 14,
+        isMobile ? 8 : 12,
+        4,
+      ),
+      contentPadding: EdgeInsets.fromLTRB(
+        isMobile ? 12 : 20,
+        6,
+        isMobile ? 12 : 20,
+        isMobile ? 8 : 12,
+      ),
+      actionsPadding: EdgeInsets.fromLTRB(
+        isMobile ? 12 : 20,
+        0,
+        isMobile ? 12 : 20,
+        isMobile ? 10 : 14,
+      ),
+      title: Row(
+        children: [
+          Icon(
+            Icons.bolt_rounded,
+            color: VideoPlatformTheme.accent,
+            size: isMobile ? 20 : 22,
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              isMobile
+                  ? '音乐快速搜索'
+                  : '流光音乐快速搜索 (支持 115 原生引擎 · AList · 本地秒搜)',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: isMobile ? 15 : 16,
+                fontWeight: FontWeight.w800,
+                color: VideoPlatformTheme.textPrimary,
+              ),
+            ),
+          ),
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: _queryCtrl,
+            builder: (context, val, _) {
+              if (val.text.trim().isEmpty) return const SizedBox.shrink();
+              return IconButton(
+                visualDensity: VisualDensity.compact,
+                tooltip: '强制刷新重搜',
+                onPressed: () => _executeSearch(forceRefresh: true),
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+              );
+            },
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            tooltip: '关闭',
+            onPressed: () => Navigator.of(context).pop(false),
+            icon: const Icon(Icons.close_rounded, size: 20),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: isMobile ? screenSize.width : 840,
+        height: availableHeight,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // 1. Instant Search Input Row (Zero full-dialog rebuilds on keystroke!)
+            Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: isMobile ? 38 : 42,
+                    child: ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: _queryCtrl,
+                      builder: (context, val, _) {
+                        return TextField(
+                          controller: _queryCtrl,
+                          focusNode: _inputFocusNode,
+                          autofocus: true,
+                          textInputAction: TextInputAction.search,
+                          onChanged: _onQueryChanged,
+                          onSubmitted: (_) => _executeSearch(),
+                          style: TextStyle(fontSize: isMobile ? 13 : 14),
+                          decoration: InputDecoration(
+                            hintText: isMobile
+                                ? '输入歌名、歌手名秒搜...'
+                                : '输入歌名、歌手或专辑名实时快搜 (支持空格/逗号多词搜索)...',
+                            prefixIcon:
+                                const Icon(Icons.search_rounded, size: 19),
+                            suffixIcon: val.text.isNotEmpty
+                                ? IconButton(
+                                    tooltip: '清空关键词',
+                                    icon: const Icon(
+                                      Icons.clear_rounded,
+                                      size: 16,
+                                    ),
+                                    onPressed: () {
+                                      _queryCtrl.clear();
+                                      _onQueryChanged('');
+                                      _inputFocusNode.requestFocus();
+                                    },
+                                  )
+                                : null,
+                            filled: true,
+                            fillColor: VideoPlatformTheme.bgCard,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              borderSide: BorderSide(
+                                color: VideoPlatformTheme.borderSubtle,
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (_isSearching)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: SizedBox(
+                      height: isMobile ? 38 : 42,
+                      child: OutlinedButton(
+                        style: OutlinedButton.styleFrom(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: isMobile ? 10 : 12,
+                          ),
+                        ),
+                        onPressed: _cancelActiveSearch,
+                        child: const Text(
+                          '停止',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    ),
+                  ),
+                SizedBox(
+                  height: isMobile ? 38 : 42,
+                  child: FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: isMobile ? 12 : 16,
+                      ),
+                    ),
+                    onPressed: () => _executeSearch(),
+                    icon: const Icon(Icons.search_rounded, size: 17),
+                    label: Text(
+                      isMobile ? '搜索' : '快速搜索',
+                      style: TextStyle(
+                        fontSize: isMobile ? 12.5 : 13,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+
+            // 2. Scope & Match Mode Chips Strip
+            SizedBox(
+              height: 30,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    ChoiceChip(
+                      showCheckmark: false,
+                      visualDensity: VisualDensity.compact,
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      label: Text(
+                        has115Cookie ? '⚡ 全盘快搜 (含115)' : '⚡ 全部音源快搜',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                      selected: _scopeMode == 'all',
+                      onSelected: (_) {
+                        setState(() => _scopeMode = 'all');
+                        if (_queryCtrl.text.trim().isNotEmpty) {
+                          _executeSearch();
+                        }
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    ChoiceChip(
+                      showCheckmark: false,
+                      visualDensity: VisualDensity.compact,
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      label: const Text(
+                        '🌐 开源在线音源',
+                        style: TextStyle(fontSize: 11.5),
+                      ),
+                      selected: _scopeMode == 'online_all',
+                      onSelected: (_) {
+                        setState(() => _scopeMode = 'online_all');
+                        if (_queryCtrl.text.trim().isNotEmpty) {
+                          _executeSearch();
+                        }
+                      },
+                    ),
+                    if (_scopeMode == 'all') ...[
+                      const SizedBox(width: 6),
+                      FilterChip(
+                        showCheckmark: false,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        label: const Text(
+                          '+含在线开源源',
+                          style: TextStyle(fontSize: 11),
+                        ),
+                        selected: _includeOnlineInAll,
+                        onSelected: (v) {
+                          setState(() => _includeOnlineInAll = v);
+                          if (_queryCtrl.text.trim().isNotEmpty) {
+                            _executeSearch();
+                          }
+                        },
+                      ),
+                    ],
+                    if (_ctrl.savedMusicFolders.isNotEmpty) ...[
+                      const SizedBox(width: 6),
+                      ChoiceChip(
+                        showCheckmark: false,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        label: Text(
+                          '★ 常用目录 (${_ctrl.savedMusicFolders.length})',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                        selected: _scopeMode == 'saved',
+                        onSelected: (_) {
+                          setState(() => _scopeMode = 'saved');
+                          if (_queryCtrl.text.trim().isNotEmpty) {
+                            _executeSearch();
+                          }
+                        },
+                      ),
+                    ],
+                    for (final m in _ctrl.availableMounts) ...[
+                      const SizedBox(width: 6),
+                      ChoiceChip(
+                        showCheckmark: false,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        label: Text(
+                          m.name,
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                        selected: _scopeMode == 'mount:${m.id}',
+                        onSelected: (_) {
+                          setState(() => _scopeMode = 'mount:${m.id}');
+                          if (_queryCtrl.text.trim().isNotEmpty) {
+                            _executeSearch();
+                          }
+                        },
+                      ),
+                    ],
+                    const SizedBox(width: 6),
+                    ActionChip(
+                      visualDensity: VisualDensity.compact,
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      avatar: Icon(
+                        Icons.folder_open_rounded,
+                        size: 14,
+                        color: _scopeMode == 'custom'
+                            ? VideoPlatformTheme.accent
+                            : VideoPlatformTheme.textSecondary,
+                      ),
+                      backgroundColor: _scopeMode == 'custom'
+                          ? VideoPlatformTheme.accent.withValues(alpha: 0.20)
+                          : null,
+                      side: BorderSide(
+                        color: _scopeMode == 'custom'
+                            ? VideoPlatformTheme.accent
+                            : VideoPlatformTheme.borderSubtle,
+                      ),
+                      label: Text(
+                        _scopeMode == 'custom' && _customSources.isNotEmpty
+                            ? '指定目录 (${_customSources.length})'
+                            : '指定目录...',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: _scopeMode == 'custom'
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          color: _scopeMode == 'custom'
+                              ? VideoPlatformTheme.accent
+                              : null,
+                        ),
+                      ),
+                      onPressed: _pickCustomDirectories,
+                    ),
+                    const SizedBox(width: 8),
+                    FilterChip(
+                      showCheckmark: false,
+                      visualDensity: VisualDensity.compact,
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      label: Text(
+                        _matchAllKeywords ? '多词: 同时包含' : '多词: 任一匹配',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      selected: _matchAllKeywords,
+                      onSelected: (v) {
+                        setState(() => _matchAllKeywords = v);
+                        if (_queryCtrl.text.trim().isNotEmpty) {
+                          _executeSearch();
+                        }
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    FilterChip(
+                      showCheckmark: false,
+                      visualDensity: VisualDensity.compact,
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      label: const Text(
+                        '深度扫压缩包',
+                        style: TextStyle(fontSize: 11),
+                      ),
+                      selected: _deepScanArchives,
+                      onSelected: (v) {
+                        setState(() => _deepScanArchives = v);
+                        if (_queryCtrl.text.trim().isNotEmpty) {
+                          _executeSearch();
+                        }
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (_isSearching) ...[
+              const SizedBox(height: 6),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(2),
+                child: LinearProgressIndicator(
+                  minHeight: 2.5,
+                  color: VideoPlatformTheme.accent,
+                  backgroundColor:
+                      VideoPlatformTheme.accent.withValues(alpha: 0.14),
+                ),
+              ),
+            ],
+            const SizedBox(height: 6),
+
+            // 3. Body: Progressive Results List (never blocked if partial/RAM hits exist!) / Loading / Error / Empty
+            Expanded(
+              child: _rowVms.isNotEmpty
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // Summary & Quick Actions Bar
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              _isSearching
+                                  ? '⚡ 已秒出 ${_results.length} 首歌曲 · 正在补充检索...'
+                                  : '⚡ 找到 ${_results.length} 首歌曲 · 耗时 ${elapsedSecStr}s',
+                              style: TextStyle(
+                                fontSize: isMobile ? 12 : 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: VideoPlatformTheme.accent,
+                              ),
+                            ),
+                            FilledButton.tonalIcon(
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                              ),
+                              onPressed: () async {
+                                unawaited(
+                                  _ctrl.playSearchResults(
+                                    tracks: _results,
+                                    startIndex: 0,
+                                    shuffle: false,
+                                  ),
+                                );
+                                Navigator.of(context).pop(true);
+                              },
+                              icon: const Icon(
+                                Icons.play_arrow_rounded,
+                                size: 16,
+                              ),
+                              label: const Text(
+                                '播放全部',
+                                style: TextStyle(fontSize: 11.5),
+                              ),
+                            ),
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                              ),
+                              onPressed: () async {
+                                unawaited(
+                                  _ctrl.playSearchResults(
+                                    tracks: _results,
+                                    startIndex: 0,
+                                    shuffle: true,
+                                  ),
+                                );
+                                Navigator.of(context).pop(true);
+                              },
+                              icon: const Icon(
+                                Icons.shuffle_rounded,
+                                size: 14,
+                              ),
+                              label: const Text(
+                                '随机播放',
+                                style: TextStyle(fontSize: 11.5),
+                              ),
+                            ),
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                              ),
+                              onPressed: _saveResultsAsPlaylist,
+                              icon: const Icon(
+                                Icons.playlist_add_check_rounded,
+                                size: 15,
+                              ),
+                              label: const Text(
+                                '存为歌单',
+                                style: TextStyle(fontSize: 11.5),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Expanded(
+                          child: RepaintBoundary(
+                            child: ValueListenableBuilder<
+                                ({String key, bool isPlaying})>(
+                              valueListenable: _playIdentityNotifier,
+                              builder: (context, playState, _) {
+                                return Material(
+                                  color: VideoPlatformTheme.bgCard,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(10),
+                                    side: BorderSide(
+                                      color: VideoPlatformTheme.borderSubtle,
+                                    ),
+                                  ),
+                                  clipBehavior: Clip.antiAlias,
+                                  child: ListView.builder(
+                                    itemExtent: 54,
+                                    itemCount:
+                                        visibleCount + (hasMoreRows ? 1 : 0),
+                                    itemBuilder: (context, idx) {
+                                      if (idx >= visibleCount) {
+                                        final remaining =
+                                            _rowVms.length - visibleCount;
+                                        return Center(
+                                          child: TextButton.icon(
+                                            onPressed: () {
+                                              setState(() {
+                                                _displayLimit += 250;
+                                              });
+                                            },
+                                            icon: const Icon(
+                                              Icons.expand_more_rounded,
+                                              size: 18,
+                                            ),
+                                            label: Text(
+                                              '展开其余 $remaining 首匹配歌曲',
+                                              style:
+                                                  const TextStyle(fontSize: 12),
+                                            ),
+                                          ),
+                                        );
+                                      }
+                                      final row = _rowVms[idx];
+                                      final track = row.track;
+                                      final isPlayingThis =
+                                          playState.key.isNotEmpty &&
+                                              playState.key == row.identityKey;
+
+                                      return InkWell(
+                                        onTap: () {
+                                          unawaited(
+                                            _ctrl.playSearchResults(
+                                              tracks: _results,
+                                              startIndex: idx,
+                                              shuffle: false,
+                                            ),
+                                          );
+                                        },
+                                        child: Container(
+                                          padding: EdgeInsets.symmetric(
+                                            horizontal: isMobile ? 10 : 14,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: isPlayingThis
+                                                ? VideoPlatformTheme.accent
+                                                    .withValues(alpha: 0.12)
+                                                : null,
+                                            border: Border(
+                                              bottom: BorderSide(
+                                                color: VideoPlatformTheme
+                                                    .borderSubtle,
+                                                width: 0.7,
+                                              ),
+                                            ),
+                                          ),
+                                          child: Row(
+                                            children: [
+                                              Icon(
+                                                isPlayingThis
+                                                    ? (playState.isPlaying
+                                                        ? Icons
+                                                            .graphic_eq_rounded
+                                                        : Icons
+                                                            .pause_circle_filled_rounded)
+                                                    : (row.isLive
+                                                        ? Icons.radio_rounded
+                                                        : Icons
+                                                            .play_circle_outline_rounded),
+                                                color: isPlayingThis
+                                                    ? VideoPlatformTheme.accent
+                                                    : VideoPlatformTheme
+                                                        .textSecondary,
+                                                size: 22,
+                                              ),
+                                              const SizedBox(width: 10),
+                                              Expanded(
+                                                child: Column(
+                                                  mainAxisAlignment:
+                                                      MainAxisAlignment.center,
+                                                  crossAxisAlignment:
+                                                      CrossAxisAlignment.start,
+                                                  children: [
+                                                    Row(
+                                                      children: [
+                                                        Expanded(
+                                                          child: Text(
+                                                            row.title,
+                                                            maxLines: 1,
+                                                            overflow:
+                                                                TextOverflow
+                                                                    .ellipsis,
+                                                            style: TextStyle(
+                                                              fontSize: 13,
+                                                              fontWeight:
+                                                                  isPlayingThis
+                                                                      ? FontWeight
+                                                                          .w800
+                                                                      : FontWeight
+                                                                          .w600,
+                                                              color: isPlayingThis
+                                                                  ? VideoPlatformTheme
+                                                                      .accent
+                                                                  : VideoPlatformTheme
+                                                                      .textPrimary,
+                                                            ),
+                                                          ),
+                                                        ),
+                                                        const SizedBox(
+                                                          width: 6,
+                                                        ),
+                                                        Container(
+                                                          padding:
+                                                              const EdgeInsets
+                                                                  .symmetric(
+                                                            horizontal: 5,
+                                                            vertical: 1,
+                                                          ),
+                                                          decoration:
+                                                              BoxDecoration(
+                                                            color: (row.isLive
+                                                                    ? VideoPlatformTheme
+                                                                        .success
+                                                                    : VideoPlatformTheme
+                                                                        .accent)
+                                                                .withValues(
+                                                              alpha: 0.14,
+                                                            ),
+                                                            borderRadius:
+                                                                BorderRadius
+                                                                    .circular(
+                                                              4,
+                                                            ),
+                                                          ),
+                                                          child: Text(
+                                                            row.qualityTag,
+                                                            style: TextStyle(
+                                                              fontSize: 10,
+                                                              fontWeight:
+                                                                  FontWeight
+                                                                      .w700,
+                                                              color: row.isLive
+                                                                  ? VideoPlatformTheme
+                                                                      .success
+                                                                  : VideoPlatformTheme
+                                                                      .accent,
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                    const SizedBox(height: 2),
+                                                    Text(
+                                                      row.subtitleText,
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 11,
+                                                        color:
+                                                            VideoPlatformTheme
+                                                                .textMuted,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                              const SizedBox(width: 4),
+                                              IconButton(
+                                                visualDensity:
+                                                    VisualDensity.compact,
+                                                constraints:
+                                                    const BoxConstraints(
+                                                  minWidth: 32,
+                                                  minHeight: 32,
+                                                ),
+                                                padding:
+                                                    const EdgeInsets.all(4),
+                                                tooltip: '下一首播放',
+                                                onPressed: () async {
+                                                  await _ctrl.addToQueue(
+                                                    track,
+                                                    playNext: true,
+                                                  );
+                                                  if (!context.mounted) return;
+                                                  ScaffoldMessenger.of(
+                                                    context,
+                                                  ).showSnackBar(
+                                                    SnackBar(
+                                                      duration: const Duration(
+                                                        milliseconds: 1200,
+                                                      ),
+                                                      content: Text(
+                                                        '已设为下一首播放：${row.title}',
+                                                      ),
+                                                    ),
+                                                  );
+                                                },
+                                                icon: const Icon(
+                                                  Icons.playlist_play_rounded,
+                                                  size: 19,
+                                                ),
+                                              ),
+                                              IconButton(
+                                                visualDensity:
+                                                    VisualDensity.compact,
+                                                constraints:
+                                                    const BoxConstraints(
+                                                  minWidth: 32,
+                                                  minHeight: 32,
+                                                ),
+                                                padding:
+                                                    const EdgeInsets.all(4),
+                                                tooltip: '加入当前播放队列',
+                                                onPressed: () async {
+                                                  await _ctrl.addToQueue(
+                                                    track,
+                                                    playNext: false,
+                                                  );
+                                                  if (!context.mounted) return;
+                                                  ScaffoldMessenger.of(
+                                                    context,
+                                                  ).showSnackBar(
+                                                    SnackBar(
+                                                      duration: const Duration(
+                                                        milliseconds: 1200,
+                                                      ),
+                                                      content: Text(
+                                                        '已加入播放队列：${row.title}',
+                                                      ),
+                                                    ),
+                                                  );
+                                                },
+                                                icon: const Icon(
+                                                  Icons.add_to_queue_rounded,
+                                                  size: 17,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ),
+                      ],
+                    )
+                  : (_isSearching
+                      ? Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              CircularProgressIndicator(
+                                color: VideoPlatformTheme.accent,
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                _progressText,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: VideoPlatformTheme.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      : (_errorText != null
+                          ? Center(
+                              child: Padding(
+                                padding: const EdgeInsets.all(16),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      _errorText!,
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                        color: VideoPlatformTheme.danger,
+                                      ),
+                                    ),
+                                    if (!has115Cookie) ...[
+                                      const SizedBox(height: 12),
+                                      FilledButton.icon(
+                                        onPressed: () async {
+                                          final ok =
+                                              await show115QuickLoginDialog(
+                                            context: context,
+                                            api: _ctrl.boundAppState?.api,
+                                          );
+                                          if (ok && mounted) {
+                                            setState(() {});
+                                            if (_queryCtrl.text
+                                                .trim()
+                                                .isNotEmpty) {
+                                              await _executeSearch(
+                                                forceRefresh: true,
+                                              );
+                                            }
+                                          }
+                                        },
+                                        icon: const Icon(
+                                          Icons.qr_code_scanner_rounded,
+                                          size: 16,
+                                        ),
+                                        label: const Text('扫码登录 115 网盘开启秒搜'),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            )
+                          : Center(
+                              child: Padding(
+                                padding: const EdgeInsets.all(16),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      _hasSearchedOnce
+                                          ? Icons.search_off_rounded
+                                          : Icons.library_music_rounded,
+                                      size: 40,
+                                      color: VideoPlatformTheme.textMuted
+                                          .withValues(alpha: 0.65),
+                                    ),
+                                    const SizedBox(height: 10),
+                                    Text(
+                                      _hasSearchedOnce
+                                          ? '未找到包含「${_queryCtrl.text.trim()}」的音乐文件'
+                                          : (has115Cookie
+                                              ? '直接输入歌名或歌手（如“周杰伦”、“七里香”），\n即可调用 115 网盘原生搜索接口毫秒级直达播放'
+                                              : '输入歌名或歌手即可快速检索全部音乐源；\n登录 115 网盘后支持全盘毫秒级云端搜歌'),
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                        fontSize: isMobile ? 12.5 : 13.5,
+                                        height: 1.5,
+                                        color: VideoPlatformTheme.textMuted,
+                                      ),
+                                    ),
+                                    if (!has115Cookie) ...[
+                                      const SizedBox(height: 12),
+                                      OutlinedButton.icon(
+                                        onPressed: () async {
+                                          final ok =
+                                              await show115QuickLoginDialog(
+                                            context: context,
+                                            api: _ctrl.boundAppState?.api,
+                                          );
+                                          if (ok && mounted) {
+                                            setState(() {});
+                                            if (_queryCtrl.text
+                                                .trim()
+                                                .isNotEmpty) {
+                                              await _executeSearch(
+                                                forceRefresh: true,
+                                              );
+                                            }
+                                          }
+                                        },
+                                        icon: const Icon(
+                                          Icons.qr_code_scanner_rounded,
+                                          size: 16,
+                                        ),
+                                        label: const Text('登录 115 网盘'),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ))),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('关闭'),
+        ),
+      ],
+    );
+  }
+}
+
+// =============================================================================
+// 5c. Open-Source Online Music Sources Browser & Custom Source Manager Dialog
+// =============================================================================
+
+class CloudOnlineMusicBrowserDialog extends StatefulWidget {
+  final CloudMusicController controller;
+  final String? initialSourceId;
+
+  const CloudOnlineMusicBrowserDialog({
+    super.key,
+    required this.controller,
+    this.initialSourceId,
+  });
+
+  @override
+  State<CloudOnlineMusicBrowserDialog> createState() =>
+      _CloudOnlineMusicBrowserDialogState();
+}
+
+class _CloudOnlineMusicBrowserDialogState
+    extends State<CloudOnlineMusicBrowserDialog> {
+  final TextEditingController _searchCtrl = TextEditingController();
+  late final ValueNotifier<({String key, bool isPlaying})> _playIdentityNotifier;
+  late OpenMusicSourceConfig _selectedSource;
+  String _selectedCategoryId = '';
+  bool _isAggregatedSearch = false;
+
+  int _reqSeq = 0;
+  bool _isLoading = false;
+  String? _errorText;
+  List<FileEntry> _tracks = const [];
+
+  CloudMusicController get _ctrl => widget.controller;
+  OpenMusicSourcesService get _svc => OpenMusicSourcesService.instance;
+
+  @override
+  void initState() {
+    super.initState();
+    final cur = _ctrl.currentTrack;
+    _playIdentityNotifier = ValueNotifier((
+      key: cur != null ? _QuickSearchRowVm.keyFor(cur) : '',
+      isPlaying: _ctrl.isPlaying,
+    ));
+    _ctrl.addListener(_onCtrlPlayCheck);
+    _selectedSource = (widget.initialSourceId != null
+            ? _svc.sourceById(widget.initialSourceId!)
+            : null) ??
+        OpenMusicSourcesService.builtInSources.first;
+    _selectedCategoryId = _selectedSource.categories.firstOrNull?.id ?? '';
+    _svc.addListener(_onServiceUpdated);
+    _initAndLoadDefaultCategory();
+  }
+
+  void _onCtrlPlayCheck() {
+    final cur = _ctrl.currentTrack;
+    final next = (
+      key: cur != null ? _QuickSearchRowVm.keyFor(cur) : '',
+      isPlaying: _ctrl.isPlaying,
+    );
+    if (_playIdentityNotifier.value != next) {
+      _playIdentityNotifier.value = next;
+    }
+  }
+
+  Future<void> _initAndLoadDefaultCategory() async {
+    await _svc.ensureInitialized();
+    if (!mounted) return;
+    setState(() {});
+    await _loadCategory(_selectedCategoryId);
+  }
+
+  void _onServiceUpdated() {
+    if (!mounted) return;
+    if (_svc.sourceById(_selectedSource.id) == null) {
+      _selectedSource = OpenMusicSourcesService.builtInSources.first;
+      _selectedCategoryId = _selectedSource.categories.firstOrNull?.id ?? '';
+    }
+    setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _reqSeq++;
+    _ctrl.removeListener(_onCtrlPlayCheck);
+    _playIdentityNotifier.dispose();
+    _svc.removeListener(_onServiceUpdated);
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _selectSource(OpenMusicSourceConfig src) async {
+    final firstCat = src.categories.firstOrNull?.id ?? '';
+    setState(() {
+      _selectedSource = src;
+      _selectedCategoryId = firstCat;
+      _isAggregatedSearch = false;
+      _searchCtrl.clear();
+    });
+    await _loadCategory(firstCat);
+  }
+
+  Future<void> _loadCategory(String categoryId) async {
+    final seq = ++_reqSeq;
+    setState(() {
+      _selectedCategoryId = categoryId;
+      _isAggregatedSearch = false;
+      _isLoading = true;
+      _errorText = null;
+    });
+    try {
+      final list = await _svc.browseCategory(
+        source: _selectedSource,
+        categoryId: categoryId,
+        limit: 35,
+      );
+      if (!mounted || seq != _reqSeq) return;
+      setState(() {
+        _tracks = list;
+        _isLoading = false;
+      });
+    } catch (e) {
+      if (!mounted || seq != _reqSeq) return;
+      setState(() {
+        _isLoading = false;
+        _errorText = '获取在线曲目失败：$e';
+      });
+    }
+  }
+
+  Future<void> _runSearch({required bool aggregateAll}) async {
+    final q = _searchCtrl.text.trim();
+    if (q.isEmpty) {
+      await _loadCategory(
+        _selectedCategoryId.isNotEmpty
+            ? _selectedCategoryId
+            : (_selectedSource.categories.firstOrNull?.id ?? ''),
+      );
+      return;
+    }
+    final seq = ++_reqSeq;
+    setState(() {
+      _isAggregatedSearch = aggregateAll;
+      _isLoading = true;
+      _errorText = null;
+    });
+    try {
+      final list = aggregateAll
+          ? await _svc.searchAllOnlineSources(query: q, perSourceLimit: 15)
+          : await _svc.searchSource(
+              source: _selectedSource,
+              query: q,
+              limit: 35,
+            );
+      if (!mounted || seq != _reqSeq) return;
+      setState(() {
+        _tracks = list;
+        _isLoading = false;
+      });
+    } catch (e) {
+      if (!mounted || seq != _reqSeq) return;
+      setState(() {
+        _isLoading = false;
+        _errorText = '在线搜索失败：$e';
+      });
+    }
+  }
+
+  Future<void> _openAddCustomSourceSheet() async {
+    final created = await showDialog<OpenMusicSourceConfig>(
+      context: context,
+      builder: (_) => const _AddCustomOpenMusicSourceDialog(),
+    );
+    if (created != null && mounted) {
+      await _svc.addCustomSource(created);
+      if (mounted) {
+        await _selectSource(created);
+      }
+    }
+  }
+
+  Future<void> _saveCurrentListAsPlaylist() async {
+    if (_tracks.isEmpty) return;
+    final q = _searchCtrl.text.trim();
+    final catLabel = _selectedSource.categories
+            .where((c) => c.id == _selectedCategoryId)
+            .firstOrNull
+            ?.label ??
+        _selectedSource.name;
+    final playlistName = q.isNotEmpty
+        ? '${_isAggregatedSearch ? "开源聚合" : _selectedSource.name}: $q'
+        : '${_selectedSource.name} · $catLabel';
+    final created = await _ctrl.createPlaylistWithTracks(
+      name: playlistName,
+      tracks: _tracks,
+      switchToPlaylist: true,
+      autoPlay: true,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '已导入到播放列表「${created.name}」（共 ${created.tracks.length} 首）',
+        ),
+      ),
+    );
+    Navigator.of(context).pop(true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final screenSize = MediaQuery.sizeOf(context);
+    final viewInsets = MediaQuery.viewInsetsOf(context);
+    final isMobile = screenSize.width < 760;
+    final availableHeight =
+        (screenSize.height - viewInsets.bottom - (isMobile ? 76 : 110))
+            .clamp(260.0, isMobile ? 650.0 : 700.0);
+    final sources = _svc.allSources;
+
+    return AlertDialog(
+      backgroundColor: VideoPlatformTheme.bgElevated,
+      insetPadding: EdgeInsets.symmetric(
+        horizontal: isMobile ? 8 : 24,
+        vertical: isMobile ? 10 : 20,
+      ),
+      titlePadding: EdgeInsets.fromLTRB(
+        isMobile ? 14 : 20,
+        isMobile ? 10 : 14,
+        isMobile ? 8 : 12,
+        4,
+      ),
+      contentPadding: EdgeInsets.fromLTRB(
+        isMobile ? 12 : 20,
+        6,
+        isMobile ? 12 : 20,
+        isMobile ? 8 : 12,
+      ),
+      actionsPadding: EdgeInsets.fromLTRB(
+        isMobile ? 12 : 20,
+        0,
+        isMobile ? 12 : 20,
+        isMobile ? 10 : 14,
+      ),
+      title: Row(
+        children: [
+          Icon(
+            Icons.public_rounded,
+            color: VideoPlatformTheme.success,
+            size: isMobile ? 20 : 22,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  isMobile
+                      ? '开源在线音乐馆'
+                      : '开源在线音乐直连馆 (FLAC 无损 · 热歌榜 · 全球电台 · 开源自建服)',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: isMobile ? 14.5 : 16,
+                    fontWeight: FontWeight.w800,
+                    color: VideoPlatformTheme.textPrimary,
+                  ),
+                ),
+                Text(
+                  _selectedSource.subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: VideoPlatformTheme.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          TextButton.icon(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
+            onPressed: _openAddCustomSourceSheet,
+            icon: const Icon(Icons.add_circle_outline_rounded, size: 15),
+            label: Text(
+              isMobile ? '添加源' : '添加自建音源',
+              style: const TextStyle(fontSize: 12),
+            ),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            tooltip: '关闭',
+            onPressed: () => Navigator.of(context).pop(false),
+            icon: const Icon(Icons.close_rounded, size: 20),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: isMobile ? screenSize.width : 900,
+        height: availableHeight,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // 1. Open Music Sources Strip
+            SizedBox(
+              height: 36,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final src in sources)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: InputChip(
+                          showCheckmark: false,
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                          selected: !_isAggregatedSearch &&
+                              _selectedSource.id == src.id,
+                          selectedColor: VideoPlatformTheme.accent
+                              .withValues(alpha: 0.24),
+                          avatar: Icon(
+                            src.isLiveRadio
+                                ? Icons.radio_rounded
+                                : Icons.music_note_rounded,
+                            size: 14,
+                            color: (!_isAggregatedSearch &&
+                                    _selectedSource.id == src.id)
+                                ? VideoPlatformTheme.accent
+                                : VideoPlatformTheme.textSecondary,
+                          ),
+                          label: Text(
+                            '${src.name} (${src.badge})',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: (!_isAggregatedSearch &&
+                                      _selectedSource.id == src.id)
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                            ),
+                          ),
+                          onSelected: (_) => _selectSource(src),
+                          onDeleted: src.isBuiltIn
+                              ? null
+                              : () => _svc.removeCustomSource(src.id),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+
+            // 2. Search Bar (Single Source + All Open Sources Aggregated Search)
+            Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: isMobile ? 36 : 38,
+                    child: ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: _searchCtrl,
+                      builder: (context, val, _) {
+                        return TextField(
+                          controller: _searchCtrl,
+                          textInputAction: TextInputAction.search,
+                          onSubmitted: (_) => _runSearch(aggregateAll: false),
+                          style: TextStyle(fontSize: isMobile ? 12.5 : 13),
+                          decoration: InputDecoration(
+                            hintText: _selectedSource.supportsSearch
+                                ? '在「${_selectedSource.name}」搜索歌手、歌名或风格...'
+                                : '在当前歌单中筛选曲目...',
+                            prefixIcon:
+                                const Icon(Icons.search_rounded, size: 17),
+                            suffixIcon: val.text.isNotEmpty
+                                ? IconButton(
+                                    icon: const Icon(
+                                      Icons.clear_rounded,
+                                      size: 15,
+                                    ),
+                                    onPressed: () {
+                                      _searchCtrl.clear();
+                                      _loadCategory(_selectedCategoryId);
+                                    },
+                                  )
+                                : null,
+                            filled: true,
+                            fillColor: VideoPlatformTheme.bgCard,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              borderSide: BorderSide(
+                                color: VideoPlatformTheme.borderSubtle,
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                SizedBox(
+                  height: isMobile ? 36 : 38,
+                  child: FilledButton(
+                    style: FilledButton.styleFrom(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: isMobile ? 10 : 14,
+                      ),
+                    ),
+                    onPressed: _isLoading
+                        ? null
+                        : () => _runSearch(aggregateAll: false),
+                    child: Text(
+                      isMobile ? '搜本源' : '搜索当前源',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                SizedBox(
+                  height: isMobile ? 36 : 38,
+                  child: OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: isMobile ? 10 : 12,
+                      ),
+                    ),
+                    onPressed:
+                        _isLoading ? null : () => _runSearch(aggregateAll: true),
+                    child: Text(
+                      isMobile ? '全网搜' : '聚合搜全部开源源',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+
+            // 3. Quick Category / Chart Pills
+            if (_selectedSource.categories.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              SizedBox(
+                height: 28,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (final cat in _selectedSource.categories)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: ChoiceChip(
+                            showCheckmark: false,
+                            visualDensity: VisualDensity.compact,
+                            materialTapTargetSize:
+                                MaterialTapTargetSize.shrinkWrap,
+                            label: Text(
+                              cat.label,
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                            selected: !_isAggregatedSearch &&
+                                _searchCtrl.text.trim().isEmpty &&
+                                _selectedCategoryId == cat.id,
+                            onSelected: (_) {
+                              _searchCtrl.clear();
+                              _loadCategory(cat.id);
+                            },
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 8),
+
+            // 4. Track List Body
+            Expanded(
+              child: _isLoading
+                  ? Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          CircularProgressIndicator(
+                            color: VideoPlatformTheme.accent,
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            _isAggregatedSearch
+                                ? '正在并发检索全部开源音乐源...'
+                                : '正在连接「${_selectedSource.name}」获取曲目...',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: VideoPlatformTheme.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  : (_errorText != null
+                      ? Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                _errorText!,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: VideoPlatformTheme.danger,
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              OutlinedButton.icon(
+                                onPressed: () => _searchCtrl.text.trim().isEmpty
+                                    ? _loadCategory(_selectedCategoryId)
+                                    : _runSearch(
+                                        aggregateAll: _isAggregatedSearch,
+                                      ),
+                                icon: const Icon(
+                                  Icons.refresh_rounded,
+                                  size: 16,
+                                ),
+                                label: const Text('重试'),
+                              ),
+                            ],
+                          ),
+                        )
+                      : (_tracks.isEmpty
+                          ? Center(
+                              child: Text(
+                                '暂无匹配曲目，请尝试更换关键词或切换上方其他开源音源',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: VideoPlatformTheme.textMuted,
+                                ),
+                              ),
+                            )
+                          : Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    Text(
+                                      '共 ${_tracks.length} 首在线直连曲目',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: VideoPlatformTheme.success,
+                                      ),
+                                    ),
+                                    FilledButton.tonalIcon(
+                                      style: FilledButton.styleFrom(
+                                        visualDensity: VisualDensity.compact,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 4,
+                                        ),
+                                      ),
+                                      onPressed: () {
+                                        unawaited(
+                                          _ctrl.playSearchResults(
+                                            tracks: _tracks,
+                                            startIndex: 0,
+                                            shuffle: false,
+                                          ),
+                                        );
+                                        Navigator.of(context).pop(true);
+                                      },
+                                      icon: const Icon(
+                                        Icons.play_arrow_rounded,
+                                        size: 15,
+                                      ),
+                                      label: const Text(
+                                        '顺序播放全部',
+                                        style: TextStyle(fontSize: 11.5),
+                                      ),
+                                    ),
+                                    OutlinedButton.icon(
+                                      style: OutlinedButton.styleFrom(
+                                        visualDensity: VisualDensity.compact,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 4,
+                                        ),
+                                      ),
+                                      onPressed: () {
+                                        unawaited(
+                                          _ctrl.playSearchResults(
+                                            tracks: _tracks,
+                                            startIndex: 0,
+                                            shuffle: true,
+                                          ),
+                                        );
+                                        Navigator.of(context).pop(true);
+                                      },
+                                      icon: const Icon(
+                                        Icons.shuffle_rounded,
+                                        size: 14,
+                                      ),
+                                      label: const Text(
+                                        '随机播放',
+                                        style: TextStyle(fontSize: 11.5),
+                                      ),
+                                    ),
+                                    OutlinedButton.icon(
+                                      style: OutlinedButton.styleFrom(
+                                        visualDensity: VisualDensity.compact,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 4,
+                                        ),
+                                      ),
+                                      onPressed: _saveCurrentListAsPlaylist,
+                                      icon: const Icon(
+                                        Icons.playlist_add_check_rounded,
+                                        size: 15,
+                                      ),
+                                      label: const Text(
+                                        '存为本地歌单',
+                                        style: TextStyle(fontSize: 11.5),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 6),
+                                Expanded(
+                                  child: RepaintBoundary(
+                                    child: ValueListenableBuilder<
+                                        ({String key, bool isPlaying})>(
+                                      valueListenable: _playIdentityNotifier,
+                                      builder: (context, playState, _) {
+                                        return Material(
+                                          color: VideoPlatformTheme.bgCard,
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius:
+                                                BorderRadius.circular(10),
+                                            side: BorderSide(
+                                              color:
+                                                  VideoPlatformTheme.borderSubtle,
+                                            ),
+                                          ),
+                                          clipBehavior: Clip.antiAlias,
+                                          child: ListView.builder(
+                                            itemExtent: 54,
+                                            itemCount: _tracks.length,
+                                            itemBuilder: (context, idx) {
+                                              final track = _tracks[idx];
+                                              final isPlayingThis =
+                                                  playState.key.isNotEmpty &&
+                                                  playState.key ==
+                                                      _QuickSearchRowVm.keyFor(
+                                                        track,
+                                                      );
+                                              final meta = CloudMusicController
+                                                  .parseTrackMetadata(
+                                                track,
+                                                fallbackArtist:
+                                                    _ctrl.mountNameFor(track),
+                                              );
+                                              final loc = _ctrl
+                                                  .displayLocationForTrack(track);
+                                              final isLive =
+                                                  OpenMusicSourcesService
+                                                      .isLiveStreamTrack(track);
+
+                                              return ListTile(
+                                                dense: true,
+                                                selected: isPlayingThis,
+                                                selectedTileColor:
+                                                    VideoPlatformTheme.accent
+                                                        .withValues(alpha: 0.12),
+                                                contentPadding:
+                                                    EdgeInsets.symmetric(
+                                                  horizontal: isMobile ? 10 : 14,
+                                                  vertical: 2,
+                                                ),
+                                                leading: Icon(
+                                                  isPlayingThis
+                                                      ? (playState.isPlaying
+                                                          ? Icons
+                                                              .graphic_eq_rounded
+                                                          : Icons
+                                                              .pause_circle_filled_rounded)
+                                                      : (isLive
+                                                          ? Icons.radio_rounded
+                                                          : Icons
+                                                              .play_circle_outline_rounded),
+                                                color: isPlayingThis
+                                                    ? VideoPlatformTheme.accent
+                                                    : VideoPlatformTheme
+                                                        .textSecondary,
+                                                size: 22,
+                                              ),
+                                              title: Row(
+                                                children: [
+                                                  Expanded(
+                                                    child: Text(
+                                                      meta.title,
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 13,
+                                                        fontWeight: isPlayingThis
+                                                            ? FontWeight.w800
+                                                            : FontWeight.w600,
+                                                        color: isPlayingThis
+                                                            ? VideoPlatformTheme
+                                                                .accent
+                                                            : VideoPlatformTheme
+                                                                .textPrimary,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 6),
+                                                  Container(
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                      horizontal: 5,
+                                                      vertical: 1,
+                                                    ),
+                                                    decoration: BoxDecoration(
+                                                      color: (isLive
+                                                              ? VideoPlatformTheme
+                                                                  .success
+                                                              : VideoPlatformTheme
+                                                                  .accent)
+                                                          .withValues(
+                                                              alpha: 0.15),
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                        4,
+                                                      ),
+                                                    ),
+                                                    child: Text(
+                                                      isLive
+                                                          ? 'LIVE 电台'
+                                                          : meta.qualityTag,
+                                                      style: TextStyle(
+                                                        fontSize: 10,
+                                                        fontWeight:
+                                                            FontWeight.w700,
+                                                        color: isLive
+                                                            ? VideoPlatformTheme
+                                                                .success
+                                                            : VideoPlatformTheme
+                                                                .accent,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                              subtitle: Text(
+                                                '${meta.artist} · $loc',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  color: VideoPlatformTheme
+                                                      .textMuted,
+                                                ),
+                                              ),
+                                              onTap: () {
+                                                unawaited(
+                                                  _ctrl.playSearchResults(
+                                                    tracks: _tracks,
+                                                    startIndex: idx,
+                                                    shuffle: false,
+                                                  ),
+                                                );
+                                              },
+                                              trailing: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  IconButton(
+                                                    visualDensity:
+                                                        VisualDensity.compact,
+                                                    constraints:
+                                                        const BoxConstraints(
+                                                      minWidth: 32,
+                                                      minHeight: 32,
+                                                    ),
+                                                    padding:
+                                                        const EdgeInsets.all(4),
+                                                    tooltip: '下一首播放',
+                                                    onPressed: () async {
+                                                      await _ctrl.addToQueue(
+                                                        track,
+                                                        playNext: true,
+                                                      );
+                                                      if (!context.mounted) {
+                                                        return;
+                                                      }
+                                                      ScaffoldMessenger.of(
+                                                        context,
+                                                      ).showSnackBar(
+                                                        SnackBar(
+                                                          duration:
+                                                              const Duration(
+                                                            milliseconds: 1200,
+                                                          ),
+                                                          content: Text(
+                                                            '已设为下一首播放：${meta.title}',
+                                                          ),
+                                                        ),
+                                                      );
+                                                    },
+                                                    icon: const Icon(
+                                                      Icons
+                                                          .playlist_play_rounded,
+                                                      size: 19,
+                                                    ),
+                                                  ),
+                                                  IconButton(
+                                                    visualDensity:
+                                                        VisualDensity.compact,
+                                                    constraints:
+                                                        const BoxConstraints(
+                                                      minWidth: 32,
+                                                      minHeight: 32,
+                                                    ),
+                                                    padding:
+                                                        const EdgeInsets.all(4),
+                                                    tooltip: '加入播放队列',
+                                                    onPressed: () async {
+                                                      await _ctrl.addToQueue(
+                                                        track,
+                                                        playNext: false,
+                                                      );
+                                                      if (!context.mounted) {
+                                                        return;
+                                                      }
+                                                      ScaffoldMessenger.of(
+                                                        context,
+                                                      ).showSnackBar(
+                                                        SnackBar(
+                                                          duration:
+                                                              const Duration(
+                                                            milliseconds: 1200,
+                                                          ),
+                                                          content: Text(
+                                                            '已加入播放队列：${meta.title}',
+                                                          ),
+                                                        ),
+                                                      );
+                                                    },
+                                                    icon: const Icon(
+                                                      Icons
+                                                          .add_to_queue_rounded,
+                                                      size: 17,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            );
+                                          },
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                  ),
+                                ),
+                              ],
+                            ))),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('关闭'),
+        ),
+      ],
+    );
+  }
+}
+
+class _AddCustomOpenMusicSourceDialog extends StatefulWidget {
+  const _AddCustomOpenMusicSourceDialog();
+
+  @override
+  State<_AddCustomOpenMusicSourceDialog> createState() =>
+      _AddCustomOpenMusicSourceDialogState();
+}
+
+class _AddCustomOpenMusicSourceDialogState
+    extends State<_AddCustomOpenMusicSourceDialog> {
+  OpenMusicSourceProtocol _protocol = OpenMusicSourceProtocol.customMeting;
+  final TextEditingController _nameCtrl = TextEditingController();
+  final TextEditingController _urlCtrl = TextEditingController();
+  final TextEditingController _userCtrl = TextEditingController();
+  final TextEditingController _passCtrl = TextEditingController();
+  String _metingServer = 'netease';
+  String? _error;
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _urlCtrl.dispose();
+    _userCtrl.dispose();
+    _passCtrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final url = _urlCtrl.text.trim();
+    if (url.isEmpty) {
+      setState(() => _error = '请输入接口地址或歌单 URL');
+      return;
+    }
+    if (_protocol == OpenMusicSourceProtocol.openSubsonic &&
+        (_userCtrl.text.trim().isEmpty || _passCtrl.text.isEmpty)) {
+      setState(() => _error = 'OpenSubsonic / Navidrome 需要填写用户名和密码');
+      return;
+    }
+    final name = _nameCtrl.text.trim().isNotEmpty
+        ? _nameCtrl.text.trim()
+        : _protocol.label;
+    final cfg = OpenMusicSourceConfig.fromJson({
+      'id': 'online_custom_${DateTime.now().millisecondsSinceEpoch}',
+      'name': name,
+      'subtitle': url,
+      'badge': switch (_protocol) {
+        OpenMusicSourceProtocol.openSubsonic => 'Subsonic',
+        OpenMusicSourceProtocol.customPlaylistUrl => 'M3U/JSON',
+        _ => 'Meting',
+      },
+      'protocol': _protocol.id,
+      'base_url': url,
+      'server_param': _metingServer,
+      'username': _userCtrl.text.trim(),
+      'password': _passCtrl.text,
+    });
+    Navigator.of(context).pop(cfg);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      scrollable: true,
+      backgroundColor: VideoPlatformTheme.bgElevated,
+      title: const Text('添加自定义开源音乐源'),
+      content: SizedBox(
+        width: 440,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final p in const [
+                  OpenMusicSourceProtocol.customMeting,
+                  OpenMusicSourceProtocol.openSubsonic,
+                  OpenMusicSourceProtocol.customPlaylistUrl,
+                ])
+                  ChoiceChip(
+                    showCheckmark: false,
+                    visualDensity: VisualDensity.compact,
+                    label: Text(p.label, style: const TextStyle(fontSize: 12)),
+                    selected: _protocol == p,
+                    onSelected: (_) => setState(() {
+                      _protocol = p;
+                      _error = null;
+                    }),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _nameCtrl,
+              decoration: const InputDecoration(
+                labelText: '音源名称 (可选)',
+                hintText: '例如：我的 Navidrome 音乐库 / 自建 Meting',
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _urlCtrl,
+              decoration: InputDecoration(
+                labelText: switch (_protocol) {
+                  OpenMusicSourceProtocol.openSubsonic =>
+                    'Navidrome / Gonic 服务器地址',
+                  OpenMusicSourceProtocol.customPlaylistUrl =>
+                    '在线 M3U / JSON 音乐列表链接',
+                  _ => 'Meting-API 接口地址',
+                },
+                hintText: switch (_protocol) {
+                  OpenMusicSourceProtocol.openSubsonic =>
+                    'https://music.example.com',
+                  OpenMusicSourceProtocol.customPlaylistUrl =>
+                    'https://example.com/music.m3u8 或 tracks.json',
+                  _ => 'https://your-meting.example.com/api',
+                },
+                isDense: true,
+              ),
+            ),
+            if (_protocol == OpenMusicSourceProtocol.customMeting) ...[
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 6,
+                children: [
+                  for (final item in const [
+                    ('netease', '网易云'),
+                    ('tencent', 'QQ音乐'),
+                    ('kugou', '酷狗'),
+                    ('kuwo', '酷我'),
+                    ('joox', 'JOOX'),
+                  ])
+                    ChoiceChip(
+                      showCheckmark: false,
+                      visualDensity: VisualDensity.compact,
+                      label:
+                          Text(item.$2, style: const TextStyle(fontSize: 11.5)),
+                      selected: _metingServer == item.$1,
+                      onSelected: (_) =>
+                          setState(() => _metingServer = item.$1),
+                    ),
+                ],
+              ),
+            ],
+            if (_protocol == OpenMusicSourceProtocol.openSubsonic) ...[
+              const SizedBox(height: 10),
+              TextField(
+                controller: _userCtrl,
+                decoration: const InputDecoration(
+                  labelText: '用户名',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _passCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: '密码',
+                  isDense: true,
+                ),
+              ),
+            ],
+            if (_error != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _error!,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: VideoPlatformTheme.danger,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: _submit,
+          child: const Text('添加并启用'),
+        ),
+      ],
+    );
+  }
+}
+
+// =============================================================================
 // 6. Smart Directory Search (Artist / Keyword) & AI Auto-Categorized Playlist Dialog
 // =============================================================================
 
@@ -10673,11 +14430,16 @@ class _CloudMusicSmartPlaylistDialogState
   final TextEditingController _newPlaylistNameCtrl = TextEditingController();
   bool _playlistNameManuallyEdited = false;
   bool _matchAllKeywords = false;
+  bool _deepScanArchives = false;
+  int _searchSeq = 0;
   bool _isSearchingTracks = false;
+  int _lastSearchElapsedMs = 0;
   String _searchProgressText = '';
   String? _searchError;
   List<FileEntry> _scannedAllTracks = const [];
   List<FileEntry> _matchedTracks = const [];
+  List<({String key, String title, String subtitle})> _matchedTrackVms =
+      const [];
   final Set<String> _uncheckedTrackKeys = {};
 
   // Tab 1: AI Directory Analysis & Auto-Categorized Playlists
@@ -10713,6 +14475,19 @@ class _CloudMusicSmartPlaylistDialogState
     _initDefaultSources();
   }
 
+  SavedMusicFolderItem _build115FullDriveSource() {
+    final mount115 = _ctrl.availableMounts
+        .where((m) => m.kind == StorageSourceKind.cloud115)
+        .firstOrNull;
+    return SavedMusicFolderItem(
+      mountId: mount115?.id ?? 'builtin_115',
+      mountName: mount115?.name ?? '115 网盘直连',
+      sourceKind: StorageSourceKind.cloud115,
+      path: '0',
+      title: '115 全盘',
+    );
+  }
+
   void _populateDefaultSourcesSync() {
     if (_selectedSources.isNotEmpty) return;
     if (widget.initialSources != null && widget.initialSources!.isNotEmpty) {
@@ -10722,6 +14497,8 @@ class _CloudMusicSmartPlaylistDialogState
     } else if (_ctrl.activePlaylist != null &&
         _ctrl.activePlaylist!.sources.isNotEmpty) {
       _selectedSources.addAll(_ctrl.activePlaylist!.sources);
+    } else if (Local115DirectService.instance.hasLocalCookie) {
+      _selectedSources.add(_build115FullDriveSource());
     } else if (_ctrl.availableMounts.isNotEmpty) {
       final m = _ctrl.availableMounts.first;
       _selectedSources.add(
@@ -10738,18 +14515,32 @@ class _CloudMusicSmartPlaylistDialogState
 
   Future<void> _initDefaultSources() async {
     _populateDefaultSourcesSync();
-    if (_selectedSources.isNotEmpty && _ctrl.availableMounts.isNotEmpty) {
-      return;
+    await Local115DirectService.instance.ensureInitialized();
+    if (!Local115DirectService.instance.hasLocalCookie &&
+        _ctrl.boundAppState?.api != null) {
+      await Local115DirectService.instance
+          .syncCookieFromServerIfNeeded(_ctrl.boundAppState?.api);
     }
-    await _ctrl.refreshAvailableMounts();
+    await _ctrl.refreshAvailableMounts(force: false);
     if (!mounted) return;
-    if (_selectedSources.isEmpty) {
-      setState(_populateDefaultSourcesSync);
-    }
+    setState(() {
+      if (_selectedSources.isEmpty) {
+        _populateDefaultSourcesSync();
+      } else if (widget.initialSources == null &&
+          _ctrl.savedMusicFolders.isEmpty &&
+          Local115DirectService.instance.hasLocalCookie &&
+          _selectedSources.length == 1 &&
+          _selectedSources.first.mountId == 'builtin_server') {
+        _selectedSources
+          ..clear()
+          ..add(_build115FullDriveSource());
+      }
+    });
   }
 
   @override
   void dispose() {
+    _searchSeq++;
     _keywordCtrl.dispose();
     _newPlaylistNameCtrl.dispose();
     _aiCustomInstructionCtrl.dispose();
@@ -10760,7 +14551,39 @@ class _CloudMusicSmartPlaylistDialogState
   }
 
   String _trackKey(FileEntry e) =>
-      '${e.mountId}::${e.path}::${e.archiveInnerPath}';
+      '${e.mountId}::${e.path}::${e.pickcode115}::${e.archiveInnerPath}';
+
+  void _applyMatchedTracks(List<FileEntry> tracks) {
+    _matchedTracks = tracks;
+    _matchedTrackVms = List<({String key, String title, String subtitle})>.generate(
+      tracks.length,
+      (i) {
+        final track = tracks[i];
+        final meta = CloudMusicController.parseTrackMetadata(
+          track,
+          fallbackArtist: _ctrl.mountNameFor(track),
+        );
+        final loc = _ctrl.displayLocationForTrack(track);
+        final sizePart = track.size > 0 ? ' · ${track.formattedSize}' : '';
+        return (
+          key: _trackKey(track),
+          title: meta.title,
+          subtitle: '${meta.artist} · $loc$sizePart',
+        );
+      },
+      growable: false,
+    );
+  }
+
+  void _stopKeywordSearch() {
+    _searchSeq++;
+    if (_isSearchingTracks && mounted) {
+      setState(() {
+        _isSearchingTracks = false;
+        _searchProgressText = '';
+      });
+    }
+  }
 
   Future<void> _openDirectorySelectorSheet() async {
     await _ctrl.refreshAvailableMounts();
@@ -10782,7 +14605,10 @@ class _CloudMusicSmartPlaylistDialogState
     }
   }
 
-  Future<void> _runKeywordSearchInSources({bool createImmediately = false}) async {
+  Future<void> _runKeywordSearchInSources({
+    bool createImmediately = false,
+    bool forceRefresh = false,
+  }) async {
     if (_selectedSources.isEmpty) {
       setState(() => _searchError = '请先至少选择一个要查找的音乐目录');
       return;
@@ -10793,32 +14619,67 @@ class _CloudMusicSmartPlaylistDialogState
       return;
     }
 
+    final seq = ++_searchSeq;
+    final sw = Stopwatch()..start();
+    final has115Source =
+        _selectedSources.any((s) => s.sourceKind == StorageSourceKind.cloud115);
+
+    List<FileEntry> seedHits = const [];
+    if (!forceRefresh &&
+        _ctrl.customDirectoryLister == null &&
+        _ctrl.customMountSearcher == null) {
+      seedHits = _ctrl.searchInMemoryKnownTracks(
+        query: query,
+        sources: _selectedSources,
+        matchAllKeywords: _matchAllKeywords,
+      );
+    }
+
     setState(() {
       _isSearchingTracks = true;
       _searchError = null;
-      _searchProgressText = '正在扫描所选目录中的音乐...';
+      _uncheckedTrackKeys.clear();
+      _applyMatchedTracks(seedHits);
+      if (!_playlistNameManuallyEdited ||
+          _newPlaylistNameCtrl.text.trim().isEmpty) {
+        _newPlaylistNameCtrl.text = query;
+      }
+      _searchProgressText = has115Source
+          ? '⚡ 正在通过 115 快速接口秒搜所选目录...'
+          : '⚡ 正在快速检索所选目录中的音乐...';
     });
 
     try {
-      final allTracks = await _ctrl.collectTracksFromSources(
+      final matched = await _ctrl.fastSearchMusicTracks(
         sources: _selectedSources,
+        query: query,
+        matchAllKeywords: _matchAllKeywords,
         includeSubfolders: _includeSubfolders,
+        deepScanArchives: _deepScanArchives,
+        forceRefresh: forceRefresh,
+        max115SearchPages: 4,
+        max115FolderExpansions: 8,
+        isCancelled: () => !mounted || seq != _searchSeq,
+        onPartialResults: (partial) {
+          if (!mounted || seq != _searchSeq) return;
+          if (partial.length != _matchedTracks.length) {
+            setState(() {
+              _lastSearchElapsedMs = sw.elapsedMilliseconds;
+              _applyMatchedTracks(partial);
+            });
+          }
+        },
         onProgress: (status, count) {
-          if (mounted) {
+          if (mounted && seq == _searchSeq && _searchProgressText != status) {
             setState(() => _searchProgressText = status);
           }
         },
       );
-      final matched = CloudMusicController.filterTracksByArtistOrKeywords(
-        tracks: allTracks,
-        query: query,
-        matchAllKeywords: _matchAllKeywords,
-      );
-      if (!mounted) return;
+      sw.stop();
+      if (!mounted || seq != _searchSeq) return;
       setState(() {
-        _scannedAllTracks = allTracks;
-        _matchedTracks = matched;
-        _uncheckedTrackKeys.clear();
+        _applyMatchedTracks(matched);
+        _lastSearchElapsedMs = sw.elapsedMilliseconds;
         _isSearchingTracks = false;
         _searchProgressText = '';
         if (!_playlistNameManuallyEdited ||
@@ -10826,8 +14687,7 @@ class _CloudMusicSmartPlaylistDialogState
           _newPlaylistNameCtrl.text = query;
         }
         if (matched.isEmpty) {
-          _searchError =
-              '已在所选目录共扫描 ${allTracks.length} 首歌曲，未找到包含「$query」的歌曲';
+          _searchError = '已在所选目录快速检索完毕，未找到包含「$query」的歌曲';
         }
       });
 
@@ -10835,11 +14695,12 @@ class _CloudMusicSmartPlaylistDialogState
         await _createPlaylistFromMatchedTracks(autoPlay: false);
       }
     } catch (e) {
-      if (!mounted) return;
+      sw.stop();
+      if (!mounted || seq != _searchSeq) return;
       setState(() {
         _isSearchingTracks = false;
         _searchProgressText = '';
-        _searchError = '扫描目录查找失败：$e';
+        _searchError = '目录查找失败：$e';
       });
     }
   }
@@ -11282,10 +15143,25 @@ class _CloudMusicSmartPlaylistDialogState
   }
 
   Widget _buildTargetDirectoriesCard({required bool isMobile}) {
+    final full115Item = _build115FullDriveSource();
+    final has115Mount = _ctrl.availableMounts
+            .any((m) => m.kind == StorageSourceKind.cloud115) ||
+        Local115DirectService.instance.hasLocalCookie;
+    final is115FullSelected = _selectedSources.any(
+      (s) =>
+          s.sourceKind == StorageSourceKind.cloud115 &&
+          !s.isArchive &&
+          (s.path.isEmpty || s.path == '0' || s.path == '/'),
+    );
+    final hasAny115Selected =
+        _selectedSources.any((s) => s.sourceKind == StorageSourceKind.cloud115);
+
     Widget buildSelectedChipsStrip() {
       if (_selectedSources.isEmpty) {
         return Text(
-          '尚未选择目录，请点击「选择指定目录」',
+          '尚未选择目录，请点击「选择指定目录」或开启「⚡ 115 全盘」',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontSize: 11.5,
             color: VideoPlatformTheme.danger,
@@ -11302,6 +15178,14 @@ class _CloudMusicSmartPlaylistDialogState
                 child: InputChip(
                   visualDensity: VisualDensity.compact,
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  avatar: _selectedSources[i].sourceKind ==
+                          StorageSourceKind.cloud115
+                      ? Icon(
+                          Icons.bolt_rounded,
+                          size: 14,
+                          color: VideoPlatformTheme.accent,
+                        )
+                      : null,
                   label: Text(
                     '${_selectedSources[i].mountName}: ${_selectedSources[i].title}',
                     style: const TextStyle(fontSize: 11),
@@ -11343,7 +15227,9 @@ class _CloudMusicSmartPlaylistDialogState
                 const SizedBox(width: 5),
                 Expanded(
                   child: Text(
-                    '扫描目录 (${_selectedSources.length} 个)',
+                    hasAny115Selected
+                        ? '扫描目录 (${_selectedSources.length} 个 · ⚡115秒搜)'
+                        : '扫描目录 (${_selectedSources.length} 个)',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -11392,6 +15278,30 @@ class _CloudMusicSmartPlaylistDialogState
                     color: VideoPlatformTheme.textPrimary,
                   ),
                 ),
+                if (hasAny115Selected) ...[
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: VideoPlatformTheme.accent.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: VideoPlatformTheme.accent.withValues(alpha: 0.5),
+                      ),
+                    ),
+                    child: Text(
+                      '⚡ 115快速接口已启用',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        color: VideoPlatformTheme.accent,
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(width: 8),
                 Expanded(
                   child: SizedBox(
@@ -11410,7 +15320,7 @@ class _CloudMusicSmartPlaylistDialogState
                 ),
               ],
             ),
-          if (_ctrl.savedMusicFolders.isNotEmpty) ...[
+          if (has115Mount || _ctrl.savedMusicFolders.isNotEmpty) ...[
             const SizedBox(height: 5),
             SizedBox(
               height: 28,
@@ -11425,6 +15335,44 @@ class _CloudMusicSmartPlaylistDialogState
                         color: VideoPlatformTheme.textMuted,
                       ),
                     ),
+                    if (has115Mount)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: FilterChip(
+                          showCheckmark: false,
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                          label: const Text(
+                            '⚡ 115 全盘秒搜',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          selected: is115FullSelected,
+                          onSelected: (sel) {
+                            setState(() {
+                              if (sel) {
+                                if (!is115FullSelected) {
+                                  _selectedSources.insert(0, full115Item);
+                                }
+                              } else {
+                                _selectedSources.removeWhere(
+                                  (s) =>
+                                      s.sourceKind ==
+                                          StorageSourceKind.cloud115 &&
+                                      !s.isArchive &&
+                                      (s.path.isEmpty ||
+                                          s.path == '0' ||
+                                          s.path == '/'),
+                                );
+                              }
+                              _scannedAllTracks = const [];
+                            });
+                          },
+                        ),
+                      ),
                     for (final fav in _ctrl.savedMusicFolders)
                       Padding(
                         padding: const EdgeInsets.only(right: 6),
@@ -11477,6 +15425,8 @@ class _CloudMusicSmartPlaylistDialogState
               controller: _keywordCtrl,
               style: const TextStyle(fontSize: 12.5),
               onChanged: (v) {
+                final comp = _keywordCtrl.value.composing;
+                if (comp.isValid && !comp.isCollapsed) return;
                 if (!_playlistNameManuallyEdited) {
                   _newPlaylistNameCtrl.text = v.trim();
                 }
@@ -11541,7 +15491,7 @@ class _CloudMusicSmartPlaylistDialogState
                   visualDensity: VisualDensity.compact,
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   label: const Text(
-                    '含子目录与压缩包',
+                    '含子目录',
                     style: TextStyle(fontSize: 11),
                   ),
                   selected: _includeSubfolders,
@@ -11549,6 +15499,18 @@ class _CloudMusicSmartPlaylistDialogState
                     _includeSubfolders = v;
                     _scannedAllTracks = const [];
                   }),
+                ),
+                const SizedBox(width: 6),
+                FilterChip(
+                  showCheckmark: false,
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  label: const Text(
+                    '深度扫压缩包',
+                    style: TextStyle(fontSize: 11),
+                  ),
+                  selected: _deepScanArchives,
+                  onSelected: (v) => setState(() => _deepScanArchives = v),
                 ),
               ],
             ),
@@ -11609,6 +15571,8 @@ class _CloudMusicSmartPlaylistDialogState
                   child: TextField(
                     controller: _keywordCtrl,
                     onChanged: (v) {
+                      final comp = _keywordCtrl.value.composing;
+                      if (comp.isValid && !comp.isCollapsed) return;
                       if (!_playlistNameManuallyEdited) {
                         _newPlaylistNameCtrl.text = v.trim();
                       }
@@ -11671,7 +15635,7 @@ class _CloudMusicSmartPlaylistDialogState
                 showCheckmark: false,
                 visualDensity: VisualDensity.compact,
                 label: const Text(
-                  '包含子目录与压缩包',
+                  '包含子目录',
                   style: TextStyle(fontSize: 11.5),
                 ),
                 selected: _includeSubfolders,
@@ -11679,6 +15643,16 @@ class _CloudMusicSmartPlaylistDialogState
                   _includeSubfolders = v;
                   _scannedAllTracks = const [];
                 }),
+              ),
+              FilterChip(
+                showCheckmark: false,
+                visualDensity: VisualDensity.compact,
+                label: const Text(
+                  '深度扫压缩包',
+                  style: TextStyle(fontSize: 11.5),
+                ),
+                selected: _deepScanArchives,
+                onSelected: (v) => setState(() => _deepScanArchives = v),
               ),
               FilledButton.icon(
                 onPressed: _isSearchingTracks
@@ -11698,7 +15672,7 @@ class _CloudMusicSmartPlaylistDialogState
           ),
         ],
         const SizedBox(height: 8),
-        if (_isSearchingTracks)
+        if (_isSearchingTracks && _matchedTracks.isEmpty)
           Expanded(
             child: Center(
               child: Column(
@@ -11711,11 +15685,17 @@ class _CloudMusicSmartPlaylistDialogState
                     textAlign: TextAlign.center,
                     style: TextStyle(color: VideoPlatformTheme.textSecondary),
                   ),
+                  const SizedBox(height: 10),
+                  TextButton.icon(
+                    onPressed: _stopKeywordSearch,
+                    icon: const Icon(Icons.stop_circle_outlined, size: 16),
+                    label: const Text('停止检索'),
+                  ),
                 ],
               ),
             ),
           )
-        else if (_searchError != null)
+        else if (_searchError != null && _matchedTracks.isEmpty)
           Expanded(
             child: Center(
               child: Text(
@@ -11729,7 +15709,7 @@ class _CloudMusicSmartPlaylistDialogState
           Expanded(
             child: Center(
               child: Text(
-                '输入歌手人名（如“周杰伦”、“陈奕迅”）或关键词后，点击「在指定目录中查找歌曲」即可汇总并用找到的歌曲新建播放列表',
+                '输入歌手人名（如“周杰伦”、“陈奕迅”）或关键词后，点击「在指定目录中查找歌曲」即可通过 115 快速接口秒搜并用找到的歌曲新建播放列表',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: isMobile ? 12 : 13,
@@ -11745,9 +15725,22 @@ class _CloudMusicSmartPlaylistDialogState
               children: [
                 Row(
                   children: [
+                    if (_isSearchingTracks) ...[
+                      SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: VideoPlatformTheme.accent,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
                     Expanded(
                       child: Text(
-                        '共找到 ${_matchedTracks.length} 首匹配歌曲（已选 ${_matchedTracks.length - _uncheckedTrackKeys.length} 首）',
+                        _isSearchingTracks
+                            ? '⚡ 已秒出 ${_matchedTracks.length} 首歌曲（正在继续检索其他目录...）'
+                            : '共找到 ${_matchedTracks.length} 首匹配歌曲（已选 ${_matchedTracks.length - _uncheckedTrackKeys.length} 首 · 耗时 ${(_lastSearchElapsedMs / 1000.0).toStringAsFixed(2)}s）',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -11757,6 +15750,31 @@ class _CloudMusicSmartPlaylistDialogState
                         ),
                       ),
                     ),
+                    if (_isSearchingTracks)
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        onPressed: _stopKeywordSearch,
+                        child: const Text('停止', style: TextStyle(fontSize: 12)),
+                      )
+                    else
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        constraints:
+                            const BoxConstraints(minWidth: 28, minHeight: 28),
+                        padding: const EdgeInsets.all(4),
+                        tooltip: '强制刷新重搜（忽略缓存）',
+                        onPressed: () => _runKeywordSearchInSources(
+                          createImmediately: false,
+                          forceRefresh: true,
+                        ),
+                        icon: Icon(
+                          Icons.refresh_rounded,
+                          size: 16,
+                          color: VideoPlatformTheme.textSecondary,
+                        ),
+                      ),
                     TextButton(
                       style: TextButton.styleFrom(
                         visualDensity: VisualDensity.compact,
@@ -11792,19 +15810,14 @@ class _CloudMusicSmartPlaylistDialogState
                     ),
                     clipBehavior: Clip.antiAlias,
                     child: ListView.separated(
-                      itemCount: _matchedTracks.length,
+                      itemCount: _matchedTrackVms.length,
                       separatorBuilder: (_, __) => Divider(
                         height: 1,
                         color: VideoPlatformTheme.borderSubtle,
                       ),
                       itemBuilder: (context, idx) {
-                        final track = _matchedTracks[idx];
-                        final key = _trackKey(track);
-                        final checked = !_uncheckedTrackKeys.contains(key);
-                        final meta = CloudMusicController.parseTrackMetadata(
-                          track,
-                          fallbackArtist: _ctrl.mountNameFor(track),
-                        );
+                        final vm = _matchedTrackVms[idx];
+                        final checked = !_uncheckedTrackKeys.contains(vm.key);
                         return CheckboxListTile(
                           dense: true,
                           value: checked,
@@ -11812,14 +15825,32 @@ class _CloudMusicSmartPlaylistDialogState
                           onChanged: (v) {
                             setState(() {
                               if (v == true) {
-                                _uncheckedTrackKeys.remove(key);
+                                _uncheckedTrackKeys.remove(vm.key);
                               } else {
-                                _uncheckedTrackKeys.add(key);
+                                _uncheckedTrackKeys.add(vm.key);
                               }
                             });
                           },
+                          secondary: IconButton(
+                            visualDensity: VisualDensity.compact,
+                            tooltip: '立即试听此歌曲',
+                            onPressed: () {
+                              unawaited(
+                                _ctrl.playSearchResults(
+                                  tracks: _matchedTracks,
+                                  startIndex: idx,
+                                  shuffle: false,
+                                ),
+                              );
+                            },
+                            icon: Icon(
+                              Icons.play_circle_outline_rounded,
+                              size: 20,
+                              color: VideoPlatformTheme.accent,
+                            ),
+                          ),
                           title: Text(
-                            meta.title,
+                            vm.title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
@@ -11828,7 +15859,7 @@ class _CloudMusicSmartPlaylistDialogState
                             ),
                           ),
                           subtitle: Text(
-                            '${meta.artist} · ${track.path} · ${track.formattedSize}',
+                            vm.subtitle,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -12358,7 +16389,10 @@ class _SmartPlaylistDirectoryPickerDialogState
   String _currentTitle = '根目录';
   final List<({String path, String title})> _breadcrumbs = [];
   List<FileEntry> _entries = const [];
+  List<FileEntry>? _searchedEntries;
+  final TextEditingController _dirSearchCtrl = TextEditingController();
   bool _isLoading = false;
+  bool _isSearchingDir = false;
   String? _error;
   late final List<SavedMusicFolderItem> _selected;
 
@@ -12373,8 +16407,86 @@ class _SmartPlaylistDirectoryPickerDialogState
                   .where((m) => m.id == _selected.first.mountId)
                   .firstOrNull ??
               mounts.first)
-          : mounts.first;
+          : (Local115DirectService.instance.hasLocalCookie
+              ? (mounts
+                      .where((m) => m.kind == StorageSourceKind.cloud115)
+                      .firstOrNull ??
+                  mounts.first)
+              : mounts.first);
       _selectMount(preferred);
+    }
+  }
+
+  @override
+  void dispose() {
+    _dirSearchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _runFastFolderSearch() async {
+    final mount = _activeMount;
+    final kw = _dirSearchCtrl.text.trim();
+    if (mount == null) return;
+    if (kw.isEmpty) {
+      setState(() {
+        _searchedEntries = null;
+        _isSearchingDir = false;
+      });
+      return;
+    }
+
+    setState(() {
+      _isSearchingDir = true;
+      _error = null;
+    });
+    try {
+      List<FileEntry> hits = const [];
+      if (mount.kind == StorageSourceKind.cloud115 &&
+          widget.controller.customDirectoryLister == null) {
+        final cid =
+            (_currentPath.isEmpty || _currentPath == '/') ? '0' : _currentPath;
+        hits = await Local115DirectService.instance.search115Files(
+          keyword: kw,
+          cid: cid,
+          mountId: mount.id,
+          fileType: 0,
+          showFolders: true,
+          maxPages: 2,
+          fallbackServerApi: widget.controller.boundAppState?.api,
+        );
+      } else if (mount.kind == StorageSourceKind.alist &&
+          widget.controller.customDirectoryLister == null) {
+        hits = await RemoteStorageService.instance.searchAlistFiles(
+              mount,
+              keyword: kw,
+              parentPath: _currentPath,
+              maxPages: 2,
+            ) ??
+            const [];
+      } else {
+        final lowerKw = kw.toLowerCase();
+        hits = _entries
+            .where((e) => e.name.toLowerCase().contains(lowerKw))
+            .toList();
+      }
+      if (!mounted) return;
+      final filtered = hits
+          .where((e) => e.isDir || e.isStreamableMusicArchive)
+          .toList()
+        ..sort((a, b) {
+          if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+          return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        });
+      setState(() {
+        _searchedEntries = filtered;
+        _isSearchingDir = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = '$e';
+        _isSearchingDir = false;
+      });
     }
   }
 
@@ -12384,10 +16496,12 @@ class _SmartPlaylistDirectoryPickerDialogState
       StorageSourceKind.cloud115 => '0',
       _ => mount.rootPath,
     };
+    _dirSearchCtrl.clear();
     setState(() {
       _activeMount = mount;
       _currentPath = defaultRoot;
       _currentTitle = mount.name;
+      _searchedEntries = null;
       _breadcrumbs
         ..clear()
         ..add((path: defaultRoot, title: mount.name));
@@ -12402,9 +16516,11 @@ class _SmartPlaylistDirectoryPickerDialogState
   }) async {
     final mount = _activeMount;
     if (mount == null) return;
+    _dirSearchCtrl.clear();
     setState(() {
       _isLoading = true;
       _error = null;
+      _searchedEntries = null;
       _currentPath = path;
       _currentTitle = title;
       if (pushCrumb) {
@@ -12806,17 +16922,87 @@ class _SmartPlaylistDirectoryPickerDialogState
                       ],
                     ),
                   ),
+                if (activeMount != null &&
+                    (activeMount.kind == StorageSourceKind.cloud115 ||
+                        activeMount.kind == StorageSourceKind.alist)) ...[
+                  const SizedBox(height: 6),
+                  SizedBox(
+                    height: 34,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _dirSearchCtrl,
+                            style: const TextStyle(fontSize: 12),
+                            onSubmitted: (_) => _runFastFolderSearch(),
+                            decoration: InputDecoration(
+                              hintText: activeMount.kind ==
+                                      StorageSourceKind.cloud115
+                                  ? '⚡ 输入目录名，用 115 快速接口秒搜深层文件夹...'
+                                  : '⚡ 输入目录名，通过 AList 索引快速定位文件夹...',
+                              prefixIcon: Icon(
+                                Icons.bolt_rounded,
+                                size: 16,
+                                color: VideoPlatformTheme.accent,
+                              ),
+                              suffixIcon: _searchedEntries != null
+                                  ? IconButton(
+                                      padding: EdgeInsets.zero,
+                                      visualDensity: VisualDensity.compact,
+                                      tooltip: '清除搜索返回目录列表',
+                                      onPressed: () {
+                                        _dirSearchCtrl.clear();
+                                        setState(() => _searchedEntries = null);
+                                      },
+                                      icon: const Icon(
+                                        Icons.close_rounded,
+                                        size: 15,
+                                      ),
+                                    )
+                                  : null,
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                          ),
+                          onPressed:
+                              _isSearchingDir ? null : _runFastFolderSearch,
+                          icon: const Icon(Icons.search_rounded, size: 15),
+                          label: const Text(
+                            '秒搜目录',
+                            style: TextStyle(fontSize: 11.5),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 8),
                 // 3. Directory List with independently focusable "进入目录" and "勾选目录" actions
                 Expanded(
-                  child: Material(
+                  child: Builder(
+                    builder: (context) {
+                      final activeEntries = _searchedEntries ?? _entries;
+                      return Material(
                     color: VideoPlatformTheme.bgCard,
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(8),
                       side: BorderSide(color: VideoPlatformTheme.borderSubtle),
                     ),
                     clipBehavior: Clip.antiAlias,
-                    child: _isLoading
+                    child: (_isLoading || _isSearchingDir)
                         ? const Center(child: CircularProgressIndicator())
                         : (_error != null
                             ? Center(
@@ -12885,10 +17071,12 @@ class _SmartPlaylistDirectoryPickerDialogState
                                   ),
                                 ),
                               )
-                            : (_entries.isEmpty
+                            : (activeEntries.isEmpty
                             ? Center(
                                 child: Text(
-                                  '当前目录下暂无子文件夹（可直接点击右上角「勾选当前目录」或底部「确定选择」）',
+                                  _searchedEntries != null
+                                      ? '未找到匹配「${_dirSearchCtrl.text.trim()}」的子目录（可清除搜索词返回目录列表）'
+                                      : '当前目录下暂无子文件夹（可直接点击右上角「勾选当前目录」或底部「确定选择」）',
                                   textAlign: TextAlign.center,
                                   style: TextStyle(
                                     fontSize: 12.5,
@@ -12898,13 +17086,13 @@ class _SmartPlaylistDirectoryPickerDialogState
                               )
                             : ListView.separated(
                                 padding: const EdgeInsets.all(6),
-                                itemCount: _entries.length,
+                                itemCount: activeEntries.length,
                                 separatorBuilder: (_, __) => Divider(
                                   height: 1,
                                   color: VideoPlatformTheme.borderSubtle,
                                 ),
                                 itemBuilder: (context, idx) {
-                                  final e = _entries[idx];
+                                  final e = activeEntries[idx];
                                   final item = SavedMusicFolderItem(
                                     mountId: activeMount!.id,
                                     mountName: activeMount.name,
@@ -13176,6 +17364,8 @@ class _SmartPlaylistDirectoryPickerDialogState
                                   );
                                 },
                               ))),
+                    );
+                    },
                   ),
                 ),
               ],

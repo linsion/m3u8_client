@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -27,11 +28,12 @@ class TelegramNotificationService extends ChangeNotifier {
   static const String _prefNotifySoundEnabledKey =
       'm3u8_tg_notify_sound_v1';
   static const String _prefMutedPeersKey = 'm3u8_tg_muted_peers_v1';
+  static const String _prefUnmutedPeersKey = 'm3u8_tg_unmuted_peers_v1';
   static const String _prefServerMutedPeersKey =
       'm3u8_tg_server_muted_peers_v1';
 
   static final RegExp _validPeerRegex = RegExp(
-    r'^(user|chat|channel):[1-9]\d*$',
+    r'^:?(user|chat|channel):[1-9]\d*$',
   );
   static final RegExp _rawPeerTitleRegex = RegExp(
     r'^:?(user|chat|channel):\d+$',
@@ -51,6 +53,7 @@ class TelegramNotificationService extends ChangeNotifier {
   final Map<String, TelegramNotificationItem> _pendingByKey = {};
   final Map<String, int> _seenMessageTimestamps = {};
   final Set<String> _locallyMutedPeers = {};
+  final Set<String> _locallyUnmutedPeers = {};
   final Set<String> _serverMutedPeers = {};
 
   bool _systemNotificationsEnabled = true;
@@ -130,29 +133,78 @@ class TelegramNotificationService extends ChangeNotifier {
     return sum;
   }
 
-  String _peerKey(String accountId, String peer) => '$accountId|$peer';
-  String _pendingKey(String accountId, String peer) => '$accountId\n$peer';
+  static String _normalizeAccountId(String accountId) {
+    final clean = accountId.trim();
+    return clean.isEmpty ? 'default' : clean;
+  }
+
+  static String _normalizeSavedPeerKey(String rawKey) {
+    final pipeIdx = rawKey.indexOf('|');
+    if (pipeIdx < 0) return rawKey.trim();
+    final acc = _normalizeAccountId(rawKey.substring(0, pipeIdx));
+    final peer = TelegramChat.normalizePeerIdentifier(
+      rawKey.substring(pipeIdx + 1),
+    );
+    return '$acc|$peer';
+  }
+
+  String _peerKey(String accountId, String peer) =>
+      '${_normalizeAccountId(accountId)}|${TelegramChat.normalizePeerIdentifier(peer)}';
+
+  String _pendingKey(String accountId, String peer) =>
+      '${_normalizeAccountId(accountId)}\n${TelegramChat.normalizePeerIdentifier(peer)}';
 
   bool isPeerMuted(String accountId, String peer) {
-    final key = _peerKey(accountId, peer);
-    return _locallyMutedPeers.contains(key) || _serverMutedPeers.contains(key);
+    final normPeer = TelegramChat.normalizePeerIdentifier(peer);
+    if (normPeer.isEmpty) return false;
+    final cleanAcc = _normalizeAccountId(accountId);
+    final key = '$cleanAcc|$normPeer';
+    final defaultKey = 'default|$normPeer';
+    if (_locallyUnmutedPeers.contains(key) ||
+        (cleanAcc != 'default' && _locallyUnmutedPeers.contains(defaultKey))) {
+      return false;
+    }
+    if (_locallyMutedPeers.contains(key) ||
+        _serverMutedPeers.contains(key)) {
+      return true;
+    }
+    if (cleanAcc != 'default' &&
+        (_locallyMutedPeers.contains(defaultKey) ||
+            _serverMutedPeers.contains(defaultKey))) {
+      return true;
+    }
+    return false;
   }
 
   bool isServerPeerMuted(String accountId, String peer) {
-    return _serverMutedPeers.contains(_peerKey(accountId, peer));
+    final normPeer = TelegramChat.normalizePeerIdentifier(peer);
+    if (normPeer.isEmpty) return false;
+    final cleanAcc = _normalizeAccountId(accountId);
+    final key = '$cleanAcc|$normPeer';
+    if (_locallyUnmutedPeers.contains(key)) return false;
+    if (_serverMutedPeers.contains(key)) return true;
+    if (cleanAcc != 'default' && _serverMutedPeers.contains('default|$normPeer')) {
+      return true;
+    }
+    return false;
   }
 
   void recordServerChatMuteState(
     String accountId,
     String peer,
-    bool muted,
-  ) {
-    if (peer.trim().isEmpty) return;
-    final key = _peerKey(accountId, peer);
+    bool muted, {
+    bool explicitChange = false,
+  }) {
+    final normPeer = TelegramChat.normalizePeerIdentifier(peer);
+    if (normPeer.isEmpty) return;
+    final key = _peerKey(accountId, normPeer);
     bool changed = false;
     if (muted) {
+      if (explicitChange) {
+        _locallyUnmutedPeers.remove(key);
+      }
       changed = _serverMutedPeers.add(key);
-      dismissByPeer(accountId, peer);
+      dismissByPeer(accountId, normPeer);
     } else {
       changed = _serverMutedPeers.remove(key);
     }
@@ -165,6 +217,10 @@ class TelegramNotificationService extends ChangeNotifier {
               _prefServerMutedPeersKey,
               _serverMutedPeers.toList(),
             );
+            prefs.setStringList(
+              _prefUnmutedPeersKey,
+              _locallyUnmutedPeers.toList(),
+            );
           }).catchError((_) {}),
         );
       }
@@ -172,12 +228,23 @@ class TelegramNotificationService extends ChangeNotifier {
   }
 
   Future<void> toggleLocalPeerMute(String accountId, String peer) async {
-    final key = _peerKey(accountId, peer);
-    if (_locallyMutedPeers.contains(key)) {
+    final normPeer = TelegramChat.normalizePeerIdentifier(peer);
+    if (normPeer.isEmpty) return;
+    final key = _peerKey(accountId, normPeer);
+    final defaultKey = 'default|$normPeer';
+    final currentlyMuted = isPeerMuted(accountId, normPeer);
+    if (currentlyMuted) {
       _locallyMutedPeers.remove(key);
+      _locallyMutedPeers.remove(defaultKey);
+      if (_serverMutedPeers.contains(key) ||
+          _serverMutedPeers.contains(defaultKey)) {
+        _locallyUnmutedPeers.add(key);
+      }
     } else {
+      _locallyUnmutedPeers.remove(key);
+      _locallyUnmutedPeers.remove(defaultKey);
       _locallyMutedPeers.add(key);
-      dismissByPeer(accountId, peer);
+      dismissByPeer(accountId, normPeer);
     }
     notifyListeners();
     try {
@@ -185,6 +252,10 @@ class TelegramNotificationService extends ChangeNotifier {
       await prefs.setStringList(
         _prefMutedPeersKey,
         _locallyMutedPeers.toList(),
+      );
+      await prefs.setStringList(
+        _prefUnmutedPeersKey,
+        _locallyUnmutedPeers.toList(),
       );
     } catch (_) {}
   }
@@ -201,13 +272,19 @@ class TelegramNotificationService extends ChangeNotifier {
       if (savedMuted != null) {
         _locallyMutedPeers
           ..clear()
-          ..addAll(savedMuted);
+          ..addAll(savedMuted.map(_normalizeSavedPeerKey));
+      }
+      final savedUnmuted = prefs.getStringList(_prefUnmutedPeersKey);
+      if (savedUnmuted != null) {
+        _locallyUnmutedPeers
+          ..clear()
+          ..addAll(savedUnmuted.map(_normalizeSavedPeerKey));
       }
       final savedServerMuted = prefs.getStringList(_prefServerMutedPeersKey);
       if (savedServerMuted != null) {
         _serverMutedPeers
           ..clear()
-          ..addAll(savedServerMuted);
+          ..addAll(savedServerMuted.map(_normalizeSavedPeerKey));
       }
     } catch (_) {}
 
@@ -637,15 +714,18 @@ class TelegramNotificationService extends ChangeNotifier {
     TelegramAccount account,
     TelegramNotificationEvent event,
   ) {
-    if (_validPeerRegex.hasMatch(event.peer) &&
-        (event.notificationSettingsChanged ||
-            event.newMessage ||
-            event.notificationMuted)) {
-      recordServerChatMuteState(
-        account.id,
-        event.peer,
-        event.notificationMuted,
-      );
+    final normPeer = TelegramChat.normalizePeerIdentifier(event.peer);
+    if (_validPeerRegex.hasMatch(normPeer)) {
+      if (event.notificationSettingsChanged) {
+        recordServerChatMuteState(
+          account.id,
+          normPeer,
+          event.notificationMuted,
+          explicitChange: true,
+        );
+      } else if (event.notificationMuted) {
+        recordServerChatMuteState(account.id, normPeer, true);
+      }
     }
 
     if (event.notificationSettingsChanged) {
@@ -653,7 +733,9 @@ class TelegramNotificationService extends ChangeNotifier {
           .where(
             (e) =>
                 e.value.accountId == account.id &&
-                (event.peer.isEmpty || e.value.peer == event.peer),
+                (normPeer.isEmpty ||
+                    TelegramChat.normalizePeerIdentifier(e.value.peer) ==
+                        normPeer),
           )
           .map((e) => e.key)
           .toList();
@@ -662,7 +744,7 @@ class TelegramNotificationService extends ChangeNotifier {
       }
     }
 
-    final key = _pendingKey(account.id, event.peer);
+    final key = _pendingKey(account.id, normPeer);
     if (event.readMaxId > 0) {
       final existing = _pendingByKey[key];
       if (existing != null && existing.message.id <= event.readMaxId) {
@@ -671,13 +753,13 @@ class TelegramNotificationService extends ChangeNotifier {
     }
 
     final message = event.message;
-    if (!event.newMessage || !_validPeerRegex.hasMatch(event.peer)) {
+    if (!event.newMessage || !_validPeerRegex.hasMatch(normPeer)) {
       return;
     }
     if (message == null || message.id <= 0) {
       if (!event.notificationMuted &&
-          !isPeerMuted(account.id, event.peer) &&
-          !_isReadingPeer(account.id, event.peer) &&
+          !isPeerMuted(account.id, normPeer) &&
+          !_isReadingPeer(account.id, normPeer) &&
           !Platform.environment.containsKey('FLUTTER_TEST')) {
         unawaited(_fetchAndNotifyMissingMessagePayload(account, event));
       }
@@ -709,14 +791,14 @@ class TelegramNotificationService extends ChangeNotifier {
 
     // Strictly do NOT notify for muted chats or silent messages ("那些静默的不要通知")
     if (event.notificationMuted) {
-      recordServerChatMuteState(account.id, event.peer, true);
+      recordServerChatMuteState(account.id, normPeer, true);
       dismiss(key);
       return;
     }
     if (message.silent) {
       return;
     }
-    if (isPeerMuted(account.id, event.peer)) {
+    if (isPeerMuted(account.id, normPeer)) {
       return;
     }
 
@@ -989,9 +1071,25 @@ class TelegramNotificationService extends ChangeNotifier {
     } catch (_) {}
   }
 
+  bool _notifyScheduled = false;
+
   @override
   void notifyListeners() {
     if (_disposed) return;
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.persistentCallbacks ||
+        phase == SchedulerPhase.midFrameMicrotasks) {
+      if (!_notifyScheduled) {
+        _notifyScheduled = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _notifyScheduled = false;
+          if (!_disposed) {
+            super.notifyListeners();
+          }
+        });
+      }
+      return;
+    }
     super.notifyListeners();
   }
 

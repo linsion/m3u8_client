@@ -7,6 +7,7 @@ import 'package:m3u8_client/models/models.dart';
 import 'package:m3u8_client/services/api_client.dart';
 import 'package:m3u8_client/services/local_115_direct_service.dart';
 import 'package:m3u8_client/services/remote_storage_service.dart';
+import 'package:m3u8_client/ui/widgets/cloud_music_player.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _FixtureApiClient extends Fake implements HttpClient {
@@ -327,7 +328,59 @@ void main() {
           response.write('{"state":true,"user_id":123,"userkey":"fixture"}');
         case '/uplb.115.com/4.0/initupload.php':
           response.statusCode = HttpStatus.serviceUnavailable;
+        case '/webapi.115.com/files'
+            when cid == '200' && request.uri.queryParameters['type'] == '3':
+          response.write(
+            jsonEncode({
+              'state': true,
+              'count': 2,
+              'data': [
+                {
+                  'fid': '2051',
+                  'cid': '205',
+                  'n': '01.爱在西元前.flac',
+                  'pc': 'jay_fantasy_01',
+                  's': 28000000,
+                  'ico': 'flac',
+                },
+                {
+                  'fid': '2061',
+                  'cid': '206',
+                  'n': '01.以父之名.flac',
+                  'pc': 'jay_ye_01',
+                  's': 31000000,
+                  'ico': 'flac',
+                },
+              ],
+            }),
+          );
         case '/webapi.115.com/files' when cid == '100':
+          if (request.uri.queryParameters['type'] == '3') {
+            response.write(
+              jsonEncode({
+                'state': true,
+                'count': 2,
+                'data': [
+                  {
+                    'fid': '102',
+                    'cid': '100',
+                    'n': 'Web file.flac',
+                    'pc': 'flac',
+                    's': 25000000,
+                  },
+                  {
+                    'fid': '109',
+                    'cid': '101',
+                    'n': '02.半岛铁盒.flac',
+                    'pc': 'jay_box_02',
+                    's': 26000000,
+                    'ico': 'flac',
+                  },
+                ],
+              }),
+            );
+            break;
+          }
           response.write(
             jsonEncode({
               'state': true,
@@ -339,6 +392,32 @@ void main() {
                   'n': 'Web file.flac',
                   'pc': 'flac',
                 },
+              ],
+            }),
+          );
+        case '/webapi.115.com/files/search'
+            when request.uri.queryParameters['search_value'] == '周杰伦':
+          final reqType = request.uri.queryParameters['type'] ?? '0';
+          response.write(
+            jsonEncode({
+              'state': true,
+              'count': reqType == '3' ? 1 : 2,
+              'data': [
+                {
+                  'fid': '501',
+                  'cid': '500',
+                  'dp': '无损音乐/华语流行',
+                  'n': '周杰伦 - 晴天.flac',
+                  's': 31457280,
+                  'pc': 'jay_qingtian_pc',
+                  'ico': 'flac',
+                },
+                if (reqType != '3')
+                  {
+                    'cid': '100',
+                    'pid': cid ?? '0',
+                    'n': '周杰伦专辑合集',
+                  },
               ],
             }),
           );
@@ -700,6 +779,97 @@ void main() {
           'downloads/tg_1795883657748098787_母上攻略第二季6.mp4.mp4',
         ),
         'downloads/tg_1795883657748098787_母上攻略第二季6.mp4',
+      );
+    },
+  );
+
+  test(
+    'search115Files queries native 115 /files/search index and decodes both audio files and matching folders',
+    () async {
+      final audioOnly = await service.search115Files(
+        keyword: '周杰伦',
+        cid: '0',
+        fileType: 3,
+        showFolders: false,
+      );
+      expect(audioOnly, hasLength(1));
+      expect(audioOnly.single.name, '周杰伦 - 晴天.flac');
+      expect(audioOnly.single.isAudio, isTrue);
+      expect(audioOnly.single.pickcode115, 'jay_qingtian_pc');
+      expect(service.folderNameChainForCid('500'), '无损音乐/华语流行');
+
+      final withFolders = await service.search115Files(
+        keyword: '周杰伦',
+        cid: '0',
+        fileType: 0,
+        showFolders: true,
+      );
+      expect(withFolders, hasLength(2));
+      expect(withFolders.where((e) => e.isDir).single.name, '周杰伦专辑合集');
+      expect(withFolders.where((e) => e.isDir).single.cid115, '100');
+      expect(service.folderNameChainForCid('100'), '周杰伦专辑合集');
+    },
+  );
+
+  test(
+    '目录搜歌建表 (searchSourcesAndCreatePlaylist & collectTracksFromSources) uses 115 fast /files/search and type=3 subtree index including nested album tracks',
+    () async {
+      await service.saveCookie(accountCookie);
+      service.clear115SearchCache();
+
+      // 1. Direct subtree fast audio index (`webapi.115.com/files?cid=200&type=3`)
+      final subtreeTracks = await service.list115FilesByTypeFast(
+        cid: '200',
+        fileType: 3,
+        folderHintName: '周杰伦无损全集',
+      );
+      expect(
+        subtreeTracks.map((t) => t.name).toList(),
+        ['01.爱在西元前.flac', '01.以父之名.flac'],
+      );
+      expect(service.folderNameChainForCid('205'), '周杰伦无损全集');
+
+      // 2. `searchSourcesAndCreatePlaylist` on a 115 directory uses `/files/search` + `type=3` subtree expansion
+      // so both direct match (`周杰伦 - 晴天.flac`) AND nested album tracks inside matched folder `周杰伦专辑合集` (`cid=100` -> `02.半岛铁盒.flac`) are included!
+      final controller = CloudMusicController();
+      controller.invalidateMusicSearchCache();
+      const dir115 = SavedMusicFolderItem(
+        mountId: 'builtin_115',
+        mountName: '115 网盘直连',
+        sourceKind: StorageSourceKind.cloud115,
+        path: '0',
+        title: '115 全盘',
+      );
+      final pl = await controller.searchSourcesAndCreatePlaylist(
+        sources: const [dir115],
+        query: '周杰伦',
+        playlistName: '115周杰伦秒搜歌单',
+        switchToPlaylist: false,
+        autoPlay: false,
+      );
+      expect(pl, isNotNull);
+      expect(pl!.name, '115周杰伦秒搜歌单');
+      expect(
+        pl.tracks.map((t) => t.name),
+        containsAll(['周杰伦 - 晴天.flac', '02.半岛铁盒.flac']),
+      );
+
+      // 3. `collectTracksFromSources` on a 115 folder uses fast `type=3` subtree API instead of crawling subfolders
+      const subDir115 = SavedMusicFolderItem(
+        mountId: 'builtin_115',
+        mountName: '115 网盘直连',
+        sourceKind: StorageSourceKind.cloud115,
+        path: '200',
+        title: '周杰伦无损全集',
+      );
+      final collected = await controller.collectTracksFromSources(
+        sources: const [subDir115],
+        includeSubfolders: true,
+        includeArchives: false,
+      );
+      expect(
+        collected.map((t) => t.name).toList(),
+        ['01.爱在西元前.flac', '01.以父之名.flac'],
       );
     },
   );
