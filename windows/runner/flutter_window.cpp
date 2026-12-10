@@ -38,6 +38,17 @@ constexpr UINT kWmFilesDropped = WM_APP + 0x42;
 constexpr UINT kWmPickFilesDone = WM_APP + 0x43;
 constexpr UINT kWmLocalPtyOutput = WM_APP + 0x44;
 constexpr UINT kWmLocalPtyExit = WM_APP + 0x45;
+constexpr UINT kWmDesktopCaptureDone = WM_APP + 0x46;
+
+struct DesktopCaptureResultPayload {
+  std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result;
+  bool ok = false;
+  std::vector<uint8_t> jpeg_bytes;
+  int width = 1280;
+  int height = 720;
+  double cursor_x = 0.5;
+  double cursor_y = 0.5;
+};
 
 using WinPtyHandle = void*;
 using PFN_CreatePseudoConsole =
@@ -645,8 +656,13 @@ bool CaptureWinDesktopJpegBytes(int max_width,
     return false;
   }
   HGDIOBJ old_obj = ::SelectObject(mem_dc, bmp);
-  ::SetStretchBltMode(mem_dc, HALFTONE);
-  ::SetBrushOrgEx(mem_dc, 0, 0, nullptr);
+  // COLORONCOLOR is ~10x faster than HALFTONE on 1080p/4K screens (3-4ms vs 40-60ms)
+  if (quality >= 84 && (dst_w < src_w || dst_h < src_h)) {
+    ::SetStretchBltMode(mem_dc, HALFTONE);
+    ::SetBrushOrgEx(mem_dc, 0, 0, nullptr);
+  } else {
+    ::SetStretchBltMode(mem_dc, COLORONCOLOR);
+  }
   BOOL blt_ok = ::StretchBlt(mem_dc, 0, 0, dst_w, dst_h, screen_dc, 0, 0,
                              src_w, src_h, SRCCOPY | CAPTUREBLT);
 
@@ -786,6 +802,19 @@ bool InjectWinDesktopMouse(const std::string& type,
   if (type == "right_click") {
     send_mouse_flags(MOUSEEVENTF_RIGHTDOWN);
     send_mouse_flags(MOUSEEVENTF_RIGHTUP);
+    return true;
+  }
+  if (type == "right_down") {
+    send_mouse_flags(MOUSEEVENTF_RIGHTDOWN);
+    return true;
+  }
+  if (type == "right_up") {
+    send_mouse_flags(MOUSEEVENTF_RIGHTUP);
+    return true;
+  }
+  if (type == "middle_click") {
+    send_mouse_flags(MOUSEEVENTF_MIDDLEDOWN);
+    send_mouse_flags(MOUSEEVENTF_MIDDLEUP);
     return true;
   }
   if (type == "scroll") {
@@ -1220,29 +1249,24 @@ bool FlutterWindow::OnCreate() {
               }
             }
           }
-          std::vector<uint8_t> jpeg_bytes;
-          int out_w = 1280;
-          int out_h = 720;
-          double out_cx = 0.5;
-          double out_cy = 0.5;
-          if (CaptureWinDesktopJpegBytes(max_width, quality, &jpeg_bytes,
-                                         &out_w, &out_h, &out_cx, &out_cy) &&
-              !jpeg_bytes.empty()) {
-            flutter::EncodableMap resp;
-            resp[flutter::EncodableValue("bytes")] =
-                flutter::EncodableValue(std::move(jpeg_bytes));
-            resp[flutter::EncodableValue("width")] =
-                flutter::EncodableValue(out_w);
-            resp[flutter::EncodableValue("height")] =
-                flutter::EncodableValue(out_h);
-            resp[flutter::EncodableValue("cursorX")] =
-                flutter::EncodableValue(out_cx);
-            resp[flutter::EncodableValue("cursorY")] =
-                flutter::EncodableValue(out_cy);
-            result->Success(flutter::EncodableValue(resp));
-          } else {
-            result->Success(flutter::EncodableValue());
-          }
+          HWND target_hwnd = GetHandle();
+          auto alive_flag = window_alive_;
+          auto* payload = new DesktopCaptureResultPayload();
+          payload->result = std::move(result);
+          std::thread([target_hwnd, alive_flag, max_width, quality, payload]() {
+            payload->ok = CaptureWinDesktopJpegBytes(
+                max_width, quality, &payload->jpeg_bytes, &payload->width,
+                &payload->height, &payload->cursor_x, &payload->cursor_y) &&
+                !payload->jpeg_bytes.empty();
+            if (alive_flag && alive_flag->load() && target_hwnd &&
+                ::IsWindow(target_hwnd)) {
+              if (::PostMessageW(target_hwnd, kWmDesktopCaptureDone, 0,
+                                 reinterpret_cast<LPARAM>(payload))) {
+                return;
+              }
+            }
+            delete payload;
+          }).detach();
           return;
         }
         if (call.method_name() == "injectDesktopMouseEvent") {
@@ -1956,6 +1980,32 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     if (payload) {
       if (payload->result) {
         payload->result->Success(flutter::EncodableValue(payload->items));
+      }
+      delete payload;
+    }
+    return 0;
+  }
+
+  if (message == kWmDesktopCaptureDone) {
+    auto* payload = reinterpret_cast<DesktopCaptureResultPayload*>(lparam);
+    if (payload) {
+      if (payload->result) {
+        if (payload->ok && !payload->jpeg_bytes.empty()) {
+          flutter::EncodableMap resp;
+          resp[flutter::EncodableValue("bytes")] =
+              flutter::EncodableValue(std::move(payload->jpeg_bytes));
+          resp[flutter::EncodableValue("width")] =
+              flutter::EncodableValue(payload->width);
+          resp[flutter::EncodableValue("height")] =
+              flutter::EncodableValue(payload->height);
+          resp[flutter::EncodableValue("cursorX")] =
+              flutter::EncodableValue(payload->cursor_x);
+          resp[flutter::EncodableValue("cursorY")] =
+              flutter::EncodableValue(payload->cursor_y);
+          payload->result->Success(flutter::EncodableValue(resp));
+        } else {
+          payload->result->Success(flutter::EncodableValue());
+        }
       }
       delete payload;
     }

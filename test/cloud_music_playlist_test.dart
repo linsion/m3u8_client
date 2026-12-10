@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:m3u8_client/models/models.dart';
 import 'package:m3u8_client/services/open_music_sources_service.dart';
@@ -139,10 +141,7 @@ void main() {
       },
     );
 
-    await controller.switchAndPlayPlaylist(
-      'default_playlist',
-      autoPlay: false,
-    );
+    await controller.switchAndPlayPlaylist('default_playlist', autoPlay: false);
     await tester.pumpAndSettle();
     expect(controller.queue.single.name, 'Blue Sky.mp3');
 
@@ -300,10 +299,10 @@ void main() {
       );
       expect(jayPlaylist, isNotNull);
       expect(jayPlaylist!.name, '周杰伦专场');
-      expect(
-        jayPlaylist.tracks.map((t) => t.name).toList(),
-        ['01. 七里香.flac', '02. 夜曲.flac'],
-      );
+      expect(jayPlaylist.tracks.map((t) => t.name).toList(), [
+        '01. 七里香.flac',
+        '02. 夜曲.flac',
+      ]);
       expect(controller.activePlaylistId, jayPlaylist.id);
 
       // 4. Test searching the specified directory by keyword ('粤语') via CloudMusicSmartPlaylistDialog UI
@@ -494,11 +493,12 @@ void main() {
 
       final controller = CloudMusicController(
         appState: appState,
-        endpointResolver: (entry) async => (
-          url: 'file:///tmp/${entry.name}',
-          headers: const <String, String>{},
-          subtitle: '115 网盘直连',
-        ),
+        endpointResolver:
+            (entry) async => (
+              url: 'file:///tmp/${entry.name}',
+              headers: const <String, String>{},
+              subtitle: '115 网盘直连',
+            ),
       );
       await controller.stopAndClose();
 
@@ -587,10 +587,10 @@ void main() {
       );
       expect(nativeSearchCalls, ['builtin_server:/音乐库:周杰伦']);
       expect(crawledFolders, ['/音乐库/周杰伦']);
-      expect(
-        hits.map((t) => t.name).toList(),
-        ['周杰伦 - 晴天.flac', '01. 夜曲.flac'],
-      );
+      expect(hits.map((t) => t.name).toList(), [
+        '周杰伦 - 晴天.flac',
+        '01. 夜曲.flac',
+      ]);
 
       // 2. Test Desktop Music Hall -> Quick Search button -> live search -> instant play & save playlist
       tester.view.devicePixelRatio = 1;
@@ -822,10 +822,7 @@ void main() {
 
       // 1. JOOX FLAC + Cover + LRC + CloudMusicController.resolveEntryEndpoint
       final jooxSrc = svc.sourceById('online_gd_joox')!;
-      final jooxTracks = await svc.searchSource(
-        source: jooxSrc,
-        query: '周杰伦',
-      );
+      final jooxTracks = await svc.searchSource(source: jooxSrc, query: '周杰伦');
       expect(jooxTracks, hasLength(1));
       expect(jooxTracks.first.name, '周杰伦 - 七里香.flac');
       expect(OpenMusicSourcesService.isOnlineTrack(jooxTracks.first), isTrue);
@@ -839,10 +836,7 @@ void main() {
         await svc.resolveTrackCoverUrl(jooxTracks.first),
         'https://cdn.example.com/covers/jx_99_500.jpg',
       );
-      expect(
-        await svc.fetchTrackRawLrc(jooxTracks.first),
-        contains('窗外的麻雀'),
-      );
+      expect(await svc.fetchTrackRawLrc(jooxTracks.first), contains('窗外的麻雀'));
 
       // 2. Radio Browser FLAC Live Station & SomaFM
       final rbTracks = await svc.browseCategory(
@@ -851,7 +845,10 @@ void main() {
       );
       expect(rbTracks, hasLength(1));
       expect(OpenMusicSourcesService.isLiveStreamTrack(rbTracks.first), isTrue);
-      expect(rbTracks.first.rawDownloadUrl, 'https://stream.radioparadise.com/flac');
+      expect(
+        rbTracks.first.rawDownloadUrl,
+        'https://stream.radioparadise.com/flac',
+      );
 
       final somaTracks = await svc.browseCategory(
         source: svc.sourceById('online_somafm')!,
@@ -901,7 +898,10 @@ void main() {
       expect(subTracks, hasLength(1));
       expect(subTracks.first.name, '蔡琴 - 渡口.flac');
       final subStream = await controller.resolveEntryEndpoint(subTracks.first);
-      expect(subStream.url, contains('https://navidrome.example.com/rest/stream.view'));
+      expect(
+        subStream.url,
+        contains('https://navidrome.example.com/rest/stream.view'),
+      );
       expect(subStream.url, contains('id=sub_77'));
 
       final m3uCfg = OpenMusicSourceConfig.fromJson({
@@ -987,11 +987,12 @@ void main() {
       addTearDown(appState.dispose);
       final controller = CloudMusicController(
         appState: appState,
-        endpointResolver: (entry) async => (
-          url: 'file:///tmp/${entry.name}',
-          headers: const <String, String>{},
-          subtitle: '在线测试直连',
-        ),
+        endpointResolver:
+            (entry) async => (
+              url: 'file:///tmp/${entry.name}',
+              headers: const <String, String>{},
+              subtitle: '在线测试直连',
+            ),
       );
       addTearDown(() => controller.customEndpointResolver = null);
       await controller.stopAndClose();
@@ -1044,7 +1045,10 @@ void main() {
         matching: find.byType(TextField),
       );
       await tester.enterText(addFields.at(0), '吉卜力无损单');
-      await tester.enterText(addFields.at(1), 'https://demo.example.com/list.json');
+      await tester.enterText(
+        addFields.at(1),
+        'https://demo.example.com/list.json',
+      );
       await tester.tap(find.text('添加并启用'));
       await tester.pumpAndSettle();
       expect(find.text('天空之城'), findsOneWidget);
@@ -1064,12 +1068,13 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           theme: ThemeData.dark(),
-          builder: (context, child) => MediaQuery(
-            data: MediaQuery.of(context).copyWith(
-              textScaler: const TextScaler.linear(1.25),
-            ),
-            child: child!,
-          ),
+          builder:
+              (context, child) => MediaQuery(
+                data: MediaQuery.of(
+                  context,
+                ).copyWith(textScaler: const TextScaler.linear(1.25)),
+                child: child!,
+              ),
           home: Scaffold(
             body: CloudMusicHallBody(
               controller: controller,
@@ -1180,10 +1185,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
 
       expect(
-        find.descendant(
-          of: find.byType(ListView),
-          matching: find.text('富士山下'),
-        ),
+        find.descendant(of: find.byType(ListView), matching: find.text('富士山下')),
         findsOneWidget,
       );
       expect(find.textContaining('已秒出 1 首歌曲'), findsOneWidget);
@@ -1194,10 +1196,7 @@ void main() {
       await tester.pump();
       expect(find.text('停止'), findsNothing);
       expect(
-        find.descendant(
-          of: find.byType(ListView),
-          matching: find.text('富士山下'),
-        ),
+        find.descendant(of: find.byType(ListView), matching: find.text('富士山下')),
         findsOneWidget,
       );
       expect(tester.takeException(), isNull);
@@ -1308,6 +1307,455 @@ void main() {
       expect(controller.activePlaylistName, '周杰伦');
       expect(controller.queue.single.pickcode115, 'pc_yequ');
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  test(
+    'JOOX lossless source recovers seamlessly when GDStudio is blocked (403) using JOOX official charts/singer API + 2000k FLAC direct stream, LRC, and HD covers',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final svc = OpenMusicSourcesService.instance;
+      svc.resetForTesting();
+      addTearDown(svc.resetForTesting);
+
+      svc.customHttpGetText = (uri, {headers}) async {
+        final host = uri.host;
+        final path = uri.path;
+        final q = uri.queryParameters;
+
+        // Simulate GDStudio blocked by Cloudflare 403
+        if (host == 'music-api.gdstudio.xyz') {
+          throw HttpException('HTTP 403', uri: uri);
+        }
+
+        // Official JOOX HK Toplist API (`api.joox.com`)
+        if (host == 'api.joox.com' &&
+            path == '/web-fcgi-bin/web_toplist_detail') {
+          return jsonEncode({
+            'code': 0,
+            'listName': '粵語熱播榜',
+            'songlist': [
+              {
+                'songid': 'joox_hk_01',
+                'name': '富士山下',
+                'artist': '陈奕迅',
+                'albumname': 'What\'s Going On',
+                'albumurl': 'https://image.joox.com/JOOXcover/0/fuji/1000',
+                'kbps_map': '{"320":9800000,"flac":45200000}',
+              },
+            ],
+          });
+        }
+
+        // Official JOOX Singer Search + Singer Song List + Base64 LRC
+        if (host == 'api.joox.com' && path == '/web-fcgi-bin/web_search') {
+          return jsonEncode({'code': -2, 'dinfo1': '4558', 'direct': 1});
+        }
+        if (host == 'api.joox.com' &&
+            path == '/web-fcgi-bin/web_album_singer') {
+          return jsonEncode({
+            'code': 0,
+            'songlist': [
+              {
+                'songid': 'joox_jay_01',
+                'songname': base64Encode(utf8.encode('告白气球')),
+                'singername': base64Encode(utf8.encode('周杰伦')),
+                'albumname': base64Encode(utf8.encode('周杰伦的床边故事')),
+                'albummid': 'https://image.joox.com/JOOXcover/0/bedtime/1000',
+              },
+            ],
+          });
+        }
+        if (host == 'api.joox.com' && path == '/web-fcgi-bin/web_lyric') {
+          final b64Lrc = base64Encode(
+            utf8.encode('[00:00.00]告白气球 - 周杰伦\n[00:23.59]塞纳河畔 左岸的咖啡'),
+          );
+          return 'MusicJsonCallback({"code":0,"lyric":"$b64Lrc"})';
+        }
+
+        // Lossless 2000k FLAC Direct Catalog (`search.kuwo.cn/r.s` single-quoted JSON!)
+        if (host == 'search.kuwo.cn' && path == '/r.s') {
+          final pn = int.tryParse(q['pn'] ?? '0') ?? 0;
+          if (pn == 0) {
+            return "{'HIT':'3600','abslist':["
+                "{'DC_TARGETID':'228908','SONGNAME':'晴天','ARTIST':'周杰伦','ALBUM':'叶惠美','DURATION':'269','MINFO':'level:ff,bitrate:2000,format:flac,size:29.5Mb','FORMATS':'ALFLAC|MP3H'},"
+                "{'DC_TARGETID':'80403','SONGNAME':'富士山下-《爱情转移》粤语版','ARTIST':'陈奕迅','ALBUM':'What&apos;s&nbsp;Going&nbsp;On','DURATION':'259','MINFO':'level:ff,bitrate:2000,format:flac,size:26.1Mb','FORMATS':'ALFLAC'}"
+                "]}";
+          }
+          return "{'HIT':'3600','abslist':["
+              "{'DC_TARGETID':'324244','SONGNAME':'青花瓷','ARTIST':'周杰伦','ALBUM':'我很忙','DURATION':'239','MINFO':'level:ff,bitrate:2000,format:flac,size:25.8Mb','FORMATS':'ALFLAC'}"
+              "]}";
+        }
+
+        // Lossless 2000k FLAC Stream Resolver (`nmobi.kuwo.cn`)
+        if (host == 'nmobi.kuwo.cn' && path == '/mobi.s') {
+          final rid = q['rid'] ?? '';
+          return jsonEncode({
+            'code': 200,
+            'data': {
+              'bitrate': 2000,
+              'duration': 269,
+              'format': 'flac',
+              'url': 'http://kw-er.kuwo.cn/lossless/$rid.flac',
+            },
+          });
+        }
+
+        // Cover & Timestamped LRC (`m.kuwo.cn`)
+        if (host == 'm.kuwo.cn' && path == '/newh5/singles/songinfoandlrc') {
+          return jsonEncode({
+            'data': {
+              'songinfo': {
+                'pic': 'http://img1.kwcdn.kuwo.cn/star/albumcover/240/jay.jpg',
+              },
+              'lrclist': [
+                {'time': '0.0', 'lineLyric': '晴天 - 周杰伦'},
+                {'time': '28.5', 'lineLyric': '故事的小黄花 从出生那年就飘着'},
+              ],
+            },
+          });
+        }
+
+        return '[]';
+      };
+
+      final jooxSrc = svc.sourceById('online_gd_joox')!;
+
+      // 1. Search / Category browse succeeds despite GDStudio 403, merging Lossless FLAC + JOOX Official!
+      final page1 = await svc.searchSource(
+        source: jooxSrc,
+        query: '周杰伦',
+        page: 1,
+      );
+      expect(page1.length, greaterThanOrEqualTo(2));
+      expect(page1.any((e) => e.name == '周杰伦 - 晴天.flac'), isTrue);
+      expect(page1.any((e) => e.name == '周杰伦 - 告白气球.flac'), isTrue);
+
+      // 2. Page 2 fetches new songs (`青花瓷`) instead of repeating page 1!
+      final page2 = await svc.searchSource(
+        source: jooxSrc,
+        query: '周杰伦',
+        page: 2,
+      );
+      expect(page2.any((e) => e.name == '周杰伦 - 青花瓷.flac'), isTrue);
+
+      // 3. JOOX Official Chart (`joox_top_1`) resolves 2000k FLAC stream & JOOX Base64 lyrics!
+      final hkChart = await svc.browseCategory(
+        source: jooxSrc,
+        categoryId: 'joox_top_1',
+      );
+      expect(hkChart, isNotEmpty);
+      expect(hkChart.first.name, '陈奕迅 - 富士山下.flac');
+      final hkStream = await svc.resolveOnlineTrackEndpoint(hkChart.first);
+      expect(hkStream.url, 'http://kw-er.kuwo.cn/lossless/80403.flac');
+      expect(hkStream.subtitle, contains('FLAC 无损直连 (2000kbps)'));
+
+      // 4. Direct FLAC track resolves 500x500 HD cover & formatted LRC; JOOX track resolves Base64 LRC
+      final qingtian = page1.firstWhere((e) => e.name.contains('晴天'));
+      expect(
+        await svc.resolveTrackCoverUrl(qingtian),
+        'http://img1.kwcdn.kuwo.cn/star/albumcover/500/jay.jpg',
+      );
+      expect(
+        await svc.fetchTrackRawLrc(qingtian),
+        contains('[00:28.50]故事的小黄花'),
+      );
+
+      final gaobai = page1.firstWhere((e) => e.name.contains('告白气球'));
+      expect(await svc.fetchTrackRawLrc(gaobai), contains('塞纳河畔 左岸的咖啡'));
+    },
+  );
+
+  testWidgets(
+    'CloudOnlineMusicBrowserDialog supports 获取更多 pagination and 换一批 fresh batch loading across music sources',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final svc = OpenMusicSourcesService.instance;
+      svc.resetForTesting();
+      addTearDown(svc.resetForTesting);
+
+      int requestedPagesMax = 1;
+      bool sawRandomizedCall = false;
+
+      svc.customHttpGetText = (uri, {headers}) async {
+        final q = uri.queryParameters;
+        if (uri.host == 'search.kuwo.cn') {
+          final pn = int.tryParse(q['pn'] ?? '0') ?? 0;
+          requestedPagesMax =
+              pn + 1 > requestedPagesMax ? pn + 1 : requestedPagesMax;
+          if (pn > 0) sawRandomizedCall = true;
+          return "{'HIT':'200','abslist':["
+              "{'DC_TARGETID':'${1000 + pn}','SONGNAME':'无损曲目P${pn + 1}','ARTIST':'陈奕迅','DURATION':'240','MINFO':'format:flac'}"
+              "]}";
+        }
+        if (uri.host == 'music-api.gdstudio.xyz') {
+          throw HttpException('HTTP 403', uri: uri);
+        }
+        return '[]';
+      };
+
+      final appState = AppState();
+      addTearDown(appState.dispose);
+      final controller = CloudMusicController(appState: appState);
+      await controller.stopAndClose();
+
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 900);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: CloudOnlineMusicBrowserDialog(controller: controller),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Page 1 loaded cleanly via JOOX lossless fallback
+      expect(find.text('无损曲目P1'), findsOneWidget);
+      expect(find.text('获取更多'), findsOneWidget);
+      expect(find.text('换一批'), findsOneWidget);
+
+      // Tap 获取更多 -> appends Page 2 tracks (`无损曲目P2`) alongside Page 1 (`共 2 首在线直连曲目`)!
+      await tester.tap(find.text('获取更多'));
+      await tester.pumpAndSettle();
+      expect(requestedPagesMax, 2);
+      expect(find.text('无损曲目P1'), findsOneWidget);
+      expect(find.text('无损曲目P2'), findsOneWidget);
+      expect(find.text('共 2 首在线直连曲目'), findsOneWidget);
+
+      // Tap 换一批 -> refreshes with a fresh batch!
+      await tester.tap(find.text('换一批'));
+      await tester.pumpAndSettle();
+      expect(sawRandomizedCall, isTrue);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Android TV D-Pad mode avoids search keyboard popup and supports focus navigation plus cross-platform dock bar launcher',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final svc = OpenMusicSourcesService.instance;
+      svc.resetForTesting();
+      addTearDown(svc.resetForTesting);
+
+      svc.customHttpGetText = (uri, {headers}) async {
+        final q = uri.queryParameters;
+        if (uri.host == 'search.kuwo.cn') {
+          final pn = int.tryParse(q['pn'] ?? '0') ?? 0;
+          return "{'HIT':'200','abslist':["
+              "{'DC_TARGETID':'${2000 + pn}','SONGNAME':'TV无损曲目${pn + 1}','ARTIST':'周杰伦','DURATION':'240','MINFO':'format:flac'}"
+              "]}";
+        }
+        return '[]';
+      };
+
+      final appState = AppState();
+      addTearDown(appState.dispose);
+      final controller = CloudMusicController(appState: appState);
+      await controller.stopAndClose();
+
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 720);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: CloudOnlineMusicBrowserDialog(
+              controller: controller,
+              isTvMode: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Verify search TextField did NOT steal autofocus on Android TV
+      final editable = tester.widget<EditableText>(find.byType(EditableText));
+      expect(editable.focusNode.hasFocus, isFalse);
+      expect(find.text('TV无损曲目1'), findsOneWidget);
+
+      // Focus the bottom pagination footer via keyboard/D-Pad focus and press Enter to load Page 2
+      final loadMoreFinder = find.textContaining('点击获取更多曲目');
+      expect(loadMoreFinder, findsOneWidget);
+      final footerInkWell = find.ancestor(
+        of: loadMoreFinder,
+        matching: find.byType(InkWell),
+      );
+      await tester.tap(footerInkWell.first);
+      await tester.pumpAndSettle();
+      expect(find.text('TV无损曲目2'), findsOneWidget);
+
+      // Enqueue a track so CloudMusicBottomDockBar is visible, then test Desktop/TV & Mobile dock launchers
+      await tester.tap(find.byTooltip('加入播放队列').first);
+      await tester.pumpAndSettle();
+      expect(controller.queue, isNotEmpty);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            bottomNavigationBar: CloudMusicBottomDockBar(
+              controller: controller,
+              onExpandFullscreen: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Wide Desktop / Android TV dock bar shows '开源音源' button and opens dialog
+      expect(find.text('开源音源'), findsOneWidget);
+      await tester.tap(find.text('开源音源'));
+      await tester.pumpAndSettle();
+      expect(find.byType(CloudOnlineMusicBrowserDialog), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+
+      // Switch to Mobile viewport (390x844) and verify compact dock bar '开源在线音源' button
+      tester.view.physicalSize = const Size(390, 844);
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('开源在线音源'), findsOneWidget);
+      await tester.tap(find.byTooltip('开源在线音源'));
+      await tester.pumpAndSettle();
+      expect(find.byType(CloudOnlineMusicBrowserDialog), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Music playback automatically skips failed tracks (URL resolution or decode errors) without stopping and circuit-breaks if all tracks fail',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final svc = OpenMusicSourcesService.instance;
+      svc.resetForTesting();
+      addTearDown(svc.resetForTesting);
+
+      svc.customHttpGetText = (uri, {headers}) async {
+        final q = uri.queryParameters;
+        if (uri.host == 'nmobi.kuwo.cn' && q['rid'] == 'dead_rid') {
+          return '';
+        }
+        if (uri.host == 'nmobi.kuwo.cn' && q['rid'] == 'bad_codec_rid') {
+          return jsonEncode({
+            'code': 200,
+            'data': {
+              'url': 'https://cdn.example.com/corrupt_track.flac',
+              'duration': 240,
+              'format': 'flac',
+              'bitrate': 2000,
+            },
+          });
+        }
+        if (uri.host == 'nmobi.kuwo.cn' && q['rid'] == 'good_rid') {
+          return jsonEncode({
+            'code': 200,
+            'data': {
+              'url': 'https://cdn.example.com/playable_track.flac',
+              'duration': 240,
+              'format': 'flac',
+              'bitrate': 2000,
+            },
+          });
+        }
+        return '[]';
+      };
+
+      final appState = AppState();
+      addTearDown(appState.dispose);
+      final controller = CloudMusicController(appState: appState);
+      final origDelay = controller.autoSkipDelay;
+      controller.autoSkipDelay = const Duration(milliseconds: 50);
+      controller.customPlayUrlForTesting = (track, url, headers) async {
+        if (url.contains('corrupt_track')) {
+          throw StateError('Decoder failed on corrupt stream');
+        }
+      };
+      addTearDown(() async {
+        controller.customPlayUrlForTesting = null;
+        controller.autoSkipDelay = origDelay;
+        await controller.stopAndClose(clearPersistedQueue: true);
+      });
+      await controller.stopAndClose(clearPersistedQueue: true);
+
+      FileEntry makeKuwoTrack(String rid, String title) => FileEntry(
+        name: '周杰伦 - $title.flac',
+        path: 'joox::$rid',
+        size: 0,
+        modTime: '',
+        isDir: false,
+        isMp4: false,
+        ext: '.flac',
+        mountId: 'online_gd_joox',
+        rawDownloadUrl: 'online://joox/kw_$rid',
+      );
+
+      final t1DeadUrl = makeKuwoTrack('dead_rid', '失效曲目一');
+      final t2Corrupt = makeKuwoTrack('bad_codec_rid', '损坏曲目二');
+      final t3Playable = makeKuwoTrack('good_rid', '正常播放曲目三');
+
+      // 1. Sequential / repeatAll playback skips both t1 (URL failure) and t2 (decode failure) and plays t3!
+      unawaited(
+        controller.playSearchResults(
+          tracks: [t1DeadUrl, t2Corrupt, t3Playable],
+          startIndex: 0,
+          shuffle: false,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.pumpAndSettle();
+
+      expect(controller.currentIndex, 2);
+      expect(controller.currentTrack?.name, '周杰伦 - 正常播放曲目三.flac');
+      expect(controller.isPlaying, isTrue);
+      expect(controller.errorText, isEmpty);
+
+      // 2. Shuffle mode never re-picks already-failed songs and reaches the playable song
+      unawaited(
+        controller.playSearchResults(
+          tracks: [t1DeadUrl, t2Corrupt, t3Playable],
+          startIndex: 0,
+          shuffle: true,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.pumpAndSettle();
+
+      expect(controller.currentTrack?.name, '周杰伦 - 正常播放曲目三.flac');
+      expect(controller.isPlaying, isTrue);
+      expect(controller.errorText, isEmpty);
+
+      // 3. Circuit breaker: if EVERY song in the queue fails, stops cleanly without infinite loop
+      final allDead = [
+        makeKuwoTrack('dead_rid', '全挂一'),
+        makeKuwoTrack('bad_codec_rid', '全挂二'),
+      ];
+      unawaited(
+        controller.playSearchResults(
+          tracks: allDead,
+          startIndex: 0,
+          shuffle: false,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.pumpAndSettle();
+
+      expect(controller.isPlaying, isFalse);
+      expect(controller.isLoadingTrack, isFalse);
+      expect(controller.errorText, contains('连续 2 首曲目无法播放，已暂停自动跳转'));
     },
   );
 }

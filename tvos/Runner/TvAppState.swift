@@ -1,5 +1,6 @@
 import AVFoundation
 import Compression
+import CryptoKit
 import Foundation
 import MediaPlayer
 import Network
@@ -98,16 +99,23 @@ final class TvAppState: ObservableObject {
   @Published var peerIsLoadingFiles: Bool = false
   @Published var peerRemoteScreenImage: UIImage? = nil
   @Published var peerScreenStreaming: Bool = false
-  @Published var peerScreenFps: Int = 5
+  @Published var peerScreenFps: Int = 24
   @Published var peerScreenCaptureMode: String = "desktop"
   @Published var peerVirtualCursorX: Double = 0.5
   @Published var peerVirtualCursorY: Double = 0.5
   @Published var peerDesktopZoomScale: Double = 1.0
   @Published var peerIsScanning: Bool = false
+  @Published var peerWanConnected: Bool = false
   private var peerHttpListener: NWListener? = nil
   private var peerUdpListener: NWListener? = nil
   private var peerScreenStreamTask: Task<Void, Never>? = nil
+  private var peerScreenWsTask: URLSessionWebSocketTask? = nil
   private var peerBeaconTask: Task<Void, Never>? = nil
+  private var peerWanTask: Task<Void, Never>? = nil
+  private var peerWanWsTask: URLSessionWebSocketTask? = nil
+  private var peerWanRxBuffer = Data()
+  private var peerWanFastCtrlSeq: Int = 0
+  private var peerWanBinFrags: [Int: (innerKind: UInt8, total: Int, parts: [Int: Data])] = [:]
 
   func handleDidEnterBackground() {
     guard !isAppInBackground else { return }
@@ -449,6 +457,7 @@ final class TvAppState: ObservableObject {
   @Published var scanningMusicStatusText: String = ""
   @Published var activeArchiveMusicBrowserEntry: TvFileEntry? = nil
   @Published var showMusicFolderPickerSheet: Bool = false
+  @Published var showOnlineMusicBrowserSheet: Bool = false
   @Published var showMusicSmartAiSheet: Bool = false
   @Published var musicSmartAiInitialTab: Int = 1
   @Published var musicSmartAiInitialSources: [TvSavedMusicFolderItem] = []
@@ -465,6 +474,10 @@ final class TvAppState: ObservableObject {
   private var cloudMusicFailObserver: NSObjectProtocol? = nil
   private var cloudMusicOpenSeq: Int = 0
   private var cloudMusicRetriedWithProxy: Bool = false
+  private var cloudMusicConsecutiveFailures: Int = 0
+  private var cloudMusicFailedKeysInStreak: Set<String> = []
+  private var cloudMusicAutoSkipTask: Task<Void, Never>? = nil
+  private var cloudMusicWatchdogTask: Task<Void, Never>? = nil
   private var cloudMusicDirectorySiblingsByKey: [String: [TvFileEntry]] = [:]
   private var archiveInspectionCache: [String: [TvFileEntry]] = [:]
   private var extractedArchiveTempFileCache: [String: URL] = [:]
@@ -3711,8 +3724,11 @@ final class TvAppState: ObservableObject {
     }
   }
 
-  /// Resolves a direct HTTP stream / download URL and headers for any file entry across all 5 storage sources
+  /// Resolves a direct HTTP stream / download URL and headers for any file entry across all storage & open online music sources
   func resolveFileStreamEndpoint(_ entry: TvFileEntry) async throws -> (url: String, headers: [String: String], subtitle: String) {
+    if entry.isOnlineMusicTrack {
+      return try await TvOpenMusicSourcesService.shared.resolveOnlineTrackEndpoint(entry)
+    }
     let mount = storageMounts.first(where: { $0.id == entry.mountId }) ?? activeStorageMount
     switch entry.sourceKind {
     case .server:
@@ -4203,21 +4219,27 @@ final class TvAppState: ObservableObject {
       }
     }
 
-    // Fallback: if artist is still empty or equals mount name, try parent folder name
+    // Fallback: if artist is still empty or equals mount name, try parent folder name (or online source name)
     if artist.isEmpty || artist == fallbackArtist {
-      let rawParent: String
-      if entry.isInsideArchive {
-        let innerDir = (entry.archiveInnerPath as NSString).deletingLastPathComponent
-        rawParent = innerDir.isEmpty
-          ? (entry.archiveContainerName as NSString).deletingPathExtension
-          : (innerDir as NSString).lastPathComponent
+      if entry.isOnlineMusicTrack {
+        artist = fallbackArtist.isEmpty
+          ? TvOpenMusicSourcesService.shared.sourceDisplayName(entry.mountId)
+          : fallbackArtist
       } else {
-        let pDir = (entry.path as NSString).deletingLastPathComponent
-        rawParent = (pDir as NSString).lastPathComponent
-      }
-      let cleanParent = rawParent.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !cleanParent.isEmpty && cleanParent != "/" && cleanParent != "0" && cleanParent != title {
-        artist = cleanParent
+        let rawParent: String
+        if entry.isInsideArchive {
+          let innerDir = (entry.archiveInnerPath as NSString).deletingLastPathComponent
+          rawParent = innerDir.isEmpty
+            ? (entry.archiveContainerName as NSString).deletingPathExtension
+            : (innerDir as NSString).lastPathComponent
+        } else {
+          let pDir = (entry.path as NSString).deletingLastPathComponent
+          rawParent = (pDir as NSString).lastPathComponent
+        }
+        let cleanParent = rawParent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanParent.isEmpty && cleanParent != "/" && cleanParent != "0" && cleanParent != title {
+          artist = cleanParent
+        }
       }
     }
     if title.isEmpty { title = base.isEmpty ? entry.name : base }
@@ -4225,23 +4247,27 @@ final class TvAppState: ObservableObject {
 
     let ext = entry.normalizedExt.replacingOccurrences(of: ".", with: "").uppercased()
     let qualityTag: String
-    switch ext {
-    case "FLAC":
-      qualityTag = entry.size > 35 * 1024 * 1024 ? "Hi-Res · FLAC 无损" : "FLAC 无损"
-    case "WAV", "AIFF", "AIF":
-      qualityTag = "\(ext) 母带无损"
-    case "APE", "ALAC":
-      qualityTag = "\(ext) 无损音频"
-    case "DSF", "DFF":
-      qualityTag = "DSD 母带"
-    case "MP3":
-      qualityTag = entry.size > 7 * 1024 * 1024 ? "MP3 320K" : "MP3"
-    case "M4A", "AAC":
-      qualityTag = "AAC 高清"
-    case "OGG", "OPUS":
-      qualityTag = "\(ext) 高清"
-    default:
-      qualityTag = ext.isEmpty ? "AUDIO" : ext
+    if entry.isLiveRadioStream {
+      qualityTag = "LIVE 电台直连"
+    } else {
+      switch ext {
+      case "FLAC":
+        qualityTag = entry.size > 35 * 1024 * 1024 ? "Hi-Res · FLAC 无损" : "FLAC 无损"
+      case "WAV", "AIFF", "AIF":
+        qualityTag = "\(ext) 母带无损"
+      case "APE", "ALAC":
+        qualityTag = "\(ext) 无损音频"
+      case "DSF", "DFF":
+        qualityTag = "DSD 母带"
+      case "MP3":
+        qualityTag = entry.size > 7 * 1024 * 1024 ? "MP3 320K" : "MP3"
+      case "M4A", "AAC":
+        qualityTag = "AAC 高清"
+      case "OGG", "OPUS":
+        qualityTag = "\(ext) 高清"
+      default:
+        qualityTag = ext.isEmpty ? "AUDIO" : ext
+      }
     }
     let result = (title: title, artist: artist, qualityTag: qualityTag)
     trackMetadataCacheLock.lock()
@@ -4254,6 +4280,9 @@ final class TvAppState: ObservableObject {
   }
 
   func mountDisplayName(for entry: TvFileEntry) -> String {
+    if entry.isOnlineMusicTrack {
+      return TvOpenMusicSourcesService.shared.sourceDisplayName(entry.mountId)
+    }
     if let m = storageMounts.first(where: { $0.id == entry.mountId }) {
       return m.name
     }
@@ -5291,6 +5320,11 @@ final class TvAppState: ObservableObject {
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
         self.showMusicSmartAiSheet = true
       }
+    } else if showOnlineMusicBrowserSheet {
+      showOnlineMusicBrowserSheet = false
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+        self.showMusicSmartAiSheet = true
+      }
     } else {
       showMusicSmartAiSheet = true
     }
@@ -5687,6 +5721,68 @@ final class TvAppState: ObservableObject {
     openCurrentCloudMusicTrack()
   }
 
+  func playOnlineMusicResults(
+    tracks: [TvFileEntry],
+    startIndex: Int = 0,
+    shuffle: Bool = false,
+    openFullscreen: Bool = false
+  ) {
+    guard !tracks.isEmpty else { return }
+    if isAudioPlaying {
+      audioPlayer?.pause()
+      isAudioPlaying = false
+    }
+    if shuffle {
+      var copy = tracks
+      copy.shuffle()
+      cloudMusicPlayMode = "shuffle"
+      cloudMusicQueue = copy
+      cloudMusicCurrentIndex = 0
+    } else {
+      cloudMusicQueue = tracks
+      cloudMusicCurrentIndex = min(max(0, startIndex), tracks.count - 1)
+    }
+    currentMusicQueueSources = []
+    if openFullscreen && selectedSection != .music {
+      showCloudMusicFullscreen = true
+    }
+    syncDefaultCloudMusicPlaylist()
+    openCurrentCloudMusicTrack()
+  }
+
+  @discardableResult
+  func saveOnlineTracksAsMusicPlaylist(
+    name: String,
+    tracks: [TvFileEntry],
+    playImmediately: Bool = false
+  ) -> TvSavedMusicPlaylist? {
+    guard !tracks.isEmpty else { return nil }
+    let cleanTitle = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let finalTitle = cleanTitle.isEmpty ? "开源音源精选 (\(tracks.count)首)" : cleanTitle
+    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+    let pl = TvSavedMusicPlaylist(
+      id: "pl_online_\(nowMs)",
+      name: finalTitle,
+      tracks: tracks,
+      sources: [],
+      currentIndex: 0,
+      updatedEpochMs: nowMs
+    )
+    savedMusicPlaylists.append(pl)
+    activeMusicPlaylistId = pl.id
+    if playImmediately {
+      cloudMusicQueue = tracks
+      cloudMusicCurrentIndex = 0
+      currentMusicQueueSources = []
+      persistDefaultMusicQueueAndPlaylists()
+      openCurrentCloudMusicTrack()
+    } else {
+      persistDefaultMusicQueueAndPlaylists()
+    }
+    showToast("🎵 已保存为歌单「\(finalTitle)」（共 \(tracks.count) 首）")
+    return pl
+  }
+
   func addCloudMusicToQueue(_ track: TvFileEntry, playNext: Bool = false) {
     cacheCurrentDirectorySiblings()
     if cloudMusicQueue.isEmpty || cloudMusicCurrentIndex < 0 {
@@ -5749,8 +5845,109 @@ final class TvAppState: ObservableObject {
     syncDefaultCloudMusicPlaylist()
   }
 
-  private func openCurrentCloudMusicTrack(useLocalChunkProxy: Bool = false) {
+  private func resetCloudMusicFailureStreak() {
+    cloudMusicAutoSkipTask?.cancel()
+    cloudMusicAutoSkipTask = nil
+    cloudMusicWatchdogTask?.cancel()
+    cloudMusicWatchdogTask = nil
+    cloudMusicConsecutiveFailures = 0
+    cloudMusicFailedKeysInStreak.removeAll()
+  }
+
+  private func cloudMusicStreakKey(_ entry: TvFileEntry) -> String {
+    "\(entry.mountId)::\(entry.path)"
+  }
+
+  private func pickNextCloudMusicAutoSkipIndex() -> Int? {
+    guard cloudMusicQueue.count > 1 else { return nil }
+    if cloudMusicPlayMode == "shuffle" {
+      let unfailed = cloudMusicQueue.indices.filter { idx in
+        idx != cloudMusicCurrentIndex
+          && !cloudMusicFailedKeysInStreak.contains(cloudMusicStreakKey(cloudMusicQueue[idx]))
+      }
+      return unfailed.randomElement()
+    }
+    if cloudMusicPlayMode == "sequential" {
+      if cloudMusicCurrentIndex + 1 < cloudMusicQueue.count {
+        for idx in (cloudMusicCurrentIndex + 1)..<cloudMusicQueue.count {
+          if !cloudMusicFailedKeysInStreak.contains(cloudMusicStreakKey(cloudMusicQueue[idx])) {
+            return idx
+          }
+        }
+      }
+      return nil
+    }
+    for step in 1..<cloudMusicQueue.count {
+      let idx = (cloudMusicCurrentIndex + step) % cloudMusicQueue.count
+      if !cloudMusicFailedKeysInStreak.contains(cloudMusicStreakKey(cloudMusicQueue[idx])) {
+        return idx
+      }
+    }
+    return nil
+  }
+
+  private func handleCloudMusicTrackFailure(seq: Int, reason: String) {
+    guard seq == cloudMusicOpenSeq else { return }
+    cloudMusicWatchdogTask?.cancel()
+    cloudMusicWatchdogTask = nil
+    cloudMusicAutoSkipTask?.cancel()
+    cloudMusicAutoSkipTask = nil
+    cleanupCloudMusicPlayerInstance()
+
+    let failedTrack = currentCloudMusicTrack
+    if let failedTrack {
+      cloudMusicFailedKeysInStreak.insert(cloudMusicStreakKey(failedTrack))
+    }
+    cloudMusicConsecutiveFailures += 1
+
+    let maxAutoSkips = cloudMusicQueue.count > 1 ? min(cloudMusicQueue.count - 1, 15) : 0
+    let nextIdx: Int? = (isCloudMusicSessionDocked && cloudMusicConsecutiveFailures <= maxAutoSkips)
+      ? pickNextCloudMusicAutoSkipIndex()
+      : nil
+
+    guard let nextIdx else {
+      isCloudMusicLoading = false
+      isCloudMusicPlaying = false
+      cloudMusicErrorText = (cloudMusicQueue.count > 1 && cloudMusicConsecutiveFailures > 1)
+        ? "连续 \(cloudMusicConsecutiveFailures) 首曲目无法播放，已暂停自动跳转（\(reason)）"
+        : reason
+      updateNowPlayingInfo(force: true)
+      return
+    }
+
+    let failedTitle = failedTrack.map { Self.parseCloudTrackMetadata($0).title } ?? "当前曲目"
+    isCloudMusicLoading = true
+    isCloudMusicPlaying = false
+    cloudMusicErrorText = "「\(failedTitle)」播放失败，正在自动切换下一首..."
+    updateNowPlayingInfo(force: true)
+
+    cloudMusicAutoSkipTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 650_000_000)
+      guard let self = self,
+            !Task.isCancelled,
+            seq == self.cloudMusicOpenSeq,
+            self.isCloudMusicSessionDocked,
+            !self.cloudMusicQueue.isEmpty,
+            nextIdx >= 0,
+            nextIdx < self.cloudMusicQueue.count else { return }
+      self.cloudMusicCurrentIndex = nextIdx
+      self.syncDefaultCloudMusicPlaylist()
+      self.openCurrentCloudMusicTrack(isAutoSkip: true)
+    }
+  }
+
+  private func openCurrentCloudMusicTrack(
+    useLocalChunkProxy: Bool = false,
+    isAutoSkip: Bool = false
+  ) {
     guard let track = currentCloudMusicTrack else { return }
+    cloudMusicAutoSkipTask?.cancel()
+    cloudMusicAutoSkipTask = nil
+    cloudMusicWatchdogTask?.cancel()
+    cloudMusicWatchdogTask = nil
+    if !useLocalChunkProxy && !isAutoSkip {
+      resetCloudMusicFailureStreak()
+    }
     cloudMusicOpenSeq &+= 1
     let seq = cloudMusicOpenSeq
     if !useLocalChunkProxy {
@@ -5789,8 +5986,7 @@ final class TvAppState: ObservableObject {
         let resolved = try await self.resolveFileStreamEndpoint(track)
         guard seq == self.cloudMusicOpenSeq else { return }
         guard !resolved.url.isEmpty else {
-          self.isCloudMusicLoading = false
-          self.cloudMusicErrorText = "无法解析音频播放直链"
+          self.handleCloudMusicTrackFailure(seq: seq, reason: "无法解析音频播放直链")
           return
         }
 
@@ -5803,10 +5999,12 @@ final class TvAppState: ObservableObject {
 
         // When URL path lacks the audio extension (e.g. `/api/files/stream?path=...`) or when retrying with WAV header normalization proxy (`useLocalChunkProxy`),
         // route through local loopback proxy (`TvLocalHlsProxyServer`).
-        // For direct CDN URLs that already carry `.wav` / `.flac` / `.mp3` / `.m4a` in their path (e.g. 115 CDN with `auth_cookie`),
-        // play directly via `AVURLAssetHTTPHeaderFieldsKey` first so AppleCoreMedia handles WAV tail-chunk seeks over a single native socket in 0.3s,
-        // and automatically fall back to `useLocalChunkProxy = true` if the file has a non-standard header (e.g. leading ID3v2 before RIFF).
-        if useLocalChunkProxy || !urlHasAudioExtension {
+        // For direct CDN URLs that already carry `.wav` / `.flac` / `.mp3` / `.m4a` in their path (e.g. 115 CDN with `auth_cookie`)
+        // as well as open online music & live Icecast radio streams, play directly via `AVURLAssetHTTPHeaderFieldsKey` first.
+        let shouldRouteViaLocalProxy = track.isOnlineMusicTrack
+          ? (useLocalChunkProxy && !track.isLiveRadioStream)
+          : (useLocalChunkProxy || !urlHasAudioExtension)
+        if shouldRouteViaLocalProxy {
           targetUrlStr = TvLocalHlsProxyServer.shared.prepareTelegramVideoProxyUrl(
             remoteUrl: resolved.url,
             headers: resolved.headers,
@@ -5816,16 +6014,16 @@ final class TvAppState: ObservableObject {
         }
 
         guard let playUrl = URL(string: targetUrlStr) else {
-          self.isCloudMusicLoading = false
-          self.cloudMusicErrorText = "音频地址格式无效"
+          self.handleCloudMusicTrackFailure(seq: seq, reason: "音频地址格式无效")
           return
         }
         self.startCloudMusicAvPlayer(url: playUrl, headers: targetHeaders, track: track, seq: seq)
       } catch {
         guard seq == self.cloudMusicOpenSeq else { return }
-        self.isCloudMusicLoading = false
-        self.isCloudMusicPlaying = false
-        self.cloudMusicErrorText = "音频加载失败：\(error.localizedDescription)"
+        self.handleCloudMusicTrackFailure(
+          seq: seq,
+          reason: "音频加载失败：\(error.localizedDescription)"
+        )
       }
     }
   }
@@ -5877,26 +6075,34 @@ final class TvAppState: ObservableObject {
           }
         }
         if itemStatus == .failed {
-          if !self.cloudMusicRetriedWithProxy && track.sourceKind != .localCache {
+          if !self.cloudMusicRetriedWithProxy && track.sourceKind != .localCache && !track.isLiveRadioStream {
             self.cloudMusicRetriedWithProxy = true
-            self.openCurrentCloudMusicTrack(useLocalChunkProxy: true)
+            self.openCurrentCloudMusicTrack(useLocalChunkProxy: true, isAutoSkip: true)
             return
           }
-          self.isCloudMusicLoading = false
-          self.isCloudMusicPlaying = false
-          self.cloudMusicErrorText = "音频解码失败：\(itemErr?.localizedDescription ?? "格式暂不支持")"
+          self.handleCloudMusicTrackFailure(
+            seq: seq,
+            reason: "音频解码失败：\(itemErr?.localizedDescription ?? "格式暂不支持")"
+          )
           return
         }
         if sec.isFinite && sec >= 0 {
           self.cloudMusicPosition = sec
           if sec > 0.05 && self.isCloudMusicLoading {
             self.isCloudMusicLoading = false
+            self.cloudMusicWatchdogTask?.cancel()
+            self.cloudMusicWatchdogTask = nil
+          }
+          if sec > 0.35 && self.isCloudMusicPlaying && (self.cloudMusicConsecutiveFailures > 0 || !self.cloudMusicFailedKeysInStreak.isEmpty) {
+            self.resetCloudMusicFailureStreak()
           }
         }
         if durSec.isFinite && durSec > 0 {
           self.cloudMusicDuration = durSec
           if self.isCloudMusicLoading && itemStatus == .readyToPlay {
             self.isCloudMusicLoading = false
+            self.cloudMusicWatchdogTask?.cancel()
+            self.cloudMusicWatchdogTask = nil
           }
         }
         self.updateNowPlayingInfo()
@@ -5923,11 +6129,32 @@ final class TvAppState: ObservableObject {
       guard let self = self else { return }
       Task { @MainActor in
         guard seq == self.cloudMusicOpenSeq else { return }
-        if !self.cloudMusicRetriedWithProxy && track.sourceKind != .localCache {
+        if !self.cloudMusicRetriedWithProxy && track.sourceKind != .localCache && !track.isLiveRadioStream {
           self.cloudMusicRetriedWithProxy = true
-          self.openCurrentCloudMusicTrack(useLocalChunkProxy: true)
+          self.openCurrentCloudMusicTrack(useLocalChunkProxy: true, isAutoSkip: true)
+          return
         }
+        self.handleCloudMusicTrackFailure(
+          seq: seq,
+          reason: "音频流中断，无法继续播放"
+        )
       }
+    }
+
+    cloudMusicWatchdogTask?.cancel()
+    cloudMusicWatchdogTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 12_000_000_000)
+      guard let self = self,
+            !Task.isCancelled,
+            seq == self.cloudMusicOpenSeq,
+            self.isCloudMusicLoading,
+            self.cloudMusicPosition <= 0.05 else { return }
+      if !self.cloudMusicRetriedWithProxy && track.sourceKind != .localCache && !track.isLiveRadioStream {
+        self.cloudMusicRetriedWithProxy = true
+        self.openCurrentCloudMusicTrack(useLocalChunkProxy: true, isAutoSkip: true)
+        return
+      }
+      self.handleCloudMusicTrackFailure(seq: seq, reason: "音频连接超时")
     }
 
     try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.allowAirPlay])
@@ -5948,6 +6175,57 @@ final class TvAppState: ObservableObject {
     let baseName = ((track.name as NSString).deletingPathExtension).lowercased()
 
     Task {
+      if track.isOnlineMusicTrack {
+        if let resolvedCover = await TvOpenMusicSourcesService.shared.resolveTrackCoverUrl(track),
+           !resolvedCover.isEmpty,
+           let data = await self.api.fetchFilePreviewImageData(urlStr: resolvedCover, headers: [:]),
+           let img = UIImage(data: data),
+           seq == self.cloudMusicOpenSeq {
+          self.cloudMusicCoverImage = img
+        }
+        if self.cloudMusicCoverImage == nil && !track.isLiveRadioStream, seq == self.cloudMusicOpenSeq {
+          let meta = Self.parseCloudTrackMetadata(track)
+          let artQuery = meta.artist.isEmpty ? meta.title : "\(meta.artist) \(meta.title)"
+          if let onlineImg = await Self.fetchOnlineItunesCoverImage(query: artQuery),
+             seq == self.cloudMusicOpenSeq {
+            self.cloudMusicCoverImage = onlineImg
+          }
+        }
+        if self.cloudMusicCoverImage != nil, seq == self.cloudMusicOpenSeq {
+          self.updateNowPlayingInfo(force: true)
+        }
+
+        if let rawLrc = await TvOpenMusicSourcesService.shared.fetchTrackRawLrc(track),
+           !rawLrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          let parsed = Self.parseCloudLrcText(rawLrc)
+          if !parsed.isEmpty, seq == self.cloudMusicOpenSeq {
+            let srcTitle = TvOpenMusicSourcesService.shared.sourceDisplayName(track.mountId)
+            self.cloudMusicLyrics = parsed
+            self.cloudMusicLyricsSource = "\(srcTitle) · 在线同步歌词"
+            self.isCloudMusicLoadingLyrics = false
+            return
+          }
+        }
+
+        if !track.isLiveRadioStream {
+          let meta = Self.parseCloudTrackMetadata(track)
+          let query = meta.artist.isEmpty ? meta.title : "\(meta.artist) \(meta.title)"
+          if let onlineLrc = await Self.fetchOnlineLrclibLyrics(query: query),
+             !onlineLrc.isEmpty,
+             seq == self.cloudMusicOpenSeq {
+            self.cloudMusicLyrics = onlineLrc
+            self.cloudMusicLyricsSource = "LRCLIB 云端同步歌词"
+            self.isCloudMusicLoadingLyrics = false
+            return
+          }
+        }
+
+        if seq == self.cloudMusicOpenSeq {
+          self.isCloudMusicLoadingLyrics = false
+        }
+        return
+      }
+
       // 1. Discover cover art in same 115 / AList / WebDAV / Local directory
       var coverEntry: TvFileEntry? = siblings.first(where: {
         $0.isImage && (($0.name as NSString).deletingPathExtension).lowercased() == baseName
@@ -6367,6 +6645,7 @@ final class TvAppState: ObservableObject {
 
   func stopCloudMusicPlayer(clearPersistedQueue: Bool = false) {
     cloudMusicOpenSeq &+= 1
+    resetCloudMusicFailureStreak()
     cleanupCloudMusicPlayerInstance()
     if clearPersistedQueue {
       cloudMusicQueue = []
@@ -9340,20 +9619,15 @@ final class TvAppState: ObservableObject {
   }
 
   static func deriveDefaultPeerPairingCode(serverUrl: String, authSecret: String) -> String {
-    let seed = "\(serverUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(authSecret.trimmingCharacters(in: .whitespacesAndNewlines))|liuguang_mesh_2026"
-    var h: UInt32 = 2166136261
-    for b in seed.utf8 {
-      h ^= UInt32(b)
-      h = h &* 16777619
+    var cleanUrl = serverUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    while cleanUrl.hasSuffix("/") {
+      cleanUrl.removeLast()
     }
-    let chars = Array("23456789ABCDEFGHJKLMNPQRSTUVWXYZ")
-    var code = "LG-"
-    var v = h
-    for _ in 0..<6 {
-      code.append(chars[Int(v % UInt32(chars.count))])
-      v /= UInt32(chars.count)
-    }
-    return code
+    let cleanSecret = authSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+    let seed = "liuguang_wan_room_v1|\(cleanUrl)|\(cleanSecret)"
+    let digest = SHA256.hash(data: Data(seed.utf8))
+    let hex = digest.map { String(format: "%02X", $0) }.joined()
+    return "LG-\(hex.prefix(6))"
   }
 
   func initPeerMeshStateAndStart() {
@@ -9407,8 +9681,9 @@ final class TvAppState: ObservableObject {
     }
     self.peerAllowRemoteControl = allowControl
     UserDefaults.standard.set(allowControl, forKey: "tv_peer_allow_control_v1")
+    connectPeerWanTunnel(forceReconnect: true)
     broadcastPeerDiscoveryBeacon()
-    showToast("已保存设备互联设置")
+    showToast("已保存跨网/局域网互联设置")
   }
 
   func startPeerMeshServer() {
@@ -9473,6 +9748,8 @@ final class TvAppState: ObservableObject {
       uListener.start(queue: .global(qos: .utility))
     }
 
+    connectPeerWanTunnel(forceReconnect: false)
+
     peerBeaconTask?.cancel()
     peerBeaconTask = Task { @MainActor [weak self] in
       while !Task.isCancelled {
@@ -9482,7 +9759,421 @@ final class TvAppState: ObservableObject {
     }
   }
 
+  // MARK: - Cross-Network Encrypted WAN Cloud Tunnel (`LGW2` ChaCha20 + MQTT-over-WebSocket)
+
+  private var peerWanRoomTopicHash: String {
+    let digest = SHA256.hash(data: Data("liuguang_wan_topic_v1:\(peerPairingCode)".utf8))
+    return digest.map { String(format: "%02x", $0) }.joined().prefix(20).description
+  }
+
+  private var peerWanEncryptionKey: [UInt8] {
+    Array(SHA256.hash(data: Data("liuguang_wan_aes_key_v1:\(peerPairingCode)".utf8)))
+  }
+
+  private var peerWanBroadcastTopic: String { "liuguang/mesh/\(peerWanRoomTopicHash)/broadcast" }
+  private var peerWanMyInboxTopic: String { "liuguang/mesh/\(peerWanRoomTopicHash)/peer/\(peerDeviceId)" }
+  private func peerWanInboxTopic(for targetId: String) -> String {
+    "liuguang/mesh/\(peerWanRoomTopicHash)/peer/\(targetId)"
+  }
+
+  private static func rotl32(_ x: UInt32, _ n: UInt32) -> UInt32 {
+    (x &<< n) | (x &>> (32 - n))
+  }
+
+  private static func chachaQuarterRound(_ s: inout [UInt32], _ a: Int, _ b: Int, _ c: Int, _ d: Int) {
+    s[a] = s[a] &+ s[b]; s[d] = rotl32(s[d] ^ s[a], 16)
+    s[c] = s[c] &+ s[d]; s[b] = rotl32(s[b] ^ s[c], 12)
+    s[a] = s[a] &+ s[b]; s[d] = rotl32(s[d] ^ s[a], 8)
+    s[c] = s[c] &+ s[d]; s[b] = rotl32(s[b] ^ s[c], 7)
+  }
+
+  private static func chacha20Crypt(_ input: [UInt8], key32: [UInt8], nonce12: [UInt8]) -> [UInt8] {
+    guard !input.isEmpty, key32.count == 32, nonce12.count == 12 else { return [] }
+    var base = [UInt32](repeating: 0, count: 16)
+    base[0] = 0x61707865; base[1] = 0x3320646e; base[2] = 0x79622d32; base[3] = 0x6b206574
+    for i in 0..<8 {
+      let o = i * 4
+      base[4 + i] = UInt32(key32[o]) | (UInt32(key32[o + 1]) << 8) | (UInt32(key32[o + 2]) << 16) | (UInt32(key32[o + 3]) << 24)
+    }
+    for i in 0..<3 {
+      let o = i * 4
+      base[13 + i] = UInt32(nonce12[o]) | (UInt32(nonce12[o + 1]) << 8) | (UInt32(nonce12[o + 2]) << 16) | (UInt32(nonce12[o + 3]) << 24)
+    }
+    var out = [UInt8](repeating: 0, count: input.count)
+    var counter: UInt32 = 1
+    var offset = 0
+    while offset < input.count {
+      base[12] = counter
+      counter &+= 1
+      var w = base
+      for _ in 0..<10 {
+        chachaQuarterRound(&w, 0, 4, 8, 12); chachaQuarterRound(&w, 1, 5, 9, 13)
+        chachaQuarterRound(&w, 2, 6, 10, 14); chachaQuarterRound(&w, 3, 7, 11, 15)
+        chachaQuarterRound(&w, 0, 5, 10, 15); chachaQuarterRound(&w, 1, 6, 11, 12)
+        chachaQuarterRound(&w, 2, 7, 8, 13); chachaQuarterRound(&w, 3, 4, 9, 14)
+      }
+      var block = [UInt8](repeating: 0, count: 64)
+      for i in 0..<16 {
+        let sum = w[i] &+ base[i]
+        let o = i * 4
+        block[o] = UInt8(sum & 0xFF)
+        block[o + 1] = UInt8((sum >> 8) & 0xFF)
+        block[o + 2] = UInt8((sum >> 16) & 0xFF)
+        block[o + 3] = UInt8((sum >> 24) & 0xFF)
+      }
+      let rem = min(64, input.count - offset)
+      for i in 0..<rem {
+        out[offset + i] = input[offset + i] ^ block[i]
+      }
+      offset += 64
+    }
+    return out
+  }
+
+  private static func encryptWanLgw2(plain: Data, key32: [UInt8], kind: UInt8 = 0x01) -> Data {
+    var nonce = [UInt8](repeating: 0, count: 12)
+    for i in 0..<12 { nonce[i] = UInt8.random(in: 0...255) }
+    let cipher = chacha20Crypt(Array(plain), key32: key32, nonce12: nonce)
+    var macInput = Data(key32)
+    macInput.append(kind)
+    macInput.append(contentsOf: nonce)
+    macInput.append(contentsOf: cipher)
+    let tag = Array(SHA256.hash(data: macInput).prefix(8))
+    var out = Data([0x4C, 0x47, 0x57, 0x32, kind])
+    out.append(contentsOf: nonce)
+    out.append(contentsOf: tag)
+    out.append(contentsOf: cipher)
+    return out
+  }
+
+  private static func decryptWanLgw2(packet: Data, key32: [UInt8]) -> (kind: UInt8, bytes: Data)? {
+    let arr = Array(packet)
+    guard arr.count >= 25,
+          arr[0] == 0x4C, arr[1] == 0x47, arr[2] == 0x57, arr[3] == 0x32 else { return nil }
+    let kind = arr[4]
+    let nonce = Array(arr[5..<17])
+    let tag = Array(arr[17..<25])
+    let cipher = Array(arr[25..<arr.count])
+    var macInput = Data(key32)
+    macInput.append(kind)
+    macInput.append(contentsOf: nonce)
+    macInput.append(contentsOf: cipher)
+    let expected = Array(SHA256.hash(data: macInput).prefix(8))
+    guard tag == expected else { return nil }
+    return (kind, Data(chacha20Crypt(cipher, key32: key32, nonce12: nonce)))
+  }
+
+  private static func encodeMqttRemainingLen(_ len: Int) -> [UInt8] {
+    var out: [UInt8] = []
+    var x = len
+    repeat {
+      var b = UInt8(x % 128)
+      x /= 128
+      if x > 0 { b |= 128 }
+      out.append(b)
+    } while x > 0
+    return out
+  }
+
+  private static func encodeMqttUtf8(_ s: String) -> Data {
+    let b = Array(s.utf8)
+    var d = Data([UInt8((b.count >> 8) & 0xFF), UInt8(b.count & 0xFF)])
+    d.append(contentsOf: b)
+    return d
+  }
+
+  private static func buildMqttPublish(topic: String, payload: Data) -> Data {
+    var body = encodeMqttUtf8(topic)
+    body.append(payload)
+    var pkt = Data([0x30])
+    pkt.append(contentsOf: encodeMqttRemainingLen(body.count))
+    pkt.append(body)
+    return pkt
+  }
+
+  func connectPeerWanTunnel(forceReconnect: Bool) {
+    if forceReconnect {
+      peerWanTask?.cancel()
+      peerWanTask = nil
+      peerWanWsTask?.cancel(with: .goingAway, reason: nil)
+      peerWanWsTask = nil
+      peerWanConnected = false
+    }
+    guard peerWanTask == nil else { return }
+    let brokers = [
+      "wss://broker.emqx.io:8084/mqtt",
+      "ws://broker.emqx.io:8083/mqtt",
+      "wss://broker.hivemq.com:8884/mqtt"
+    ]
+    peerWanTask = Task { @MainActor [weak self] in
+      guard let self = self else { return }
+      var brokerIdx = 0
+      while !Task.isCancelled {
+        let urlStr = brokers[brokerIdx % brokers.count]
+        brokerIdx += 1
+        guard let url = URL(string: urlStr) else { continue }
+        var req = URLRequest(url: url, timeoutInterval: 5.0)
+        req.setValue("mqtt", forHTTPHeaderField: "Sec-WebSocket-Protocol")
+        let ws = URLSession.shared.webSocketTask(with: req)
+        self.peerWanWsTask = ws
+        self.peerWanRxBuffer.removeAll()
+        ws.resume()
+
+        let cleanId = self.peerDeviceId.filter { $0.isLetter || $0.isNumber }
+        let clientId = "lgtv_\(cleanId)_\(Int.random(in: 1000...9999))"
+        var connBody = Self.encodeMqttUtf8("MQTT")
+        connBody.append(contentsOf: [0x04, 0x02, 0x00, 0x2D])
+        connBody.append(Self.encodeMqttUtf8(clientId))
+        var connPkt = Data([0x10])
+        connPkt.append(contentsOf: Self.encodeMqttRemainingLen(connBody.count))
+        connPkt.append(connBody)
+        try? await ws.send(.data(connPkt))
+
+        let pingTask = Task { @MainActor [weak self] in
+          while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 22_000_000_000)
+            guard let self = self, self.peerWanConnected, let active = self.peerWanWsTask else { continue }
+            try? await active.send(.data(Data([0xC0, 0x00])))
+          }
+        }
+
+        var alive = true
+        while !Task.isCancelled && alive {
+          do {
+            let msg = try await ws.receive()
+            switch msg {
+            case .data(let d):
+              self.peerWanRxBuffer.append(d)
+              self.processPeerWanMqttBuffer()
+            case .string(let s):
+              if let d = s.data(using: .utf8) {
+                self.peerWanRxBuffer.append(d)
+                self.processPeerWanMqttBuffer()
+              }
+            @unknown default:
+              break
+            }
+          } catch {
+            alive = false
+          }
+        }
+        pingTask.cancel()
+        self.peerWanConnected = false
+        ws.cancel(with: .goingAway, reason: nil)
+        try? await Task.sleep(nanoseconds: 4_000_000_000)
+      }
+    }
+  }
+
+  private func publishPeerWanJson(topic: String, dict: [String: Any]) {
+    guard peerWanConnected,
+          let ws = peerWanWsTask,
+          let jsonData = try? JSONSerialization.data(withJSONObject: dict) else { return }
+    let encrypted = Self.encryptWanLgw2(plain: jsonData, key32: peerWanEncryptionKey, kind: 0x01)
+    let mqttPkt = Self.buildMqttPublish(topic: topic, payload: encrypted)
+    Task { try? await ws.send(.data(mqttPkt)) }
+  }
+
+  private func processPeerWanMqttBuffer() {
+    let bytes = Array(peerWanRxBuffer)
+    var cursor = 0
+    while cursor + 2 <= bytes.count {
+      let hdr = bytes[cursor]
+      let pktType = (hdr >> 4) & 0x0F
+      var mult = 1
+      var remLen = 0
+      var lc = cursor + 1
+      var complete = false
+      while lc < bytes.count {
+        let eb = Int(bytes[lc]); lc += 1
+        remLen += (eb & 127) * mult
+        if (eb & 128) == 0 { complete = true; break }
+        mult *= 128
+        if mult > 128 * 128 * 128 { peerWanRxBuffer.removeAll(); return }
+      }
+      if !complete || lc + remLen > bytes.count { break }
+      let body = Data(bytes[lc..<(lc + remLen)])
+      cursor = lc + remLen
+
+      if pktType == 2 {
+        // CONNACK
+        peerWanConnected = true
+        if let ws = peerWanWsTask {
+          var subBody = Data([0x00, 0x01])
+          subBody.append(Self.encodeMqttUtf8(peerWanBroadcastTopic))
+          subBody.append(0x00)
+          subBody.append(Self.encodeMqttUtf8(peerWanMyInboxTopic))
+          subBody.append(0x00)
+          var subPkt = Data([0x82])
+          subPkt.append(contentsOf: Self.encodeMqttRemainingLen(subBody.count))
+          subPkt.append(subBody)
+          Task { try? await ws.send(.data(subPkt)) }
+        }
+        announceSelfOverPeerWan(requestReply: true)
+      } else if pktType == 3 && body.count >= 2 {
+        // PUBLISH
+        let bArr = Array(body)
+        let topicLen = (Int(bArr[0]) << 8) | Int(bArr[1])
+        var pStart = 2 + topicLen
+        if ((hdr >> 1) & 0x03) > 0 { pStart += 2 }
+        if pStart <= bArr.count {
+          handleIncomingPeerWanEncrypted(Data(bArr[pStart..<bArr.count]))
+        }
+      }
+    }
+    if cursor > 0 {
+      peerWanRxBuffer = cursor < bytes.count ? Data(bytes[cursor..<bytes.count]) : Data()
+    }
+  }
+
+  private func announceSelfOverPeerWan(requestReply: Bool) {
+    guard peerWanConnected else { return }
+    var dict = buildSelfPeerNodeDict()
+    dict["magic"] = "LIUGUANG_PEER_V1"
+    dict["wanKind"] = "presence"
+    dict["requestReply"] = requestReply
+    publishPeerWanJson(topic: peerWanBroadcastTopic, dict: dict)
+  }
+
+  private func handleIncomingPeerWanEncrypted(_ packet: Data) {
+    if let dec = Self.decryptWanLgw2(packet: packet, key32: peerWanEncryptionKey) {
+      handleDecryptedPeerWanBinary(kind: dec.kind, plain: dec.bytes)
+    }
+  }
+
+  private func handleDecryptedPeerWanBinary(kind: UInt8, plain: Data) {
+    let arr = Array(plain)
+    if kind == 0x03 {
+      guard arr.count > 10 else { return }
+      let innerKind = arr[0]
+      let groupId = (Int(arr[2]) << 24) | (Int(arr[3]) << 16) | (Int(arr[4]) << 8) | Int(arr[5])
+      let idx = (Int(arr[6]) << 8) | Int(arr[7])
+      let total = (Int(arr[8]) << 8) | Int(arr[9])
+      guard total > 0 && total <= 2048 && idx < total else { return }
+      var entry = peerWanBinFrags[groupId] ?? (innerKind: innerKind, total: total, parts: [:])
+      entry.parts[idx] = Data(arr[10..<arr.count])
+      if entry.parts.count == total {
+        peerWanBinFrags.removeValue(forKey: groupId)
+        var assembled = Data()
+        for i in 0..<total {
+          if let part = entry.parts[i] { assembled.append(part) }
+        }
+        handleDecryptedPeerWanBinary(kind: entry.innerKind, plain: assembled)
+      } else {
+        if peerWanBinFrags.count > 16 { peerWanBinFrags.removeAll() }
+        peerWanBinFrags[groupId] = entry
+      }
+      return
+    }
+
+    if kind == 0x01 {
+      guard let obj = try? JSONSerialization.jsonObject(with: plain) as? [String: Any] else { return }
+      handleIncomingPeerWanJson(obj)
+      return
+    }
+
+    if kind == 0x02 {
+      // Binary LGF1 Screen Frame over Cross-Network WAN Push Stream!
+      guard arr.count > 18 else { return }
+      let idLen = Int(arr[0])
+      guard idLen > 0, 1 + idLen + 16 < arr.count else { return }
+      let senderId = String(decoding: arr[1..<(1 + idLen)], as: UTF8.self)
+      guard senderId == selectedPeerDevice?.deviceId, peerScreenStreaming else { return }
+      let lgf1 = Array(arr[(1 + idLen)..<arr.count])
+      guard lgf1.count > 16, lgf1[0] == 0x4C, lgf1[1] == 0x47, lgf1[2] == 0x46, lgf1[3] == 0x31 else { return }
+      let seq = (Int(lgf1[6]) << 8) | Int(lgf1[7])
+      let imgData = Data(lgf1[16..<lgf1.count])
+      publishPeerWanJson(
+        topic: peerWanInboxTopic(for: senderId),
+        dict: ["wanKind": "wan_stream_ack", "senderId": peerDeviceId, "seq": seq]
+      )
+      Task.detached(priority: .userInteractive) {
+        if let decoded = UIImage(data: imgData) {
+          await MainActor.run {
+            TvAppState.shared?.peerRemoteScreenImage = decoded
+          }
+        }
+      }
+    }
+  }
+
+  private func handleIncomingPeerWanJson(_ map: [String: Any]) {
+    let senderId = (map["senderId"] as? String) ?? (map["deviceId"] as? String) ?? ""
+    guard !senderId.isEmpty && senderId != peerDeviceId else { return }
+    let wanKind = map["wanKind"] as? String ?? ""
+
+    if wanKind == "presence" {
+      let existing = peerDevices.first(where: { $0.deviceId == senderId })
+      let lanFresh = existing != nil && !(existing!.viaRelay) && Date().timeIntervalSince(existing!.lastSeenAt) < 40
+      let host = lanFresh ? existing!.host : ((map["host"] as? String) ?? "跨网云端")
+      let port = lanFresh ? existing!.port : ((map["port"] as? NSNumber)?.intValue ?? 18190)
+      let node = TvPeerDeviceNode(
+        deviceId: senderId,
+        deviceName: (map["deviceName"] as? String) ?? "跨网流光设备",
+        platform: (map["platform"] as? String) ?? "Unknown",
+        host: host,
+        port: port,
+        version: (map["version"] as? String) ?? "1.4.6",
+        activeRoute: (map["activeRoute"] as? String) ?? (map["activeTabName"] as? String) ?? "",
+        nowPlaying: (map["nowPlaying"] as? String) ?? (map["nowPlayingTitle"] as? String) ?? "",
+        isManual: existing?.isManual ?? false,
+        viaRelay: !lanFresh,
+        lastSeenAt: Date()
+      )
+      upsertPeerDevice(node)
+
+      // Probe advertised Global IPv6 / Virtual LAN IPs for automatic direct upgrade
+      if !lanFresh, let cands = map["candidateIps"] as? [String] {
+        for ip in cands where !ip.isEmpty && ip != "127.0.0.1" {
+          let formatted = ip.contains(":") ? "[\(ip)]:\(port)" : "\(ip):\(port)"
+          Task { @MainActor in
+            _ = await self.probePeerDeviceAtHost(formatted, isManual: false, timeoutSec: 2.0)
+          }
+        }
+      }
+      if (map["requestReply"] as? Bool) == true {
+        var reply = buildSelfPeerNodeDict()
+        reply["magic"] = "LIUGUANG_PEER_V1"
+        reply["wanKind"] = "presence"
+        reply["requestReply"] = false
+        publishPeerWanJson(topic: peerWanInboxTopic(for: senderId), dict: reply)
+      }
+      return
+    }
+
+    if wanKind == "wan_ping" {
+      publishPeerWanJson(
+        topic: peerWanInboxTopic(for: senderId),
+        dict: ["wanKind": "wan_pong", "senderId": peerDeviceId, "ts": map["ts"] ?? 0]
+      )
+      return
+    }
+
+    if wanKind == "chat", let rawMsg = map["message"] as? [String: Any] {
+      let target = (rawMsg["targetId"] as? String) ?? "all"
+      if target == "all" || target == peerDeviceId {
+        let text = (rawMsg["text"] as? String) ?? ""
+        if !text.isEmpty {
+          let msg = TvPeerChatMessage(
+            id: (rawMsg["id"] as? String) ?? UUID().uuidString,
+            fromDeviceId: senderId,
+            fromDeviceName: (rawMsg["senderName"] as? String) ?? "跨网设备",
+            toDeviceId: peerDeviceId,
+            text: text,
+            timestamp: Date(),
+            isOutgoing: false,
+            attachmentName: nil,
+            attachmentUrl: nil
+          )
+          peerChatMessages.append(msg)
+          showToast("💬 \(msg.fromDeviceName)：\(text)")
+        }
+      }
+    }
+  }
+
   func broadcastPeerDiscoveryBeacon() {
+    announceSelfOverPeerWan(requestReply: false)
     let ip = Self.localLanIPv4Address() ?? ""
     guard !ip.isEmpty else { return }
     let payload: [String: Any] = [
@@ -9536,7 +10227,7 @@ final class TvAppState: ObservableObject {
           platform: nodeMap["platform"] as? String ?? "Unknown",
           host: host,
           port: (nodeMap["port"] as? NSNumber)?.intValue ?? 18190,
-          version: nodeMap["version"] as? String ?? "1.4.5",
+          version: nodeMap["version"] as? String ?? "1.4.6",
           activeRoute: (nodeMap["activeRoute"] as? String) ?? (nodeMap["activeTabName"] as? String) ?? "",
           nowPlaying: (nodeMap["nowPlaying"] as? String) ?? (nodeMap["nowPlayingTitle"] as? String) ?? "",
           isManual: false,
@@ -9634,7 +10325,7 @@ final class TvAppState: ObservableObject {
         platform: nodeMap["platform"] as? String ?? "Unknown",
         host: host,
         port: port,
-        version: nodeMap["version"] as? String ?? "1.4.5",
+        version: nodeMap["version"] as? String ?? "1.4.6",
         activeRoute: (nodeMap["activeRoute"] as? String) ?? (nodeMap["activeTabName"] as? String) ?? "",
         nowPlaying: (nodeMap["nowPlaying"] as? String) ?? (nodeMap["nowPlayingTitle"] as? String) ?? "",
         isManual: isManual,
@@ -9657,30 +10348,159 @@ final class TvAppState: ObservableObject {
   }
 
   func startPeerDesktopStream() {
-    peerScreenStreamTask?.cancel()
-    guard selectedPeerDevice != nil else { return }
+    stopPeerDesktopStream()
+    guard let peer = selectedPeerDevice else { return }
     peerScreenStreaming = true
-    peerScreenStreamTask = Task { @MainActor [weak self] in
-      while !Task.isCancelled {
-        guard let self = self, self.peerScreenStreaming, let peer = self.selectedPeerDevice else { break }
-        let urlStr = "\(peer.baseUrl)/api/peer/screen?mode=\(self.peerScreenCaptureMode)&maxWidth=1440&t=\(Int(Date().timeIntervalSince1970 * 1000))"
-        if let url = URL(string: urlStr) {
-          var req = URLRequest(url: url, timeoutInterval: 3.5)
-          req.setValue(self.peerPairingCode, forHTTPHeaderField: "x-peer-token")
-          if let (data, resp) = try? await URLSession.shared.data(for: req),
-             let http = resp as? HTTPURLResponse, http.statusCode == 200,
-             let img = UIImage(data: data) {
-            self.peerRemoteScreenImage = img
+
+    // Cross-Network Encrypted WAN Binary Push Stream when peer is connected via Cross-Network Relay
+    if peer.viaRelay && peerWanConnected {
+      publishPeerWanJson(
+        topic: peerWanInboxTopic(for: peer.deviceId),
+        dict: [
+          "wanKind": "wan_stream_start",
+          "senderId": peerDeviceId,
+          "mode": peerScreenCaptureMode,
+          "maxWidth": 1920,
+          "quality": 78,
+          "fps": max(15, peerScreenFps),
+          "autoSharpen": true,
+          "minimizeApp": peerScreenCaptureMode == "desktop"
+        ]
+      )
+      let targetPeerId = peer.deviceId
+      peerScreenStreamTask = Task { @MainActor [weak self] in
+        while !Task.isCancelled, let self = self, self.peerScreenStreaming {
+          try? await Task.sleep(nanoseconds: 2_500_000_000)
+          if self.peerScreenStreaming && self.peerWanConnected {
+            self.publishPeerWanJson(
+              topic: self.peerWanInboxTopic(for: targetPeerId),
+              dict: ["wanKind": "wan_stream_ack", "senderId": self.peerDeviceId, "seq": -1]
+            )
           }
         }
-        let delayMs = max(140, 1000 / max(1, self.peerScreenFps))
+      }
+      return
+    }
+
+    // Fast Path: Low-latency Binary WebSocket stream (`LGF1` raw JPEG frames + credit ACK + HQ sharpening), with HTTP fallback
+    let wsUrlStr = peer.baseUrl
+      .replacingOccurrences(of: "https://", with: "wss://")
+      .replacingOccurrences(of: "http://", with: "ws://") + "/api/peer/ws"
+
+    peerScreenStreamTask = Task { @MainActor [weak self] in
+      guard let self = self else { return }
+      if let wsUrl = URL(string: wsUrlStr) {
+        let wsTask = URLSession.shared.webSocketTask(with: wsUrl)
+        self.peerScreenWsTask = wsTask
+        wsTask.resume()
+
+        let startDict: [String: Any] = [
+          "cmd": "start_stream",
+          "mode": self.peerScreenCaptureMode,
+          "maxWidth": 1920,
+          "quality": 78,
+          "fps": max(15, self.peerScreenFps),
+          "binaryFrames": true,
+          "supportsAck": true,
+          "autoSharpen": true,
+          "minimizeApp": self.peerScreenCaptureMode == "desktop"
+        ]
+        if let startData = try? JSONSerialization.data(withJSONObject: startDict),
+           let startText = String(data: startData, encoding: .utf8) {
+          try? await wsTask.send(.string(startText))
+        }
+
+        var wsHealthy = true
+        while !Task.isCancelled && self.peerScreenStreaming && wsHealthy {
+          do {
+            let msg = try await wsTask.receive()
+            switch msg {
+            case .data(let data):
+              // Decode 'LGF1' 16-byte header + raw JPEG/PNG payload
+              if data.count > 16,
+                 data[0] == 0x4C, data[1] == 0x47, data[2] == 0x46, data[3] == 0x31 {
+                let seq = (Int(data[6]) << 8) | Int(data[7])
+                let imgSlice = data.subdata(in: 16..<data.count)
+                let decodedImg = await Task.detached(priority: .userInteractive) {
+                  UIImage(data: imgSlice)
+                }.value
+                if let decodedImg {
+                  self.peerRemoteScreenImage = decodedImg
+                }
+                Task {
+                  try? await wsTask.send(.string("{\"cmd\":\"frame_ack\",\"seq\":\(seq)}"))
+                }
+              }
+            case .string(let text):
+              if let jsonData = text.data(using: .utf8),
+                 let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+                 (obj["event"] as? String) == "screen_frame",
+                 let b64 = obj["data"] as? String,
+                 let raw = Data(base64Encoded: b64) {
+                let decodedImg = await Task.detached(priority: .userInteractive) {
+                  UIImage(data: raw)
+                }.value
+                if let decodedImg {
+                  self.peerRemoteScreenImage = decodedImg
+                }
+                if let seq = obj["seq"] as? Int {
+                  Task {
+                    try? await wsTask.send(.string("{\"cmd\":\"frame_ack\",\"seq\":\(seq)}"))
+                  }
+                }
+              }
+            @unknown default:
+              break
+            }
+          } catch {
+            wsHealthy = false
+          }
+        }
+        wsTask.cancel(with: .goingAway, reason: nil)
+        if self.peerScreenWsTask === wsTask {
+          self.peerScreenWsTask = nil
+        }
+      }
+
+      // HTTP Polling Fallback if WebSocket closed while still streaming
+      while !Task.isCancelled && self.peerScreenStreaming {
+        guard let activePeer = self.selectedPeerDevice else { break }
+        let urlStr = "\(activePeer.baseUrl)/api/peer/screen?mode=\(self.peerScreenCaptureMode)&maxWidth=1280&quality=68&t=\(Int(Date().timeIntervalSince1970 * 1000))"
+        if let url = URL(string: urlStr) {
+          var req = URLRequest(url: url, timeoutInterval: 3.0)
+          req.setValue(self.peerPairingCode, forHTTPHeaderField: "x-peer-token")
+          if let (data, resp) = try? await URLSession.shared.data(for: req),
+             let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+            let decodedImg = await Task.detached(priority: .userInteractive) {
+              UIImage(data: data)
+            }.value
+            if let decodedImg {
+              self.peerRemoteScreenImage = decodedImg
+            }
+          }
+        }
+        let delayMs = max(42, 1000 / max(1, self.peerScreenFps))
         try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
       }
     }
   }
 
   func stopPeerDesktopStream() {
+    let wasStreaming = peerScreenStreaming
     peerScreenStreaming = false
+    if wasStreaming, let peer = selectedPeerDevice, peer.viaRelay, peerWanConnected {
+      publishPeerWanJson(
+        topic: peerWanInboxTopic(for: peer.deviceId),
+        dict: ["wanKind": "wan_stream_stop", "senderId": peerDeviceId]
+      )
+    }
+    if let ws = peerScreenWsTask {
+      Task {
+        try? await ws.send(.string("{\"cmd\":\"stop_stream\"}"))
+        ws.cancel(with: .normalClosure, reason: nil)
+      }
+      peerScreenWsTask = nil
+    }
     peerScreenStreamTask?.cancel()
     peerScreenStreamTask = nil
   }
@@ -9695,9 +10515,10 @@ final class TvAppState: ObservableObject {
     guard let peer = selectedPeerDevice else { return }
     let x = min(1.0, max(0.0, normX ?? peerVirtualCursorX))
     let y = min(1.0, max(0.0, normY ?? peerVirtualCursorY))
+    let mappedType = (type == "secondary_tap") ? "right_click" : type
     let body: [String: Any] = [
       "action": "mouse",
-      "type": type,
+      "type": mappedType,
       "nx": x,
       "ny": y,
       "x": x,
@@ -9707,17 +10528,58 @@ final class TvAppState: ObservableObject {
       "deltaY": deltaY,
       "targetMode": peerScreenCaptureMode
     ]
+    if let ws = peerScreenWsTask,
+       ws.state == .running,
+       let jsonData = try? JSONSerialization.data(withJSONObject: body),
+       let text = String(data: jsonData, encoding: .utf8) {
+      Task { try? await ws.send(.string(text)) }
+      return
+    }
+    if peer.viaRelay && peerWanConnected {
+      peerWanFastCtrlSeq += 1
+      publishPeerWanJson(
+        topic: peerWanInboxTopic(for: peer.deviceId),
+        dict: [
+          "wanKind": "wan_fast_ctrl",
+          "senderId": peerDeviceId,
+          "seq": peerWanFastCtrlSeq,
+          "payload": body
+        ]
+      )
+      return
+    }
     postPeerJson(peer: peer, path: "/api/peer/control", body: body)
   }
 
   func sendPeerControlCommand(action: String, payload: [String: Any] = [:]) {
     guard let peer = selectedPeerDevice else { return }
+    let normalizedAction = (action == "text_input") ? "text" : action
     var body = payload
-    body["action"] = action
+    body["action"] = normalizedAction
     if body["targetMode"] == nil {
       body["targetMode"] = peerScreenCaptureMode
     }
     body["payload"] = payload
+    if let ws = peerScreenWsTask,
+       ws.state == .running,
+       let jsonData = try? JSONSerialization.data(withJSONObject: body),
+       let text = String(data: jsonData, encoding: .utf8) {
+      Task { try? await ws.send(.string(text)) }
+      return
+    }
+    if peer.viaRelay && peerWanConnected {
+      peerWanFastCtrlSeq += 1
+      publishPeerWanJson(
+        topic: peerWanInboxTopic(for: peer.deviceId),
+        dict: [
+          "wanKind": "wan_fast_ctrl",
+          "senderId": peerDeviceId,
+          "seq": peerWanFastCtrlSeq,
+          "payload": body
+        ]
+      )
+      return
+    }
     postPeerJson(peer: peer, path: "/api/peer/control", body: body)
   }
 

@@ -17319,3 +17319,2046 @@ private extension Data {
     return res
   }
 }
+
+
+// MARK: - Open Online Music Streaming Sources Service (1:1 Parity with OpenMusicSourcesService in Dart)
+
+final class TvOpenMusicSourcesService: @unchecked Sendable {
+  static let shared = TvOpenMusicSourcesService()
+
+  static let prefCustomSourcesKey = "m3u8_custom_open_music_sources_v1"
+  static let defaultUserAgent =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+  static let jooxHkHeaders: [String: String] = [
+    "Referer": "https://www.joox.com/",
+    "Origin": "https://www.joox.com",
+    "X-Forwarded-For": "203.198.7.66"
+  ]
+
+  static let builtInSources: [TvOpenMusicSourceConfig] = [
+    TvOpenMusicSourceConfig(
+      id: "online_gd_joox",
+      name: "JOOX 无损音源",
+      subtitle: "支持 2000k FLAC 无损直连 · JOOX 港台热榜 · 同步歌词 · 高清封面",
+      badge: "FLAC 无损",
+      sourceProtocol: .gdStudio,
+      baseUrl: "https://music-api.gdstudio.xyz/api.php",
+      serverParam: "joox",
+      categories: [
+        TvOpenMusicCategory(id: "周杰伦", label: "周杰伦"),
+        TvOpenMusicCategory(id: "joox_top_1", label: "🇭🇰 粤语热播榜"),
+        TvOpenMusicCategory(id: "joox_top_3", label: "🔥 华语热播榜"),
+        TvOpenMusicCategory(id: "陈奕迅", label: "陈奕迅"),
+        TvOpenMusicCategory(id: "林俊杰", label: "林俊杰"),
+        TvOpenMusicCategory(id: "邓紫棋", label: "邓紫棋"),
+        TvOpenMusicCategory(id: "王菲", label: "王菲"),
+        TvOpenMusicCategory(id: "张学友", label: "张学友"),
+        TvOpenMusicCategory(id: "Beyond", label: "Beyond"),
+        TvOpenMusicCategory(id: "孙燕姿", label: "孙燕姿"),
+        TvOpenMusicCategory(id: "王力宏", label: "王力宏"),
+        TvOpenMusicCategory(id: "陶喆", label: "陶喆"),
+        TvOpenMusicCategory(id: "粤语金曲", label: "粤语金曲"),
+        TvOpenMusicCategory(id: "华语无损经典", label: "华语经典"),
+        TvOpenMusicCategory(id: "joox_top_4", label: "🌍 欧美热播榜"),
+        TvOpenMusicCategory(id: "joox_top_5", label: "🇯🇵 日韩热播榜")
+      ]
+    ),
+    TvOpenMusicSourceConfig(
+      id: "online_gd_netease",
+      name: "网易云开放聚合",
+      subtitle: "多镜像直连容灾 · 支持无限分页与随机换批 · 全曲库检索",
+      badge: "Meting 聚合",
+      sourceProtocol: .gdStudio,
+      baseUrl: "https://music-api.gdstudio.xyz/api.php",
+      serverParam: "netease",
+      categories: [
+        TvOpenMusicCategory(id: "华语流行", label: "华语流行"),
+        TvOpenMusicCategory(id: "经典老歌", label: "经典老歌"),
+        TvOpenMusicCategory(id: "粤语经典", label: "粤语经典"),
+        TvOpenMusicCategory(id: "热门飙升", label: "热门飙升"),
+        TvOpenMusicCategory(id: "民谣吉他", label: "民谣吉他"),
+        TvOpenMusicCategory(id: "古风国风", label: "古风国风"),
+        TvOpenMusicCategory(id: "纯音乐钢琴", label: "纯音乐"),
+        TvOpenMusicCategory(id: "影视原声 OST", label: "影视原声"),
+        TvOpenMusicCategory(id: "摇滚经典", label: "摇滚经典"),
+        TvOpenMusicCategory(id: "欧美经典", label: "欧美金曲"),
+        TvOpenMusicCategory(id: "日韩流行", label: "日韩流行"),
+        TvOpenMusicCategory(id: "爵士蓝调", label: "爵士蓝调")
+      ]
+    ),
+    TvOpenMusicSourceConfig(
+      id: "online_meting_charts",
+      name: "开放音乐热歌榜",
+      subtitle: "免输入即点即播 · 12 大全量实时榜单 · 支持跨榜加载更多",
+      badge: "实时榜单",
+      sourceProtocol: .metingChart,
+      baseUrl: "https://api.injahow.cn/meting/",
+      serverParam: "netease",
+      supportsSearch: true,
+      categories: [
+        TvOpenMusicCategory(id: "3778678", label: "🔥 热歌榜"),
+        TvOpenMusicCategory(id: "19723756", label: "🚀 飙升榜"),
+        TvOpenMusicCategory(id: "3779629", label: "✨ 新歌榜"),
+        TvOpenMusicCategory(id: "2884035", label: "🎸 原创榜"),
+        TvOpenMusicCategory(id: "2250011882", label: "🎵 抖音热歌"),
+        TvOpenMusicCategory(id: "1978921795", label: "🎧 电音榜"),
+        TvOpenMusicCategory(id: "71384707", label: "🎻 古典榜"),
+        TvOpenMusicCategory(id: "2809513713", label: "🌍 欧美热歌"),
+        TvOpenMusicCategory(id: "60198", label: "🇺🇸 Billboard"),
+        TvOpenMusicCategory(id: "71385702", label: "🌸 ACG动漫"),
+        TvOpenMusicCategory(id: "745956260", label: "🇰🇷 韩语榜"),
+        TvOpenMusicCategory(id: "60131", label: "🇯🇵 Oricon榜")
+      ]
+    ),
+    TvOpenMusicSourceConfig(
+      id: "online_radiobrowser",
+      name: "Radio Browser 全球开源电台",
+      subtitle: "社区开源 40,000+ 音乐台 · 支持分页翻页与随机探索全球电台",
+      badge: "开源电台",
+      sourceProtocol: .radioBrowser,
+      baseUrl: "https://de1.api.radio-browser.info",
+      isLiveRadio: true,
+      categories: [
+        TvOpenMusicCategory(id: "flac", label: "🏆 无损 FLAC 台"),
+        TvOpenMusicCategory(id: "chinese", label: "🇨🇳 华语电台"),
+        TvOpenMusicCategory(id: "cantonese", label: "🇭🇰 粤语港台"),
+        TvOpenMusicCategory(id: "jazz", label: "🎷 爵士 Jazz"),
+        TvOpenMusicCategory(id: "classical", label: "🎹 古典交响"),
+        TvOpenMusicCategory(id: "lofi", label: "☕ Lo-Fi 轻音"),
+        TvOpenMusicCategory(id: "chillout", label: "🌙 Chillout"),
+        TvOpenMusicCategory(id: "pop", label: "🎤 流行热歌"),
+        TvOpenMusicCategory(id: "rock", label: "🎸 经典摇滚"),
+        TvOpenMusicCategory(id: "80s", label: "📻 复古 80s/90s")
+      ]
+    ),
+    TvOpenMusicSourceConfig(
+      id: "online_somafm",
+      name: "SomaFM 独立无广告音乐台",
+      subtitle: "旧金山公益无广告 Hi-Fi 电台 · 全频道 MP3 / AAC 高码率直连",
+      badge: "无广告电台",
+      sourceProtocol: .somaFm,
+      baseUrl: "https://somafm.com/channels.json",
+      isLiveRadio: true,
+      categories: [
+        TvOpenMusicCategory(id: "all", label: "✨ 全部频道"),
+        TvOpenMusicCategory(id: "ambient", label: "🌌 环境冥想"),
+        TvOpenMusicCategory(id: "electronica", label: "🎛️ 电子律动"),
+        TvOpenMusicCategory(id: "jazz", label: "🎷 爵士 Lounge"),
+        TvOpenMusicCategory(id: "indie", label: "🎸 独立摇滚"),
+        TvOpenMusicCategory(id: "chill", label: "☕ Chill 慢调")
+      ]
+    ),
+    TvOpenMusicSourceConfig(
+      id: "online_archive",
+      name: "Archive.org 开源无损馆",
+      subtitle: "互联网档案馆 35,000+ 公共无损 FLAC / MP3 · 支持无限翻页与换批",
+      badge: "开源馆藏",
+      sourceProtocol: .internetArchive,
+      baseUrl: "https://archive.org",
+      categories: [
+        TvOpenMusicCategory(id: "piano", label: "🎹 钢琴独奏"),
+        TvOpenMusicCategory(id: "classical", label: "🎻 古典交响"),
+        TvOpenMusicCategory(id: "jazz", label: "🎷 爵士现场"),
+        TvOpenMusicCategory(id: "acoustic guitar", label: "🎸 原声吉他"),
+        TvOpenMusicCategory(id: "ambient", label: "🌿 环境纯音"),
+        TvOpenMusicCategory(id: "violin OR cello", label: "🎼 提琴室内乐"),
+        TvOpenMusicCategory(id: "folk", label: "🪕 世界民谣"),
+        TvOpenMusicCategory(id: "symphony orchestra", label: "🎺 管弦乐团")
+      ]
+    ),
+    TvOpenMusicSourceConfig(
+      id: "online_hearthis",
+      name: "HearThis 独立电音社区",
+      subtitle: "全球独立音乐人与 DJ 直连流媒体 · 双页并发获取更多新曲",
+      badge: "独立社区",
+      sourceProtocol: .hearThis,
+      baseUrl: "https://api-v2.hearthis.at",
+      categories: [
+        TvOpenMusicCategory(id: "popular", label: "🔥 热门精选"),
+        TvOpenMusicCategory(id: "new", label: "✨ 最新上传"),
+        TvOpenMusicCategory(id: "chillout", label: "☕ Chillout"),
+        TvOpenMusicCategory(id: "ambient", label: "🌌 Ambient"),
+        TvOpenMusicCategory(id: "lofi", label: "🎧 Lo-Fi"),
+        TvOpenMusicCategory(id: "house", label: "🎛️ House"),
+        TvOpenMusicCategory(id: "techno", label: "⚡ Techno"),
+        TvOpenMusicCategory(id: "jazz", label: "🎷 Jazz"),
+        TvOpenMusicCategory(id: "acoustic", label: "🎸 Acoustic")
+      ]
+    )
+  ]
+
+  static let allChartIds: [String] = [
+    "3778678", "19723756", "3779629", "2884035", "2250011882", "1978921795",
+    "71384707", "2809513713", "60198", "71385702", "745956260", "60131"
+  ]
+
+  static let genreQueryPools: [String: [String]] = [
+    "粤语金曲": ["粤语经典金曲", "张学友 陈奕迅 粤语", "Beyond 张国荣 谭咏麟", "王菲 陈慧娴 杨千嬅", "李克勤 古巨基 张敬轩", "容祖儿 卫兰 谢安琪"],
+    "华语无损经典": ["华语经典老歌", "周杰伦 林俊杰 陈奕迅", "王菲 孙燕姿 梁静茹", "李宗盛 罗大佑 周华健", "伍佰 张震岳 许巍", "蔡琴 邓丽君 费玉清"],
+    "华语流行": ["华语流行热歌", "华语金曲精选", "国语热门单曲", "林俊杰 邓紫棋 薛之谦", "周深 毛不易 李荣浩"],
+    "经典老歌": ["华语怀旧经典老歌", "90年代经典金曲", "80年代怀旧金曲", "周华健 张信哲 张宇", "邓丽君 蔡琴 齐秦"],
+    "粤语经典": ["粤语怀旧金曲", "香港8090粤语经典", "张国荣 梅艳芳 陈百强", "张学友 刘德华 黎明", "陈慧娴 林忆莲 叶倩文"],
+    "热门飙升": ["2025热歌流行", "华语新歌热播", "热门单曲精选", "车载流行热歌", "KTV必点金曲"],
+    "民谣吉他": ["民谣吉他弹唱", "赵雷 宋冬野 马頔", "陈粒 房东的猫 好妹妹", "朴树 许巍 李健"],
+    "古风国风": ["古风国风精选", "国风戏腔经典", "银临 河图 双笙", "中国风古筝琵琶"],
+    "纯音乐钢琴": ["纯音乐钢琴曲", "久石让 坂本龙一", "理查德克莱德曼 钢琴", "治愈轻音乐纯音"],
+    "影视原声 OST": ["影视原声 OST", "经典电影主题曲", "宫崎骏 久石让 原声", "韩剧经典 OST"],
+    "摇滚经典": ["华语摇滚经典", "伍佰 Beyond 痛仰", "汪峰 郑钧 许巍", "Queen Bon Jovi"],
+    "欧美经典": ["欧美流行经典", "Taylor Swift Adele Bruno Mars", "Ed Sheeran Coldplay", "Westlife Backstreet Boys"],
+    "欧美流行": ["欧美热门流行", "Taylor Swift The Weeknd", "Coldplay Imagine Dragons", "Billie Eilish Dua Lipa"],
+    "日韩流行": ["日语流行经典 J-Pop", "米津玄师 YOASOBI 宇多田光", "韩语流行 K-Pop 热门", "IU BIGBANG BLACKPINK"],
+    "爵士蓝调": ["Jazz Vocal 爵士人声", "Norah Jones 小野丽莎 Bossa Nova", "爵士钢琴萨克斯", "Blues 蓝调经典"]
+  ]
+
+  private let lock = NSLock()
+  private var loadedCustom = false
+  private var _customSources: [TvOpenMusicSourceConfig] = []
+  private var cachedSomaChannels: [[String: Any]]? = nil
+  private var cachedSomaAt: Date = .distantPast
+  private var chartFullCache: [String: (tracks: [TvFileEntry], fetchedAt: Date)] = [:]
+  private var jooxSingerIdCache: [String: String] = [:]
+  private var categoryVisitCounts: [String: Int] = [:]
+
+  private init() {
+    ensureInitialized()
+  }
+
+  func ensureInitialized() {
+    lock.lock()
+    defer { lock.unlock() }
+    if loadedCustom { return }
+    loadedCustom = true
+    guard let raw = UserDefaults.standard.string(forKey: Self.prefCustomSourcesKey),
+          let data = raw.data(using: .utf8),
+          let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+      return
+    }
+    _customSources = arr.map { TvOpenMusicSourceConfig.fromCustomDict($0) }
+  }
+
+  var allSources: [TvOpenMusicSourceConfig] {
+    ensureInitialized()
+    lock.lock()
+    defer { lock.unlock() }
+    return Self.builtInSources + _customSources
+  }
+
+  var customSources: [TvOpenMusicSourceConfig] {
+    ensureInitialized()
+    lock.lock()
+    defer { lock.unlock() }
+    return _customSources
+  }
+
+  func sourceById(_ id: String) -> TvOpenMusicSourceConfig? {
+    allSources.first(where: { $0.id == id })
+  }
+
+  func sourceDisplayName(_ mountId: String) -> String {
+    sourceById(mountId)?.name ?? "开源在线音乐"
+  }
+
+  func addCustomSource(_ source: TvOpenMusicSourceConfig) {
+    ensureInitialized()
+    lock.lock()
+    _customSources.removeAll(where: { $0.id == source.id })
+    _customSources.append(source)
+    let dicts = _customSources.map { $0.toCustomDict() }
+    lock.unlock()
+    if let data = try? JSONSerialization.data(withJSONObject: dicts),
+       let raw = String(data: data, encoding: .utf8) {
+      UserDefaults.standard.set(raw, forKey: Self.prefCustomSourcesKey)
+    }
+  }
+
+  func removeCustomSource(_ sourceId: String) {
+    ensureInitialized()
+    lock.lock()
+    _customSources.removeAll(where: { $0.id == sourceId })
+    let dicts = _customSources.map { $0.toCustomDict() }
+    lock.unlock()
+    if let data = try? JSONSerialization.data(withJSONObject: dicts),
+       let raw = String(data: data, encoding: .utf8) {
+      UserDefaults.standard.set(raw, forKey: Self.prefCustomSourcesKey)
+    }
+  }
+
+  private func nextVisitSeed(sourceId: String, categoryId: String, page: Int, randomize: Bool) -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    if page == 1 {
+      let key = "\(sourceId)::\(categoryId)"
+      let prev = categoryVisitCounts[key] ?? 0
+      categoryVisitCounts[key] = prev + 1
+      return randomize ? (prev + 1 + Int.random(in: 0..<5)) : prev
+    }
+    return randomize ? (1 + Int.random(in: 0..<6)) : 0
+  }
+
+  private func getCachedJooxSingerId(_ query: String) -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    return jooxSingerIdCache[query]
+  }
+
+  private func setCachedJooxSingerId(_ query: String, id: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    jooxSingerIdCache[query] = id
+  }
+
+  private func getCachedChart(_ key: String) -> [TvFileEntry]? {
+    lock.lock()
+    defer { lock.unlock() }
+    if let c = chartFullCache[key], Date().timeIntervalSince(c.fetchedAt) < 600 {
+      return c.tracks
+    }
+    return nil
+  }
+
+  private func setCachedChart(_ key: String, tracks: [TvFileEntry]) {
+    lock.lock()
+    defer { lock.unlock() }
+    chartFullCache[key] = (tracks: tracks, fetchedAt: Date())
+  }
+
+  private func getCachedSoma() -> [[String: Any]]? {
+    lock.lock()
+    defer { lock.unlock() }
+    if let ch = cachedSomaChannels, Date().timeIntervalSince(cachedSomaAt) < 900 {
+      return ch
+    }
+    return nil
+  }
+
+  private func setCachedSoma(_ channels: [[String: Any]]) {
+    lock.lock()
+    defer { lock.unlock() }
+    cachedSomaChannels = channels
+    cachedSomaAt = Date()
+  }
+
+  private func httpGetText(
+    _ url: URL,
+    headers: [String: String] = [:],
+    timeoutSec: TimeInterval = 9.0
+  ) async throws -> String {
+    var req = URLRequest(url: url, timeoutInterval: timeoutSec)
+    req.setValue(Self.defaultUserAgent, forHTTPHeaderField: "User-Agent")
+    for (k, v) in headers where !v.isEmpty {
+      req.setValue(v, forHTTPHeaderField: k)
+    }
+    let (data, resp) = try await URLSession.shared.data(for: req)
+    if let http = resp as? HTTPURLResponse, (http.statusCode < 200 || http.statusCode >= 400) {
+      throw NSError(domain: "TvOpenMusic", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
+    }
+    return String(decoding: data, as: UTF8.self)
+  }
+
+  private func dedupeAndShuffle(_ items: [TvFileEntry], shuffle: Bool, maxItems: Int? = nil) -> [TvFileEntry] {
+    var seen = Set<String>()
+    var unique: [TvFileEntry] = []
+    for item in items {
+      let key = "\(item.mountId)::\(item.path)::\(item.name.lowercased())"
+      if seen.insert(key).inserted {
+        unique.append(item)
+      }
+    }
+    if shuffle && unique.count > 2 {
+      unique.shuffle()
+    }
+    if let m = maxItems, unique.count > m {
+      return Array(unique.prefix(m))
+    }
+    return unique
+  }
+
+  private func resolveRotatedCategoryQuery(_ categoryId: String, seed: Int) -> String {
+    guard let pool = Self.genreQueryPools[categoryId], !pool.isEmpty else {
+      return categoryId
+    }
+    return pool[abs(seed) % pool.count]
+  }
+
+  // MARK: - 1. Browse & Search
+
+  func browseCategory(
+    source: TvOpenMusicSourceConfig,
+    categoryId: String,
+    limit: Int = 60,
+    page: Int = 1,
+    randomize: Bool = false
+  ) async throws -> [TvFileEntry] {
+    let safePage = max(1, page)
+    let visitSeed = nextVisitSeed(sourceId: source.id, categoryId: categoryId, page: safePage, randomize: randomize)
+    let shouldShuffle = randomize || visitSeed > 0
+    let effectivePage = safePage > 1 ? safePage : (visitSeed > 0 ? (1 + (visitSeed % 5)) : 1)
+
+    switch source.sourceProtocol {
+    case .gdStudio:
+      if categoryId.hasPrefix("joox_top_") {
+        let topId = Int(categoryId.replacingOccurrences(of: "joox_top_", with: "")) ?? 1
+        let list = await fetchJooxOfficialToplist(source: source, topId: topId, limit: limit, page: effectivePage, randomize: shouldShuffle)
+        if !list.isEmpty { return list }
+      }
+      let q = resolveRotatedCategoryQuery(categoryId, seed: visitSeed + (safePage - 1))
+      let subPage = Self.genreQueryPools[categoryId] != nil ? (1 + ((effectivePage - 1) / 2)) : effectivePage
+      return try await searchSource(source: source, query: q, limit: limit, page: subPage, randomize: shouldShuffle)
+
+    case .metingChart:
+      return await fetchMetingPlaylistTracks(source: source, playlistId: categoryId, limit: limit, page: safePage, visitSeed: visitSeed, randomize: shouldShuffle)
+
+    case .radioBrowser:
+      return await browseRadioBrowserCategory(source: source, categoryId: categoryId, limit: limit, page: effectivePage, randomize: shouldShuffle)
+
+    case .somaFm:
+      return await fetchSomaFmChannels(source: source, genreFilter: categoryId, page: safePage, randomize: shouldShuffle)
+
+    case .internetArchive:
+      return await searchInternetArchiveAudio(source: source, query: categoryId, limit: min(max(limit, 40), 60), page: effectivePage, randomize: shouldShuffle)
+
+    case .hearThis:
+      if categoryId == "popular" || categoryId == "new" {
+        return await fetchHearThisFeed(source: source, feedType: categoryId == "new" ? "" : "popular", limit: limit, page: effectivePage, randomize: shouldShuffle)
+      }
+      return await searchHearThis(source: source, query: categoryId, limit: limit, page: effectivePage, randomize: shouldShuffle)
+
+    case .customMeting:
+      let q = resolveRotatedCategoryQuery(categoryId, seed: visitSeed + (safePage - 1))
+      return try await searchSource(source: source, query: q, limit: limit, page: effectivePage, randomize: shouldShuffle)
+
+    case .openSubsonic:
+      return await browseOpenSubsonic(source: source, mode: categoryId, limit: limit, page: effectivePage, randomize: shouldShuffle)
+
+    case .customPlaylistUrl:
+      let all = await fetchCustomPlaylistUrl(source: source)
+      return shouldShuffle ? all.shuffled() : all
+    }
+  }
+
+  func searchSource(
+    source: TvOpenMusicSourceConfig,
+    query: String,
+    limit: Int = 60,
+    page: Int = 1,
+    randomize: Bool = false
+  ) async throws -> [TvFileEntry] {
+    let safePage = max(1, page)
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    if q.isEmpty {
+      let firstCat = source.categories.first?.id ?? "popular"
+      return try await browseCategory(source: source, categoryId: firstCat, limit: limit, page: safePage, randomize: randomize)
+    }
+
+    switch source.sourceProtocol {
+    case .gdStudio:
+      let server = source.serverParam.isEmpty ? "netease" : source.serverParam
+      if server == "joox" {
+        return await searchJooxLosslessDirect(source: source, query: q, limit: limit, page: safePage, randomize: randomize)
+      }
+      let ne = await searchNetEaseDirectWeb(mountId: source.id, query: q, limit: limit, page: safePage, randomize: randomize)
+      if !ne.isEmpty { return ne }
+      return await searchKuwoLosslessCatalog(mountId: source.id, query: q, limit: limit, page: safePage, randomize: randomize)
+
+    case .metingChart:
+      let ne = await searchNetEaseDirectWeb(mountId: source.id, query: q, limit: limit, page: safePage, randomize: randomize)
+      if !ne.isEmpty { return ne }
+      return await searchKuwoLosslessCatalog(mountId: source.id, query: q, limit: limit, page: safePage, randomize: randomize)
+
+    case .radioBrowser:
+      return await searchRadioBrowser(source: source, query: q, limit: limit, page: safePage, randomize: randomize)
+
+    case .somaFm:
+      let all = await fetchSomaFmChannels(source: source, genreFilter: "all", page: safePage, randomize: randomize)
+      let lower = q.lowercased()
+      return all.filter { $0.name.lowercased().contains(lower) || $0.path.lowercased().contains(lower) }
+
+    case .internetArchive:
+      return await searchInternetArchiveAudio(source: source, query: q, limit: min(max(limit, 40), 60), page: safePage, randomize: randomize)
+
+    case .hearThis:
+      return await searchHearThis(source: source, query: q, limit: limit, page: safePage, randomize: randomize)
+
+    case .customMeting:
+      return await searchCustomMeting(source: source, query: q, limit: limit, page: safePage, randomize: randomize)
+
+    case .openSubsonic:
+      return await searchOpenSubsonic(source: source, query: q, limit: limit, page: safePage)
+
+    case .customPlaylistUrl:
+      let all = await fetchCustomPlaylistUrl(source: source)
+      let lower = q.lowercased()
+      return all.filter { $0.name.lowercased().contains(lower) }
+    }
+  }
+
+  func searchAllOnlineSources(
+    query: String,
+    perSourceLimit: Int = 28,
+    page: Int = 1
+  ) async -> [TvFileEntry] {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    if q.isEmpty { return [] }
+    let primaryIds: Set<String> = ["online_gd_joox", "online_gd_netease", "online_hearthis", "online_radiobrowser"]
+    let targets = Self.builtInSources.filter { primaryIds.contains($0.id) } + customSources
+
+    var merged: [TvFileEntry] = []
+    await withTaskGroup(of: [TvFileEntry].self) { group in
+      for src in targets {
+        group.addTask {
+          (try? await self.searchSource(source: src, query: q, limit: perSourceLimit, page: page)) ?? []
+        }
+      }
+      for await batch in group {
+        merged.append(contentsOf: batch)
+      }
+    }
+    return dedupeAndShuffle(merged, shuffle: false)
+  }
+
+  // MARK: - 2. JOOX Official + 2000kbps Lossless FLAC Engine
+
+  static func unescapeMusicText(_ input: String) -> String {
+    if input.isEmpty { return "" }
+    return input
+      .replacingOccurrences(of: "&nbsp;", with: " ")
+      .replacingOccurrences(of: "&apos;", with: "'")
+      .replacingOccurrences(of: "&#39;", with: "'")
+      .replacingOccurrences(of: "&quot;", with: "\"")
+      .replacingOccurrences(of: "&amp;", with: "&")
+      .replacingOccurrences(of: "&lt;", with: "<")
+      .replacingOccurrences(of: "&gt;", with: ">")
+      .replacingOccurrences(of: "\\u0026", with: "&")
+      .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  static func tryDecodeJooxBase64(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return "" }
+    if trimmed.count % 4 != 0 || trimmed.range(of: #"^[A-Za-z0-9+/]+=*$"#, options: .regularExpression) == nil {
+      return unescapeMusicText(trimmed)
+    }
+    guard let data = Data(base64Encoded: trimmed), !data.isEmpty,
+          let decoded = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !decoded.isEmpty else {
+      return unescapeMusicText(trimmed)
+    }
+    for scalar in decoded.unicodeScalars {
+      let v = scalar.value
+      if (v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D) || v == 0xFFFD {
+        return unescapeMusicText(trimmed)
+      }
+    }
+    return unescapeMusicText(decoded)
+  }
+
+  static func parseKuwoLooseJson(_ raw: String) -> [String: Any]? {
+    guard let firstIdx = raw.firstIndex(of: "{"),
+          let lastIdx = raw.lastIndex(of: "}"),
+          firstIdx < lastIdx else { return nil }
+    let slice = String(raw[firstIdx...lastIdx])
+    if let d = slice.data(using: .utf8),
+       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+      return obj
+    }
+
+    let chars = Array(slice)
+    var out = String()
+    out.reserveCapacity(chars.count + 64)
+    var inSingle = false
+    var inDouble = false
+    var i = 0
+    while i < chars.count {
+      let ch = chars[i]
+      if !inSingle && !inDouble {
+        if ch == "'" {
+          out.append("\"")
+          inSingle = true
+        } else if ch == "\"" {
+          out.append("\"")
+          inDouble = true
+        } else {
+          out.append(ch)
+        }
+      } else if inSingle {
+        if ch == "\\" && i + 1 < chars.count {
+          let next = chars[i + 1]
+          if next == "'" {
+            out.append("'")
+            i += 1
+          } else if next == "\"" {
+            out.append("\\\"")
+            i += 1
+          } else if next == "\\" {
+            out.append("\\\\")
+            i += 1
+          } else if "bfnrtu/".contains(next) {
+            out.append("\\")
+            out.append(next)
+            i += 1
+          } else {
+            out.append("\\\\")
+            out.append(next)
+            i += 1
+          }
+        } else if ch == "\"" {
+          out.append("\\\"")
+        } else if ch == "\n" {
+          out.append("\\n")
+        } else if ch == "\r" {
+          out.append("\\r")
+        } else if ch == "\t" {
+          out.append("\\t")
+        } else if ch == "'" {
+          out.append("\"")
+          inSingle = false
+        } else {
+          out.append(ch)
+        }
+      } else {
+        if ch == "\\" && i + 1 < chars.count {
+          out.append(ch)
+          out.append(chars[i + 1])
+          i += 1
+        } else if ch == "\"" {
+          out.append("\"")
+          inDouble = false
+        } else {
+          out.append(ch)
+        }
+      }
+      i += 1
+    }
+
+    guard let d = out.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+      return nil
+    }
+    return obj
+  }
+
+  private func buildOnlineResolverUrl(host: String, pathSegment: String, query: [String: String]) -> String {
+    var comps = URLComponents()
+    comps.scheme = "online"
+    comps.host = host
+    let encSeg = pathSegment.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pathSegment
+    comps.percentEncodedPath = "/\(encSeg)"
+    comps.queryItems = query.compactMap { k, v in
+      v.isEmpty ? nil : URLQueryItem(name: k, value: v)
+    }
+    return comps.string ?? "online://\(host)/\(encSeg)"
+  }
+
+  private func fetchJooxOfficialToplist(
+    source: TvOpenMusicSourceConfig,
+    topId: Int,
+    limit: Int,
+    page: Int,
+    randomize: Bool
+  ) async -> [TvFileEntry] {
+    let ids = topId == 5 ? [5, 2] : [topId]
+    let startIdx = max(0, (page - 1) * limit)
+    let endIdx = startIdx + max(limit, 50) - 1
+    var out: [TvFileEntry] = []
+
+    for tid in ids {
+      var comps = URLComponents(string: "https://api.joox.com/web-fcgi-bin/web_toplist_detail")!
+      comps.queryItems = [
+        URLQueryItem(name: "topid", value: "\(tid)"),
+        URLQueryItem(name: "sin", value: "\(ids.count > 1 ? startIdx / 2 : startIdx)"),
+        URLQueryItem(name: "ein", value: "\(ids.count > 1 ? endIdx / 2 : endIdx)"),
+        URLQueryItem(name: "country", value: "hk"),
+        URLQueryItem(name: "lang", value: "zh_TW")
+      ]
+      guard let url = comps.url,
+            let body = try? await httpGetText(url, headers: Self.jooxHkHeaders, timeoutSec: 6),
+            let d = body.data(using: .utf8),
+            let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+            let songlist = json["songlist"] as? [[String: Any]] else { continue }
+
+      for item in songlist {
+        let songId = TvApiClient.stringValue(item["songid"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = Self.unescapeMusicText(TvApiClient.stringValue(item["name"]))
+        var artist = Self.unescapeMusicText(TvApiClient.stringValue(item["artist"]))
+        if artist.isEmpty, let sl = item["singer_list"] as? [[String: Any]] {
+          artist = sl.map { Self.tryDecodeJooxBase64(TvApiClient.stringValue($0["name"])) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " / ")
+        }
+        if songId.isEmpty || title.isEmpty { continue }
+        let album = Self.unescapeMusicText(TvApiClient.stringValue(item["albumname"]))
+        let cover = TvApiClient.stringValue(item["albumurl"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = artist.isEmpty ? "\(title).flac" : "\(artist) - \(title).flac"
+        let resolver = buildOnlineResolverUrl(
+          host: "joox",
+          pathSegment: songId,
+          query: ["joox_id": songId, "title": title, "artist": artist, "album": album]
+        )
+        out.append(
+          TvFileEntry(
+            name: displayName,
+            path: "joox::top::\(tid)::\(songId)",
+            size: 0,
+            modTime: album,
+            isDir: false,
+            isMp4: false,
+            ext: ".flac",
+            mountId: source.id,
+            sourceKind: .server,
+            rawDownloadUrl: resolver,
+            thumbUrl: cover
+          )
+        )
+      }
+    }
+
+    if out.count < limit / 2 {
+      let kw: String
+      switch topId {
+      case 1: kw = "粤语热门新歌"
+      case 3: kw = "华语热门新歌"
+      case 4: kw = "欧美流行热榜"
+      case 2, 5: kw = "日韩热门金曲"
+      default: kw = "华语无损热歌"
+      }
+      let extra = await searchKuwoLosslessCatalog(mountId: source.id, query: kw, limit: limit, page: page, randomize: randomize)
+      out.append(contentsOf: extra)
+    }
+    return dedupeAndShuffle(out, shuffle: randomize, maxItems: limit)
+  }
+
+  private func searchJooxOfficialSingerSongs(
+    mountId: String,
+    query: String,
+    limit: Int,
+    page: Int
+  ) async -> [TvFileEntry] {
+    var singerId = getCachedJooxSingerId(query)
+    if singerId == nil {
+      var sComps = URLComponents(string: "https://api.joox.com/web-fcgi-bin/web_search")!
+      sComps.queryItems = [
+        URLQueryItem(name: "country", value: "hk"),
+        URLQueryItem(name: "lang", value: "zh_TW"),
+        URLQueryItem(name: "search_input", value: query),
+        URLQueryItem(name: "sin", value: "0"),
+        URLQueryItem(name: "ein", value: "5")
+      ]
+      if let sUrl = sComps.url,
+         let sBody = try? await httpGetText(sUrl, headers: Self.jooxHkHeaders, timeoutSec: 5),
+         let sData = sBody.data(using: .utf8),
+         let sJson = try? JSONSerialization.jsonObject(with: sData) as? [String: Any] {
+        let cand = TvApiClient.stringValue(sJson["dinfo1"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cand.isEmpty, Int(cand) != nil {
+          singerId = cand
+          setCachedJooxSingerId(query, id: cand)
+        }
+      }
+    }
+    guard let sid = singerId, !sid.isEmpty else { return [] }
+
+    let sin = max(0, (page - 1) * limit)
+    let ein = sin + limit - 1
+    var tComps = URLComponents(string: "https://api.joox.com/web-fcgi-bin/web_album_singer")!
+    tComps.queryItems = [
+      URLQueryItem(name: "cmd", value: "2"),
+      URLQueryItem(name: "singerid", value: sid),
+      URLQueryItem(name: "sin", value: "\(sin)"),
+      URLQueryItem(name: "ein", value: "\(ein)"),
+      URLQueryItem(name: "country", value: "hk"),
+      URLQueryItem(name: "lang", value: "zh_TW")
+    ]
+    guard let tUrl = tComps.url,
+          let tBody = try? await httpGetText(tUrl, headers: Self.jooxHkHeaders, timeoutSec: 6),
+          let tData = tBody.data(using: .utf8),
+          let tJson = try? JSONSerialization.jsonObject(with: tData) as? [String: Any],
+          let songlist = tJson["songlist"] as? [[String: Any]] else { return [] }
+
+    var out: [TvFileEntry] = []
+    for s in songlist {
+      let songId = TvApiClient.stringValue(s["songid"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let title = Self.tryDecodeJooxBase64(TvApiClient.stringValue(s["songname"]))
+      let artist = Self.tryDecodeJooxBase64(TvApiClient.stringValue(s["singername"]))
+      let album = Self.tryDecodeJooxBase64(TvApiClient.stringValue(s["albumname"]))
+      if songId.isEmpty || title.isEmpty { continue }
+      let cover = TvApiClient.stringValue(s["albummid"], fallback: TvApiClient.stringValue(s["singermid"])).trimmingCharacters(in: .whitespacesAndNewlines)
+      let displayName = artist.isEmpty ? "\(title).flac" : "\(artist) - \(title).flac"
+      let resolver = buildOnlineResolverUrl(
+        host: "joox",
+        pathSegment: songId,
+        query: ["joox_id": songId, "title": title, "artist": artist, "album": album]
+      )
+      out.append(
+        TvFileEntry(
+          name: displayName,
+          path: "joox::singer::\(sid)::\(songId)",
+          size: 0,
+          modTime: album,
+          isDir: false,
+          isMp4: false,
+          ext: ".flac",
+          mountId: mountId,
+          sourceKind: .server,
+          rawDownloadUrl: resolver,
+          thumbUrl: cover
+        )
+      )
+    }
+    return out
+  }
+
+  private func searchKuwoLosslessCatalog(
+    mountId: String,
+    query: String,
+    limit: Int,
+    page: Int,
+    randomize: Bool
+  ) async -> [TvFileEntry] {
+    let wantAccompaniment = query.contains("伴奏")
+    let fetchCount = min(max(limit + 15, 45), 100)
+    var comps = URLComponents(string: "http://search.kuwo.cn/r.s")!
+    comps.queryItems = [
+      URLQueryItem(name: "all", value: query),
+      URLQueryItem(name: "ft", value: "music"),
+      URLQueryItem(name: "itemset", value: "web_2013"),
+      URLQueryItem(name: "client", value: "kt"),
+      URLQueryItem(name: "pn", value: "\(max(0, page - 1))"),
+      URLQueryItem(name: "rn", value: "\(fetchCount)"),
+      URLQueryItem(name: "rformat", value: "json"),
+      URLQueryItem(name: "encoding", value: "utf8"),
+      URLQueryItem(name: "vipver", value: "1"),
+      URLQueryItem(name: "show_copyright_off", value: "1")
+    ]
+    guard let url = comps.url,
+          let body = try? await httpGetText(url, timeoutSec: 7),
+          let parsed = Self.parseKuwoLooseJson(body),
+          let abslist = parsed["abslist"] as? [[String: Any]] else { return [] }
+
+    var flacTracks: [TvFileEntry] = []
+    var stdTracks: [TvFileEntry] = []
+
+    for rawItem in abslist {
+      let rid = TvApiClient.stringValue(rawItem["DC_TARGETID"], fallback: TvApiClient.stringValue(rawItem["MUSICRID"]))
+        .replacingOccurrences(of: "MUSIC_", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let rawTitle = Self.unescapeMusicText(TvApiClient.stringValue(rawItem["SONGNAME"], fallback: TvApiClient.stringValue(rawItem["NAME"])))
+      let artist = Self.unescapeMusicText(TvApiClient.stringValue(rawItem["ARTIST"])).replacingOccurrences(of: "&", with: " / ")
+      if rid.isEmpty || rawTitle.isEmpty { continue }
+
+      let dur = Int(TvApiClient.stringValue(rawItem["DURATION"])) ?? 0
+      if dur > 0 && dur < 45 { continue }
+      if !wantAccompaniment && (rawTitle.contains("伴奏") || rawTitle.contains("(片段)")) { continue }
+
+      var cleanTitle = rawTitle
+      if let r = cleanTitle.range(of: "-《") {
+        let prefix = String(cleanTitle[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prefix.isEmpty { cleanTitle = prefix }
+      }
+
+      let album = Self.unescapeMusicText(TvApiClient.stringValue(rawItem["ALBUM"]))
+      let minfo = "\(TvApiClient.stringValue(rawItem["MINFO"])) \(TvApiClient.stringValue(rawItem["FORMATS"]))".lowercased()
+      let hasFlac = minfo.contains("flac") || minfo.contains("2000")
+      let ext = hasFlac ? ".flac" : ".mp3"
+
+      var cover = TvApiClient.stringValue(rawItem["hts_MVPIC"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let albShort = TvApiClient.stringValue(rawItem["web_albumpic_short"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let artShort = TvApiClient.stringValue(rawItem["web_artistpic_short"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      if cover.isEmpty && !albShort.isEmpty {
+        cover = "https://img2.kuwo.cn/star/albumcover/\(albShort.replacingOccurrences(of: "120/", with: "500/"))"
+      } else if cover.isEmpty && !artShort.isEmpty {
+        cover = "https://img1.kuwo.cn/star/starheads/\(artShort.replacingOccurrences(of: "120/", with: "500/"))"
+      }
+      if cover.isEmpty {
+        cover = "online-pic://joox/\(rid)"
+      }
+
+      let displayName = artist.isEmpty ? "\(cleanTitle)\(ext)" : "\(artist) - \(cleanTitle)\(ext)"
+      let resolver = buildOnlineResolverUrl(
+        host: "joox",
+        pathSegment: "kw_\(rid)",
+        query: ["rid": rid, "title": cleanTitle, "artist": artist, "album": album]
+      )
+      let entry = TvFileEntry(
+        name: displayName,
+        path: "joox::kw::\(rid)",
+        size: 0,
+        modTime: album,
+        isDir: false,
+        isMp4: false,
+        ext: ext,
+        mountId: mountId,
+        sourceKind: .server,
+        rawDownloadUrl: resolver,
+        thumbUrl: cover
+      )
+      if hasFlac {
+        flacTracks.append(entry)
+      } else {
+        stdTracks.append(entry)
+      }
+    }
+
+    if randomize {
+      flacTracks.shuffle()
+      stdTracks.shuffle()
+    }
+    let combined = flacTracks + stdTracks
+    return combined.count > limit ? Array(combined.prefix(limit)) : combined
+  }
+
+  private func searchJooxLosslessDirect(
+    source: TvOpenMusicSourceConfig,
+    query: String,
+    limit: Int,
+    page: Int,
+    randomize: Bool
+  ) async -> [TvFileEntry] {
+    async let kwTask = searchKuwoLosslessCatalog(mountId: source.id, query: query, limit: limit, page: page, randomize: randomize)
+    async let jxTask = searchJooxOfficialSingerSongs(mountId: source.id, query: query, limit: max(20, limit / 2), page: page)
+    let (kwTracks, jxTracks) = await (kwTask, jxTask)
+
+    var merged: [TvFileEntry] = []
+    var seenNorm = Set<String>()
+    func normKey(_ e: TvFileEntry) -> String {
+      let stem = (e.name as NSString).deletingPathExtension.lowercased()
+      return stem.replacingOccurrences(of: #"[\s\-_/·()（）]+"#, with: "", options: .regularExpression)
+    }
+    for t in kwTracks where seenNorm.insert(normKey(t)).inserted {
+      merged.append(t)
+    }
+    for t in jxTracks where seenNorm.insert(normKey(t)).inserted {
+      merged.append(t)
+    }
+    if merged.isEmpty {
+      return await searchNetEaseDirectWeb(mountId: source.id, query: query, limit: limit, page: page, randomize: randomize)
+    }
+    if randomize && merged.count > 2 {
+      merged.shuffle()
+    }
+    return merged.count > limit ? Array(merged.prefix(limit)) : merged
+  }
+
+  // MARK: - 3. NetEase, Meting Charts, RadioBrowser, SomaFM, Archive.org, HearThis, Custom
+
+  private func searchNetEaseDirectWeb(
+    mountId: String,
+    query: String,
+    limit: Int,
+    page: Int = 1,
+    randomize: Bool = false
+  ) async -> [TvFileEntry] {
+    let safeLimit = min(max(limit, 20), 100)
+    let offset = max(0, (page - 1) * safeLimit)
+    var comps = URLComponents(string: "https://music.163.com/api/search/get/web")!
+    comps.queryItems = [
+      URLQueryItem(name: "s", value: query),
+      URLQueryItem(name: "type", value: "1"),
+      URLQueryItem(name: "offset", value: "\(offset)"),
+      URLQueryItem(name: "limit", value: "\(safeLimit)")
+    ]
+    guard let url = comps.url,
+          let body = try? await httpGetText(url, headers: ["Referer": "https://music.163.com/"]),
+          let d = body.data(using: .utf8),
+          let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+          let res = json["result"] as? [String: Any],
+          let songs = res["songs"] as? [[String: Any]] else { return [] }
+
+    var out: [TvFileEntry] = []
+    for s in songs {
+      let id = TvApiClient.stringValue(s["id"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let title = TvApiClient.stringValue(s["name"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      if id.isEmpty || title.isEmpty { continue }
+      let artists = (s["artists"] as? [[String: Any]]) ?? []
+      let artist = artists.map { TvApiClient.stringValue($0["name"]).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+        .joined(separator: " / ")
+      let albMap = s["album"] as? [String: Any]
+      let album = TvApiClient.stringValue(albMap?["name"])
+      let cover = TvApiClient.stringValue(
+        albMap?["picUrl"],
+        fallback: TvApiClient.stringValue((albMap?["artist"] as? [String: Any])?["img1v1Url"])
+      )
+      let displayName = artist.isEmpty ? "\(title).mp3" : "\(artist) - \(title).mp3"
+      let resolver = buildOnlineResolverUrl(
+        host: "netease",
+        pathSegment: id,
+        query: ["title": title, "artist": artist]
+      )
+      out.append(
+        TvFileEntry(
+          name: displayName,
+          path: "netease::\(id)",
+          size: 0,
+          modTime: album,
+          isDir: false,
+          isMp4: false,
+          ext: ".mp3",
+          mountId: mountId,
+          sourceKind: .server,
+          rawDownloadUrl: resolver,
+          thumbUrl: cover
+        )
+      )
+    }
+    return dedupeAndShuffle(out, shuffle: randomize, maxItems: limit)
+  }
+
+  private func loadFullChartOnce(source: TvOpenMusicSourceConfig, playlistId: String) async -> [TvFileEntry] {
+    let cacheKey = "\(source.id)::\(playlistId)"
+    if let c = getCachedChart(cacheKey) { return c }
+
+    let base = source.baseUrl.isEmpty ? "https://api.injahow.cn/meting/" : source.baseUrl
+    if var comps = URLComponents(string: base) {
+      comps.queryItems = [
+        URLQueryItem(name: "server", value: source.serverParam.isEmpty ? "netease" : source.serverParam),
+        URLQueryItem(name: "type", value: "playlist"),
+        URLQueryItem(name: "id", value: playlistId)
+      ]
+      if let u = comps.url,
+         let body = try? await httpGetText(u),
+         let d = body.data(using: .utf8),
+         let list = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]],
+         !list.isEmpty {
+        var out: [TvFileEntry] = []
+        for item in list {
+          let title = TvApiClient.stringValue(item["name"], fallback: TvApiClient.stringValue(item["title"])).trimmingCharacters(in: .whitespacesAndNewlines)
+          let artist = TvApiClient.stringValue(item["artist"], fallback: TvApiClient.stringValue(item["author"])).trimmingCharacters(in: .whitespacesAndNewlines)
+          let streamUrl = TvApiClient.stringValue(item["url"]).trimmingCharacters(in: .whitespacesAndNewlines)
+          if title.isEmpty || streamUrl.isEmpty { continue }
+          let pic = TvApiClient.stringValue(item["pic"])
+          let lrc = TvApiClient.stringValue(item["lrc"])
+          let songId = URLComponents(string: streamUrl)?.queryItems?.first(where: { $0.name == "id" })?.value ?? ""
+          let resolver = !songId.isEmpty
+            ? buildOnlineResolverUrl(host: "netease", pathSegment: songId, query: ["meting_url": streamUrl, "title": title, "artist": artist, "lrc_url": lrc])
+            : streamUrl
+          let displayName = artist.isEmpty ? "\(title).mp3" : "\(artist) - \(title).mp3"
+          out.append(
+            TvFileEntry(
+              name: displayName,
+              path: "chart::\(playlistId)::\(!songId.isEmpty ? songId : "\(out.count)")",
+              size: 0,
+              modTime: "",
+              isDir: false,
+              isMp4: false,
+              ext: ".mp3",
+              mountId: source.id,
+              sourceKind: .server,
+              rawDownloadUrl: resolver,
+              thumbUrl: pic
+            )
+          )
+        }
+        if !out.isEmpty {
+          setCachedChart(cacheKey, tracks: out)
+          return out
+        }
+      }
+    }
+
+    var fbComps = URLComponents(string: "https://music.163.com/api/playlist/detail")!
+    fbComps.queryItems = [URLQueryItem(name: "id", value: playlistId)]
+    if let u = fbComps.url,
+       let body = try? await httpGetText(u, headers: ["Referer": "https://music.163.com/"]),
+       let d = body.data(using: .utf8),
+       let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+       let res = json["result"] as? [String: Any],
+       let tracks = res["tracks"] as? [[String: Any]] {
+      var out: [TvFileEntry] = []
+      for s in tracks {
+        let id = TvApiClient.stringValue(s["id"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = TvApiClient.stringValue(s["name"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if id.isEmpty || title.isEmpty { continue }
+        let artists = (s["artists"] as? [[String: Any]]) ?? []
+        let artist = artists.map { TvApiClient.stringValue($0["name"]) }.filter { !$0.isEmpty }.joined(separator: " / ")
+        let cover = TvApiClient.stringValue((s["album"] as? [String: Any])?["picUrl"])
+        let resolver = buildOnlineResolverUrl(host: "netease", pathSegment: id, query: ["title": title, "artist": artist])
+        out.append(
+          TvFileEntry(
+            name: artist.isEmpty ? "\(title).mp3" : "\(artist) - \(title).mp3",
+            path: "chart::\(playlistId)::\(id)",
+            size: 0,
+            modTime: "",
+            isDir: false,
+            isMp4: false,
+            ext: ".mp3",
+            mountId: source.id,
+            sourceKind: .server,
+            rawDownloadUrl: resolver,
+            thumbUrl: cover
+          )
+        )
+      }
+      if !out.isEmpty {
+        setCachedChart(cacheKey, tracks: out)
+      }
+      return out
+    }
+    return []
+  }
+
+  private func fetchMetingPlaylistTracks(
+    source: TvOpenMusicSourceConfig,
+    playlistId: String,
+    limit: Int,
+    page: Int,
+    visitSeed: Int,
+    randomize: Bool
+  ) async -> [TvFileEntry] {
+    let fullPrimary = await loadFullChartOnce(source: source, playlistId: playlistId)
+    let pIdx = Self.allChartIds.firstIndex(of: playlistId) ?? 0
+
+    if randomize {
+      let sibId = Self.allChartIds[(pIdx + 1 + abs(visitSeed) % max(1, Self.allChartIds.count - 1)) % Self.allChartIds.count]
+      let sib = await loadFullChartOnce(source: source, playlistId: sibId)
+      return dedupeAndShuffle(fullPrimary + sib, shuffle: true, maxItems: limit)
+    }
+
+    let start = max(0, (page - 1) * limit)
+    if start < fullPrimary.count {
+      let slice = Array(fullPrimary.dropFirst(start).prefix(limit))
+      if slice.count >= limit { return slice }
+      let nextId = Self.allChartIds[(pIdx + 1) % Self.allChartIds.count]
+      let nextTracks = await loadFullChartOnce(source: source, playlistId: nextId)
+      return dedupeAndShuffle(slice + nextTracks, shuffle: false, maxItems: limit)
+    }
+
+    let extraHop = ((start - fullPrimary.count) / max(1, limit)) + 1
+    let chainedId = Self.allChartIds[(pIdx + extraHop) % Self.allChartIds.count]
+    let chained = await loadFullChartOnce(source: source, playlistId: chainedId)
+    guard !chained.isEmpty else { return [] }
+    let subOff = (start - fullPrimary.count) % chained.count
+    let rotated = Array(chained.dropFirst(subOff)) + Array(chained.prefix(subOff))
+    return Array(rotated.prefix(limit))
+  }
+
+  private func browseRadioBrowserCategory(
+    source: TvOpenMusicSourceConfig,
+    categoryId: String,
+    limit: Int,
+    page: Int,
+    randomize: Bool
+  ) async -> [TvFileEntry] {
+    let orders = ["clickcount", "votes", "clicktrend", "bitrate"]
+    let order = randomize ? (orders.randomElement() ?? "clickcount") : "clickcount"
+    var params: [String: String] = [
+      "limit": "\(limit)",
+      "offset": "\(max(0, (page - 1) * limit))",
+      "hidebroken": "true",
+      "order": order,
+      "reverse": "true"
+    ]
+    if categoryId == "flac" {
+      params["codec"] = "FLAC"
+    } else if categoryId == "chinese" {
+      params["language"] = "chinese"
+    } else if categoryId == "cantonese" {
+      params["language"] = "cantonese"
+    } else {
+      params["tag"] = categoryId
+    }
+    let list = await queryRadioBrowserStations(source: source, params: params)
+    return dedupeAndShuffle(list, shuffle: randomize, maxItems: limit)
+  }
+
+  private func searchRadioBrowser(
+    source: TvOpenMusicSourceConfig,
+    query: String,
+    limit: Int,
+    page: Int,
+    randomize: Bool
+  ) async -> [TvFileEntry] {
+    let list = await queryRadioBrowserStations(
+      source: source,
+      params: [
+        "name": query,
+        "limit": "\(limit)",
+        "offset": "\(max(0, (page - 1) * limit))",
+        "hidebroken": "true",
+        "order": "clickcount",
+        "reverse": "true"
+      ]
+    )
+    return dedupeAndShuffle(list, shuffle: randomize, maxItems: limit)
+  }
+
+  private func queryRadioBrowserStations(
+    source: TvOpenMusicSourceConfig,
+    params: [String: String]
+  ) async -> [TvFileEntry] {
+    let mirrors = ["de1.api.radio-browser.info", "fi1.api.radio-browser.info", "at1.api.radio-browser.info"]
+    for host in mirrors {
+      var comps = URLComponents(string: "https://\(host)/json/stations/search")!
+      comps.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
+      guard let url = comps.url,
+            let body = try? await httpGetText(url),
+            let d = body.data(using: .utf8),
+            let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { continue }
+      var out: [TvFileEntry] = []
+      var seen = Set<String>()
+      for item in arr {
+        let streamUrl = TvApiClient.stringValue(item["url_resolved"], fallback: TvApiClient.stringValue(item["url"])).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawName = TvApiClient.stringValue(item["name"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if streamUrl.isEmpty || rawName.isEmpty || !streamUrl.hasPrefix("http") || !seen.insert(streamUrl).inserted { continue }
+        let codec = TvApiClient.stringValue(item["codec"], fallback: "MP3").uppercased()
+        let bitrate = Int(TvApiClient.stringValue(item["bitrate"])) ?? 0
+        let country = TvApiClient.stringValue(item["countrycode"])
+        let favicon = TvApiClient.stringValue(item["favicon"])
+        let uuid = TvApiClient.stringValue(item["stationuuid"], fallback: streamUrl)
+        let ext = codec.contains("FLAC") ? ".flac" : (codec.contains("AAC") ? ".aac" : (codec.contains("OGG") ? ".ogg" : ".mp3"))
+        let tag = [country, bitrate > 0 ? "\(bitrate)k" : ""].filter { !$0.isEmpty }.joined(separator: " ")
+        let cleanName = rawName.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let displayName = tag.isEmpty ? "全球电台 - \(cleanName)\(ext)" : "\(tag) - \(cleanName)\(ext)"
+        out.append(
+          TvFileEntry(
+            name: displayName,
+            path: "live::rb::\(uuid)",
+            size: 0,
+            modTime: codec,
+            isDir: false,
+            isMp4: false,
+            ext: ext,
+            mountId: source.id,
+            sourceKind: .server,
+            rawDownloadUrl: streamUrl,
+            thumbUrl: favicon
+          )
+        )
+      }
+      return out
+    }
+    return []
+  }
+
+  private func fetchSomaFmChannels(
+    source: TvOpenMusicSourceConfig,
+    genreFilter: String,
+    page: Int,
+    randomize: Bool
+  ) async -> [TvFileEntry] {
+    var channels = getCachedSoma()
+    if channels == nil, let u = URL(string: source.baseUrl),
+       let body = try? await httpGetText(u),
+       let d = body.data(using: .utf8),
+       let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+       let chs = json["channels"] as? [[String: Any]] {
+      channels = chs
+      setCachedSoma(chs)
+    }
+    guard let channels = channels else { return [] }
+
+    let filter = genreFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let synonyms: [String]
+    switch filter {
+    case "ambient": synonyms = ["ambient", "drone", "space", "chill", "sleep"]
+    case "electronica": synonyms = ["electronic", "synth", "beat", "techno", "idm"]
+    case "jazz": synonyms = ["jazz", "lounge", "bossa", "soul", "funk"]
+    case "indie": synonyms = ["indie", "rock", "alternative", "folk", "pop"]
+    case "chill": synonyms = ["chill", "downtempo", "lounge", "ambient", "groove"]
+    default: synonyms = (filter.isEmpty || filter == "all") ? [] : [filter]
+    }
+
+    var out: [TvFileEntry] = []
+    for ch in channels {
+      let id = TvApiClient.stringValue(ch["id"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let title = TvApiClient.stringValue(ch["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let desc = TvApiClient.stringValue(ch["description"])
+      let genre = TvApiClient.stringValue(ch["genre"])
+      if id.isEmpty || title.isEmpty { continue }
+      if !synonyms.isEmpty {
+        let hay = "\(genre) \(desc) \(title)".lowercased()
+        if !synonyms.contains(where: { hay.contains($0) }) { continue }
+      }
+      let cover = TvApiClient.stringValue(ch["xlimage"], fallback: TvApiClient.stringValue(ch["largeimage"], fallback: TvApiClient.stringValue(ch["image"])))
+      if page <= 1 {
+        out.append(
+          TvFileEntry(
+            name: "SomaFM - \(title) (\(genre)).mp3",
+            path: "live::somafm::\(id) \(desc)",
+            size: 0,
+            modTime: desc,
+            isDir: false,
+            isMp4: false,
+            ext: ".mp3",
+            mountId: source.id,
+            sourceKind: .server,
+            rawDownloadUrl: "https://ice2.somafm.com/\(id)-128-mp3",
+            thumbUrl: cover
+          )
+        )
+      } else if page == 2 {
+        out.append(
+          TvFileEntry(
+            name: "SomaFM Hi-Fi - \(title) (\(genre) 128k AAC).aac",
+            path: "live::somafm::aac::\(id) \(desc)",
+            size: 0,
+            modTime: desc,
+            isDir: false,
+            isMp4: false,
+            ext: ".aac",
+            mountId: source.id,
+            sourceKind: .server,
+            rawDownloadUrl: "https://ice2.somafm.com/\(id)-128-aac",
+            thumbUrl: cover
+          )
+        )
+      }
+    }
+    if randomize && out.count > 2 { out.shuffle() }
+    return out
+  }
+
+  private func searchInternetArchiveAudio(
+    source: TvOpenMusicSourceConfig,
+    query: String,
+    limit: Int,
+    page: Int,
+    randomize: Bool
+  ) async -> [TvFileEntry] {
+    let sorts = ["downloads desc", "week desc", "month desc", "avg_rating desc", "publicdate desc"]
+    let chosenSort = randomize ? (sorts.randomElement() ?? "downloads desc") : "downloads desc"
+    let advQ = "mediatype:audio AND (format:FLAC OR format:\"VBR MP3\") AND (\(query)) AND NOT access-restricted-item:true"
+    var comps = URLComponents(string: "https://archive.org/advancedsearch.php")!
+    comps.queryItems = [
+      URLQueryItem(name: "q", value: advQ),
+      URLQueryItem(name: "fl[]", value: "identifier"),
+      URLQueryItem(name: "fl[]", value: "title"),
+      URLQueryItem(name: "fl[]", value: "creator"),
+      URLQueryItem(name: "fl[]", value: "format"),
+      URLQueryItem(name: "sort[]", value: chosenSort),
+      URLQueryItem(name: "rows", value: "\(limit)"),
+      URLQueryItem(name: "page", value: "\(max(1, page))"),
+      URLQueryItem(name: "output", value: "json")
+    ]
+    guard let url = comps.url,
+          let body = try? await httpGetText(url),
+          let d = body.data(using: .utf8),
+          let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+          let resp = json["response"] as? [String: Any],
+          let docs = resp["docs"] as? [[String: Any]] else { return [] }
+
+    var out: [TvFileEntry] = []
+    for doc in docs {
+      let identifier = TvApiClient.stringValue(doc["identifier"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let title = TvApiClient.stringValue(doc["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      if identifier.isEmpty || title.isEmpty { continue }
+      let creator: String
+      if let arr = doc["creator"] as? [Any], let first = arr.first {
+        creator = TvApiClient.stringValue(first)
+      } else {
+        creator = TvApiClient.stringValue(doc["creator"])
+      }
+      let formats = (doc["format"] as? [Any])?.map { TvApiClient.stringValue($0).uppercased() } ?? []
+      let hasFlac = formats.contains(where: { $0.contains("FLAC") })
+      let ext = hasFlac ? ".flac" : ".mp3"
+      out.append(
+        TvFileEntry(
+          name: creator.isEmpty ? "\(title)\(ext)" : "\(creator) - \(title)\(ext)",
+          path: "archive::\(identifier)",
+          size: 0,
+          modTime: "Archive.org",
+          isDir: false,
+          isMp4: false,
+          ext: ext,
+          mountId: source.id,
+          sourceKind: .server,
+          rawDownloadUrl: "online://archive/\(identifier)",
+          thumbUrl: "https://archive.org/services/img/\(identifier)"
+        )
+      )
+    }
+    return dedupeAndShuffle(out, shuffle: randomize, maxItems: limit)
+  }
+
+  private func fetchHearThisFeed(
+    source: TvOpenMusicSourceConfig,
+    feedType: String,
+    limit: Int,
+    page: Int,
+    randomize: Bool
+  ) async -> [TvFileEntry] {
+    let p1 = (max(1, page) - 1) * 2 + 1
+    let pages = limit > 20 ? [p1, p1 + 1] : [p1]
+    var all: [TvFileEntry] = []
+    await withTaskGroup(of: [TvFileEntry].self) { group in
+      for p in pages {
+        group.addTask {
+          var comps = URLComponents(string: "https://api-v2.hearthis.at/feed/")!
+          var items = [URLQueryItem(name: "page", value: "\(p)"), URLQueryItem(name: "count", value: "20")]
+          if !feedType.isEmpty { items.insert(URLQueryItem(name: "type", value: feedType), at: 0) }
+          comps.queryItems = items
+          guard let u = comps.url, let body = try? await self.httpGetText(u) else { return [] }
+          return self.parseHearThisTracks(mountId: source.id, rawJson: body)
+        }
+      }
+      for await b in group { all.append(contentsOf: b) }
+    }
+    return dedupeAndShuffle(all, shuffle: randomize, maxItems: limit)
+  }
+
+  private func searchHearThis(
+    source: TvOpenMusicSourceConfig,
+    query: String,
+    limit: Int,
+    page: Int,
+    randomize: Bool
+  ) async -> [TvFileEntry] {
+    let p1 = (max(1, page) - 1) * 2 + 1
+    let pages = limit > 20 ? [p1, p1 + 1] : [p1]
+    var all: [TvFileEntry] = []
+    await withTaskGroup(of: [TvFileEntry].self) { group in
+      for p in pages {
+        group.addTask {
+          var comps = URLComponents(string: "https://api-v2.hearthis.at/search")!
+          comps.queryItems = [
+            URLQueryItem(name: "t", value: query),
+            URLQueryItem(name: "page", value: "\(p)"),
+            URLQueryItem(name: "count", value: "20")
+          ]
+          guard let u = comps.url, let body = try? await self.httpGetText(u) else { return [] }
+          return self.parseHearThisTracks(mountId: source.id, rawJson: body)
+        }
+      }
+      for await b in group { all.append(contentsOf: b) }
+    }
+    return dedupeAndShuffle(all, shuffle: randomize, maxItems: limit)
+  }
+
+  private func parseHearThisTracks(mountId: String, rawJson: String) -> [TvFileEntry] {
+    guard let d = rawJson.data(using: .utf8),
+          let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { return [] }
+    var out: [TvFileEntry] = []
+    for item in arr {
+      let id = TvApiClient.stringValue(item["id"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let title = TvApiClient.stringValue(item["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let streamUrl = TvApiClient.stringValue(item["stream_url"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      if id.isEmpty || title.isEmpty || streamUrl.isEmpty { continue }
+      let artist = TvApiClient.stringValue((item["user"] as? [String: Any])?["username"])
+      let genre = TvApiClient.stringValue(item["genre"])
+      let thumb = TvApiClient.stringValue(item["artwork_url"], fallback: TvApiClient.stringValue(item["thumb"]))
+      out.append(
+        TvFileEntry(
+          name: artist.isEmpty ? "\(title).mp3" : "\(artist) - \(title).mp3",
+          path: "hearthis::\(id)",
+          size: 0,
+          modTime: genre,
+          isDir: false,
+          isMp4: false,
+          ext: ".mp3",
+          mountId: mountId,
+          sourceKind: .server,
+          rawDownloadUrl: streamUrl,
+          thumbUrl: thumb
+        )
+      )
+    }
+    return out
+  }
+
+  private func searchCustomMeting(
+    source: TvOpenMusicSourceConfig,
+    query: String,
+    limit: Int,
+    page: Int,
+    randomize: Bool
+  ) async -> [TvFileEntry] {
+    let base = source.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    if base.isEmpty { return [] }
+    let server = source.serverParam.isEmpty ? "netease" : source.serverParam
+    guard var comps = URLComponents(string: base) else { return [] }
+    comps.queryItems = [
+      URLQueryItem(name: "server", value: server),
+      URLQueryItem(name: "type", value: "search"),
+      URLQueryItem(name: "id", value: query),
+      URLQueryItem(name: "keyword", value: query),
+      URLQueryItem(name: "page", value: "\(page)"),
+      URLQueryItem(name: "limit", value: "\(limit)")
+    ]
+    guard let u = comps.url,
+          let body = try? await httpGetText(u),
+          let d = body.data(using: .utf8),
+          let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { return [] }
+    let skipCount = (page > 1 && arr.count > limit) ? (page - 1) * limit : 0
+    var out: [TvFileEntry] = []
+    for item in arr.dropFirst(skipCount).prefix(limit) {
+      let title = TvApiClient.stringValue(item["name"], fallback: TvApiClient.stringValue(item["title"])).trimmingCharacters(in: .whitespacesAndNewlines)
+      let artist = TvApiClient.stringValue(item["artist"], fallback: TvApiClient.stringValue(item["author"])).trimmingCharacters(in: .whitespacesAndNewlines)
+      let url = TvApiClient.stringValue(item["url"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let id = TvApiClient.stringValue(item["url_id"], fallback: TvApiClient.stringValue(item["id"])).trimmingCharacters(in: .whitespacesAndNewlines)
+      if title.isEmpty || (url.isEmpty && id.isEmpty) { continue }
+      var effUrl = url
+      if effUrl.isEmpty, var uc = URLComponents(string: base) {
+        uc.queryItems = [
+          URLQueryItem(name: "server", value: server),
+          URLQueryItem(name: "type", value: "url"),
+          URLQueryItem(name: "id", value: id)
+        ]
+        effUrl = uc.string ?? ""
+      }
+      if effUrl.isEmpty { continue }
+      out.append(
+        TvFileEntry(
+          name: artist.isEmpty ? "\(title).mp3" : "\(artist) - \(title).mp3",
+          path: "custom_meting::\(source.id)::\(!id.isEmpty ? id : "\(out.count)")",
+          size: 0,
+          modTime: "",
+          isDir: false,
+          isMp4: false,
+          ext: ".mp3",
+          mountId: source.id,
+          sourceKind: .server,
+          rawDownloadUrl: effUrl,
+          thumbUrl: TvApiClient.stringValue(item["pic"])
+        )
+      )
+    }
+    return dedupeAndShuffle(out, shuffle: randomize, maxItems: limit)
+  }
+
+  private func cleanBase(_ url: String) -> String {
+    var s = url.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !s.hasPrefix("http://") && !s.hasPrefix("https://") {
+      s = "https://\(s)"
+    }
+    while s.hasSuffix("/") { s.removeLast() }
+    return s
+  }
+
+  private func subsonicAuthItems(_ source: TvOpenMusicSourceConfig) -> [URLQueryItem] {
+    let chars = Array("abcdefghijklmnopqrstuvwxyz0123456789")
+    let salt = String((0..<8).map { _ in chars.randomElement()! })
+    let digest = Insecure.MD5.hash(data: Data("\(source.password)\(salt)".utf8))
+    let token = digest.map { String(format: "%02x", $0) }.joined()
+    return [
+      URLQueryItem(name: "u", value: source.username),
+      URLQueryItem(name: "t", value: token),
+      URLQueryItem(name: "s", value: salt),
+      URLQueryItem(name: "v", value: "1.16.1"),
+      URLQueryItem(name: "c", value: "LiuguangHiFiTV"),
+      URLQueryItem(name: "f", value: "json")
+    ]
+  }
+
+  private func browseOpenSubsonic(
+    source: TvOpenMusicSourceConfig,
+    mode: String,
+    limit: Int,
+    page: Int,
+    randomize: Bool
+  ) async -> [TvFileEntry] {
+    let base = cleanBase(source.baseUrl)
+    if !randomize && (mode == "newest" || mode == "frequent"),
+       var comps = URLComponents(string: "\(base)/rest/getAlbumList2.view") {
+      comps.queryItems = subsonicAuthItems(source) + [
+        URLQueryItem(name: "type", value: mode),
+        URLQueryItem(name: "size", value: "8"),
+        URLQueryItem(name: "offset", value: "\(max(0, (page - 1) * 6))")
+      ]
+      if let u = comps.url,
+         let body = try? await httpGetText(u),
+         let d = body.data(using: .utf8),
+         let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+         let resp = json["subsonic-response"] as? [String: Any],
+         let al2 = resp["albumList2"] as? [String: Any],
+         let albums = al2["album"] as? [[String: Any]] {
+        var tracks: [TvFileEntry] = []
+        for alb in albums.prefix(6) {
+          let albId = TvApiClient.stringValue(alb["id"])
+          if albId.isEmpty { continue }
+          if var dComps = URLComponents(string: "\(base)/rest/getAlbum.view") {
+            dComps.queryItems = subsonicAuthItems(source) + [URLQueryItem(name: "id", value: albId)]
+            if let du = dComps.url,
+               let db = try? await httpGetText(du),
+               let dd = db.data(using: .utf8),
+               let dj = try? JSONSerialization.jsonObject(with: dd) as? [String: Any],
+               let dr = dj["subsonic-response"] as? [String: Any],
+               let da = dr["album"] as? [String: Any],
+               let songs = da["song"] as? [[String: Any]] {
+              tracks.append(contentsOf: parseSubsonicSongs(source: source, songs: songs))
+            }
+          }
+        }
+        if !tracks.isEmpty { return Array(tracks.prefix(limit)) }
+      }
+    }
+
+    guard var comps = URLComponents(string: "\(base)/rest/getRandomSongs.view") else { return [] }
+    comps.queryItems = subsonicAuthItems(source) + [URLQueryItem(name: "size", value: "\(limit)")]
+    guard let u = comps.url,
+          let body = try? await httpGetText(u),
+          let d = body.data(using: .utf8),
+          let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+          let resp = json["subsonic-response"] as? [String: Any],
+          let rs = resp["randomSongs"] as? [String: Any],
+          let songs = rs["song"] as? [[String: Any]] else { return [] }
+    return parseSubsonicSongs(source: source, songs: songs)
+  }
+
+  private func searchOpenSubsonic(
+    source: TvOpenMusicSourceConfig,
+    query: String,
+    limit: Int,
+    page: Int
+  ) async -> [TvFileEntry] {
+    let base = cleanBase(source.baseUrl)
+    guard var comps = URLComponents(string: "\(base)/rest/search3.view") else { return [] }
+    comps.queryItems = subsonicAuthItems(source) + [
+      URLQueryItem(name: "query", value: query),
+      URLQueryItem(name: "songCount", value: "\(limit)"),
+      URLQueryItem(name: "songOffset", value: "\(max(0, (page - 1) * limit))"),
+      URLQueryItem(name: "albumCount", value: "0"),
+      URLQueryItem(name: "artistCount", value: "0")
+    ]
+    guard let u = comps.url,
+          let body = try? await httpGetText(u),
+          let d = body.data(using: .utf8),
+          let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+          let resp = json["subsonic-response"] as? [String: Any],
+          let sr = resp["searchResult3"] as? [String: Any],
+          let songs = sr["song"] as? [[String: Any]] else { return [] }
+    return parseSubsonicSongs(source: source, songs: songs)
+  }
+
+  private func parseSubsonicSongs(source: TvOpenMusicSourceConfig, songs: [[String: Any]]) -> [TvFileEntry] {
+    var out: [TvFileEntry] = []
+    for s in songs {
+      let id = TvApiClient.stringValue(s["id"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let title = TvApiClient.stringValue(s["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      if id.isEmpty || title.isEmpty { continue }
+      let artist = TvApiClient.stringValue(s["artist"])
+      let suffix = TvApiClient.stringValue(s["suffix"], fallback: "mp3").lowercased()
+      let size = Int64(TvApiClient.stringValue(s["size"])) ?? 0
+      let coverId = TvApiClient.stringValue(s["coverArt"], fallback: id)
+      let ext = ".\(suffix)"
+      let encSrc = source.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? source.id
+      let encId = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+      let encCov = coverId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? coverId
+      out.append(
+        TvFileEntry(
+          name: artist.isEmpty ? "\(title)\(ext)" : "\(artist) - \(title)\(ext)",
+          path: "subsonic::\(source.id)::\(id)",
+          size: size,
+          modTime: TvApiClient.stringValue(s["album"]),
+          isDir: false,
+          isMp4: false,
+          ext: ext,
+          mountId: source.id,
+          sourceKind: .server,
+          rawDownloadUrl: "online://subsonic/\(encSrc)/\(encId)",
+          thumbUrl: "online-pic://subsonic/\(encSrc)/\(encCov)"
+        )
+      )
+    }
+    return out
+  }
+
+  private func fetchCustomPlaylistUrl(source: TvOpenMusicSourceConfig) async -> [TvFileEntry] {
+    guard let u = URL(string: source.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+          let body = try? await httpGetText(u) else { return [] }
+    let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.hasPrefix("[") || trimmed.hasPrefix("{"),
+       let d = trimmed.data(using: .utf8),
+       let obj = try? JSONSerialization.jsonObject(with: d) {
+      let list: [[String: Any]]
+      if let a = obj as? [[String: Any]] {
+        list = a
+      } else if let m = obj as? [String: Any] {
+        list = (m["songs"] as? [[String: Any]]) ?? (m["tracks"] as? [[String: Any]]) ?? []
+      } else {
+        list = []
+      }
+      var out: [TvFileEntry] = []
+      for item in list {
+        let title = TvApiClient.stringValue(item["name"], fallback: TvApiClient.stringValue(item["title"]))
+        let artist = TvApiClient.stringValue(item["artist"], fallback: TvApiClient.stringValue(item["author"]))
+        let stream = TvApiClient.stringValue(item["url"], fallback: TvApiClient.stringValue(item["src"]))
+        if title.isEmpty || stream.isEmpty { continue }
+        let ext = stream.lowercased().contains(".flac") ? ".flac" : ".mp3"
+        out.append(
+          TvFileEntry(
+            name: artist.isEmpty ? "\(title)\(ext)" : "\(artist) - \(title)\(ext)",
+            path: "m3u_json::\(source.id)::\(out.count)",
+            size: 0,
+            modTime: "",
+            isDir: false,
+            isMp4: false,
+            ext: ext,
+            mountId: source.id,
+            sourceKind: .server,
+            rawDownloadUrl: stream,
+            thumbUrl: TvApiClient.stringValue(item["pic"], fallback: TvApiClient.stringValue(item["cover"]))
+          )
+        )
+      }
+      if !out.isEmpty { return out }
+    }
+
+    var out: [TvFileEntry] = []
+    var pendingTitle = ""
+    var pendingLogo = ""
+    for rawLine in trimmed.components(separatedBy: .newlines) {
+      let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      if line.isEmpty { continue }
+      if line.hasPrefix("#EXTINF:") {
+        if let r = line.range(of: #"tvg-logo="([^"]+)""#, options: .regularExpression) {
+          pendingLogo = String(line[r]).replacingOccurrences(of: "tvg-logo=\"", with: "").replacingOccurrences(of: "\"", with: "")
+        }
+        if let c = line.firstIndex(of: ",") {
+          pendingTitle = String(line[line.index(after: c)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+      } else if !line.hasPrefix("#") && (line.hasPrefix("http://") || line.hasPrefix("https://")) {
+        let title = pendingTitle.isEmpty ? "在线曲目 \(out.count + 1)" : pendingTitle
+        let ext = line.lowercased().contains(".flac") ? ".flac" : ".mp3"
+        out.append(
+          TvFileEntry(
+            name: title.hasSuffix(ext) ? title : "\(title)\(ext)",
+            path: "m3u::\(source.id)::\(out.count)",
+            size: 0,
+            modTime: "",
+            isDir: false,
+            isMp4: false,
+            ext: ext,
+            mountId: source.id,
+            sourceKind: .server,
+            rawDownloadUrl: line,
+            thumbUrl: pendingLogo
+          )
+        )
+        pendingTitle = ""
+        pendingLogo = ""
+      }
+    }
+    return out
+  }
+
+  // MARK: - 4. Stream Endpoint, HD Cover & Synchronized LRC Resolution
+
+  private func extractTitleAndArtist(entry: TvFileEntry, comps: URLComponents?) -> (title: String, artist: String) {
+    let qItems = comps?.queryItems ?? []
+    var title = qItems.first(where: { $0.name == "title" })?.value ?? ""
+    var artist = qItems.first(where: { $0.name == "artist" })?.value ?? ""
+    if !title.isEmpty { return (title, artist) }
+
+    let stem = (entry.name as NSString).deletingPathExtension
+    if let r = stem.range(of: " - ") {
+      artist = String(stem[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+      title = String(stem[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    } else {
+      title = stem.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return (title, artist)
+  }
+
+  private func lookupKuwoRid(title: String, artist: String) async -> String? {
+    let q = [artist, title].filter { !$0.isEmpty }.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+    if q.isEmpty { return nil }
+    var comps = URLComponents(string: "http://search.kuwo.cn/r.s")!
+    comps.queryItems = [
+      URLQueryItem(name: "all", value: q),
+      URLQueryItem(name: "ft", value: "music"),
+      URLQueryItem(name: "itemset", value: "web_2013"),
+      URLQueryItem(name: "client", value: "kt"),
+      URLQueryItem(name: "pn", value: "0"),
+      URLQueryItem(name: "rn", value: "10"),
+      URLQueryItem(name: "rformat", value: "json"),
+      URLQueryItem(name: "encoding", value: "utf8"),
+      URLQueryItem(name: "vipver", value: "1"),
+      URLQueryItem(name: "show_copyright_off", value: "1")
+    ]
+    guard let url = comps.url,
+          let body = try? await httpGetText(url, timeoutSec: 6),
+          let parsed = Self.parseKuwoLooseJson(body),
+          let abslist = parsed["abslist"] as? [[String: Any]] else { return nil }
+
+    let tLower = title.lowercased()
+    let aLower = artist.lowercased()
+    var firstValid: String?
+    var flacMatch: String?
+
+    for item in abslist {
+      let rid = TvApiClient.stringValue(item["DC_TARGETID"]).replacingOccurrences(of: "MUSIC_", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+      if rid.isEmpty { continue }
+      let dur = Int(TvApiClient.stringValue(item["DURATION"])) ?? 0
+      if dur > 0 && dur < 45 { continue }
+      let sName = Self.unescapeMusicText(TvApiClient.stringValue(item["SONGNAME"])).lowercased()
+      if !tLower.contains("伴奏") && sName.contains("伴奏") { continue }
+      if firstValid == nil { firstValid = rid }
+      let sArtist = Self.unescapeMusicText(TvApiClient.stringValue(item["ARTIST"])).lowercased()
+      let isFlac = "\(TvApiClient.stringValue(item["MINFO"])) \(TvApiClient.stringValue(item["FORMATS"]))".lowercased().contains("flac")
+      let tOk = tLower.isEmpty || sName.contains(tLower) || tLower.contains(sName)
+      let aOk = aLower.isEmpty || sArtist.contains(aLower)
+      if tOk && aOk && isFlac { return rid }
+      if tOk && isFlac && flacMatch == nil { flacMatch = rid }
+    }
+    return flacMatch ?? firstValid
+  }
+
+  private func tryResolveLosslessByRidOrQuery(
+    rid: String?,
+    title: String,
+    artist: String,
+    label: String
+  ) async -> (url: String, headers: [String: String], subtitle: String)? {
+    var effRid = (rid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if effRid.isEmpty {
+      effRid = (await lookupKuwoRid(title: title, artist: artist)) ?? ""
+    }
+    guard !effRid.isEmpty else { return nil }
+
+    for br in ["2000kflac", "320kmp3"] {
+      var comps = URLComponents(string: "http://nmobi.kuwo.cn/mobi.s")!
+      comps.queryItems = [
+        URLQueryItem(name: "f", value: "web"),
+        URLQueryItem(name: "user", value: "0"),
+        URLQueryItem(name: "type", value: "convert_url_with_sign"),
+        URLQueryItem(name: "br", value: br),
+        URLQueryItem(name: "source", value: "kwplayer_ar_5.1.0.0_B_jiakong_vh.apk"),
+        URLQueryItem(name: "rid", value: effRid)
+      ]
+      if let u = comps.url,
+         let body = try? await httpGetText(u, timeoutSec: 6),
+         let d = body.data(using: .utf8),
+         let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+         let data = json["data"] as? [String: Any] {
+        let streamUrl = TvApiClient.stringValue(data["url"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let dur = Int(TvApiClient.stringValue(data["duration"])) ?? 0
+        let fmt = TvApiClient.stringValue(data["format"]).lowercased()
+        let realBr = TvApiClient.stringValue(data["bitrate"])
+        if streamUrl.hasPrefix("http") && (dur == 0 || dur > 30) {
+          let isFlac = fmt == "flac" || streamUrl.lowercased().contains(".flac")
+          let qNote = isFlac
+            ? "FLAC 无损直连\(!realBr.isEmpty ? " (\(realBr)kbps)" : "")"
+            : "\(!realBr.isEmpty ? "\(realBr)kbps " : "")高清直连"
+          return (streamUrl, ["User-Agent": Self.defaultUserAgent], "\(label) · \(qNote)")
+        }
+      }
+    }
+
+    var antiComps = URLComponents(string: "http://antiserver.kuwo.cn/anti.s")!
+    antiComps.queryItems = [
+      URLQueryItem(name: "type", value: "convert_url3"),
+      URLQueryItem(name: "br", value: "320kmp3"),
+      URLQueryItem(name: "format", value: "mp3"),
+      URLQueryItem(name: "rid", value: "MUSIC_\(effRid)")
+    ]
+    if let u = antiComps.url,
+       let body = try? await httpGetText(u, timeoutSec: 6),
+       let d = body.data(using: .utf8),
+       let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+      let streamUrl = TvApiClient.stringValue(json["url"]).trimmingCharacters(in: .whitespacesAndNewlines)
+      if streamUrl.hasPrefix("http") {
+        return (streamUrl, ["User-Agent": Self.defaultUserAgent], "\(label) · 320kbps 高清直连")
+      }
+    }
+    return nil
+  }
+
+  func resolveOnlineTrackEndpoint(_ entry: TvFileEntry) async throws -> (url: String, headers: [String: String], subtitle: String) {
+    let raw = entry.rawDownloadUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    let label = sourceDisplayName(entry.mountId)
+
+    if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
+      var hdrs = ["User-Agent": Self.defaultUserAgent]
+      if raw.contains("163.com") || raw.contains("126.net") { hdrs["Referer"] = "https://music.163.com/" }
+      if raw.contains("joox.com") { hdrs["Referer"] = "https://www.joox.com/" }
+      return (raw, hdrs, "\(label) · 在线直连")
+    }
+
+    guard let comps = URLComponents(string: raw), comps.scheme == "online", let host = comps.host else {
+      throw NSError(domain: "TvOpenMusic", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的在线音源链接"])
+    }
+
+    let pathSegs = comps.path.split(separator: "/").map { String($0).removingPercentEncoding ?? String($0) }
+    let qItems = comps.queryItems ?? []
+
+    switch host {
+    case "joox", "gdstudio":
+      let ridHint = qItems.first(where: { $0.name == "rid" })?.value
+        ?? (pathSegs.first?.hasPrefix("kw_") == true ? String(pathSegs.first!.dropFirst(3)) : "")
+      let meta = extractTitleAndArtist(entry: entry, comps: comps)
+      if let lossless = await tryResolveLosslessByRidOrQuery(rid: ridHint, title: meta.title, artist: meta.artist, label: label) {
+        return lossless
+      }
+      if !meta.title.isEmpty {
+        let neHits = await searchNetEaseDirectWeb(mountId: entry.mountId, query: "\(meta.artist) \(meta.title)", limit: 3)
+        if let first = neHits.first {
+          let neId = first.path.replacingOccurrences(of: "netease::", with: "")
+          return ("https://music.163.com/song/media/outer/url?id=\(neId).mp3", ["User-Agent": Self.defaultUserAgent, "Referer": "https://music.163.com/"], "\(label) · 官方外链直连")
+        }
+      }
+      throw NSError(domain: "TvOpenMusic", code: -2, userInfo: [NSLocalizedDescriptionKey: "该曲目暂无可用无损直链，请尝试切换其他曲目或音源"])
+
+    case "netease":
+      let songId = pathSegs.first ?? ""
+      let metingHint = qItems.first(where: { $0.name == "meting_url" })?.value ?? ""
+      if metingHint.hasPrefix("http") {
+        return (metingHint, ["User-Agent": Self.defaultUserAgent], "\(label) · Meting 直连")
+      }
+      let meta = extractTitleAndArtist(entry: entry, comps: comps)
+      if !meta.title.isEmpty,
+         let lossless = await tryResolveLosslessByRidOrQuery(rid: nil, title: meta.title, artist: meta.artist, label: label) {
+        return lossless
+      }
+      return ("https://music.163.com/song/media/outer/url?id=\(songId).mp3", ["User-Agent": Self.defaultUserAgent, "Referer": "https://music.163.com/"], "\(label) · 官方外链直连")
+
+    case "archive":
+      let identifier = pathSegs.first ?? ""
+      guard let metaUrl = URL(string: "https://archive.org/metadata/\(identifier)"),
+            let body = try? await httpGetText(metaUrl),
+            let d = body.data(using: .utf8),
+            let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+            let files = json["files"] as? [[String: Any]] else {
+        throw NSError(domain: "TvOpenMusic", code: -3, userInfo: [NSLocalizedDescriptionKey: "无法获取 Archive.org 曲目元数据"])
+      }
+      var bestFlac: String?
+      var bestMp3: String?
+      var bestOgg: String?
+      for f in files {
+        let n = TvApiClient.stringValue(f["name"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if n.isEmpty || n.hasPrefix("_") { continue }
+        let lower = n.lowercased()
+        if lower.hasSuffix(".flac") && bestFlac == nil { bestFlac = n }
+        else if lower.hasSuffix(".mp3") && bestMp3 == nil { bestMp3 = n }
+        else if (lower.hasSuffix(".ogg") || lower.hasSuffix(".opus")) && bestOgg == nil { bestOgg = n }
+      }
+      guard let chosen = bestFlac ?? bestMp3 ?? bestOgg else {
+        throw NSError(domain: "TvOpenMusic", code: -4, userInfo: [NSLocalizedDescriptionKey: "未找到可流式播放的 FLAC/MP3 音轨"])
+      }
+      let encId = identifier.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? identifier
+      let encFile = chosen.split(separator: "/").map { String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }.joined(separator: "/")
+      return ("https://archive.org/download/\(encId)/\(encFile)", ["User-Agent": Self.defaultUserAgent], "\(label) · \(bestFlac != nil ? "FLAC 无损馆藏" : "MP3 馆藏直连")")
+
+    case "subsonic":
+      let srcId = pathSegs.count > 0 ? pathSegs[0] : ""
+      let songId = pathSegs.count > 1 ? pathSegs[1] : ""
+      guard let src = sourceById(srcId),
+            var sc = URLComponents(string: "\(cleanBase(src.baseUrl))/rest/stream.view") else {
+        throw NSError(domain: "TvOpenMusic", code: -5, userInfo: [NSLocalizedDescriptionKey: "未找到对应的 OpenSubsonic 音源配置"])
+      }
+      sc.queryItems = subsonicAuthItems(src) + [URLQueryItem(name: "id", value: songId)]
+      return (sc.string ?? "", ["User-Agent": Self.defaultUserAgent], "\(src.name) · OpenSubsonic 原生无损流")
+
+    default:
+      throw NSError(domain: "TvOpenMusic", code: -6, userInfo: [NSLocalizedDescriptionKey: "未知在线音乐协议: \(host)"])
+    }
+  }
+
+  func resolveTrackCoverUrl(_ entry: TvFileEntry) async -> String? {
+    let raw = entry.thumbUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    if raw.isEmpty { return nil }
+    if raw.hasPrefix("http://") || raw.hasPrefix("https://") { return raw }
+    let norm = raw.replacingOccurrences(of: "online_pic://", with: "online-pic://")
+    guard let comps = URLComponents(string: norm), comps.scheme == "online-pic", let host = comps.host else { return nil }
+    let segs = comps.path.split(separator: "/").map { String($0).removingPercentEncoding ?? String($0) }
+
+    if host == "joox", let rid = segs.first, !rid.isEmpty {
+      var ic = URLComponents(string: "http://m.kuwo.cn/newh5/singles/songinfoandlrc")!
+      ic.queryItems = [URLQueryItem(name: "musicId", value: rid)]
+      if let u = ic.url,
+         let body = try? await httpGetText(u, timeoutSec: 5),
+         let d = body.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+         let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+         let data = json["data"] as? [String: Any],
+         let info = data["songinfo"] as? [String: Any] {
+        let pic = TvApiClient.stringValue(info["pic"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if pic.hasPrefix("http") {
+          return pic.replacingOccurrences(of: "/240/", with: "/500/")
+        }
+      }
+    } else if host == "subsonic", segs.count >= 2, let src = sourceById(segs[0]),
+              var sc = URLComponents(string: "\(cleanBase(src.baseUrl))/rest/getCoverArt.view") {
+      sc.queryItems = subsonicAuthItems(src) + [
+        URLQueryItem(name: "id", value: segs[1]),
+        URLQueryItem(name: "size", value: "500")
+      ]
+      return sc.string
+    }
+    return nil
+  }
+
+  func fetchTrackRawLrc(_ entry: TvFileEntry) async -> String? {
+    let raw = entry.rawDownloadUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let comps = URLComponents(string: raw), comps.scheme == "online", let host = comps.host else { return nil }
+    let qItems = comps.queryItems ?? []
+    let segs = comps.path.split(separator: "/").map { String($0).removingPercentEncoding ?? String($0) }
+
+    if host == "joox" || host == "gdstudio" {
+      let jooxId = qItems.first(where: { $0.name == "joox_id" })?.value ?? ""
+      if !jooxId.isEmpty {
+        var lc = URLComponents(string: "https://api.joox.com/web-fcgi-bin/web_lyric")!
+        lc.queryItems = [
+          URLQueryItem(name: "musicid", value: jooxId),
+          URLQueryItem(name: "lang", value: "zh_TW"),
+          URLQueryItem(name: "country", value: "hk")
+        ]
+        if let u = lc.url,
+           let body = try? await httpGetText(u, headers: Self.jooxHkHeaders, timeoutSec: 5),
+           let sIdx = body.firstIndex(of: "{"),
+           let eIdx = body.lastIndex(of: "}"),
+           sIdx < eIdx,
+           let d = String(body[sIdx...eIdx]).data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+          let b64 = TvApiClient.stringValue(json["lyric"]).trimmingCharacters(in: .whitespacesAndNewlines)
+          if !b64.isEmpty, let ld = Data(base64Encoded: b64), let lrc = String(data: ld, encoding: .utf8), !lrc.isEmpty {
+            return lrc
+          }
+        }
+      }
+
+      var rid = qItems.first(where: { $0.name == "rid" })?.value ?? ""
+      if rid.isEmpty {
+        let meta = extractTitleAndArtist(entry: entry, comps: comps)
+        rid = (await lookupKuwoRid(title: meta.title, artist: meta.artist)) ?? ""
+      }
+      if !rid.isEmpty {
+        return await fetchKuwoFormattedLrc(rid: rid)
+      }
+    } else if host == "netease" {
+      let lrcUrl = qItems.first(where: { $0.name == "lrc_url" })?.value ?? ""
+      if lrcUrl.hasPrefix("http"), let u = URL(string: lrcUrl),
+         let lrc = try? await httpGetText(u, timeoutSec: 5), !lrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return lrc
+      }
+      if let songId = segs.first, !songId.isEmpty {
+        var lc = URLComponents(string: "https://music.163.com/api/song/lyric")!
+        lc.queryItems = [
+          URLQueryItem(name: "id", value: songId),
+          URLQueryItem(name: "lv", value: "1"),
+          URLQueryItem(name: "kv", value: "1"),
+          URLQueryItem(name: "tv", value: "-1")
+        ]
+        if let u = lc.url,
+           let body = try? await httpGetText(u, headers: ["Referer": "https://music.163.com/"], timeoutSec: 5),
+           let d = body.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+           let lrcObj = json["lrc"] as? [String: Any] {
+          let lrc = TvApiClient.stringValue(lrcObj["lyric"]).trimmingCharacters(in: .whitespacesAndNewlines)
+          if !lrc.isEmpty { return lrc }
+        }
+      }
+    }
+    return nil
+  }
+
+  private func fetchKuwoFormattedLrc(rid: String) async -> String? {
+    var ic = URLComponents(string: "http://m.kuwo.cn/newh5/singles/songinfoandlrc")!
+    ic.queryItems = [URLQueryItem(name: "musicId", value: rid)]
+    guard let u = ic.url,
+          let body = try? await httpGetText(u, timeoutSec: 5),
+          let d = body.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+          let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+          let data = json["data"] as? [String: Any],
+          let lrclist = data["lrclist"] as? [[String: Any]],
+          !lrclist.isEmpty else { return nil }
+    var lines: [String] = []
+    for row in lrclist {
+      let sec = Double(TvApiClient.stringValue(row["time"])) ?? 0
+      let text = Self.unescapeMusicText(TvApiClient.stringValue(row["lineLyric"]))
+      if text.isEmpty { continue }
+      let mins = Int(sec) / 60
+      let rem = sec - Double(mins * 60)
+      lines.append(String(format: "[%02d:%05.2f]%@", mins, rem, text))
+    }
+    return lines.isEmpty ? nil : lines.joined(separator: "\n")
+  }
+}

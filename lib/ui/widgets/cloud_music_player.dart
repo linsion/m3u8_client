@@ -26,10 +26,7 @@ class CloudLrcLine {
   final Duration timestamp;
   final String text;
 
-  const CloudLrcLine({
-    required this.timestamp,
-    required this.text,
-  });
+  const CloudLrcLine({required this.timestamp, required this.text});
 }
 
 class SavedMusicFolderItem {
@@ -56,15 +53,15 @@ class SavedMusicFolderItem {
   String get uniqueKey => '$mountId::$path';
 
   Map<String, dynamic> toJson() => {
-        'mount_id': mountId,
-        'mount_name': mountName,
-        'source_kind': sourceKind.id,
-        'path': path,
-        'title': title,
-        'is_archive': isArchive,
-        'size': size,
-        'pickcode_115': pickcode115,
-      };
+    'mount_id': mountId,
+    'mount_name': mountName,
+    'source_kind': sourceKind.id,
+    'path': path,
+    'title': title,
+    'is_archive': isArchive,
+    'size': size,
+    'pickcode_115': pickcode115,
+  };
 
   factory SavedMusicFolderItem.fromJson(Map<String, dynamic> json) {
     return SavedMusicFolderItem(
@@ -115,13 +112,13 @@ class SavedMusicPlaylist {
   }
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'name': name,
-        'tracks': tracks.map((e) => e.toJson()).toList(),
-        'sources': sources.map((s) => s.toJson()).toList(),
-        'current_index': currentIndex,
-        'updated_epoch_ms': updatedEpochMs,
-      };
+    'id': id,
+    'name': name,
+    'tracks': tracks.map((e) => e.toJson()).toList(),
+    'sources': sources.map((s) => s.toJson()).toList(),
+    'current_index': currentIndex,
+    'updated_epoch_ms': updatedEpochMs,
+  };
 
   factory SavedMusicPlaylist.fromJson(Map<String, dynamic> json) {
     final rawTracks = json['tracks'];
@@ -166,12 +163,9 @@ class AiMusicCategoryDraft {
   });
 }
 
-typedef CloudEndpointResolver = Future<
-    ({
-      String url,
-      Map<String, String> headers,
-      String subtitle,
-    })> Function(FileEntry entry);
+typedef CloudEndpointResolver =
+    Future<({String url, Map<String, String> headers, String subtitle})>
+    Function(FileEntry entry);
 
 // =============================================================================
 // HTTP Range & Local Archive (.zip / .cbz / .tar) Music Inspector & Extractor
@@ -189,7 +183,8 @@ class CloudArchiveMusicService {
     required FileEntry archiveEntry,
     required CloudEndpointResolver endpointResolver,
   }) async {
-    final cacheKey = '${archiveEntry.mountId}::${archiveEntry.path}::${archiveEntry.size}';
+    final cacheKey =
+        '${archiveEntry.mountId}::${archiveEntry.path}::${archiveEntry.size}';
     final cached = _archiveEntriesCache[cacheKey];
     if (cached != null && cached.isNotEmpty) {
       return cached;
@@ -346,9 +341,16 @@ class CloudArchiveMusicService {
       final localHeaderOffset = cdData.getUint32(pos + 42, Endian.little);
 
       if (pos + 46 + nameLen > cdBytes.length) break;
-      final nameBytes = Uint8List.sublistView(cdBytes, pos + 46, pos + 46 + nameLen);
+      final nameBytes = Uint8List.sublistView(
+        cdBytes,
+        pos + 46,
+        pos + 46 + nameLen,
+      );
       final isUtf8Flag = (flags & 0x0800) != 0;
-      final fullInnerPath = _decodeZipFileName(nameBytes, isUtf8Flag: isUtf8Flag);
+      final fullInnerPath = _decodeZipFileName(
+        nameBytes,
+        isUtf8Flag: isUtf8Flag,
+      );
       pos += 46 + nameLen + extraLen + commentLen;
 
       if (fullInnerPath.isEmpty ||
@@ -362,9 +364,10 @@ class CloudArchiveMusicService {
 
       final baseName = fullInnerPath.split('/').last;
       final dot = baseName.lastIndexOf('.');
-      final ext = (dot > 0 && dot < baseName.length - 1)
-          ? baseName.substring(dot).toLowerCase()
-          : '';
+      final ext =
+          (dot > 0 && dot < baseName.length - 1)
+              ? baseName.substring(dot).toLowerCase()
+              : '';
 
       entries.add(
         FileEntry(
@@ -422,9 +425,10 @@ class CloudArchiveMusicService {
               !parsed.name.split('/').last.startsWith('._')) {
             final baseName = parsed.name.split('/').last;
             final dot = baseName.lastIndexOf('.');
-            final ext = (dot > 0 && dot < baseName.length - 1)
-                ? baseName.substring(dot).toLowerCase()
-                : '';
+            final ext =
+                (dot > 0 && dot < baseName.length - 1)
+                    ? baseName.substring(dot).toLowerCase()
+                    : '';
             entries.add(
               FileEntry(
                 name: baseName,
@@ -462,7 +466,8 @@ class CloudArchiveMusicService {
     final resolved = await endpointResolver(archiveEntry);
     final uri = Uri.parse(resolved.url);
     int offset = 0;
-    int totalSize = archiveEntry.size > 0 ? archiveEntry.size : 1024 * 1024 * 1024;
+    int totalSize =
+        archiveEntry.size > 0 ? archiveEntry.size : 1024 * 1024 * 1024;
     for (int step = 0; step < 120 && offset + 512 <= totalSize; step++) {
       final res = await _fetchRemoteRangeWithTotal(
         uri: uri,
@@ -481,9 +486,10 @@ class CloudArchiveMusicService {
           !parsed.name.split('/').last.startsWith('._')) {
         final baseName = parsed.name.split('/').last;
         final dot = baseName.lastIndexOf('.');
-        final ext = (dot > 0 && dot < baseName.length - 1)
-            ? baseName.substring(dot).toLowerCase()
-            : '';
+        final ext =
+            (dot > 0 && dot < baseName.length - 1)
+                ? baseName.substring(dot).toLowerCase()
+                : '';
         entries.add(
           FileEntry(
             name: baseName,
@@ -522,12 +528,13 @@ class CloudArchiveMusicService {
     }
     if (nameEnd == 0) return null;
     final name = _decodeZipFileName(Uint8List.sublistView(hdr, 0, nameEnd));
-    final sizeStr = ascii
-        .decode(
-          hdr.sublist(124, 136).where((b) => b != 0 && b != 32).toList(),
-          allowInvalid: true,
-        )
-        .trim();
+    final sizeStr =
+        ascii
+            .decode(
+              hdr.sublist(124, 136).where((b) => b != 0 && b != 32).toList(),
+              allowInvalid: true,
+            )
+            .trim();
     final size = int.tryParse(sizeStr, radix: 8) ?? 0;
     final typeFlag = hdr[156];
     final isDir = typeFlag == 53 || name.endsWith('/'); // '5' = directory
@@ -541,9 +548,10 @@ class CloudArchiveMusicService {
     required CloudEndpointResolver endpointResolver,
   }) async {
     final containerEntry = FileEntry(
-      name: entry.archiveContainerName.isNotEmpty
-          ? entry.archiveContainerName
-          : 'archive.zip',
+      name:
+          entry.archiveContainerName.isNotEmpty
+              ? entry.archiveContainerName
+              : 'archive.zip',
       path: entry.archiveContainerPath,
       size: 0,
       modTime: entry.modTime,
@@ -590,7 +598,10 @@ class CloudArchiveMusicService {
     final nameLen = bd.getUint16(26, Endian.little);
     final extraLen = bd.getUint16(28, Endian.little);
     final dataStart = 30 + nameLen + extraLen;
-    final dataEnd = math.min(rawChunk.length, dataStart + entry.archiveCompressedSize);
+    final dataEnd = math.min(
+      rawChunk.length,
+      dataStart + entry.archiveCompressedSize,
+    );
     if (dataStart > rawChunk.length || dataEnd <= dataStart) {
       throw Exception('ZIP 曲目数据区间不完整');
     }
@@ -679,7 +690,8 @@ class CloudArchiveMusicService {
       req.headers.set('Range', 'bytes=$start-$end');
       final resp = await req.close().timeout(const Duration(seconds: 25));
       int totalSize = 0;
-      final cr = resp.headers.value('content-range') ??
+      final cr =
+          resp.headers.value('content-range') ??
           resp.headers.value('Content-Range') ??
           '';
       final slashIdx = cr.lastIndexOf('/');
@@ -700,9 +712,10 @@ class CloudArchiveMusicService {
         }
         final out = builder.takeBytes();
         return (
-          bytes: out.length > maxWanted
-              ? Uint8List.sublistView(out, 0, maxWanted)
-              : out,
+          bytes:
+              out.length > maxWanted
+                  ? Uint8List.sublistView(out, 0, maxWanted)
+                  : out,
           totalSize: totalSize,
         );
       } else if (resp.statusCode == 200) {
@@ -722,9 +735,10 @@ class CloudArchiveMusicService {
         }
         final out = builder.takeBytes();
         return (
-          bytes: out.length > maxWanted
-              ? Uint8List.sublistView(out, 0, maxWanted)
-              : out,
+          bytes:
+              out.length > maxWanted
+                  ? Uint8List.sublistView(out, 0, maxWanted)
+                  : out,
           totalSize: totalSize,
         );
       }
@@ -734,10 +748,7 @@ class CloudArchiveMusicService {
     }
   }
 
-  static String _decodeZipFileName(
-    Uint8List bytes, {
-    bool isUtf8Flag = false,
-  }) {
+  static String _decodeZipFileName(Uint8List bytes, {bool isUtf8Flag = false}) {
     try {
       return utf8.decode(bytes);
     } catch (_) {
@@ -757,10 +768,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       'm3u8_saved_music_playlists_v1';
   static const String _prefActiveMusicPlaylistIdKey =
       'm3u8_active_music_playlist_id_v1';
-  static const String _prefDefaultMusicQueueKey =
-      'm3u8_default_music_queue_v1';
-  static const String _prefDefaultMusicIndexKey =
-      'm3u8_default_music_index_v1';
+  static const String _prefDefaultMusicQueueKey = 'm3u8_default_music_queue_v1';
+  static const String _prefDefaultMusicIndexKey = 'm3u8_default_music_index_v1';
   static const String _prefDefaultMusicSourcesKey =
       'm3u8_default_music_sources_v1';
   static const String _prefMountsKey = 'm3u8_storage_mounts_v1';
@@ -780,8 +789,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   static void stopExternalAudioPlayersOnly() {
-    for (final stopper
-        in List<FutureOr<void> Function()>.from(_externalAudioStoppers)) {
+    for (final stopper in List<FutureOr<void> Function()>.from(
+      _externalAudioStoppers,
+    )) {
       try {
         unawaited(Future<void>.sync(stopper));
       } catch (_) {}
@@ -800,8 +810,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         shared._isSessionDocked) {
       futures.add(shared.stopAndClose(clearPersistedQueue: false));
     }
-    for (final stopper
-        in List<FutureOr<void> Function()>.from(_externalAudioStoppers)) {
+    for (final stopper in List<FutureOr<void> Function()>.from(
+      _externalAudioStoppers,
+    )) {
       try {
         final res = stopper();
         if (res is Future<void>) {
@@ -824,22 +835,23 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
 
   @visibleForTesting
   Future<List<FileEntry>> Function(StorageMount mount, String path)?
-      customDirectoryLister;
+  customDirectoryLister;
 
   @visibleForTesting
   Future<List<FileEntry>> Function(
     StorageMount mount,
     String path,
     String keyword,
-  )? customMountSearcher;
+  )?
+  customMountSearcher;
 
   @visibleForTesting
   Future<String> Function(String prompt)? customAiCompletionHandler;
 
   final Map<String, ({DateTime cachedAt, List<FileEntry> tracks})>
-      _sourceTracksScanCache = {};
+  _sourceTracksScanCache = {};
   final Map<String, ({DateTime cachedAt, List<FileEntry> tracks})>
-      _quickSearchResultCache = {};
+  _quickSearchResultCache = {};
   DateTime _lastMountsRefreshAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   void invalidateMusicSearchCache() {
@@ -882,7 +894,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   Duration _duration = Duration.zero;
   double _speed = 1.0;
   double _volume = 100.0;
-  String _playMode = 'repeatAll'; // 'sequential', 'repeatAll', 'repeatOne', 'shuffle'
+  String _playMode =
+      'repeatAll'; // 'sequential', 'repeatAll', 'repeatOne', 'shuffle'
 
   String _activeStreamUrl = '';
   String _activeSubtitle = '';
@@ -891,8 +904,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   bool _coverIsLocalFile = false;
   Uint8List? _coverImageBytes;
 
-  static const MethodChannel _mediaSessionChannel =
-      MethodChannel('com.linsion.m3u8_client/media_session');
+  static const MethodChannel _mediaSessionChannel = MethodChannel(
+    'com.linsion.m3u8_client/media_session',
+  );
   int _lastMediaSessionSyncEpochMs = 0;
 
   List<CloudLrcLine> _lyrics = const [];
@@ -910,11 +924,24 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   int _openSeq = 0;
   bool _handlingCompletion = false;
   bool _retriedCurrentTrack = false;
+  Timer? _autoSkipTimer;
+  int _consecutiveTrackFailures = 0;
+  final Set<String> _failedTrackKeysInStreak = <String>{};
+  @visibleForTesting
+  Duration autoSkipDelay = const Duration(milliseconds: 650);
+  @visibleForTesting
+  Future<void> Function(
+    FileEntry track,
+    String url,
+    Map<String, String> headers,
+  )?
+  customPlayUrlForTesting;
   bool _initialLoadDone = false;
   Future<void>? _initialLoadFuture;
-  Future<void> get _initialLoad => _initialLoadDone
-      ? Future<void>.value()
-      : (_initialLoadFuture ?? Future<void>.value());
+  Future<void> get _initialLoad =>
+      _initialLoadDone
+          ? Future<void>.value()
+          : (_initialLoadFuture ?? Future<void>.value());
   Future<void>? _playlistWrite;
   int _scanSeq = 0;
 
@@ -923,11 +950,12 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       WidgetsBinding.instance.addObserver(this);
       _initNativeMediaSessionHandler();
     } catch (_) {}
-    _initialLoadFuture =
-        _loadSavedMusicFoldersAndMounts(restorePlaylists: true).whenComplete(() {
-          _initialLoadDone = true;
-          _initialLoadFuture = null;
-        });
+    _initialLoadFuture = _loadSavedMusicFoldersAndMounts(
+      restorePlaylists: true,
+    ).whenComplete(() {
+      _initialLoadDone = true;
+      _initialLoadFuture = null;
+    });
   }
 
   @override
@@ -1054,10 +1082,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     _lastMediaSessionSyncEpochMs = nowMs;
-    final meta = parseTrackMetadata(
-      track,
-      fallbackArtist: mountNameFor(track),
-    );
+    final meta = parseTrackMetadata(track, fallbackArtist: mountNameFor(track));
     final albumText = '${mountNameFor(track)} · ${meta.qualityTag}';
     final payload = <String, dynamic>{
       'title': meta.title,
@@ -1189,10 +1214,11 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       if (rawSaved != null && rawSaved.isNotEmpty) {
         final decoded = jsonDecode(rawSaved);
         if (decoded is List) {
-          _savedMusicFolders = decoded
-              .whereType<Map<String, dynamic>>()
-              .map(SavedMusicFolderItem.fromJson)
-              .toList();
+          _savedMusicFolders =
+              decoded
+                  .whereType<Map<String, dynamic>>()
+                  .map(SavedMusicFolderItem.fromJson)
+                  .toList();
         }
       }
 
@@ -1451,7 +1477,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> addOrToggleSavedMusicFolder(SavedMusicFolderItem folder) async {
-    final idx = _savedMusicFolders.indexWhere((f) => f.uniqueKey == folder.uniqueKey);
+    final idx = _savedMusicFolders.indexWhere(
+      (f) => f.uniqueKey == folder.uniqueKey,
+    );
     if (idx >= 0) {
       _savedMusicFolders.removeAt(idx);
     } else {
@@ -1468,11 +1496,13 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   bool isMusicFolderSaved(String mountId, String path) {
-    return _savedMusicFolders.any((f) => f.mountId == mountId && f.path == path);
+    return _savedMusicFolders.any(
+      (f) => f.mountId == mountId && f.path == path,
+    );
   }
 
   Future<({String url, Map<String, String> headers, String subtitle})>
-      resolveEntryEndpoint(FileEntry entry, {bool forceRefreshUrl = false}) async {
+  resolveEntryEndpoint(FileEntry entry, {bool forceRefreshUrl = false}) async {
     await _initialLoad;
     if (_customEndpointResolver != null &&
         !(forceRefreshUrl &&
@@ -1484,11 +1514,13 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     if (OpenMusicSourcesService.isOnlineTrack(entry)) {
-      return await OpenMusicSourcesService.instance
-          .resolveOnlineTrackEndpoint(entry);
+      return await OpenMusicSourcesService.instance.resolveOnlineTrackEndpoint(
+        entry,
+      );
     }
 
-    var mount = _availableMounts.where((m) => m.id == entry.mountId).firstOrNull;
+    var mount =
+        _availableMounts.where((m) => m.id == entry.mountId).firstOrNull;
     if (mount == null &&
         (entry.sourceKind == StorageSourceKind.alist ||
             entry.sourceKind == StorageSourceKind.webdav)) {
@@ -1520,7 +1552,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         );
       case StorageSourceKind.webdav:
         if (mount == null) throw Exception('未找到对应的 WebDAV 存储挂载');
-        final uri = RemoteStorageService.instance.buildWebdavUri(mount, entry.path);
+        final uri = RemoteStorageService.instance.buildWebdavUri(
+          mount,
+          entry.path,
+        );
         final headers = RemoteStorageService.instance.webdavAuthHeaders(mount);
         return (
           url: uri.toString(),
@@ -1543,8 +1578,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         await Local115DirectService.instance.ensureInitialized();
         var pickcode = entry.pickcode115.trim();
         if (pickcode.isEmpty && entry.fid115.trim().isNotEmpty) {
-          pickcode = await Local115DirectService.instance
-                  .resolvePickcodeFromFid(entry.fid115.trim()) ??
+          pickcode =
+              await Local115DirectService.instance.resolvePickcodeFromFid(
+                entry.fid115.trim(),
+              ) ??
               '';
         }
         if (pickcode.isEmpty &&
@@ -1553,8 +1590,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
             !entry.path.contains('/')) {
           final candidate = entry.path.trim();
           if (RegExp(r'^[0-9]+$').hasMatch(candidate)) {
-            pickcode = await Local115DirectService.instance
-                    .resolvePickcodeFromFid(candidate) ??
+            pickcode =
+                await Local115DirectService.instance.resolvePickcodeFromFid(
+                  candidate,
+                ) ??
                 '';
           } else {
             pickcode = candidate;
@@ -1588,7 +1627,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         }
         return (
           url: directUrl,
-          headers: Local115DirectService.instance.requestHeadersForUrl(directUrl),
+          headers: Local115DirectService.instance.requestHeadersForUrl(
+            directUrl,
+          ),
           subtitle: '115 网盘直连 · ${entry.formattedSize}',
         );
       case StorageSourceKind.localCache:
@@ -1675,15 +1716,17 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     String mountId, {
     bool musicFastScan = false,
   }) async {
-    final targetPath = rawDirPath.trim().isEmpty
-        ? RemoteStorageService.defaultLocalDownloadsRoot()
-        : rawDirPath;
+    final targetPath =
+        rawDirPath.trim().isEmpty
+            ? RemoteStorageService.defaultLocalDownloadsRoot()
+            : rawDirPath;
     final dir = Directory(targetPath);
     if (!await dir.exists()) return const [];
     final entities = await dir.list(followLinks: false).toList();
     final entries = <FileEntry>[];
     for (final entity in entities) {
-      final name = entity.path
+      final name =
+          entity.path
               .split(RegExp(r'[/\\]'))
               .where((s) => s.isNotEmpty)
               .lastOrNull ??
@@ -1785,11 +1828,11 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         '正在解析压缩包「${archiveEntry.name}」内的音乐... (已发现 ${collectedTracks.length} 首)',
       );
       try {
-        final archiveEntries =
-            await CloudArchiveMusicService.instance.inspectArchiveEntries(
-          archiveEntry: archiveEntry,
-          endpointResolver: resolveEntryEndpoint,
-        );
+        final archiveEntries = await CloudArchiveMusicService.instance
+            .inspectArchiveEntries(
+              archiveEntry: archiveEntry,
+              endpointResolver: resolveEntryEndpoint,
+            );
         if (archiveEntries.isNotEmpty) {
           registerDirectoryContext(
             mounts: _availableMounts,
@@ -1854,7 +1897,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           addTrackIfNew(e);
         } else if (e.isStreamableMusicArchive) {
           final lowerArchive = '${e.name} ${e.path}'.toLowerCase();
-          final shouldInspect = includeArchives ||
+          final shouldInspect =
+              includeArchives ||
               (archiveMatchKeywords != null &&
                   archiveMatchKeywords.isNotEmpty &&
                   archiveMatchKeywords.any(lowerArchive.contains));
@@ -1885,7 +1929,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           final batch = subfolders.skip(i).take(batchSize);
           await Future.wait(
             batch.map(
-              (sub) => scanFolderRecursive(mount, sub.path, sub.name, depth + 1),
+              (sub) =>
+                  scanFolderRecursive(mount, sub.path, sub.name, depth + 1),
             ),
           );
         }
@@ -1896,18 +1941,15 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       if (isCancelled?.call() ?? false) break;
       final mount =
           _availableMounts.where((m) => m.id == src.mountId).firstOrNull ??
-              StorageMount(
-                id: src.mountId,
-                name: src.mountName,
-                kind: src.sourceKind,
-                rootPath: src.path,
-              );
+          StorageMount(
+            id: src.mountId,
+            name: src.mountName,
+            kind: src.sourceKind,
+            rootPath: src.path,
+          );
 
       if (src.isArchive) {
-        reportThrottledProgress(
-          '正在读取压缩包「${src.title}」曲目列表...',
-          force: true,
-        );
+        reportThrottledProgress('正在读取压缩包「${src.title}」曲目列表...', force: true);
         final archiveFile = FileEntry(
           name: src.title,
           path: src.path,
@@ -1925,9 +1967,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         final lowerTitle = src.title.toLowerCase();
         final lowerPath = src.path.toLowerCase();
         final dotIdx = lowerTitle.lastIndexOf('.');
-        final titleExt = (dotIdx > 0 && dotIdx < lowerTitle.length - 1)
-            ? lowerTitle.substring(dotIdx)
-            : '';
+        final titleExt =
+            (dotIdx > 0 && dotIdx < lowerTitle.length - 1)
+                ? lowerTitle.substring(dotIdx)
+                : '';
         final potentialTrack = FileEntry(
           name: src.title,
           path: src.path,
@@ -1961,7 +2004,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
             final max115Pages = ((maxTracks - collectedTracks.length) / 115)
                 .ceil()
                 .clamp(1, 15);
-            final needArchives = includeArchives ||
+            final needArchives =
+                includeArchives ||
                 (archiveMatchKeywords != null &&
                     archiveMatchKeywords.isNotEmpty);
             final fastLists = await Future.wait<List<FileEntry>>([
@@ -2002,7 +2046,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
                 if (isCancelled?.call() ?? false) break;
                 if (!arc.isStreamableMusicArchive) continue;
                 final lowerArchive = '${arc.name} ${arc.path}'.toLowerCase();
-                final shouldInspect = includeArchives ||
+                final shouldInspect =
+                    includeArchives ||
                     (archiveMatchKeywords != null &&
                         archiveMatchKeywords.isNotEmpty &&
                         archiveMatchKeywords.any(lowerArchive.contains));
@@ -2046,22 +2091,27 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     final matched = <FileEntry>[];
     for (final track in tracks) {
       final meta = parseTrackMetadata(track);
-      final folderChain115 = track.sourceKind == StorageSourceKind.cloud115
-          ? Local115DirectService.instance.folderNameChainForCid(track.cid115)
-          : '';
-      final haystack = [
-        track.name,
-        meta.title,
-        meta.artist,
-        track.path,
-        folderChain115,
-        track.archiveContainerName,
-        track.archiveInnerPath,
-      ].join(' ').toLowerCase();
+      final folderChain115 =
+          track.sourceKind == StorageSourceKind.cloud115
+              ? Local115DirectService.instance.folderNameChainForCid(
+                track.cid115,
+              )
+              : '';
+      final haystack =
+          [
+            track.name,
+            meta.title,
+            meta.artist,
+            track.path,
+            folderChain115,
+            track.archiveContainerName,
+            track.archiveInnerPath,
+          ].join(' ').toLowerCase();
 
-      final isMatch = matchAllKeywords
-          ? keywords.every((kw) => haystack.contains(kw))
-          : keywords.any((kw) => haystack.contains(kw));
+      final isMatch =
+          matchAllKeywords
+              ? keywords.every((kw) => haystack.contains(kw))
+              : keywords.any((kw) => haystack.contains(kw));
       if (isMatch) {
         matched.add(track);
       }
@@ -2093,9 +2143,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     if (Local115DirectService.instance.hasLocalCookie) {
-      final mount115 = _availableMounts
-          .where((m) => m.kind == StorageSourceKind.cloud115)
-          .firstOrNull;
+      final mount115 =
+          _availableMounts
+              .where((m) => m.kind == StorageSourceKind.cloud115)
+              .firstOrNull;
       addSource(
         SavedMusicFolderItem(
           mountId: mount115?.id ?? 'builtin_115',
@@ -2125,9 +2176,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
 
-    final localMount = _availableMounts
-        .where((m) => m.kind == StorageSourceKind.localCache)
-        .firstOrNull;
+    final localMount =
+        _availableMounts
+            .where((m) => m.kind == StorageSourceKind.localCache)
+            .firstOrNull;
     if (localMount != null) {
       addSource(
         SavedMusicFolderItem(
@@ -2154,8 +2206,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       return mountLabel;
     }
     if (track.sourceKind == StorageSourceKind.cloud115) {
-      final folderChain =
-          Local115DirectService.instance.folderNameChainForCid(track.cid115);
+      final folderChain = Local115DirectService.instance.folderNameChainForCid(
+        track.cid115,
+      );
       return folderChain.isNotEmpty ? '$mountLabel · $folderChain' : mountLabel;
     }
     final normPath = track.path.replaceAll('\\', '/');
@@ -2163,9 +2216,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     if (slash > 0) {
       final dirPart = normPath.substring(0, slash);
       final segs = dirPart.split('/').where((s) => s.isNotEmpty).toList();
-      final tail = segs.length > 2
-          ? segs.sublist(segs.length - 2).join('/')
-          : segs.join('/');
+      final tail =
+          segs.length > 2
+              ? segs.sublist(segs.length - 2).join('/')
+              : segs.join('/');
       if (tail.isNotEmpty) {
         return '$mountLabel · $tail';
       }
@@ -2362,29 +2416,32 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     }) async {
       var frontier = folders.take(maxFolders).toList();
       final visitedFolderPaths = <String>{};
-      for (var depth = 0;
-          depth < maxDepth &&
-              frontier.isNotEmpty &&
-              !(isCancelled?.call() ?? false);
-          depth++) {
+      for (
+        var depth = 0;
+        depth < maxDepth &&
+            frontier.isNotEmpty &&
+            !(isCancelled?.call() ?? false);
+        depth++
+      ) {
         final nextFrontier = <FileEntry>[];
         await Future.wait(
           frontier.map((dir) async {
             if (isCancelled?.call() ?? false) return;
-            final dirPath = mount.kind == StorageSourceKind.cloud115
-                ? (dir.cid115.isNotEmpty ? dir.cid115 : dir.path)
-                : dir.path;
+            final dirPath =
+                mount.kind == StorageSourceKind.cloud115
+                    ? (dir.cid115.isNotEmpty ? dir.cid115 : dir.path)
+                    : dir.path;
             if (dirPath.isEmpty || !visitedFolderPaths.add(dirPath)) return;
             try {
-              final children = mount.kind == StorageSourceKind.cloud115
-                  ? (await Local115DirectService.instance.list115Directory(
-                      cid: dirPath,
-                      mountId: mount.id,
-                      maxPages: max115Pages,
-                      fallbackServerApi: _boundAppState?.api,
-                    ))
-                      .entries
-                  : await listDirectoryForMount(mount, dirPath);
+              final children =
+                  mount.kind == StorageSourceKind.cloud115
+                      ? (await Local115DirectService.instance.list115Directory(
+                        cid: dirPath,
+                        mountId: mount.id,
+                        maxPages: max115Pages,
+                        fallbackServerApi: _boundAppState?.api,
+                      )).entries
+                      : await listDirectoryForMount(mount, dirPath);
               if (children.isEmpty || (isCancelled?.call() ?? false)) return;
               registerDirectoryContext(
                 mounts: _availableMounts,
@@ -2412,11 +2469,11 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           '正在读取匹配压缩包「${arc.name}」曲目... (已找到 ${candidateTracks.length} 首)',
         );
         try {
-          final inner =
-              await CloudArchiveMusicService.instance.inspectArchiveEntries(
-            archiveEntry: arc,
-            endpointResolver: resolveEntryEndpoint,
-          );
+          final inner = await CloudArchiveMusicService.instance
+              .inspectArchiveEntries(
+                archiveEntry: arc,
+                endpointResolver: resolveEntryEndpoint,
+              );
           if (inner.isNotEmpty) {
             registerDirectoryContext(
               mounts: _availableMounts,
@@ -2436,10 +2493,11 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       final sortedByLen = List<String>.of(keywords)
         ..sort((a, b) => b.length.compareTo(a.length));
       final fullPhrase = keywords.join(' ');
-      serverSearchTerms = <String>{
-        sortedByLen.first,
-        if (fullPhrase.length <= 40) fullPhrase,
-      }.toList();
+      serverSearchTerms =
+          <String>{
+            sortedByLen.first,
+            if (fullPhrase.length <= 40) fullPhrase,
+          }.toList();
     } else {
       serverSearchTerms = keywords.take(4).toList();
     }
@@ -2448,12 +2506,12 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       if (isCancelled?.call() ?? false) return;
       final mount =
           _availableMounts.where((m) => m.id == src.mountId).firstOrNull ??
-              StorageMount(
-                id: src.mountId,
-                name: src.mountName,
-                kind: src.sourceKind,
-                rootPath: src.path,
-              );
+          StorageMount(
+            id: src.mountId,
+            name: src.mountName,
+            kind: src.sourceKind,
+            rootPath: src.path,
+          );
 
       // 0. Optional test hook for unit/widget testing native search path
       if (customMountSearcher != null && !src.isArchive && includeSubfolders) {
@@ -2475,7 +2533,12 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         }
         emitPartialIfUpdated();
         if (matchedDirs.isNotEmpty) {
-          await expandMatchedFolders(mount, matchedDirs, maxFolders: 6, maxDepth: 2);
+          await expandMatchedFolders(
+            mount,
+            matchedDirs,
+            maxFolders: 6,
+            maxDepth: 2,
+          );
         }
         if (matchedArchives.isNotEmpty) {
           await expandMatchedArchives(matchedArchives);
@@ -2488,16 +2551,16 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           !src.isArchive &&
           customDirectoryLister == null) {
         final targetCid =
-            (src.path.trim().isEmpty || src.path.trim() == '/') ? '0' : src.path.trim();
+            (src.path.trim().isEmpty || src.path.trim() == '/')
+                ? '0'
+                : src.path.trim();
         if (targetCid != '0' && src.title.trim().isNotEmpty) {
           Local115DirectService.instance.registerKnownFolderName(
             targetCid,
             src.title,
           );
         }
-        reportProgress(
-          '⚡ 正在通过 115 快速接口秒搜「${src.title}」...',
-        );
+        reportProgress('⚡ 正在通过 115 快速接口秒搜「${src.title}」...');
         bool used115Search = false;
         try {
           final matchedDirs = <FileEntry>[];
@@ -2513,7 +2576,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
                   keyword: term,
                   cid: targetCid,
                   mountId: mount.id,
-                  fileType: 3, // 115 Audio/Music index (1 page = 115 songs in 1 single RTT!)
+                  fileType:
+                      3, // 115 Audio/Music index (1 page = 115 songs in 1 single RTT!)
                   showFolders: false,
                   maxPages: max115SearchPages.clamp(1, 8),
                   forceRefresh: forceRefresh,
@@ -2524,7 +2588,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
                     keyword: term,
                     cid: targetCid,
                     mountId: mount.id,
-                    fileType: 0, // Catch artist/album folders & archives in parallel
+                    fileType:
+                        0, // Catch artist/album folders & archives in parallel
                     showFolders: includeSubfolders,
                     maxPages: 1,
                     forceRefresh: forceRefresh,
@@ -2574,17 +2639,17 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
                     dir.cid115.isNotEmpty ? dir.cid115 : dir.path.trim();
                 if (dirCid.isEmpty || dirCid == '0') return;
                 try {
-                  final subAudio =
-                      await Local115DirectService.instance.list115FilesByTypeFast(
-                    cid: dirCid,
-                    fileType: 3,
-                    mountId: mount.id,
-                    folderHintName: dir.name,
-                    maxPages: max115SearchPages.clamp(1, 4),
-                    maxItems: 600,
-                    forceRefresh: forceRefresh,
-                    fallbackServerApi: _boundAppState?.api,
-                  );
+                  final subAudio = await Local115DirectService.instance
+                      .list115FilesByTypeFast(
+                        cid: dirCid,
+                        fileType: 3,
+                        mountId: mount.id,
+                        folderHintName: dir.name,
+                        maxPages: max115SearchPages.clamp(1, 4),
+                        maxItems: 600,
+                        forceRefresh: forceRefresh,
+                        fallbackServerApi: _boundAppState?.api,
+                      );
                   if (subAudio.isEmpty || (isCancelled?.call() ?? false)) {
                     return;
                   }
@@ -2650,7 +2715,12 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         if (alistIndexSupported) {
           emitPartialIfUpdated();
           if (matchedDirs.isNotEmpty && !(isCancelled?.call() ?? false)) {
-            await expandMatchedFolders(mount, matchedDirs, maxFolders: 3, maxDepth: 1);
+            await expandMatchedFolders(
+              mount,
+              matchedDirs,
+              maxFolders: 3,
+              maxDepth: 1,
+            );
           }
           return;
         }
@@ -2668,9 +2738,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       final cacheKey =
           '${src.uniqueKey}::sub=$includeSubfolders::arc=$deepScanArchives';
       final now = DateTime.now();
-      final cached = (customDirectoryLister == null && !forceRefresh)
-          ? _sourceTracksScanCache[cacheKey]
-          : null;
+      final cached =
+          (customDirectoryLister == null && !forceRefresh)
+              ? _sourceTracksScanCache[cacheKey]
+              : null;
       if (cached != null &&
           now.difference(cached.cachedAt) < const Duration(minutes: 3)) {
         for (final t in cached.tracks) {
@@ -2783,9 +2854,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     if (matched.isEmpty) return null;
 
     final cleanQuery = query.trim();
-    final targetName = (playlistName != null && playlistName.trim().isNotEmpty)
-        ? playlistName.trim()
-        : (cleanQuery.isNotEmpty ? cleanQuery : '目录精选歌单');
+    final targetName =
+        (playlistName != null && playlistName.trim().isNotEmpty)
+            ? playlistName.trim()
+            : (cleanQuery.isNotEmpty ? cleanQuery : '目录精选歌单');
 
     return await createPlaylistWithTracks(
       name: targetName,
@@ -2819,10 +2891,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         '按【情感 / 心情 / 听歌场景】分类：划分为如“深夜抒情治愈”、“运动燃曲 / 动感节奏”、“驾车兜风精选”、“怀旧伤感经典”、“轻松工作学习”等播放列表。',
       'language' =>
         '按【语种 / 地区】分类：划分为如“华语国语精选”、“粤语经典金曲”、“欧美英文流行”、“日韩音乐精选”等播放列表。',
-      'era' =>
-        '按【年代 / 时期】分类：划分为如“80/90年代经典老歌”、“00年代黄金华语”、“近年流行热歌”等播放列表。',
-      _ =>
-        '【AI 综合智能归类】：综合分析曲库的歌手、曲风、语种、心情与目录特征，自动划分为 2 到 8 个主题鲜明、最合理的精品播放列表。',
+      'era' => '按【年代 / 时期】分类：划分为如“80/90年代经典老歌”、“00年代黄金华语”、“近年流行热歌”等播放列表。',
+      _ => '【AI 综合智能归类】：综合分析曲库的歌手、曲风、语种、心情与目录特征，自动划分为 2 到 8 个主题鲜明、最合理的精品播放列表。',
     };
 
     final maxPromptTracks = math.min(tracks.length, 450);
@@ -2832,13 +2902,17 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       final meta = parseTrackMetadata(t);
       final rawPath =
           t.archiveInnerPath.isNotEmpty ? t.archiveInnerPath : t.path;
-      final segments = rawPath
-          .split(RegExp(r'[/\\]'))
-          .where((s) => s.isNotEmpty)
-          .toList();
-      final folderHint = segments.length >= 2
-          ? segments.sublist(math.max(0, segments.length - 3), segments.length - 1).join('/')
-          : '';
+      final segments =
+          rawPath.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty).toList();
+      final folderHint =
+          segments.length >= 2
+              ? segments
+                  .sublist(
+                    math.max(0, segments.length - 3),
+                    segments.length - 1,
+                  )
+                  .join('/')
+              : '';
       final artistPart = meta.artist.isNotEmpty ? '${meta.artist} - ' : '';
       final folderPart = folderHint.isNotEmpty ? ' [目录:$folderHint]' : '';
       trackLines.add('$i|$artistPart${meta.title}$folderPart');
@@ -2846,18 +2920,21 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
 
     const systemPrompt =
         '你是一位专业的数字音乐库整理与歌单策展 AI 助手。请严格只输出合法的 JSON 对象，不要包含任何额外的解释文字。';
-    final userPrompt = StringBuffer()
-      ..writeln('请对以下音乐目录中的 $maxPromptTracks 首歌曲进行分析并归类生成播放列表。')
-      ..writeln('分类要求：$dimensionPrompt')
-      ..writeln(
-        customInstruction.trim().isNotEmpty
-            ? '用户补充分类要求：${customInstruction.trim()}'
-            : '',
-      )
-      ..writeln('请严格按照以下 JSON 格式返回结果（track_ids 为歌曲对应的数字序号数组）：')
-      ..writeln('{"playlists":[{"name":"播放列表名称","description":"分类简短说明","track_ids":[0,1,2]}]}')
-      ..writeln('\n待分析歌曲列表（格式：序号|歌手 - 歌名 [目录]）：')
-      ..writeln(trackLines.join('\n'));
+    final userPrompt =
+        StringBuffer()
+          ..writeln('请对以下音乐目录中的 $maxPromptTracks 首歌曲进行分析并归类生成播放列表。')
+          ..writeln('分类要求：$dimensionPrompt')
+          ..writeln(
+            customInstruction.trim().isNotEmpty
+                ? '用户补充分类要求：${customInstruction.trim()}'
+                : '',
+          )
+          ..writeln('请严格按照以下 JSON 格式返回结果（track_ids 为歌曲对应的数字序号数组）：')
+          ..writeln(
+            '{"playlists":[{"name":"播放列表名称","description":"分类简短说明","track_ids":[0,1,2]}]}',
+          )
+          ..writeln('\n待分析歌曲列表（格式：序号|歌手 - 歌名 [目录]）：')
+          ..writeln(trackLines.join('\n'));
 
     String rawResponse;
     if (customAiCompletionHandler != null) {
@@ -2899,7 +2976,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     );
     if (allTracks.isEmpty) return const [];
 
-    onProgress?.call('已扫描 ${allTracks.length} 首歌曲，正在请求 AI 智能分类...', allTracks.length);
+    onProgress?.call(
+      '已扫描 ${allTracks.length} 首歌曲，正在请求 AI 智能分类...',
+      allTracks.length,
+    );
     final drafts = await analyzeTracksWithAi(
       tracks: allTracks,
       dimension: dimension,
@@ -2936,23 +3016,27 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       throw Exception('未配置 AI API Key，请先在设置或弹窗中填入 AI API Key');
     }
 
-    final rawProvider = (providerOverride ?? state?.effectiveAiProvider ?? 'openai')
-        .trim()
-        .toLowerCase();
-    final provider = apiKey.startsWith('AIza')
-        ? 'gemini'
-        : (apiKey.startsWith('sk-ant-') ? 'claude' : rawProvider);
+    final rawProvider =
+        (providerOverride ?? state?.effectiveAiProvider ?? 'openai')
+            .trim()
+            .toLowerCase();
+    final provider =
+        apiKey.startsWith('AIza')
+            ? 'gemini'
+            : (apiKey.startsWith('sk-ant-') ? 'claude' : rawProvider);
 
-    final baseUrl = (baseUrlOverride != null && baseUrlOverride.trim().isNotEmpty)
-        ? baseUrlOverride.trim().replaceAll(RegExp(r'/+$'), '')
-        : (state?.effectiveAiBaseUrl ?? 'https://api.openai.com/v1');
+    final baseUrl =
+        (baseUrlOverride != null && baseUrlOverride.trim().isNotEmpty)
+            ? baseUrlOverride.trim().replaceAll(RegExp(r'/+$'), '')
+            : (state?.effectiveAiBaseUrl ?? 'https://api.openai.com/v1');
 
-    final model = (modelOverride != null && modelOverride.trim().isNotEmpty)
-        ? modelOverride.trim()
-        : (state?.effectiveAiModel ?? 'gpt-4o-mini');
+    final model =
+        (modelOverride != null && modelOverride.trim().isNotEmpty)
+            ? modelOverride.trim()
+            : (state?.effectiveAiModel ?? 'gpt-4o-mini');
 
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 20);
+    final client =
+        HttpClient()..connectionTimeout = const Duration(seconds: 20);
     if (state != null) {
       client.findProxy = (Uri u) => state.api.buildProxyDirectiveForUri(u);
     }
@@ -2963,9 +3047,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       late final Map<String, dynamic> bodyMap;
 
       if (provider == 'gemini') {
-        final cleanBase = baseUrl.contains('generativelanguage.googleapis.com')
-            ? baseUrl
-            : 'https://generativelanguage.googleapis.com/v1beta';
+        final cleanBase =
+            baseUrl.contains('generativelanguage.googleapis.com')
+                ? baseUrl
+                : 'https://generativelanguage.googleapis.com/v1beta';
         uri = Uri.parse(
           '$cleanBase/models/$model:generateContent?key=${Uri.encodeQueryComponent(apiKey)}',
         );
@@ -2984,9 +3069,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           },
         };
       } else if (provider == 'claude') {
-        final endpoint = baseUrl.endsWith('/messages')
-            ? baseUrl
-            : '$baseUrl/messages';
+        final endpoint =
+            baseUrl.endsWith('/messages') ? baseUrl : '$baseUrl/messages';
         uri = Uri.parse(endpoint);
         headers = {
           'Content-Type': 'application/json',
@@ -3003,9 +3087,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           ],
         };
       } else {
-        final endpoint = baseUrl.endsWith('/chat/completions')
-            ? baseUrl
-            : '$baseUrl/chat/completions';
+        final endpoint =
+            baseUrl.endsWith('/chat/completions')
+                ? baseUrl
+                : '$baseUrl/chat/completions';
         uri = Uri.parse(endpoint);
         headers = {
           'Content-Type': 'application/json',
@@ -3021,7 +3106,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         };
       }
 
-      final req = await client.postUrl(uri).timeout(const Duration(seconds: 30));
+      final req = await client
+          .postUrl(uri)
+          .timeout(const Duration(seconds: 30));
       headers.forEach((k, v) => req.headers.set(k, v));
       final payloadBytes = utf8.encode(jsonEncode(bodyMap));
       req.contentLength = payloadBytes.length;
@@ -3073,7 +3160,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     if (rawResponse.trim().isEmpty || sourceTracks.isEmpty) return const [];
 
     String cleaned = rawResponse.trim();
-    final fenceMatch = RegExp(r'```(?:json)?\s*([\s\S]*?)```').firstMatch(cleaned);
+    final fenceMatch = RegExp(
+      r'```(?:json)?\s*([\s\S]*?)```',
+    ).firstMatch(cleaned);
     if (fenceMatch != null) {
       cleaned = fenceMatch.group(1)!.trim();
     } else {
@@ -3111,14 +3200,15 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     final results = <AiMusicCategoryDraft>[];
     for (final item in rawList) {
       if (item is! Map) continue;
-      final name = (item['name'] ?? item['title'] ?? item['category'] ?? '')
-          .toString()
-          .trim();
+      final name =
+          (item['name'] ?? item['title'] ?? item['category'] ?? '')
+              .toString()
+              .trim();
       if (name.isEmpty) continue;
-      final desc = (item['description'] ?? item['reason'] ?? '')
-          .toString()
-          .trim();
-      final rawIds = item['track_ids'] ??
+      final desc =
+          (item['description'] ?? item['reason'] ?? '').toString().trim();
+      final rawIds =
+          item['track_ids'] ??
           item['tracks'] ??
           item['ids'] ??
           item['indices'] ??
@@ -3200,7 +3290,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         if (scan != _scanSeq || visitedKeys.contains(key)) return;
         visitedKeys.add(key);
 
-        _scanningStatusText = '正在扫描「${mount.name} / $folderTitle」... (已发现 ${collectedTracks.length} 首)';
+        _scanningStatusText =
+            '正在扫描「${mount.name} / $folderTitle」... (已发现 ${collectedTracks.length} 首)';
         notifyListeners();
 
         List<FileEntry> entries = const [];
@@ -3228,11 +3319,11 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
                 '正在解析压缩包「${e.name}」内的音乐... (已发现 ${collectedTracks.length} 首)';
             notifyListeners();
             try {
-              final archiveEntries =
-                  await CloudArchiveMusicService.instance.inspectArchiveEntries(
-                archiveEntry: e,
-                endpointResolver: resolveEntryEndpoint,
-              );
+              final archiveEntries = await CloudArchiveMusicService.instance
+                  .inspectArchiveEntries(
+                    archiveEntry: e,
+                    endpointResolver: resolveEntryEndpoint,
+                  );
               if (archiveEntries.isNotEmpty) {
                 registerDirectoryContext(
                   mounts: _availableMounts,
@@ -3286,11 +3377,11 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
             pickcode115: src.pickcode115,
           );
           try {
-            final archiveEntries =
-                await CloudArchiveMusicService.instance.inspectArchiveEntries(
-              archiveEntry: archiveFile,
-              endpointResolver: resolveEntryEndpoint,
-            );
+            final archiveEntries = await CloudArchiveMusicService.instance
+                .inspectArchiveEntries(
+                  archiveEntry: archiveFile,
+                  endpointResolver: resolveEntryEndpoint,
+                );
             if (archiveEntries.isNotEmpty) {
               registerDirectoryContext(
                 mounts: _availableMounts,
@@ -3303,9 +3394,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           final lowerTitle = src.title.toLowerCase();
           final lowerPath = src.path.toLowerCase();
           final dotIdx = lowerTitle.lastIndexOf('.');
-          final titleExt = (dotIdx > 0 && dotIdx < lowerTitle.length - 1)
-              ? lowerTitle.substring(dotIdx)
-              : '';
+          final titleExt =
+              (dotIdx > 0 && dotIdx < lowerTitle.length - 1)
+                  ? lowerTitle.substring(dotIdx)
+                  : '';
           final potentialTrack = FileEntry(
             name: src.title,
             path: src.path,
@@ -3319,8 +3411,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
             pickcode115: src.pickcode115,
           );
           if (potentialTrack.isAudio ||
-              RegExp(r'\.(ape|wav|wave|flac|mp3|m4a|aac|ogg|opus|alac|aiff|aif|wma|dsf|dff|wv|tta)$')
-                  .hasMatch(lowerPath)) {
+              RegExp(
+                r'\.(ape|wav|wave|flac|mp3|m4a|aac|ogg|opus|alac|aiff|aif|wma|dsf|dff|wv|tta)$',
+              ).hasMatch(lowerPath)) {
             collectedTracks.add(potentialTrack);
           } else {
             await scanFolderRecursive(mount, src.path, src.title, 0);
@@ -3411,7 +3504,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       } else {
         _queue = audioTracks;
         if (startWithInnerTrack != null) {
-          final idx = _queue.indexWhere((e) => e.path == startWithInnerTrack.path);
+          final idx = _queue.indexWhere(
+            (e) => e.path == startWithInnerTrack.path,
+          );
           _currentIndex = idx >= 0 ? idx : 0;
         } else {
           _currentIndex = 0;
@@ -3466,9 +3561,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   static final Map<String, ({String title, String artist, String qualityTag})>
-      _trackMetaCache = {};
-  static final RegExp _leadingTrackNumPattern =
-      RegExp(r'^\s*(\[\d+\]|\(\d+\)|\d{1,4}[\.\-_、\s]+)\s*');
+  _trackMetaCache = {};
+  static final RegExp _leadingTrackNumPattern = RegExp(
+    r'^\s*(\[\d+\]|\(\d+\)|\d{1,4}[\.\-_、\s]+)\s*',
+  );
   static final RegExp _qualitySuffixPattern = RegExp(
     r'\s*(\[(?:FLAC|APE|WAV|MP3|AAC|ALAC|DSD|Hi-Res|24bit|16bit|320K|无损|母带)[^\]]*\]|\((?:FLAC|APE|WAV|MP3|AAC|ALAC|DSD|Hi-Res|24bit|16bit|320K|无损|母带)[^\)]*\))\s*$',
     caseSensitive: false,
@@ -3532,9 +3628,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     base = base.replaceFirst(_leadingTrackNumPattern, '');
     base = base.replaceFirst(_qualitySuffixPattern, '').trim();
 
-    String artist = entry.isInsideArchive && fallbackArtist.isEmpty
-        ? entry.archiveContainerName
-        : fallbackArtist;
+    String artist =
+        entry.isInsideArchive && fallbackArtist.isEmpty
+            ? entry.archiveContainerName
+            : fallbackArtist;
     String title = base;
 
     final openBook = base.indexOf('《');
@@ -3600,16 +3697,18 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           rawParent = dirPart.split('/').last;
         } else if (entry.archiveContainerName.isNotEmpty) {
           final cDot = entry.archiveContainerName.lastIndexOf('.');
-          rawParent = cDot > 0
-              ? entry.archiveContainerName.substring(0, cDot)
-              : entry.archiveContainerName;
+          rawParent =
+              cDot > 0
+                  ? entry.archiveContainerName.substring(0, cDot)
+                  : entry.archiveContainerName;
         }
       } else {
-        final parts = entry.path
-            .replaceAll('\\', '/')
-            .split('/')
-            .where((s) => s.isNotEmpty)
-            .toList();
+        final parts =
+            entry.path
+                .replaceAll('\\', '/')
+                .split('/')
+                .where((s) => s.isNotEmpty)
+                .toList();
         if (parts.length >= 2) {
           rawParent = parts[parts.length - 2];
         }
@@ -3698,7 +3797,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     if (directoryEntries.isNotEmpty) {
       final first = directoryEntries.first;
       final dirKey = _dirKeyForEntry(first);
-      _directoryContextByMountAndDir[dirKey] = List<FileEntry>.from(directoryEntries);
+      _directoryContextByMountAndDir[dirKey] = List<FileEntry>.from(
+        directoryEntries,
+      );
     }
   }
 
@@ -3744,7 +3845,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _configureMusicPlayer(Player p, {required bool isLocalRelay}) async {
+  Future<void> _configureMusicPlayer(
+    Player p, {
+    required bool isLocalRelay,
+  }) async {
     try {
       final dynamic platform = p.platform;
       final props = <String, String>{
@@ -3770,9 +3874,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   void _ensurePlayerInitialized() {
     if (_player != null) return;
     final p = Player(
-      configuration: const PlayerConfiguration(
-        bufferSize: 32 * 1024 * 1024,
-      ),
+      configuration: const PlayerConfiguration(bufferSize: 32 * 1024 * 1024),
     );
     _player = p;
     _playingSub = p.stream.playing.listen((playing) {
@@ -3796,6 +3898,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       }
       if (pos.inMilliseconds >= 400 && _isPlaying) {
         _trackHasStartedPlaying = true;
+        if (_consecutiveTrackFailures > 0 ||
+            _failedTrackKeysInStreak.isNotEmpty) {
+          _resetFailureStreak();
+        }
       }
       final resumeTarget = _pendingResumePosition;
       if (resumeTarget != null &&
@@ -3806,7 +3912,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         unawaited(p.seek(resumeTarget).catchError((_) {}));
       }
       if ((pos.inMilliseconds - _position.inMilliseconds).abs() >= 200 ||
-           pos == Duration.zero) {
+          pos == Duration.zero) {
         _position = pos;
         notifyListeners();
         _syncNativeMediaSession(force: false);
@@ -3831,6 +3937,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       if (!identical(_player, p) || !completed) return;
       if (_isLoadingTrack || _errorText.isNotEmpty) return;
       if (!_trackHasStartedPlaying && _position.inMilliseconds < 400) {
+        final activeSeq = _openSeq;
         if (!_retriedCurrentTrack && currentTrack != null) {
           _retriedCurrentTrack = true;
           unawaited(
@@ -3840,6 +3947,11 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
               isRetry: true,
             ),
           );
+        } else {
+          _handleTrackFailureAndAutoSkip(
+            seq: activeSeq,
+            reason: '音频流异常中断或无有效音频数据',
+          );
         }
         return;
       }
@@ -3848,21 +3960,20 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     });
     _errorSub = p.stream.error.listen((err) {
       if (!identical(_player, p) || err.trim().isEmpty) return;
+      final activeSeq = _openSeq;
       if (!_retriedCurrentTrack && currentTrack != null) {
         _retriedCurrentTrack = true;
+        final resumePos = _position.inSeconds > 2 ? _position : null;
         unawaited(
           _openCurrentTrack(
             forceRefreshUrl: true,
+            resumePosition: resumePos,
             resetPlayer: true,
             isRetry: true,
           ),
         );
       } else if (_isLoadingTrack || _errorText.isEmpty) {
-        _openWatchdogTimer?.cancel();
-        _isLoadingTrack = false;
-        _isPlaying = false;
-        _errorText = '音频播放失败：$err';
-        notifyListeners();
+        _handleTrackFailureAndAutoSkip(seq: activeSeq, reason: '音频播放失败：$err');
       }
     });
     _startSpeedSampling();
@@ -3995,9 +4106,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       }
 
       if (measured > 0) {
-        _smoothedSpeedBytesPerSec = _smoothedSpeedBytesPerSec <= 1024
-            ? measured
-            : (_smoothedSpeedBytesPerSec * 0.42 + measured * 0.58);
+        _smoothedSpeedBytesPerSec =
+            _smoothedSpeedBytesPerSec <= 1024
+                ? measured
+                : (_smoothedSpeedBytesPerSec * 0.42 + measured * 0.58);
       } else {
         _smoothedSpeedBytesPerSec *= 0.55;
         if (_smoothedSpeedBytesPerSec < 1024) _smoothedSpeedBytesPerSec = 0.0;
@@ -4070,7 +4182,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   }) async {
     await _initialLoad;
     if (mounts != null && directoryEntries != null) {
-      registerDirectoryContext(mounts: mounts, directoryEntries: directoryEntries);
+      registerDirectoryContext(
+        mounts: mounts,
+        directoryEntries: directoryEntries,
+      );
     }
     final existingIdx = _queue.indexWhere(
       (e) => e.path == track.path && e.mountId == track.mountId,
@@ -4082,22 +4197,39 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       await _openCurrentTrack();
       return;
     }
+    final wasUndocked = !_isSessionDocked;
     if (existingIdx >= 0) {
+      int targetIdx = existingIdx;
       if (playNext && existingIdx != _currentIndex) {
         final item = _queue.removeAt(existingIdx);
         if (existingIdx < _currentIndex) _currentIndex--;
         final insertIdx = (_currentIndex + 1).clamp(0, _queue.length);
         _queue.insert(insertIdx, item);
+        targetIdx = insertIdx;
+      }
+      if (wasUndocked) {
+        _currentIndex = targetIdx;
+        unawaited(_syncActivePlaylist());
+        await _openCurrentTrack();
+        return;
       }
       unawaited(_syncActivePlaylist());
       notifyListeners();
       return;
     }
+    int insertedIdx;
     if (playNext) {
-      final insertIdx = (_currentIndex + 1).clamp(0, _queue.length);
-      _queue.insert(insertIdx, track);
+      insertedIdx = (_currentIndex + 1).clamp(0, _queue.length);
+      _queue.insert(insertedIdx, track);
     } else {
       _queue.add(track);
+      insertedIdx = _queue.length - 1;
+    }
+    if (wasUndocked) {
+      _currentIndex = insertedIdx;
+      unawaited(_syncActivePlaylist());
+      await _openCurrentTrack();
+      return;
     }
     unawaited(_syncActivePlaylist());
     notifyListeners();
@@ -4108,7 +4240,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     if (index < 0 || index >= _queue.length) return;
     final isSameTrack = index == _currentIndex;
     final idleDuration = DateTime.now().difference(_lastTrackOpenedAt);
-    final isStaleOrRecovering = _needsFreshOpenAfterBackground ||
+    final isStaleOrRecovering =
+        _needsFreshOpenAfterBackground ||
         _player == null ||
         _activeStreamUrl.isEmpty ||
         _errorText.isNotEmpty ||
@@ -4121,13 +4254,14 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       await togglePlayPause();
       return;
     }
-    final resumePos = (isSameTrack &&
-            !_isPlaying &&
-            _position.inSeconds > 2 &&
-            (_duration == Duration.zero ||
-                _position < _duration - const Duration(seconds: 3)))
-        ? _position
-        : null;
+    final resumePos =
+        (isSameTrack &&
+                !_isPlaying &&
+                _position.inSeconds > 2 &&
+                (_duration == Duration.zero ||
+                    _position < _duration - const Duration(seconds: 3)))
+            ? _position
+            : null;
     _currentIndex = index;
     unawaited(_syncActivePlaylist());
     await _openCurrentTrack(
@@ -4164,15 +4298,112 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
+  void _resetFailureStreak() {
+    _autoSkipTimer?.cancel();
+    _autoSkipTimer = null;
+    _consecutiveTrackFailures = 0;
+    _failedTrackKeysInStreak.clear();
+  }
+
+  String _trackStreakKey(FileEntry entry) => '${entry.mountId}::${entry.path}';
+
+  int? _pickNextAutoSkipIndex() {
+    if (_queue.length <= 1) return null;
+    if (_playMode == 'shuffle') {
+      final unfailed = <int>[];
+      for (int i = 0; i < _queue.length; i++) {
+        if (i == _currentIndex) continue;
+        if (!_failedTrackKeysInStreak.contains(_trackStreakKey(_queue[i]))) {
+          unfailed.add(i);
+        }
+      }
+      if (unfailed.isEmpty) return null;
+      return unfailed[math.Random().nextInt(unfailed.length)];
+    }
+
+    if (_playMode == 'sequential') {
+      for (int idx = _currentIndex + 1; idx < _queue.length; idx++) {
+        if (!_failedTrackKeysInStreak.contains(_trackStreakKey(_queue[idx]))) {
+          return idx;
+        }
+      }
+      return null;
+    }
+
+    // repeatAll / repeatOne: scan forward wrapping around to find next unfailed track
+    for (int step = 1; step < _queue.length; step++) {
+      final idx = (_currentIndex + step) % _queue.length;
+      if (!_failedTrackKeysInStreak.contains(_trackStreakKey(_queue[idx]))) {
+        return idx;
+      }
+    }
+    return null;
+  }
+
+  void _handleTrackFailureAndAutoSkip({
+    required int seq,
+    required String reason,
+  }) {
+    if (seq != _openSeq) return;
+    _openWatchdogTimer?.cancel();
+    _autoSkipTimer?.cancel();
+    _autoSkipTimer = null;
+
+    final failedTrack = currentTrack;
+    if (failedTrack != null) {
+      _failedTrackKeysInStreak.add(_trackStreakKey(failedTrack));
+    }
+    _consecutiveTrackFailures++;
+
+    final maxAutoSkips =
+        _queue.length > 1 ? math.min(_queue.length - 1, 15) : 0;
+    final nextIdx =
+        (_isSessionDocked && _consecutiveTrackFailures <= maxAutoSkips)
+            ? _pickNextAutoSkipIndex()
+            : null;
+
+    if (nextIdx == null) {
+      _isLoadingTrack = false;
+      _isPlaying = false;
+      _errorText =
+          (_queue.length > 1 && _consecutiveTrackFailures > 1)
+              ? '连续 $_consecutiveTrackFailures 首曲目无法播放，已暂停自动跳转（$reason）'
+              : reason;
+      notifyListeners();
+      return;
+    }
+
+    final failedTitle =
+        failedTrack != null ? parseTrackMetadata(failedTrack).title : '当前曲目';
+    _isLoadingTrack = true;
+    _isPlaying = false;
+    _errorText = '「$failedTitle」播放失败，正在自动切换下一首...';
+    notifyListeners();
+
+    _autoSkipTimer = Timer(autoSkipDelay, () {
+      if (seq != _openSeq || !_isSessionDocked || _queue.isEmpty) return;
+      if (nextIdx < 0 || nextIdx >= _queue.length) return;
+      _currentIndex = nextIdx;
+      unawaited(_syncActivePlaylist());
+      unawaited(_openCurrentTrack(isAutoSkip: true));
+    });
+  }
+
   Future<void> _openCurrentTrack({
     bool forceRefreshUrl = false,
     Duration? resumePosition,
     bool resetPlayer = false,
     bool isRetry = false,
+    bool isAutoSkip = false,
   }) async {
     await _initialLoad;
     final track = currentTrack;
     if (track == null) return;
+    _autoSkipTimer?.cancel();
+    _autoSkipTimer = null;
+    if (!isRetry && !isAutoSkip) {
+      _resetFailureStreak();
+    }
     stopExternalAudioPlayersOnly();
     final now = DateTime.now();
     final longIdle =
@@ -4220,13 +4451,14 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
 
       if (track.isInsideArchive) {
         // On-demand HTTP Range single-track extraction from `.zip` / `.cbz` / `.tar`
-        final extractedLocalPath =
-            await CloudArchiveMusicService.instance.extractArchiveAudioToTempFile(
-          entry: track,
-          endpointResolver: (e) =>
-              resolveEntryEndpoint(e, forceRefreshUrl: forceRefreshUrl),
-          forceRefresh: forceRefreshUrl,
-        );
+        final extractedLocalPath = await CloudArchiveMusicService.instance
+            .extractArchiveAudioToTempFile(
+              entry: track,
+              endpointResolver:
+                  (e) =>
+                      resolveEntryEndpoint(e, forceRefreshUrl: forceRefreshUrl),
+              forceRefresh: forceRefreshUrl,
+            );
         if (seq != _openSeq) return;
         playUrl = extractedLocalPath;
         subtitle = '📦 ${track.archiveContainerName} · ${track.formattedSize}';
@@ -4271,13 +4503,13 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
                 isLosslessNeedsExtensionProxy ||
                 urlLacksAudioExtension ||
                 playHeaders.isNotEmpty)) {
-          final relayed =
-              await Local115DirectService.instance.wrapWithLocal115HeaderProxy(
-            playUrl,
-            playHeaders,
-            extHint: ext,
-            forceRefresh: forceRefreshUrl,
-          );
+          final relayed = await Local115DirectService.instance
+              .wrapWithLocal115HeaderProxy(
+                playUrl,
+                playHeaders,
+                extHint: ext,
+                forceRefresh: forceRefreshUrl,
+              );
           if (relayed != playUrl) {
             playUrl = relayed;
             playHeaders = const {};
@@ -4288,43 +4520,50 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
 
       _activeStreamUrl = playUrl;
       _activeSubtitle = subtitle;
+      final testHook = customPlayUrlForTesting;
+      if (testHook != null) {
+        await testHook(track, playUrl, playHeaders);
+        if (seq != _openSeq) return;
+        _isLoadingTrack = false;
+        _isPlaying = true;
+        _trackHasStartedPlaying = true;
+        _resetFailureStreak();
+        notifyListeners();
+        return;
+      }
       if (Platform.environment.containsKey('FLUTTER_TEST') && _player == null) {
         _isLoadingTrack = false;
         _isPlaying = true;
         _trackHasStartedPlaying = true;
+        _resetFailureStreak();
         notifyListeners();
         return;
       }
       notifyListeners();
 
       _ensurePlayerInitialized();
-      final isLocalRelay = playUrl.contains('://127.0.0.1:') ||
+      final isLocalRelay =
+          playUrl.contains('://127.0.0.1:') ||
           playUrl.contains('://localhost:');
       await _configureMusicPlayer(_player!, isLocalRelay: isLocalRelay);
       if (seq != _openSeq) return;
 
       await _player!
           .open(
-            Media(
-              playUrl,
-              httpHeaders: playHeaders,
-              start: resumePosition,
-            ),
+            Media(playUrl, httpHeaders: playHeaders, start: resumePosition),
             play: true,
           )
           .timeout(const Duration(seconds: 15));
       if (seq != _openSeq) return;
       if (_speed != 1.0) {
-        await _player!.setRate(_speed).timeout(
-              const Duration(seconds: 2),
-              onTimeout: () {},
-            );
+        await _player!
+            .setRate(_speed)
+            .timeout(const Duration(seconds: 2), onTimeout: () {});
       }
       if (_volume != 100.0) {
-        await _player!.setVolume(_volume).timeout(
-              const Duration(seconds: 2),
-              onTimeout: () {},
-            );
+        await _player!
+            .setVolume(_volume)
+            .timeout(const Duration(seconds: 2), onTimeout: () {});
       }
       _openWatchdogTimer?.cancel();
       _openWatchdogTimer = Timer(const Duration(seconds: 8), () {
@@ -4340,12 +4579,24 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
             ),
           );
         } else {
-          _isLoadingTrack = false;
-          notifyListeners();
+          _handleTrackFailureAndAutoSkip(seq: seq, reason: '音频连接超时');
         }
       });
     } catch (e) {
       if (seq != _openSeq) return;
+      final errStr = e.toString();
+      final isEngineUnavailable =
+          customPlayUrlForTesting == null &&
+          _player == null &&
+          (errStr.contains('MediaKit.ensureInitialized') ||
+              errStr.contains('Failed to load dynamic library'));
+      if (isEngineUnavailable) {
+        _isLoadingTrack = false;
+        _isPlaying = false;
+        _errorText = '音频引擎未就绪：$e';
+        notifyListeners();
+        return;
+      }
       if (!isRetry && !_retriedCurrentTrack) {
         _retriedCurrentTrack = true;
         await _openCurrentTrack(
@@ -4356,21 +4607,20 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         );
         return;
       }
-      _isLoadingTrack = false;
-      _isPlaying = false;
-      _errorText = '音频加载失败：$e';
-      notifyListeners();
+      _handleTrackFailureAndAutoSkip(seq: seq, reason: '音频加载失败：$e');
     }
   }
 
   Future<void> _loadCoverAndLyricsForTrack(FileEntry track, int seq) async {
     final isOnline = OpenMusicSourcesService.isOnlineTrack(track);
     final isLiveRadio = OpenMusicSourcesService.isLiveStreamTrack(track);
-    final needsDeferredCover = track.thumbUrl.startsWith('online-pic://') ||
+    final needsDeferredCover =
+        track.thumbUrl.startsWith('online-pic://') ||
         track.thumbUrl.startsWith('online_pic://');
-    _coverImageUrl = (track.thumbUrl.isNotEmpty && !needsDeferredCover)
-        ? track.thumbUrl
-        : null;
+    _coverImageUrl =
+        (track.thumbUrl.isNotEmpty && !needsDeferredCover)
+            ? track.thumbUrl
+            : null;
     _coverImageHeaders = const {};
     _coverIsLocalFile = false;
     _coverImageBytes = null;
@@ -4381,8 +4631,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
 
     if (isOnline && needsDeferredCover) {
       try {
-        final resolvedCover =
-            await OpenMusicSourcesService.instance.resolveTrackCoverUrl(track);
+        final resolvedCover = await OpenMusicSourcesService.instance
+            .resolveTrackCoverUrl(track);
         if (seq == _openSeq &&
             resolvedCover != null &&
             resolvedCover.isNotEmpty) {
@@ -4411,8 +4661,14 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         for (final s in siblings) {
           if (!s.isImage) continue;
           final sBase = _stripExt(s.name).toLowerCase();
-          if (const {'cover', 'folder', 'album', 'front', 'artwork', 'thumb'}
-              .contains(sBase)) {
+          if (const {
+            'cover',
+            'folder',
+            'album',
+            'front',
+            'artwork',
+            'thumb',
+          }.contains(sBase)) {
             coverEntry = s;
             break;
           }
@@ -4425,9 +4681,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           if (coverEntry.isInsideArchive) {
             final extractedPath = await CloudArchiveMusicService.instance
                 .extractArchiveAudioToTempFile(
-              entry: coverEntry,
-              endpointResolver: resolveEntryEndpoint,
-            );
+                  entry: coverEntry,
+                  endpointResolver: resolveEntryEndpoint,
+                );
             if (seq == _openSeq) {
               _coverImageUrl = extractedPath;
               _coverIsLocalFile = true;
@@ -4448,7 +4704,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
 
-    if (seq == _openSeq && _coverImageUrl != null && _coverImageUrl!.isNotEmpty) {
+    if (seq == _openSeq &&
+        _coverImageUrl != null &&
+        _coverImageUrl!.isNotEmpty) {
       await _fetchCoverBytesForLockScreen(
         urlOrPath: _coverImageUrl!,
         headers: _coverImageHeaders,
@@ -4482,8 +4740,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     // 2a. Online music source native synchronized LRC lyrics (GDStudio / Meting / NetEase)
     if (isOnline) {
       try {
-        final rawLrc =
-            await OpenMusicSourcesService.instance.fetchTrackRawLrc(track);
+        final rawLrc = await OpenMusicSourcesService.instance.fetchTrackRawLrc(
+          track,
+        );
         if (seq == _openSeq && rawLrc != null && rawLrc.trim().isNotEmpty) {
           final parsed = parseLrcContent(rawLrc);
           if (parsed.isNotEmpty) {
@@ -4519,9 +4778,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           final parsed = parseLrcContent(rawLrc);
           if (parsed.isNotEmpty) {
             _lyrics = parsed;
-            _lyricsSourceLabel = lrcEntry.isInsideArchive
-                ? '压缩包内 .lrc 歌词 (${lrcEntry.name})'
-                : '同目录 .lrc 歌词 (${lrcEntry.name})';
+            _lyricsSourceLabel =
+                lrcEntry.isInsideArchive
+                    ? '压缩包内 .lrc 歌词 (${lrcEntry.name})'
+                    : '同目录 .lrc 歌词 (${lrcEntry.name})';
             _isLoadingLyrics = false;
             notifyListeners();
             return;
@@ -4533,13 +4793,14 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     // 3. Fallback: Query open-source LRCLIB synchronized lyrics API
     try {
       final meta = parseTrackMetadata(track);
-      final query = meta.artist.isNotEmpty &&
-              !meta.artist.contains('115') &&
-              !meta.artist.contains('AList') &&
-              !meta.artist.endsWith('.zip') &&
-              !meta.artist.endsWith('.tar')
-          ? '${meta.artist} ${meta.title}'
-          : meta.title;
+      final query =
+          meta.artist.isNotEmpty &&
+                  !meta.artist.contains('115') &&
+                  !meta.artist.contains('AList') &&
+                  !meta.artist.endsWith('.zip') &&
+                  !meta.artist.endsWith('.tar')
+              ? '${meta.artist} ${meta.title}'
+              : meta.title;
       final onlineLrc = await _fetchOnlineLrcFromLrclib(query);
       if (seq == _openSeq && onlineLrc != null && onlineLrc.isNotEmpty) {
         _lyrics = onlineLrc;
@@ -4558,10 +4819,11 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<String> _fetchTextFromEntry(FileEntry entry) async {
     if (entry.isInsideArchive) {
-      final bytes = await CloudArchiveMusicService.instance.extractArchiveEntryBytes(
-        entry: entry,
-        endpointResolver: resolveEntryEndpoint,
-      );
+      final bytes = await CloudArchiveMusicService.instance
+          .extractArchiveEntryBytes(
+            entry: entry,
+            endpointResolver: resolveEntryEndpoint,
+          );
       return _decodeTextBytes(bytes);
     }
     if (entry.sourceKind == StorageSourceKind.localCache) {
@@ -4576,13 +4838,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         if (v.isNotEmpty) req.headers.set(k, v);
       });
       final resp = await req.close().timeout(const Duration(seconds: 8));
-      final bytes = await resp.fold<List<int>>(
-        <int>[],
-        (acc, chunk) {
-          if (acc.length < 256 * 1024) acc.addAll(chunk);
-          return acc;
-        },
-      );
+      final bytes = await resp.fold<List<int>>(<int>[], (acc, chunk) {
+        if (acc.length < 256 * 1024) acc.addAll(chunk);
+        return acc;
+      });
       return _decodeTextBytes(bytes);
     } finally {
       client.close(force: true);
@@ -4599,9 +4858,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<List<CloudLrcLine>?> _fetchOnlineLrcFromLrclib(String query) async {
     if (Platform.environment.containsKey('FLUTTER_TEST')) return null;
-    final cleanQ = query
-        .replaceAll(RegExp(r'\(.*?\)|\[.*?\]|【.*?】'), ' ')
-        .trim();
+    final cleanQ =
+        query.replaceAll(RegExp(r'\(.*?\)|\[.*?\]|【.*?】'), ' ').trim();
     if (cleanQ.isEmpty) return null;
     final uri = Uri.parse(
       'https://lrclib.net/api/search?q=${Uri.encodeQueryComponent(cleanQ)}',
@@ -4628,11 +4886,12 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           if (item is Map<String, dynamic>) {
             final plain = (item['plainLyrics'] ?? '').toString().trim();
             if (plain.isNotEmpty) {
-              final lines = plain
-                  .split(RegExp(r'\r?\n'))
-                  .map((s) => s.trim())
-                  .where((s) => s.isNotEmpty)
-                  .toList();
+              final lines =
+                  plain
+                      .split(RegExp(r'\r?\n'))
+                      .map((s) => s.trim())
+                      .where((s) => s.isNotEmpty)
+                      .toList();
               if (lines.isNotEmpty) {
                 return [
                   for (int i = 0; i < lines.length; i++)
@@ -4708,11 +4967,12 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       } else {
         final uri = Uri.tryParse(urlOrPath);
         if (uri != null && (uri.scheme == 'http' || uri.scheme == 'https')) {
-          final client = HttpClient()
-            ..badCertificateCallback = (_, __, ___) => true;
+          final client =
+              HttpClient()..badCertificateCallback = (_, __, ___) => true;
           try {
-            final req =
-                await client.getUrl(uri).timeout(const Duration(seconds: 8));
+            final req = await client
+                .getUrl(uri)
+                .timeout(const Duration(seconds: 8));
             headers.forEach((k, v) {
               if (v.isNotEmpty) req.headers.set(k, v);
             });
@@ -4744,18 +5004,25 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _tryExtractEmbeddedCoverArt(FileEntry track, int seq) async {
     final ext = track.normalizedExt;
-    if (!const {'.mp3', '.flac', '.m4a', '.aac', '.wav', '.aiff', '.aif'}
-        .contains(ext)) {
+    if (!const {
+      '.mp3',
+      '.flac',
+      '.m4a',
+      '.aac',
+      '.wav',
+      '.aiff',
+      '.aif',
+    }.contains(ext)) {
       return;
     }
     try {
       Uint8List headerBytes = Uint8List(0);
       if (track.isInsideArchive) {
-        final extractedPath =
-            await CloudArchiveMusicService.instance.extractArchiveAudioToTempFile(
-          entry: track,
-          endpointResolver: resolveEntryEndpoint,
-        );
+        final extractedPath = await CloudArchiveMusicService.instance
+            .extractArchiveAudioToTempFile(
+              entry: track,
+              endpointResolver: resolveEntryEndpoint,
+            );
         if (seq != _openSeq) return;
         final f = File(extractedPath);
         if (await f.exists()) {
@@ -4790,8 +5057,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         // so we never open a competing HTTP Range connection against 115 CDN / AList
         for (int poll = 0; poll < 12; poll++) {
           if (seq != _openSeq) return;
-          final cached = Local115DirectService.instance
-              .getCachedRawHeaderBytes(resolved.url);
+          final cached = Local115DirectService.instance.getCachedRawHeaderBytes(
+            resolved.url,
+          );
           if (cached != null && cached.isNotEmpty) {
             headerBytes = cached;
             break;
@@ -4805,11 +5073,11 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           if (uri != null && (uri.scheme == 'http' || uri.scheme == 'https')) {
             final rangeRes = await CloudArchiveMusicService.instance
                 ._fetchRemoteRangeWithTotal(
-              uri: uri,
-              headers: resolved.headers,
-              start: 0,
-              end: 256 * 1024 - 1,
-            );
+                  uri: uri,
+                  headers: resolved.headers,
+                  start: 0,
+                  end: 256 * 1024 - 1,
+                );
             headerBytes = rangeRes.bytes;
           }
         }
@@ -4845,16 +5113,25 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           p += 4; // picture type
           if (p + 4 > pos + blockLen) break;
           final mimeLen =
-              (data[p] << 24) | (data[p + 1] << 16) | (data[p + 2] << 8) | data[p + 3];
+              (data[p] << 24) |
+              (data[p + 1] << 16) |
+              (data[p + 2] << 8) |
+              data[p + 3];
           p += 4 + mimeLen;
           if (p + 4 > pos + blockLen) break;
           final descLen =
-              (data[p] << 24) | (data[p + 1] << 16) | (data[p + 2] << 8) | data[p + 3];
+              (data[p] << 24) |
+              (data[p + 1] << 16) |
+              (data[p + 2] << 8) |
+              data[p + 3];
           p += 4 + descLen;
           p += 16; // width, height, depth, colors
           if (p + 4 > pos + blockLen) break;
           final picLen =
-              (data[p] << 24) | (data[p + 1] << 16) | (data[p + 2] << 8) | data[p + 3];
+              (data[p] << 24) |
+              (data[p + 1] << 16) |
+              (data[p + 2] << 8) |
+              data[p + 3];
           p += 4;
           if (picLen > 64 && p + picLen <= pos + blockLen) {
             return Uint8List.sublistView(data, p, p + picLen);
@@ -4882,7 +5159,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         final c1 = data[pos + 1];
         final c2 = data[pos + 2];
         final c3 = data[pos + 3];
-        final cSize = data[pos + 4] |
+        final cSize =
+            data[pos + 4] |
             (data[pos + 5] << 8) |
             (data[pos + 6] << 16) |
             (data[pos + 7] << 24);
@@ -4946,20 +5224,20 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   ) async {
     if (Platform.environment.containsKey('FLUTTER_TEST')) return;
     final meta = parseTrackMetadata(track);
-    final cleanTitle = meta.title
-        .replaceAll(RegExp(r'\(.*?\)|\[.*?\]|【.*?】'), ' ')
-        .trim();
+    final cleanTitle =
+        meta.title.replaceAll(RegExp(r'\(.*?\)|\[.*?\]|【.*?】'), ' ').trim();
     if (cleanTitle.isEmpty) return;
-    final cleanArtist = (!meta.artist.contains('115') &&
-            !meta.artist.contains('AList') &&
-            !meta.artist.contains('WebDAV') &&
-            !meta.artist.contains('服务端') &&
-            !meta.artist.endsWith('.zip') &&
-            !meta.artist.endsWith('.tar'))
-        ? meta.artist
-            .replaceAll(RegExp(r'\(.*?\)|\[.*?\]|【.*?】'), ' ')
-            .trim()
-        : '';
+    final cleanArtist =
+        (!meta.artist.contains('115') &&
+                !meta.artist.contains('AList') &&
+                !meta.artist.contains('WebDAV') &&
+                !meta.artist.contains('服务端') &&
+                !meta.artist.endsWith('.zip') &&
+                !meta.artist.endsWith('.tar'))
+            ? meta.artist
+                .replaceAll(RegExp(r'\(.*?\)|\[.*?\]|【.*?】'), ' ')
+                .trim()
+            : '';
     final query =
         cleanArtist.isNotEmpty ? '$cleanArtist $cleanTitle' : cleanTitle;
 
@@ -4968,11 +5246,12 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       final uri = Uri.parse(
         'https://itunes.apple.com/search?term=${Uri.encodeQueryComponent(query)}&media=music&entity=song&limit=3',
       );
-      final client = HttpClient()
-        ..badCertificateCallback = (_, __, ___) => true;
+      final client =
+          HttpClient()..badCertificateCallback = (_, __, ___) => true;
       try {
-        final req =
-            await client.getUrl(uri).timeout(const Duration(seconds: 6));
+        final req = await client
+            .getUrl(uri)
+            .timeout(const Duration(seconds: 6));
         req.headers.set('User-Agent', 'LiuguangMusicPlayer/1.2.2');
         final resp = await req.close().timeout(const Duration(seconds: 6));
         if (resp.statusCode == 200) {
@@ -4983,7 +5262,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
             if (results is List && results.isNotEmpty) {
               for (final item in results) {
                 if (item is Map<String, dynamic>) {
-                  final rawArt = (item['artworkUrl100'] ?? '').toString().trim();
+                  final rawArt =
+                      (item['artworkUrl100'] ?? '').toString().trim();
                   if (rawArt.isNotEmpty) {
                     artworkUrl = rawArt.replaceAll('100x100bb', '600x600bb');
                     break;
@@ -5044,15 +5324,18 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
 
-    final idleDuration = _lastTrackOpenedAt.millisecondsSinceEpoch > 0
-        ? DateTime.now().difference(_lastTrackOpenedAt)
-        : Duration.zero;
-    final resumePos = (_position.inSeconds > 2 &&
-            (_duration == Duration.zero ||
-                _position < _duration - const Duration(seconds: 3)))
-        ? _position
-        : null;
-    final isStaleStream = _needsFreshOpenAfterBackground ||
+    final idleDuration =
+        _lastTrackOpenedAt.millisecondsSinceEpoch > 0
+            ? DateTime.now().difference(_lastTrackOpenedAt)
+            : Duration.zero;
+    final resumePos =
+        (_position.inSeconds > 2 &&
+                (_duration == Duration.zero ||
+                    _position < _duration - const Duration(seconds: 3)))
+            ? _position
+            : null;
+    final isStaleStream =
+        _needsFreshOpenAfterBackground ||
         _errorText.isNotEmpty ||
         _player == null ||
         _activeStreamUrl.isEmpty ||
@@ -5063,7 +5346,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
       await _openCurrentTrack(
         forceRefreshUrl: true,
         resumePosition: resumePos,
-        resetPlayer: _needsFreshOpenAfterBackground ||
+        resetPlayer:
+            _needsFreshOpenAfterBackground ||
             idleDuration > const Duration(minutes: 2),
       );
       return;
@@ -5105,8 +5389,12 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> seekRelative(Duration delta) async {
     if (_player == null) return;
-    final maxMs = _duration.inMilliseconds > 0 ? _duration.inMilliseconds : 86400000;
-    final nextMs = (_position.inMilliseconds + delta.inMilliseconds).clamp(0, maxMs);
+    final maxMs =
+        _duration.inMilliseconds > 0 ? _duration.inMilliseconds : 86400000;
+    final nextMs = (_position.inMilliseconds + delta.inMilliseconds).clamp(
+      0,
+      maxMs,
+    );
     await seekTo(Duration(milliseconds: nextMs));
   }
 
@@ -5230,15 +5518,17 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> stopAndClose({bool clearPersistedQueue = false}) async {
     _openSeq++;
     _openWatchdogTimer?.cancel();
+    _resetFailureStreak();
     _cancelFolderScan();
     final shouldStopPlayer =
         _isPlaying || _isLoadingTrack || _activeStreamUrl.isNotEmpty;
-    final stopped = shouldStopPlayer
-        ? _player
-            ?.stop()
-            .timeout(const Duration(seconds: 2), onTimeout: () {})
-            .catchError((_) {})
-        : null;
+    final stopped =
+        shouldStopPlayer
+            ? _player
+                ?.stop()
+                .timeout(const Duration(seconds: 2), onTimeout: () {})
+                .catchError((_) {})
+            : null;
     if (clearPersistedQueue) {
       _queue = [];
       _currentIndex = -1;
@@ -5327,7 +5617,8 @@ class _CloudMusicFolderPickerDialogState
 
   bool get _supportsFastCloudSearch {
     final kind = _activeMount?.kind;
-    return kind == StorageSourceKind.cloud115 || kind == StorageSourceKind.alist;
+    return kind == StorageSourceKind.cloud115 ||
+        kind == StorageSourceKind.alist;
   }
 
   Future<void> _runCloudSubtreeSearch() async {
@@ -5341,9 +5632,10 @@ class _CloudMusicFolderPickerDialogState
     try {
       List<FileEntry> hits = const [];
       if (mount.kind == StorageSourceKind.cloud115) {
-        final cid = (_currentPath.trim().isEmpty || _currentPath.trim() == '/')
-            ? '0'
-            : _currentPath.trim();
+        final cid =
+            (_currentPath.trim().isEmpty || _currentPath.trim() == '/')
+                ? '0'
+                : _currentPath.trim();
         final pair = await Future.wait<List<FileEntry>>([
           Local115DirectService.instance.search115Files(
             keyword: kw,
@@ -5382,9 +5674,12 @@ class _CloudMusicFolderPickerDialogState
           maxPages: 2,
         );
         if (alistHits != null) {
-          hits = alistHits
-              .where((e) => e.isDir || e.isAudio || e.isStreamableMusicArchive)
-              .toList();
+          hits =
+              alistHits
+                  .where(
+                    (e) => e.isDir || e.isAudio || e.isStreamableMusicArchive,
+                  )
+                  .toList();
         } else {
           hits = await _ctrl.fastSearchMusicTracks(
             query: kw,
@@ -5427,32 +5722,33 @@ class _CloudMusicFolderPickerDialogState
     await _ctrl.refreshAvailableMounts();
     if (!mounted) return;
     final mounts = _ctrl.availableMounts;
-    final preferred = widget.initialMount != null
-        ? (mounts.where((m) => m.id == widget.initialMount!.id).firstOrNull ??
-            widget.initialMount)
-        : (Local115DirectService.instance.hasLocalCookie
+    final preferred =
+        widget.initialMount != null
             ? (mounts
-                    .where((m) => m.kind == StorageSourceKind.cloud115)
+                    .where((m) => m.id == widget.initialMount!.id)
                     .firstOrNull ??
-                mounts.firstOrNull)
-            : mounts.firstOrNull);
+                widget.initialMount)
+            : (Local115DirectService.instance.hasLocalCookie
+                ? (mounts
+                        .where((m) => m.kind == StorageSourceKind.cloud115)
+                        .firstOrNull ??
+                    mounts.firstOrNull)
+                : mounts.firstOrNull);
     if (preferred != null) {
       await _selectMount(preferred, overridePath: widget.initialPath);
     }
   }
 
-  Future<void> _selectMount(
-    StorageMount mount, {
-    String? overridePath,
-  }) async {
+  Future<void> _selectMount(StorageMount mount, {String? overridePath}) async {
     final defaultRoot = switch (mount.kind) {
       StorageSourceKind.server => '',
       StorageSourceKind.cloud115 => '0',
       _ => mount.rootPath,
     };
-    final initPath = (overridePath != null && overridePath.isNotEmpty)
-        ? overridePath
-        : defaultRoot;
+    final initPath =
+        (overridePath != null && overridePath.isNotEmpty)
+            ? overridePath
+            : defaultRoot;
     setState(() {
       _activeMount = mount;
       _breadcrumbs
@@ -5493,9 +5789,10 @@ class _CloudMusicFolderPickerDialogState
     try {
       var list = await _ctrl.listDirectoryForMount(mount, path);
       if (!mounted) return;
-      list = list
-          .where((e) => e.isDir || e.isAudio || e.isStreamableMusicArchive)
-          .toList();
+      list =
+          list
+              .where((e) => e.isDir || e.isAudio || e.isStreamableMusicArchive)
+              .toList();
       list.sort((a, b) {
         if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
         return a.name.toLowerCase().compareTo(b.name.toLowerCase());
@@ -5515,7 +5812,9 @@ class _CloudMusicFolderPickerDialogState
 
   void _toggleSelection(SavedMusicFolderItem item) {
     setState(() {
-      final idx = _selectedItems.indexWhere((s) => s.uniqueKey == item.uniqueKey);
+      final idx = _selectedItems.indexWhere(
+        (s) => s.uniqueKey == item.uniqueKey,
+      );
       if (idx >= 0) {
         _selectedItems.removeAt(idx);
       } else {
@@ -5554,7 +5853,8 @@ class _CloudMusicFolderPickerDialogState
     final mounts = _ctrl.availableMounts;
     final activeMount = _activeMount;
     final dirCount = _entries.where((e) => e.isDir).length;
-    final audioInCurrentDir = _entries.where((e) => !e.isDir && e.isAudio).length;
+    final audioInCurrentDir =
+        _entries.where((e) => !e.isDir && e.isAudio).length;
     final archivesInCurrentDir =
         _entries.where((e) => !e.isDir && e.isStreamableMusicArchive).length;
     final filteredEntries = _filteredEntries;
@@ -5646,11 +5946,12 @@ class _CloudMusicFolderPickerDialogState
               IconButton(
                 visualDensity: VisualDensity.compact,
                 tooltip: '刷新当前目录',
-                onPressed: () => _loadDir(
-                  _currentPath,
-                  title: _currentTitle,
-                  pushCrumb: false,
-                ),
+                onPressed:
+                    () => _loadDir(
+                      _currentPath,
+                      title: _currentTitle,
+                      pushCrumb: false,
+                    ),
                 icon: const Icon(Icons.refresh_rounded, size: 18),
               ),
               IconButton(
@@ -5662,9 +5963,10 @@ class _CloudMusicFolderPickerDialogState
           ),
           content: SizedBox(
             width: 980,
-            height: isMobile
-                ? (screenSize.height * 0.72).clamp(360.0, 620.0)
-                : (screenSize.height * 0.72).clamp(520.0, 680.0),
+            height:
+                isMobile
+                    ? (screenSize.height * 0.72).clamp(360.0, 620.0)
+                    : (screenSize.height * 0.72).clamp(520.0, 680.0),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -5690,42 +5992,51 @@ class _CloudMusicFolderPickerDialogState
                                     final isFocused =
                                         Focus.of(ctx).hasPrimaryFocus;
                                     return AnimatedContainer(
-                                      duration:
-                                          const Duration(milliseconds: 140),
+                                      duration: const Duration(
+                                        milliseconds: 140,
+                                      ),
                                       padding: const EdgeInsets.symmetric(
                                         horizontal: 12,
                                         vertical: 6,
                                       ),
                                       decoration: BoxDecoration(
-                                        color: isSelected
-                                            ? (isFocused
-                                                ? VideoPlatformTheme.accentHover
-                                                : VideoPlatformTheme.accent)
-                                            : (isFocused
-                                                ? VideoPlatformTheme.accent
-                                                    .withValues(alpha: 0.34)
-                                                : VideoPlatformTheme.bgCard),
+                                        color:
+                                            isSelected
+                                                ? (isFocused
+                                                    ? VideoPlatformTheme
+                                                        .accentHover
+                                                    : VideoPlatformTheme.accent)
+                                                : (isFocused
+                                                    ? VideoPlatformTheme.accent
+                                                        .withValues(alpha: 0.34)
+                                                    : VideoPlatformTheme
+                                                        .bgCard),
                                         borderRadius: BorderRadius.circular(18),
                                         border: Border.all(
-                                          color: isFocused
-                                              ? const Color(0xFFFFE066)
-                                              : (isSelected
-                                                  ? VideoPlatformTheme.accent
-                                                  : VideoPlatformTheme
-                                                      .borderSubtle),
+                                          color:
+                                              isFocused
+                                                  ? const Color(0xFFFFE066)
+                                                  : (isSelected
+                                                      ? VideoPlatformTheme
+                                                          .accent
+                                                      : VideoPlatformTheme
+                                                          .borderSubtle),
                                           width: 1.5,
                                         ),
-                                        boxShadow: isFocused
-                                            ? [
-                                                BoxShadow(
-                                                  color: VideoPlatformTheme
-                                                      .accent
-                                                      .withValues(alpha: 0.55),
-                                                  blurRadius: 10,
-                                                  spreadRadius: 1,
-                                                ),
-                                              ]
-                                            : null,
+                                        boxShadow:
+                                            isFocused
+                                                ? [
+                                                  BoxShadow(
+                                                    color: VideoPlatformTheme
+                                                        .accent
+                                                        .withValues(
+                                                          alpha: 0.55,
+                                                        ),
+                                                    blurRadius: 10,
+                                                    spreadRadius: 1,
+                                                  ),
+                                                ]
+                                                : null,
                                       ),
                                       child: Row(
                                         mainAxisSize: MainAxisSize.min,
@@ -5746,9 +6057,10 @@ class _CloudMusicFolderPickerDialogState
                                                 Icons.folder_special_rounded,
                                             },
                                             size: 14,
-                                            color: (isSelected || isFocused)
-                                                ? Colors.white
-                                                : VideoPlatformTheme.accent,
+                                            color:
+                                                (isSelected || isFocused)
+                                                    ? Colors.white
+                                                    : VideoPlatformTheme.accent,
                                           ),
                                           const SizedBox(width: 6),
                                           Text(
@@ -5759,10 +6071,11 @@ class _CloudMusicFolderPickerDialogState
                                                   (isSelected || isFocused)
                                                       ? FontWeight.w700
                                                       : FontWeight.w500,
-                                              color: (isSelected || isFocused)
-                                                  ? Colors.white
-                                                  : VideoPlatformTheme
-                                                      .textPrimary,
+                                              color:
+                                                  (isSelected || isFocused)
+                                                      ? Colors.white
+                                                      : VideoPlatformTheme
+                                                          .textPrimary,
                                             ),
                                           ),
                                         ],
@@ -5780,7 +6093,10 @@ class _CloudMusicFolderPickerDialogState
                 const SizedBox(height: 8),
                 // 2. Breadcrumb + "Select Current Folder" + "Save to Favorites" Bar
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
                   decoration: BoxDecoration(
                     color: VideoPlatformTheme.bgCard,
                     borderRadius: BorderRadius.circular(8),
@@ -5812,7 +6128,11 @@ class _CloudMusicFolderPickerDialogState
                               scrollDirection: Axis.horizontal,
                               child: Row(
                                 children: [
-                                  for (int i = 0; i < _breadcrumbs.length; i++) ...[
+                                  for (
+                                    int i = 0;
+                                    i < _breadcrumbs.length;
+                                    i++
+                                  ) ...[
                                     if (i > 0)
                                       Padding(
                                         padding: const EdgeInsets.symmetric(
@@ -5827,17 +6147,19 @@ class _CloudMusicFolderPickerDialogState
                                     StatefulBuilder(
                                       builder: (crumbCtx, setCrumbState) {
                                         return InkWell(
-                                          borderRadius:
-                                              BorderRadius.circular(5),
+                                          borderRadius: BorderRadius.circular(
+                                            5,
+                                          ),
                                           onFocusChange: (_) {
                                             if (crumbCtx.mounted) {
                                               setCrumbState(() {});
                                             }
                                           },
-                                          onTap: () => _loadDir(
-                                            _breadcrumbs[i].path,
-                                            title: _breadcrumbs[i].title,
-                                          ),
+                                          onTap:
+                                              () => _loadDir(
+                                                _breadcrumbs[i].path,
+                                                title: _breadcrumbs[i].title,
+                                              ),
                                           child: Builder(
                                             builder: (ctx) {
                                               final isFocused =
@@ -5845,24 +6167,28 @@ class _CloudMusicFolderPickerDialogState
                                               return Container(
                                                 padding:
                                                     const EdgeInsets.symmetric(
-                                                  horizontal: 6,
-                                                  vertical: 2,
-                                                ),
+                                                      horizontal: 6,
+                                                      vertical: 2,
+                                                    ),
                                                 decoration: BoxDecoration(
-                                                  color: isFocused
-                                                      ? VideoPlatformTheme
-                                                          .accent
-                                                          .withValues(
-                                                              alpha: 0.34)
-                                                      : Colors.transparent,
+                                                  color:
+                                                      isFocused
+                                                          ? VideoPlatformTheme
+                                                              .accent
+                                                              .withValues(
+                                                                alpha: 0.34,
+                                                              )
+                                                          : Colors.transparent,
                                                   borderRadius:
                                                       BorderRadius.circular(5),
                                                   border: Border.all(
-                                                    color: isFocused
-                                                        ? const Color(
-                                                            0xFFFFE066,
-                                                          )
-                                                        : Colors.transparent,
+                                                    color:
+                                                        isFocused
+                                                            ? const Color(
+                                                              0xFFFFE066,
+                                                            )
+                                                            : Colors
+                                                                .transparent,
                                                     width: 1.5,
                                                   ),
                                                 ),
@@ -5870,23 +6196,25 @@ class _CloudMusicFolderPickerDialogState
                                                   _breadcrumbs[i].title,
                                                   style: TextStyle(
                                                     fontSize: 12.5,
-                                                    fontWeight: (i ==
-                                                                _breadcrumbs
-                                                                        .length -
-                                                                    1 ||
-                                                            isFocused)
-                                                        ? FontWeight.w700
-                                                        : FontWeight.w400,
-                                                    color: isFocused
-                                                        ? Colors.white
-                                                        : (i ==
-                                                                _breadcrumbs
-                                                                        .length -
-                                                                    1
-                                                            ? VideoPlatformTheme
-                                                                .accent
-                                                            : VideoPlatformTheme
-                                                                .textSecondary),
+                                                    fontWeight:
+                                                        (i ==
+                                                                    _breadcrumbs
+                                                                            .length -
+                                                                        1 ||
+                                                                isFocused)
+                                                            ? FontWeight.w700
+                                                            : FontWeight.w400,
+                                                    color:
+                                                        isFocused
+                                                            ? Colors.white
+                                                            : (i ==
+                                                                    _breadcrumbs
+                                                                            .length -
+                                                                        1
+                                                                ? VideoPlatformTheme
+                                                                    .accent
+                                                                : VideoPlatformTheme
+                                                                    .textSecondary),
                                                   ),
                                                 ),
                                               );
@@ -5908,37 +6236,40 @@ class _CloudMusicFolderPickerDialogState
                               child: TextField(
                                 controller: _searchCtrl,
                                 textInputAction: TextInputAction.search,
-                                onChanged: (v) => setState(() {
-                                  _searchQuery = v;
-                                  if (v.trim().isEmpty) {
-                                    _cloudSearchEntries = null;
-                                  }
-                                }),
+                                onChanged:
+                                    (v) => setState(() {
+                                      _searchQuery = v;
+                                      if (v.trim().isEmpty) {
+                                        _cloudSearchEntries = null;
+                                      }
+                                    }),
                                 onSubmitted: (_) => _runCloudSubtreeSearch(),
                                 style: const TextStyle(fontSize: 12),
                                 decoration: InputDecoration(
-                                  hintText: _supportsFastCloudSearch
-                                      ? '筛选或回车云端秒搜...'
-                                      : '快速筛选文件夹或音乐...',
+                                  hintText:
+                                      _supportsFastCloudSearch
+                                          ? '筛选或回车云端秒搜...'
+                                          : '快速筛选文件夹或音乐...',
                                   prefixIcon: const Icon(
                                     Icons.search_rounded,
                                     size: 15,
                                   ),
-                                  suffixIcon: _searchQuery.isNotEmpty
-                                      ? IconButton(
-                                          icon: const Icon(
-                                            Icons.clear_rounded,
-                                            size: 13,
-                                          ),
-                                          onPressed: () {
-                                            _searchCtrl.clear();
-                                            setState(() {
-                                              _searchQuery = '';
-                                              _cloudSearchEntries = null;
-                                            });
-                                          },
-                                        )
-                                      : null,
+                                  suffixIcon:
+                                      _searchQuery.isNotEmpty
+                                          ? IconButton(
+                                            icon: const Icon(
+                                              Icons.clear_rounded,
+                                              size: 13,
+                                            ),
+                                            onPressed: () {
+                                              _searchCtrl.clear();
+                                              setState(() {
+                                                _searchQuery = '';
+                                                _cloudSearchEntries = null;
+                                              });
+                                            },
+                                          )
+                                          : null,
                                   contentPadding: const EdgeInsets.symmetric(
                                     horizontal: 8,
                                   ),
@@ -5953,9 +6284,10 @@ class _CloudMusicFolderPickerDialogState
                               IconButton(
                                 visualDensity: VisualDensity.compact,
                                 tooltip: '在当前目录及子目录中云端快搜',
-                                onPressed: _isCloudSearching
-                                    ? null
-                                    : _runCloudSubtreeSearch,
+                                onPressed:
+                                    _isCloudSearching
+                                        ? null
+                                        : _runCloudSubtreeSearch,
                                 icon: Icon(
                                   Icons.travel_explore_rounded,
                                   size: 16,
@@ -5972,9 +6304,9 @@ class _CloudMusicFolderPickerDialogState
                               },
                               icon: Icon(
                                 _ctrl.isMusicFolderSaved(
-                                  activeMount.id,
-                                  _currentPath,
-                                )
+                                      activeMount.id,
+                                      _currentPath,
+                                    )
                                     ? Icons.star_rounded
                                     : Icons.star_border_rounded,
                                 size: 15,
@@ -5982,9 +6314,9 @@ class _CloudMusicFolderPickerDialogState
                               ),
                               label: Text(
                                 _ctrl.isMusicFolderSaved(
-                                  activeMount.id,
-                                  _currentPath,
-                                )
+                                      activeMount.id,
+                                      _currentPath,
+                                    )
                                     ? '已存常用'
                                     : '存为常用目录',
                                 style: const TextStyle(fontSize: 11.5),
@@ -5992,16 +6324,19 @@ class _CloudMusicFolderPickerDialogState
                             ),
                             const SizedBox(width: 6),
                             OutlinedButton.icon(
-                              onPressed: () =>
-                                  _toggleSelection(_currentDirectoryAsItem()),
+                              onPressed:
+                                  () => _toggleSelection(
+                                    _currentDirectoryAsItem(),
+                                  ),
                               icon: Icon(
                                 _isSelected(activeMount.id, _currentPath)
                                     ? Icons.check_box_rounded
                                     : Icons.add_box_outlined,
                                 size: 15,
-                                color: _isSelected(activeMount.id, _currentPath)
-                                    ? VideoPlatformTheme.accent
-                                    : null,
+                                color:
+                                    _isSelected(activeMount.id, _currentPath)
+                                        ? VideoPlatformTheme.accent
+                                        : null,
                               ),
                               label: Text(
                                 _isSelected(activeMount.id, _currentPath)
@@ -6026,18 +6361,20 @@ class _CloudMusicFolderPickerDialogState
                               child: TextField(
                                 controller: _searchCtrl,
                                 textInputAction: TextInputAction.search,
-                                onChanged: (v) => setState(() {
-                                  _searchQuery = v;
-                                  if (v.trim().isEmpty) {
-                                    _cloudSearchEntries = null;
-                                  }
-                                }),
+                                onChanged:
+                                    (v) => setState(() {
+                                      _searchQuery = v;
+                                      if (v.trim().isEmpty) {
+                                        _cloudSearchEntries = null;
+                                      }
+                                    }),
                                 onSubmitted: (_) => _runCloudSubtreeSearch(),
                                 style: const TextStyle(fontSize: 11.5),
                                 decoration: InputDecoration(
-                                  hintText: _supportsFastCloudSearch
-                                      ? '筛选/回车云端搜...'
-                                      : '筛选目录/音乐...',
+                                  hintText:
+                                      _supportsFastCloudSearch
+                                          ? '筛选/回车云端搜...'
+                                          : '筛选目录/音乐...',
                                   prefixIcon: const Icon(
                                     Icons.search_rounded,
                                     size: 14,
@@ -6055,9 +6392,10 @@ class _CloudMusicFolderPickerDialogState
                               IconButton(
                                 visualDensity: VisualDensity.compact,
                                 tooltip: '云端快搜子目录',
-                                onPressed: _isCloudSearching
-                                    ? null
-                                    : _runCloudSubtreeSearch,
+                                onPressed:
+                                    _isCloudSearching
+                                        ? null
+                                        : _runCloudSubtreeSearch,
                                 icon: Icon(
                                   Icons.travel_explore_rounded,
                                   size: 15,
@@ -6072,9 +6410,9 @@ class _CloudMusicFolderPickerDialogState
                               },
                               icon: Icon(
                                 _ctrl.isMusicFolderSaved(
-                                  activeMount.id,
-                                  _currentPath,
-                                )
+                                      activeMount.id,
+                                      _currentPath,
+                                    )
                                     ? Icons.star_rounded
                                     : Icons.star_border_rounded,
                                 size: 14,
@@ -6082,9 +6420,9 @@ class _CloudMusicFolderPickerDialogState
                               ),
                               label: Text(
                                 _ctrl.isMusicFolderSaved(
-                                  activeMount.id,
-                                  _currentPath,
-                                )
+                                      activeMount.id,
+                                      _currentPath,
+                                    )
                                     ? '已存常用'
                                     : '存为常用',
                                 style: const TextStyle(fontSize: 11.5),
@@ -6094,12 +6432,15 @@ class _CloudMusicFolderPickerDialogState
                               style: FilledButton.styleFrom(
                                 backgroundColor:
                                     _isSelected(activeMount.id, _currentPath)
-                                        ? VideoPlatformTheme.accent
-                                            .withValues(alpha: 0.25)
+                                        ? VideoPlatformTheme.accent.withValues(
+                                          alpha: 0.25,
+                                        )
                                         : null,
                               ),
-                              onPressed: () =>
-                                  _toggleSelection(_currentDirectoryAsItem()),
+                              onPressed:
+                                  () => _toggleSelection(
+                                    _currentDirectoryAsItem(),
+                                  ),
                               icon: Icon(
                                 _isSelected(activeMount.id, _currentPath)
                                     ? Icons.check_box_rounded
@@ -6148,8 +6489,8 @@ class _CloudMusicFolderPickerDialogState
                             visualDensity: VisualDensity.compact,
                             padding: const EdgeInsets.symmetric(horizontal: 8),
                           ),
-                          onPressed: () =>
-                              setState(() => _cloudSearchEntries = null),
+                          onPressed:
+                              () => setState(() => _cloudSearchEntries = null),
                           icon: const Icon(Icons.undo_rounded, size: 14),
                           label: const Text(
                             '返回当前层级',
@@ -6166,475 +6507,530 @@ class _CloudMusicFolderPickerDialogState
                     decoration: BoxDecoration(
                       color: VideoPlatformTheme.bgCard,
                       borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: VideoPlatformTheme.borderSubtle),
+                      border: Border.all(
+                        color: VideoPlatformTheme.borderSubtle,
+                      ),
                     ),
-                    child: (_isLoading || _isCloudSearching)
-                        ? Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                CircularProgressIndicator(
-                                  color: VideoPlatformTheme.accent,
-                                ),
-                                const SizedBox(height: 10),
-                                Text(
-                                  _isCloudSearching
-                                      ? '⚡ 正在快速检索子目录与云端索引...'
-                                      : '正在完整加载目录与全部分页文件夹...',
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    color: VideoPlatformTheme.textSecondary,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          )
-                        : (_error != null
+                    child:
+                        (_isLoading || _isCloudSearching)
                             ? Center(
-                                child: Padding(
-                                  padding: const EdgeInsets.all(16),
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Text(
-                                        '加载目录失败：$_error',
-                                        textAlign: TextAlign.center,
-                                        style: TextStyle(
-                                          color: VideoPlatformTheme.danger,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 12),
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          if (activeMount?.kind ==
-                                              StorageSourceKind.cloud115) ...[
-                                            FilledButton.icon(
-                                              onPressed: () async {
-                                                final ok =
-                                                    await show115QuickLoginDialog(
-                                                  context: context,
-                                                  api: _ctrl.boundAppState?.api,
-                                                );
-                                                if (ok && mounted) {
-                                                  await _loadDir(
-                                                    _currentPath.isEmpty
-                                                        ? '0'
-                                                        : _currentPath,
-                                                    title: _currentTitle,
-                                                    pushCrumb: false,
-                                                  );
-                                                }
-                                              },
-                                              icon: const Icon(
-                                                Icons.qr_code_scanner_rounded,
-                                                size: 16,
-                                              ),
-                                              label: const Text(
-                                                '立即扫码登录 115 网盘',
-                                              ),
-                                            ),
-                                            const SizedBox(width: 8),
-                                          ],
-                                          OutlinedButton.icon(
-                                            onPressed: () => _loadDir(
-                                              _currentPath,
-                                              title: _currentTitle,
-                                              pushCrumb: false,
-                                            ),
-                                            icon: const Icon(
-                                              Icons.refresh_rounded,
-                                              size: 16,
-                                            ),
-                                            label: const Text('重试'),
-                                          ),
-                                        ],
-                                      ),
-                                    ],
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  CircularProgressIndicator(
+                                    color: VideoPlatformTheme.accent,
                                   ),
-                                ),
-                              )
-                            : (filteredEntries.isEmpty
+                                  const SizedBox(height: 10),
+                                  Text(
+                                    _isCloudSearching
+                                        ? '⚡ 正在快速检索子目录与云端索引...'
+                                        : '正在完整加载目录与全部分页文件夹...',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      color: VideoPlatformTheme.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            )
+                            : (_error != null
                                 ? Center(
-                                    child: Padding(
-                                      padding: const EdgeInsets.all(16),
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Text(
-                                            _searchQuery.isEmpty
-                                                ? '当前目录下暂无子文件夹或音频文件'
-                                                : (_cloudSearchEntries != null
-                                                    ? '在当前目录及全部子目录中均未找到「$_searchQuery」'
-                                                    : '当前层级未找到匹配「$_searchQuery」的文件夹或音频'),
-                                            textAlign: TextAlign.center,
-                                            style: TextStyle(
-                                              fontSize: 13,
-                                              color: VideoPlatformTheme.textMuted,
-                                            ),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(16),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          '加载目录失败：$_error',
+                                          textAlign: TextAlign.center,
+                                          style: TextStyle(
+                                            color: VideoPlatformTheme.danger,
                                           ),
-                                          if (_searchQuery.trim().isNotEmpty &&
-                                              _cloudSearchEntries == null) ...[
-                                            const SizedBox(height: 12),
-                                            FilledButton.icon(
-                                              onPressed: _runCloudSubtreeSearch,
-                                              icon: const Icon(
-                                                Icons.bolt_rounded,
-                                                size: 17,
-                                              ),
-                                              label: Text(
-                                                _supportsFastCloudSearch
-                                                    ? '在子目录与云端引擎中秒搜「${_searchQuery.trim()}」'
-                                                    : '在全部子目录中搜索「${_searchQuery.trim()}」',
-                                              ),
-                                            ),
-                                          ],
-                                        ],
-                                      ),
-                                    ),
-                                  )
-                                : ListView.separated(
-                                    padding: const EdgeInsets.all(6),
-                                    itemCount: filteredEntries.length,
-                                    separatorBuilder: (_, __) => Divider(
-                                      height: 1,
-                                      color: VideoPlatformTheme.borderSubtle,
-                                    ),
-                                    itemBuilder: (context, idx) {
-                                      final e = filteredEntries[idx];
-                                  final isSelectable = e.isDir ||
-                                      e.isStreamableMusicArchive ||
-                                      e.isAudio;
-                                  final checked = activeMount != null &&
-                                      _isSelected(activeMount.id, e.path);
-                                  final audioMeta = e.isAudio
-                                      ? CloudMusicController.parseTrackMetadata(
-                                          e,
-                                          fallbackArtist: _breadcrumbs.isNotEmpty
-                                              ? _breadcrumbs.last.title
-                                              : '',
-                                        )
-                                      : null;
-
-                                  return StatefulBuilder(
-                                    builder: (rowCtx, setRowState) {
-                                      return Focus(
-                                        canRequestFocus: false,
-                                        onFocusChange: (_) {
-                                          if (rowCtx.mounted) setRowState(() {});
-                                        },
-                                        child: Builder(
-                                          builder: (ctx) {
-                                            final isFocused =
-                                                Focus.of(ctx).hasFocus;
-                                            return Container(
-                                              decoration: BoxDecoration(
-                                                color: isFocused
-                                                    ? VideoPlatformTheme.accent
-                                                        .withValues(alpha: 0.24)
-                                                    : (checked
-                                                        ? VideoPlatformTheme
-                                                            .accent
-                                                            .withValues(
-                                                                alpha: 0.14)
-                                                        : Colors.transparent),
-                                                borderRadius:
-                                                    BorderRadius.circular(8),
-                                                border: Border.all(
-                                                  color: isFocused
-                                                      ? const Color(0xFFFFE066)
-                                                      : (checked
-                                                          ? VideoPlatformTheme
-                                                              .accent
-                                                          : Colors.transparent),
-                                                  width: 1.5,
-                                                ),
-                                              ),
-                                              child: ListTile(
-                                                dense: true,
-                                                autofocus: idx == 0,
-                                                focusColor: VideoPlatformTheme
-                                                    .accent
-                                                    .withValues(alpha: 0.28),
-                                                shape: RoundedRectangleBorder(
-                                                  borderRadius:
-                                                      BorderRadius.circular(8),
-                                                ),
-                                                contentPadding:
-                                                    EdgeInsets.symmetric(
-                                                  horizontal: isMobile ? 8 : 12,
-                                                ),
-                                                leading: Icon(
-                                                  e.isDir
-                                                      ? Icons.folder_rounded
-                                                      : (e.isStreamableMusicArchive
-                                                          ? Icons
-                                                              .folder_zip_rounded
-                                                          : (e.isAudio
-                                                              ? Icons
-                                                                  .audiotrack_rounded
-                                                              : Icons
-                                                                  .insert_drive_file_outlined)),
-                                                  color: e.isDir
-                                                      ? VideoPlatformTheme
-                                                          .warning
-                                                      : (e.isStreamableMusicArchive
-                                                          ? VideoPlatformTheme
-                                                              .badgeHot
-                                                          : (e.isAudio
-                                                              ? VideoPlatformTheme
-                                                                  .accent
-                                                              : VideoPlatformTheme
-                                                                  .textMuted)),
-                                                ),
-                                                title: Text(
-                                                  audioMeta != null
-                                                      ? audioMeta.title
-                                                      : e.name,
-                                                  maxLines: e.isDir ? 2 : 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style: TextStyle(
-                                                    fontSize: 13,
-                                                    fontWeight: (isFocused ||
-                                                            checked)
-                                                        ? FontWeight.w700
-                                                        : FontWeight.w600,
-                                                    color: isFocused
-                                                        ? Colors.white
-                                                        : VideoPlatformTheme
-                                                            .textPrimary,
-                                                  ),
-                                                ),
-                                                subtitle: Text(
-                                                  e.isDir
-                                                      ? '文件夹 · 点击进入，右侧可勾选目录'
-                                                      : (e.isStreamableMusicArchive
-                                                          ? '压缩包 (${e.formattedSize}) · 免整包下载直读音乐'
-                                                          : '${audioMeta != null && audioMeta.artist.isNotEmpty ? "${audioMeta.artist} · " : ""}${audioMeta?.qualityTag ?? e.typeTagText} · ${e.formattedSize}'),
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style: TextStyle(
-                                                    fontSize: 11,
-                                                    color: isFocused
-                                                        ? Colors.white70
-                                                        : VideoPlatformTheme
-                                                            .textMuted,
-                                                  ),
-                                                ),
-                                                onTap: () {
-                                                  if (e.isDir) {
-                                                    _loadDir(
-                                                      e.path,
-                                                      title: e.name,
-                                                    );
-                                                  } else if (isSelectable &&
-                                                      activeMount != null) {
-                                                    _toggleSelection(
-                                                      SavedMusicFolderItem(
-                                                        mountId: activeMount.id,
-                                                        mountName:
-                                                            activeMount.name,
-                                                        sourceKind:
-                                                            activeMount.kind,
-                                                        path: e.path,
-                                                        title: e.name,
-                                                        isArchive: e
-                                                            .isStreamableMusicArchive,
-                                                        size: e.size,
-                                                        pickcode115:
-                                                            e.pickcode115,
-                                                      ),
+                                        ),
+                                        const SizedBox(height: 12),
+                                        Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            if (activeMount?.kind ==
+                                                StorageSourceKind.cloud115) ...[
+                                              FilledButton.icon(
+                                                onPressed: () async {
+                                                  final ok =
+                                                      await show115QuickLoginDialog(
+                                                        context: context,
+                                                        api:
+                                                            _ctrl
+                                                                .boundAppState
+                                                                ?.api,
+                                                      );
+                                                  if (ok && mounted) {
+                                                    await _loadDir(
+                                                      _currentPath.isEmpty
+                                                          ? '0'
+                                                          : _currentPath,
+                                                      title: _currentTitle,
+                                                      pushCrumb: false,
                                                     );
                                                   }
                                                 },
-                                                trailing: (isSelectable &&
-                                                        activeMount != null)
-                                                    ? Row(
-                                                        mainAxisSize:
-                                                            MainAxisSize.min,
-                                                        children: [
-                                                          if (e.isDir ||
-                                                              e.isStreamableMusicArchive)
-                                                            IconButton(
-                                                              visualDensity:
-                                                                  VisualDensity
-                                                                      .compact,
-                                                              tooltip: '加入常用音乐源',
-                                                              onPressed: () {
-                                                                _ctrl.addOrToggleSavedMusicFolder(
-                                                                  SavedMusicFolderItem(
-                                                                    mountId:
-                                                                        activeMount
-                                                                            .id,
-                                                                    mountName:
-                                                                        activeMount
-                                                                            .name,
-                                                                    sourceKind:
-                                                                        activeMount
-                                                                            .kind,
-                                                                    path:
-                                                                        e.path,
-                                                                    title:
-                                                                        e.name,
-                                                                    isArchive: e
-                                                                        .isStreamableMusicArchive,
-                                                                    size:
-                                                                        e.size,
-                                                                    pickcode115:
-                                                                        e.pickcode115,
-                                                                  ),
-                                                                );
-                                                                setState(() {});
-                                                              },
-                                                              icon: Icon(
-                                                                _ctrl.isMusicFolderSaved(
-                                                                  activeMount
-                                                                      .id,
-                                                                  e.path,
-                                                                )
-                                                                    ? Icons
-                                                                        .star_rounded
-                                                                    : Icons
-                                                                        .star_border_rounded,
-                                                                size: 18,
-                                                                color: VideoPlatformTheme
-                                                                    .warning,
-                                                              ),
-                                                            ),
-                                                          const SizedBox(
-                                                            width: 4,
+                                                icon: const Icon(
+                                                  Icons.qr_code_scanner_rounded,
+                                                  size: 16,
+                                                ),
+                                                label: const Text(
+                                                  '立即扫码登录 115 网盘',
+                                                ),
+                                              ),
+                                              const SizedBox(width: 8),
+                                            ],
+                                            OutlinedButton.icon(
+                                              onPressed:
+                                                  () => _loadDir(
+                                                    _currentPath,
+                                                    title: _currentTitle,
+                                                    pushCrumb: false,
+                                                  ),
+                                              icon: const Icon(
+                                                Icons.refresh_rounded,
+                                                size: 16,
+                                              ),
+                                              label: const Text('重试'),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                )
+                                : (filteredEntries.isEmpty
+                                    ? Center(
+                                      child: Padding(
+                                        padding: const EdgeInsets.all(16),
+                                        child: Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(
+                                              _searchQuery.isEmpty
+                                                  ? '当前目录下暂无子文件夹或音频文件'
+                                                  : (_cloudSearchEntries != null
+                                                      ? '在当前目录及全部子目录中均未找到「$_searchQuery」'
+                                                      : '当前层级未找到匹配「$_searchQuery」的文件夹或音频'),
+                                              textAlign: TextAlign.center,
+                                              style: TextStyle(
+                                                fontSize: 13,
+                                                color:
+                                                    VideoPlatformTheme
+                                                        .textMuted,
+                                              ),
+                                            ),
+                                            if (_searchQuery
+                                                    .trim()
+                                                    .isNotEmpty &&
+                                                _cloudSearchEntries ==
+                                                    null) ...[
+                                              const SizedBox(height: 12),
+                                              FilledButton.icon(
+                                                onPressed:
+                                                    _runCloudSubtreeSearch,
+                                                icon: const Icon(
+                                                  Icons.bolt_rounded,
+                                                  size: 17,
+                                                ),
+                                                label: Text(
+                                                  _supportsFastCloudSearch
+                                                      ? '在子目录与云端引擎中秒搜「${_searchQuery.trim()}」'
+                                                      : '在全部子目录中搜索「${_searchQuery.trim()}」',
+                                                ),
+                                              ),
+                                            ],
+                                          ],
+                                        ),
+                                      ),
+                                    )
+                                    : ListView.separated(
+                                      padding: const EdgeInsets.all(6),
+                                      itemCount: filteredEntries.length,
+                                      separatorBuilder:
+                                          (_, __) => Divider(
+                                            height: 1,
+                                            color:
+                                                VideoPlatformTheme.borderSubtle,
+                                          ),
+                                      itemBuilder: (context, idx) {
+                                        final e = filteredEntries[idx];
+                                        final isSelectable =
+                                            e.isDir ||
+                                            e.isStreamableMusicArchive ||
+                                            e.isAudio;
+                                        final checked =
+                                            activeMount != null &&
+                                            _isSelected(activeMount.id, e.path);
+                                        final audioMeta =
+                                            e.isAudio
+                                                ? CloudMusicController.parseTrackMetadata(
+                                                  e,
+                                                  fallbackArtist:
+                                                      _breadcrumbs.isNotEmpty
+                                                          ? _breadcrumbs
+                                                              .last
+                                                              .title
+                                                          : '',
+                                                )
+                                                : null;
+
+                                        return StatefulBuilder(
+                                          builder: (rowCtx, setRowState) {
+                                            return Focus(
+                                              canRequestFocus: false,
+                                              onFocusChange: (_) {
+                                                if (rowCtx.mounted)
+                                                  setRowState(() {});
+                                              },
+                                              child: Builder(
+                                                builder: (ctx) {
+                                                  final isFocused =
+                                                      Focus.of(ctx).hasFocus;
+                                                  return Container(
+                                                    decoration: BoxDecoration(
+                                                      color:
+                                                          isFocused
+                                                              ? VideoPlatformTheme
+                                                                  .accent
+                                                                  .withValues(
+                                                                    alpha: 0.24,
+                                                                  )
+                                                              : (checked
+                                                                  ? VideoPlatformTheme
+                                                                      .accent
+                                                                      .withValues(
+                                                                        alpha:
+                                                                            0.14,
+                                                                      )
+                                                                  : Colors
+                                                                      .transparent),
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                            8,
                                                           ),
-                                                          InkWell(
-                                                            borderRadius:
-                                                                BorderRadius
-                                                                    .circular(8),
-                                                            onTap: () {
-                                                              _toggleSelection(
-                                                                SavedMusicFolderItem(
-                                                                  mountId:
-                                                                      activeMount
-                                                                          .id,
-                                                                  mountName:
-                                                                      activeMount
-                                                                          .name,
-                                                                  sourceKind:
-                                                                      activeMount
-                                                                          .kind,
-                                                                  path: e.path,
-                                                                  title: e.name,
-                                                                  isArchive: e
-                                                                      .isStreamableMusicArchive,
-                                                                  size: e.size,
-                                                                  pickcode115: e
-                                                                      .pickcode115,
-                                                                ),
-                                                              );
-                                                            },
-                                                            child: Builder(
-                                                              builder: (chkCtx) {
-                                                                final isChkFocused =
-                                                                    Focus.of(
-                                                                      chkCtx,
-                                                                    ).hasPrimaryFocus;
-                                                                return Container(
-                                                                  padding:
-                                                                      const EdgeInsets
-                                                                          .symmetric(
-                                                                    horizontal:
-                                                                        9,
-                                                                    vertical: 5,
-                                                                  ),
-                                                                  decoration:
-                                                                      BoxDecoration(
-                                                                    color: isChkFocused
+                                                      border: Border.all(
+                                                        color:
+                                                            isFocused
+                                                                ? const Color(
+                                                                  0xFFFFE066,
+                                                                )
+                                                                : (checked
+                                                                    ? VideoPlatformTheme
+                                                                        .accent
+                                                                    : Colors
+                                                                        .transparent),
+                                                        width: 1.5,
+                                                      ),
+                                                    ),
+                                                    child: ListTile(
+                                                      dense: true,
+                                                      autofocus: idx == 0,
+                                                      focusColor:
+                                                          VideoPlatformTheme
+                                                              .accent
+                                                              .withValues(
+                                                                alpha: 0.28,
+                                                              ),
+                                                      shape: RoundedRectangleBorder(
+                                                        borderRadius:
+                                                            BorderRadius.circular(
+                                                              8,
+                                                            ),
+                                                      ),
+                                                      contentPadding:
+                                                          EdgeInsets.symmetric(
+                                                            horizontal:
+                                                                isMobile
+                                                                    ? 8
+                                                                    : 12,
+                                                          ),
+                                                      leading: Icon(
+                                                        e.isDir
+                                                            ? Icons
+                                                                .folder_rounded
+                                                            : (e.isStreamableMusicArchive
+                                                                ? Icons
+                                                                    .folder_zip_rounded
+                                                                : (e.isAudio
+                                                                    ? Icons
+                                                                        .audiotrack_rounded
+                                                                    : Icons
+                                                                        .insert_drive_file_outlined)),
+                                                        color:
+                                                            e.isDir
+                                                                ? VideoPlatformTheme
+                                                                    .warning
+                                                                : (e.isStreamableMusicArchive
+                                                                    ? VideoPlatformTheme
+                                                                        .badgeHot
+                                                                    : (e.isAudio
                                                                         ? VideoPlatformTheme
                                                                             .accent
-                                                                        : (checked
-                                                                            ? VideoPlatformTheme.accent.withValues(
-                                                                                alpha:
-                                                                                    0.22,
-                                                                              )
-                                                                            : VideoPlatformTheme
-                                                                                .bgElevated),
-                                                                    borderRadius:
-                                                                        BorderRadius
-                                                                            .circular(
-                                                                      8,
-                                                                    ),
-                                                                    border:
-                                                                        Border
-                                                                            .all(
-                                                                      color: isChkFocused
-                                                                          ? const Color(
-                                                                              0xFFFFE066,
-                                                                            )
-                                                                          : (checked
-                                                                              ? VideoPlatformTheme.accent
-                                                                              : VideoPlatformTheme.borderStrong),
-                                                                      width: 1.5,
-                                                                    ),
-                                                                  ),
-                                                                  child: Row(
-                                                                    mainAxisSize:
-                                                                        MainAxisSize
-                                                                            .min,
-                                                                    children: [
-                                                                      Icon(
-                                                                        checked
-                                                                            ? Icons
-                                                                                .check_box_rounded
-                                                                            : Icons
-                                                                                .check_box_outline_blank_rounded,
-                                                                        size:
-                                                                            16,
-                                                                        color: isChkFocused
-                                                                            ? Colors
-                                                                                .white
-                                                                            : (checked
-                                                                                ? VideoPlatformTheme.accent
-                                                                                : VideoPlatformTheme.textSecondary),
-                                                                      ),
-                                                                      const SizedBox(
-                                                                        width:
-                                                                            4,
-                                                                      ),
-                                                                      Text(
-                                                                        checked
-                                                                            ? '已选'
-                                                                            : '勾选',
-                                                                        style:
-                                                                            TextStyle(
-                                                                          fontSize:
-                                                                              11.5,
-                                                                          fontWeight:
-                                                                              FontWeight.w700,
-                                                                          color: isChkFocused
-                                                                              ? Colors.white
-                                                                              : (checked
-                                                                                  ? VideoPlatformTheme.accent
-                                                                                  : VideoPlatformTheme.textSecondary),
-                                                                        ),
-                                                                      ),
-                                                                    ],
-                                                                  ),
-                                                                );
-                                                              },
+                                                                        : VideoPlatformTheme
+                                                                            .textMuted)),
+                                                      ),
+                                                      title: Text(
+                                                        audioMeta != null
+                                                            ? audioMeta.title
+                                                            : e.name,
+                                                        maxLines:
+                                                            e.isDir ? 2 : 1,
+                                                        overflow:
+                                                            TextOverflow
+                                                                .ellipsis,
+                                                        style: TextStyle(
+                                                          fontSize: 13,
+                                                          fontWeight:
+                                                              (isFocused ||
+                                                                      checked)
+                                                                  ? FontWeight
+                                                                      .w700
+                                                                  : FontWeight
+                                                                      .w600,
+                                                          color:
+                                                              isFocused
+                                                                  ? Colors.white
+                                                                  : VideoPlatformTheme
+                                                                      .textPrimary,
+                                                        ),
+                                                      ),
+                                                      subtitle: Text(
+                                                        e.isDir
+                                                            ? '文件夹 · 点击进入，右侧可勾选目录'
+                                                            : (e.isStreamableMusicArchive
+                                                                ? '压缩包 (${e.formattedSize}) · 免整包下载直读音乐'
+                                                                : '${audioMeta != null && audioMeta.artist.isNotEmpty ? "${audioMeta.artist} · " : ""}${audioMeta?.qualityTag ?? e.typeTagText} · ${e.formattedSize}'),
+                                                        maxLines: 1,
+                                                        overflow:
+                                                            TextOverflow
+                                                                .ellipsis,
+                                                        style: TextStyle(
+                                                          fontSize: 11,
+                                                          color:
+                                                              isFocused
+                                                                  ? Colors
+                                                                      .white70
+                                                                  : VideoPlatformTheme
+                                                                      .textMuted,
+                                                        ),
+                                                      ),
+                                                      onTap: () {
+                                                        if (e.isDir) {
+                                                          _loadDir(
+                                                            e.path,
+                                                            title: e.name,
+                                                          );
+                                                        } else if (isSelectable &&
+                                                            activeMount !=
+                                                                null) {
+                                                          _toggleSelection(
+                                                            SavedMusicFolderItem(
+                                                              mountId:
+                                                                  activeMount
+                                                                      .id,
+                                                              mountName:
+                                                                  activeMount
+                                                                      .name,
+                                                              sourceKind:
+                                                                  activeMount
+                                                                      .kind,
+                                                              path: e.path,
+                                                              title: e.name,
+                                                              isArchive:
+                                                                  e.isStreamableMusicArchive,
+                                                              size: e.size,
+                                                              pickcode115:
+                                                                  e.pickcode115,
                                                             ),
-                                                          ),
-                                                        ],
-                                                      )
-                                                    : null,
+                                                          );
+                                                        }
+                                                      },
+                                                      trailing:
+                                                          (isSelectable &&
+                                                                  activeMount !=
+                                                                      null)
+                                                              ? Row(
+                                                                mainAxisSize:
+                                                                    MainAxisSize
+                                                                        .min,
+                                                                children: [
+                                                                  if (e.isDir ||
+                                                                      e.isStreamableMusicArchive)
+                                                                    IconButton(
+                                                                      visualDensity:
+                                                                          VisualDensity
+                                                                              .compact,
+                                                                      tooltip:
+                                                                          '加入常用音乐源',
+                                                                      onPressed: () {
+                                                                        _ctrl.addOrToggleSavedMusicFolder(
+                                                                          SavedMusicFolderItem(
+                                                                            mountId:
+                                                                                activeMount.id,
+                                                                            mountName:
+                                                                                activeMount.name,
+                                                                            sourceKind:
+                                                                                activeMount.kind,
+                                                                            path:
+                                                                                e.path,
+                                                                            title:
+                                                                                e.name,
+                                                                            isArchive:
+                                                                                e.isStreamableMusicArchive,
+                                                                            size:
+                                                                                e.size,
+                                                                            pickcode115:
+                                                                                e.pickcode115,
+                                                                          ),
+                                                                        );
+                                                                        setState(
+                                                                          () {},
+                                                                        );
+                                                                      },
+                                                                      icon: Icon(
+                                                                        _ctrl.isMusicFolderSaved(
+                                                                              activeMount.id,
+                                                                              e.path,
+                                                                            )
+                                                                            ? Icons.star_rounded
+                                                                            : Icons.star_border_rounded,
+                                                                        size:
+                                                                            18,
+                                                                        color:
+                                                                            VideoPlatformTheme.warning,
+                                                                      ),
+                                                                    ),
+                                                                  const SizedBox(
+                                                                    width: 4,
+                                                                  ),
+                                                                  InkWell(
+                                                                    borderRadius:
+                                                                        BorderRadius.circular(
+                                                                          8,
+                                                                        ),
+                                                                    onTap: () {
+                                                                      _toggleSelection(
+                                                                        SavedMusicFolderItem(
+                                                                          mountId:
+                                                                              activeMount.id,
+                                                                          mountName:
+                                                                              activeMount.name,
+                                                                          sourceKind:
+                                                                              activeMount.kind,
+                                                                          path:
+                                                                              e.path,
+                                                                          title:
+                                                                              e.name,
+                                                                          isArchive:
+                                                                              e.isStreamableMusicArchive,
+                                                                          size:
+                                                                              e.size,
+                                                                          pickcode115:
+                                                                              e.pickcode115,
+                                                                        ),
+                                                                      );
+                                                                    },
+                                                                    child: Builder(
+                                                                      builder: (
+                                                                        chkCtx,
+                                                                      ) {
+                                                                        final isChkFocused =
+                                                                            Focus.of(
+                                                                              chkCtx,
+                                                                            ).hasPrimaryFocus;
+                                                                        return Container(
+                                                                          padding: const EdgeInsets.symmetric(
+                                                                            horizontal:
+                                                                                9,
+                                                                            vertical:
+                                                                                5,
+                                                                          ),
+                                                                          decoration: BoxDecoration(
+                                                                            color:
+                                                                                isChkFocused
+                                                                                    ? VideoPlatformTheme.accent
+                                                                                    : (checked
+                                                                                        ? VideoPlatformTheme.accent.withValues(
+                                                                                          alpha:
+                                                                                              0.22,
+                                                                                        )
+                                                                                        : VideoPlatformTheme.bgElevated),
+                                                                            borderRadius: BorderRadius.circular(
+                                                                              8,
+                                                                            ),
+                                                                            border: Border.all(
+                                                                              color:
+                                                                                  isChkFocused
+                                                                                      ? const Color(
+                                                                                        0xFFFFE066,
+                                                                                      )
+                                                                                      : (checked
+                                                                                          ? VideoPlatformTheme.accent
+                                                                                          : VideoPlatformTheme.borderStrong),
+                                                                              width:
+                                                                                  1.5,
+                                                                            ),
+                                                                          ),
+                                                                          child: Row(
+                                                                            mainAxisSize:
+                                                                                MainAxisSize.min,
+                                                                            children: [
+                                                                              Icon(
+                                                                                checked
+                                                                                    ? Icons.check_box_rounded
+                                                                                    : Icons.check_box_outline_blank_rounded,
+                                                                                size:
+                                                                                    16,
+                                                                                color:
+                                                                                    isChkFocused
+                                                                                        ? Colors.white
+                                                                                        : (checked
+                                                                                            ? VideoPlatformTheme.accent
+                                                                                            : VideoPlatformTheme.textSecondary),
+                                                                              ),
+                                                                              const SizedBox(
+                                                                                width:
+                                                                                    4,
+                                                                              ),
+                                                                              Text(
+                                                                                checked
+                                                                                    ? '已选'
+                                                                                    : '勾选',
+                                                                                style: TextStyle(
+                                                                                  fontSize:
+                                                                                      11.5,
+                                                                                  fontWeight:
+                                                                                      FontWeight.w700,
+                                                                                  color:
+                                                                                      isChkFocused
+                                                                                          ? Colors.white
+                                                                                          : (checked
+                                                                                              ? VideoPlatformTheme.accent
+                                                                                              : VideoPlatformTheme.textSecondary),
+                                                                                ),
+                                                                              ),
+                                                                            ],
+                                                                          ),
+                                                                        );
+                                                                      },
+                                                                    ),
+                                                                  ),
+                                                                ],
+                                                              )
+                                                              : null,
+                                                    ),
+                                                  );
+                                                },
                                               ),
                                             );
                                           },
-                                        ),
-                                      );
-                                    },
-                                  );
-                                },
-                              ))),
+                                        );
+                                      },
+                                    ))),
                   ),
                 ),
                 const SizedBox(height: 6),
@@ -6652,9 +7048,10 @@ class _CloudMusicFolderPickerDialogState
                           onFocusChange: (_) {
                             if (recCtx.mounted) setRecState(() {});
                           },
-                          onTap: () => setState(
-                            () => _includeSubfolders = !_includeSubfolders,
-                          ),
+                          onTap:
+                              () => setState(
+                                () => _includeSubfolders = !_includeSubfolders,
+                              ),
                           child: Builder(
                             builder: (ctx) {
                               final isFocused = Focus.of(ctx).hasPrimaryFocus;
@@ -6664,15 +7061,17 @@ class _CloudMusicFolderPickerDialogState
                                   vertical: 2,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: isFocused
-                                      ? VideoPlatformTheme.accent
-                                          .withValues(alpha: 0.28)
-                                      : Colors.transparent,
+                                  color:
+                                      isFocused
+                                          ? VideoPlatformTheme.accent
+                                              .withValues(alpha: 0.28)
+                                          : Colors.transparent,
                                   borderRadius: BorderRadius.circular(6),
                                   border: Border.all(
-                                    color: isFocused
-                                        ? const Color(0xFFFFE066)
-                                        : Colors.transparent,
+                                    color:
+                                        isFocused
+                                            ? const Color(0xFFFFE066)
+                                            : Colors.transparent,
                                     width: 1.5,
                                   ),
                                 ),
@@ -6688,10 +7087,12 @@ class _CloudMusicFolderPickerDialogState
                                           value: _includeSubfolders,
                                           activeColor:
                                               VideoPlatformTheme.accent,
-                                          onChanged: (v) => setState(
-                                            () =>
-                                                _includeSubfolders = v ?? true,
-                                          ),
+                                          onChanged:
+                                              (v) => setState(
+                                                () =>
+                                                    _includeSubfolders =
+                                                        v ?? true,
+                                              ),
                                         ),
                                       ),
                                     ),
@@ -6703,13 +7104,15 @@ class _CloudMusicFolderPickerDialogState
                                             : '自动递归扫描子目录与内部 .zip / .tar 音乐压缩包',
                                         style: TextStyle(
                                           fontSize: 12,
-                                          fontWeight: isFocused
-                                              ? FontWeight.w700
-                                              : FontWeight.w400,
-                                          color: isFocused
-                                              ? Colors.white
-                                              : VideoPlatformTheme
-                                                  .textSecondary,
+                                          fontWeight:
+                                              isFocused
+                                                  ? FontWeight.w700
+                                                  : FontWeight.w400,
+                                          color:
+                                              isFocused
+                                                  ? Colors.white
+                                                  : VideoPlatformTheme
+                                                      .textSecondary,
                                         ),
                                       ),
                                     ),
@@ -6723,9 +7126,7 @@ class _CloudMusicFolderPickerDialogState
                     ),
                     Text(
                       _selectedItems.isEmpty
-                          ? (isMobile
-                              ? '默认扫描当前打开目录'
-                              : '未勾选特定项（默认将扫描当前打开的目录）')
+                          ? (isMobile ? '默认扫描当前打开目录' : '未勾选特定项（默认将扫描当前打开的目录）')
                           : '已选 ${_selectedItems.length} 个目录/压缩包',
                       style: TextStyle(
                         fontSize: 12,
@@ -6738,299 +7139,326 @@ class _CloudMusicFolderPickerDialogState
               ],
             ),
           ),
-          actions: isMobile
-              ? [
-                  SizedBox(
-                    width: double.infinity,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: OutlinedButton.icon(
-                                style: OutlinedButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 8,
-                                  ),
-                                ),
-                                onPressed: () async {
-                                  final targets = _selectedItems.isNotEmpty
-                                      ? List<SavedMusicFolderItem>.from(
-                                          _selectedItems,
-                                        )
-                                      : (_activeMount != null
-                                          ? [_currentDirectoryAsItem()]
-                                          : const <SavedMusicFolderItem>[]);
-                                  if (targets.isEmpty) return;
-                                  Navigator.of(context).pop();
-                                  await showDialog<void>(
-                                    context: context,
-                                    builder: (_) =>
-                                        CloudMusicSmartPlaylistDialog(
-                                      controller: _ctrl,
-                                      initialSources: targets,
-                                      initialTab: 0,
-                                      initialIncludeSubfolders:
-                                          _includeSubfolders,
+          actions:
+              isMobile
+                  ? [
+                    SizedBox(
+                      width: double.infinity,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 8,
                                     ),
-                                  );
-                                },
-                                icon: const Icon(
-                                  Icons.manage_search_rounded,
-                                  size: 15,
-                                ),
-                                label: const Text(
-                                  '搜人名/关键词建表',
-                                  style: TextStyle(fontSize: 11.5),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: OutlinedButton.icon(
-                                style: OutlinedButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 8,
+                                  ),
+                                  onPressed: () async {
+                                    final targets =
+                                        _selectedItems.isNotEmpty
+                                            ? List<SavedMusicFolderItem>.from(
+                                              _selectedItems,
+                                            )
+                                            : (_activeMount != null
+                                                ? [_currentDirectoryAsItem()]
+                                                : const <
+                                                  SavedMusicFolderItem
+                                                >[]);
+                                    if (targets.isEmpty) return;
+                                    Navigator.of(context).pop();
+                                    await showDialog<void>(
+                                      context: context,
+                                      builder:
+                                          (_) => CloudMusicSmartPlaylistDialog(
+                                            controller: _ctrl,
+                                            initialSources: targets,
+                                            initialTab: 0,
+                                            initialIncludeSubfolders:
+                                                _includeSubfolders,
+                                          ),
+                                    );
+                                  },
+                                  icon: const Icon(
+                                    Icons.manage_search_rounded,
+                                    size: 15,
+                                  ),
+                                  label: const Text(
+                                    '搜人名/关键词建表',
+                                    style: TextStyle(fontSize: 11.5),
                                   ),
                                 ),
-                                onPressed: () async {
-                                  final targets = _selectedItems.isNotEmpty
-                                      ? List<SavedMusicFolderItem>.from(
-                                          _selectedItems,
-                                        )
-                                      : (_activeMount != null
-                                          ? [_currentDirectoryAsItem()]
-                                          : const <SavedMusicFolderItem>[]);
-                                  if (targets.isEmpty) return;
-                                  Navigator.of(context).pop();
-                                  await showDialog<void>(
-                                    context: context,
-                                    builder: (_) =>
-                                        CloudMusicSmartPlaylistDialog(
-                                      controller: _ctrl,
-                                      initialSources: targets,
-                                      initialTab: 1,
-                                      initialIncludeSubfolders:
-                                          _includeSubfolders,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 8,
                                     ),
-                                  );
-                                },
-                                icon: const Icon(
-                                  Icons.auto_awesome_rounded,
-                                  size: 15,
-                                ),
-                                label: const Text(
-                                  'AI 分类建表',
-                                  style: TextStyle(fontSize: 11.5),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        Row(
-                          children: [
-                            if (_breadcrumbs.length >= 2) ...[
-                              TextButton.icon(
-                                style: TextButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
+                                  ),
+                                  onPressed: () async {
+                                    final targets =
+                                        _selectedItems.isNotEmpty
+                                            ? List<SavedMusicFolderItem>.from(
+                                              _selectedItems,
+                                            )
+                                            : (_activeMount != null
+                                                ? [_currentDirectoryAsItem()]
+                                                : const <
+                                                  SavedMusicFolderItem
+                                                >[]);
+                                    if (targets.isEmpty) return;
+                                    Navigator.of(context).pop();
+                                    await showDialog<void>(
+                                      context: context,
+                                      builder:
+                                          (_) => CloudMusicSmartPlaylistDialog(
+                                            controller: _ctrl,
+                                            initialSources: targets,
+                                            initialTab: 1,
+                                            initialIncludeSubfolders:
+                                                _includeSubfolders,
+                                          ),
+                                    );
+                                  },
+                                  icon: const Icon(
+                                    Icons.auto_awesome_rounded,
+                                    size: 15,
+                                  ),
+                                  label: const Text(
+                                    'AI 分类建表',
+                                    style: TextStyle(fontSize: 11.5),
                                   ),
                                 ),
-                                onPressed: _stepBackFolderIfPossible,
-                                icon: const Icon(
-                                  Icons.arrow_back_rounded,
-                                  size: 14,
-                                ),
-                                label: const Text(
-                                  '上级',
-                                  style: TextStyle(fontSize: 12),
-                                ),
                               ),
-                              const SizedBox(width: 4),
                             ],
-                            Expanded(
-                              child: OutlinedButton.icon(
-                                style: OutlinedButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 8,
+                          ),
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              if (_breadcrumbs.length >= 2) ...[
+                                TextButton.icon(
+                                  style: TextButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                    ),
+                                  ),
+                                  onPressed: _stepBackFolderIfPossible,
+                                  icon: const Icon(
+                                    Icons.arrow_back_rounded,
+                                    size: 14,
+                                  ),
+                                  label: const Text(
+                                    '上级',
+                                    style: TextStyle(fontSize: 12),
                                   ),
                                 ),
-                                onPressed: () async {
-                                  final targets = _selectedItems.isNotEmpty
-                                      ? List<SavedMusicFolderItem>.from(
-                                          _selectedItems,
-                                        )
-                                      : (_activeMount != null
-                                          ? [_currentDirectoryAsItem()]
-                                          : const <SavedMusicFolderItem>[]);
-                                  if (targets.isEmpty) return;
-                                  Navigator.of(context).pop();
-                                  await _ctrl.scanAndPlayFoldersOrArchives(
-                                    sources: targets,
-                                    shuffle: false,
-                                    includeSubfolders: _includeSubfolders,
-                                  );
-                                },
-                                icon: const Icon(
-                                  Icons.play_arrow_rounded,
-                                  size: 15,
-                                ),
-                                label: const Text(
-                                  '顺序播放',
-                                  style: TextStyle(fontSize: 12),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: FilledButton.icon(
-                                style: FilledButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 8,
+                                const SizedBox(width: 4),
+                              ],
+                              Expanded(
+                                child: OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 8,
+                                    ),
+                                  ),
+                                  onPressed: () async {
+                                    final targets =
+                                        _selectedItems.isNotEmpty
+                                            ? List<SavedMusicFolderItem>.from(
+                                              _selectedItems,
+                                            )
+                                            : (_activeMount != null
+                                                ? [_currentDirectoryAsItem()]
+                                                : const <
+                                                  SavedMusicFolderItem
+                                                >[]);
+                                    if (targets.isEmpty) return;
+                                    Navigator.of(context).pop();
+                                    await _ctrl.scanAndPlayFoldersOrArchives(
+                                      sources: targets,
+                                      shuffle: false,
+                                      includeSubfolders: _includeSubfolders,
+                                    );
+                                  },
+                                  icon: const Icon(
+                                    Icons.play_arrow_rounded,
+                                    size: 15,
+                                  ),
+                                  label: const Text(
+                                    '顺序播放',
+                                    style: TextStyle(fontSize: 12),
                                   ),
                                 ),
-                                onPressed: () async {
-                                  final targets = _selectedItems.isNotEmpty
-                                      ? List<SavedMusicFolderItem>.from(
-                                          _selectedItems,
-                                        )
-                                      : (_activeMount != null
-                                          ? [_currentDirectoryAsItem()]
-                                          : const <SavedMusicFolderItem>[]);
-                                  if (targets.isEmpty) return;
-                                  Navigator.of(context).pop();
-                                  await _ctrl.scanAndPlayFoldersOrArchives(
-                                    sources: targets,
-                                    shuffle: true,
-                                    includeSubfolders: _includeSubfolders,
-                                  );
-                                },
-                                icon: const Icon(
-                                  Icons.shuffle_rounded,
-                                  size: 15,
-                                ),
-                                label: Text(
-                                  _selectedItems.isEmpty
-                                      ? '随机播放当前目录'
-                                      : '随机播放 (${_selectedItems.length})',
-                                  style: const TextStyle(fontSize: 12),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: FilledButton.icon(
+                                  style: FilledButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 8,
+                                    ),
+                                  ),
+                                  onPressed: () async {
+                                    final targets =
+                                        _selectedItems.isNotEmpty
+                                            ? List<SavedMusicFolderItem>.from(
+                                              _selectedItems,
+                                            )
+                                            : (_activeMount != null
+                                                ? [_currentDirectoryAsItem()]
+                                                : const <
+                                                  SavedMusicFolderItem
+                                                >[]);
+                                    if (targets.isEmpty) return;
+                                    Navigator.of(context).pop();
+                                    await _ctrl.scanAndPlayFoldersOrArchives(
+                                      sources: targets,
+                                      shuffle: true,
+                                      includeSubfolders: _includeSubfolders,
+                                    );
+                                  },
+                                  icon: const Icon(
+                                    Icons.shuffle_rounded,
+                                    size: 15,
+                                  ),
+                                  label: Text(
+                                    _selectedItems.isEmpty
+                                        ? '随机播放当前目录'
+                                        : '随机播放 (${_selectedItems.length})',
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
                                 ),
                               ),
-                            ),
-                          ],
-                        ),
-                      ],
+                            ],
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                ]
-              : [
-                  if (_breadcrumbs.length >= 2)
-                    TextButton.icon(
-                      onPressed: _stepBackFolderIfPossible,
-                      icon: const Icon(Icons.arrow_back_rounded, size: 15),
-                      label: const Text('返回上级目录'),
+                  ]
+                  : [
+                    if (_breadcrumbs.length >= 2)
+                      TextButton.icon(
+                        onPressed: _stepBackFolderIfPossible,
+                        icon: const Icon(Icons.arrow_back_rounded, size: 15),
+                        label: const Text('返回上级目录'),
+                      ),
+                    TextButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      child: const Text('关闭窗口'),
                     ),
-                  TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    child: const Text('关闭窗口'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: () async {
-                      final targets = _selectedItems.isNotEmpty
-                          ? List<SavedMusicFolderItem>.from(_selectedItems)
-                          : (_activeMount != null
-                              ? [_currentDirectoryAsItem()]
-                              : const <SavedMusicFolderItem>[]);
-                      if (targets.isEmpty) return;
-                      Navigator.of(context).pop();
-                      await showDialog<void>(
-                        context: context,
-                        builder: (_) => CloudMusicSmartPlaylistDialog(
-                          controller: _ctrl,
-                          initialSources: targets,
-                          initialTab: 0,
-                          initialIncludeSubfolders: _includeSubfolders,
-                        ),
-                      );
-                    },
-                    icon: const Icon(Icons.manage_search_rounded, size: 16),
-                    label: const Text('查找人名/关键词新建列表'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: () async {
-                      final targets = _selectedItems.isNotEmpty
-                          ? List<SavedMusicFolderItem>.from(_selectedItems)
-                          : (_activeMount != null
-                              ? [_currentDirectoryAsItem()]
-                              : const <SavedMusicFolderItem>[]);
-                      if (targets.isEmpty) return;
-                      Navigator.of(context).pop();
-                      await showDialog<void>(
-                        context: context,
-                        builder: (_) => CloudMusicSmartPlaylistDialog(
-                          controller: _ctrl,
-                          initialSources: targets,
-                          initialTab: 1,
-                          initialIncludeSubfolders: _includeSubfolders,
-                        ),
-                      );
-                    },
-                    icon: const Icon(Icons.auto_awesome_rounded, size: 16),
-                    label: const Text('AI 分析自动生成列表'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: () async {
-                      final targets = _selectedItems.isNotEmpty
-                          ? List<SavedMusicFolderItem>.from(_selectedItems)
-                          : (_activeMount != null
-                              ? [_currentDirectoryAsItem()]
-                              : const <SavedMusicFolderItem>[]);
-                      if (targets.isEmpty) return;
-                      Navigator.of(context).pop();
-                      await _ctrl.scanAndPlayFoldersOrArchives(
-                        sources: targets,
-                        shuffle: false,
-                        includeSubfolders: _includeSubfolders,
-                      );
-                    },
-                    icon: const Icon(Icons.play_arrow_rounded, size: 16),
-                    label: const Text('顺序播放所选'),
-                  ),
-                  FilledButton.icon(
-                    onPressed: () async {
-                      final targets = _selectedItems.isNotEmpty
-                          ? List<SavedMusicFolderItem>.from(_selectedItems)
-                          : (_activeMount != null
-                              ? [_currentDirectoryAsItem()]
-                              : const <SavedMusicFolderItem>[]);
-                      if (targets.isEmpty) return;
-                      Navigator.of(context).pop();
-                      await _ctrl.scanAndPlayFoldersOrArchives(
-                        sources: targets,
-                        shuffle: true,
-                        includeSubfolders: _includeSubfolders,
-                      );
-                    },
-                    icon: const Icon(Icons.shuffle_rounded, size: 16),
-                    label: Text(
-                      _selectedItems.isEmpty
-                          ? '随机播放当前目录全部音乐'
-                          : '随机播放 (${_selectedItems.length})',
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final targets =
+                            _selectedItems.isNotEmpty
+                                ? List<SavedMusicFolderItem>.from(
+                                  _selectedItems,
+                                )
+                                : (_activeMount != null
+                                    ? [_currentDirectoryAsItem()]
+                                    : const <SavedMusicFolderItem>[]);
+                        if (targets.isEmpty) return;
+                        Navigator.of(context).pop();
+                        await showDialog<void>(
+                          context: context,
+                          builder:
+                              (_) => CloudMusicSmartPlaylistDialog(
+                                controller: _ctrl,
+                                initialSources: targets,
+                                initialTab: 0,
+                                initialIncludeSubfolders: _includeSubfolders,
+                              ),
+                        );
+                      },
+                      icon: const Icon(Icons.manage_search_rounded, size: 16),
+                      label: const Text('查找人名/关键词新建列表'),
                     ),
-                  ),
-                ],
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final targets =
+                            _selectedItems.isNotEmpty
+                                ? List<SavedMusicFolderItem>.from(
+                                  _selectedItems,
+                                )
+                                : (_activeMount != null
+                                    ? [_currentDirectoryAsItem()]
+                                    : const <SavedMusicFolderItem>[]);
+                        if (targets.isEmpty) return;
+                        Navigator.of(context).pop();
+                        await showDialog<void>(
+                          context: context,
+                          builder:
+                              (_) => CloudMusicSmartPlaylistDialog(
+                                controller: _ctrl,
+                                initialSources: targets,
+                                initialTab: 1,
+                                initialIncludeSubfolders: _includeSubfolders,
+                              ),
+                        );
+                      },
+                      icon: const Icon(Icons.auto_awesome_rounded, size: 16),
+                      label: const Text('AI 分析自动生成列表'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final targets =
+                            _selectedItems.isNotEmpty
+                                ? List<SavedMusicFolderItem>.from(
+                                  _selectedItems,
+                                )
+                                : (_activeMount != null
+                                    ? [_currentDirectoryAsItem()]
+                                    : const <SavedMusicFolderItem>[]);
+                        if (targets.isEmpty) return;
+                        Navigator.of(context).pop();
+                        await _ctrl.scanAndPlayFoldersOrArchives(
+                          sources: targets,
+                          shuffle: false,
+                          includeSubfolders: _includeSubfolders,
+                        );
+                      },
+                      icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                      label: const Text('顺序播放所选'),
+                    ),
+                    FilledButton.icon(
+                      onPressed: () async {
+                        final targets =
+                            _selectedItems.isNotEmpty
+                                ? List<SavedMusicFolderItem>.from(
+                                  _selectedItems,
+                                )
+                                : (_activeMount != null
+                                    ? [_currentDirectoryAsItem()]
+                                    : const <SavedMusicFolderItem>[]);
+                        if (targets.isEmpty) return;
+                        Navigator.of(context).pop();
+                        await _ctrl.scanAndPlayFoldersOrArchives(
+                          sources: targets,
+                          shuffle: true,
+                          includeSubfolders: _includeSubfolders,
+                        );
+                      },
+                      icon: const Icon(Icons.shuffle_rounded, size: 16),
+                      label: Text(
+                        _selectedItems.isEmpty
+                            ? '随机播放当前目录全部音乐'
+                            : '随机播放 (${_selectedItems.length})',
+                      ),
+                    ),
+                  ],
         ),
       ),
     );
@@ -7073,10 +7501,11 @@ class _CloudArchiveMusicBrowserDialogState
 
   Future<void> _inspectArchive() async {
     try {
-      final list = await CloudArchiveMusicService.instance.inspectArchiveEntries(
-        archiveEntry: widget.archiveEntry,
-        endpointResolver: widget.controller.resolveEntryEndpoint,
-      );
+      final list = await CloudArchiveMusicService.instance
+          .inspectArchiveEntries(
+            archiveEntry: widget.archiveEntry,
+            endpointResolver: widget.controller.resolveEntryEndpoint,
+          );
       if (!mounted) return;
       setState(() {
         _allEntries = list;
@@ -7109,7 +7538,10 @@ class _CloudArchiveMusicBrowserDialogState
               '压缩包音乐直读：${widget.archiveEntry.name}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800),
+              style: const TextStyle(
+                fontSize: 15.5,
+                fontWeight: FontWeight.w800,
+              ),
             ),
           ),
           IconButton(
@@ -7121,203 +7553,236 @@ class _CloudArchiveMusicBrowserDialogState
       content: SizedBox(
         width: 680,
         height: 440,
-        child: _isLoading
-            ? Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    CircularProgressIndicator(color: VideoPlatformTheme.accent),
-                    const SizedBox(height: 12),
-                    Text(
-                      '正在通过 HTTP Range 读取压缩包中央目录...',
-                      style: TextStyle(color: VideoPlatformTheme.textSecondary),
-                    ),
-                  ],
-                ),
-              )
-            : (_error != null
+        child:
+            _isLoading
                 ? Center(
-                    child: Text(
-                      '解析压缩包失败：$_error',
-                      style: TextStyle(color: VideoPlatformTheme.danger),
-                    ),
-                  )
-                : (_audioEntries.isEmpty
-                    ? Center(
-                        child: Text(
-                          '该压缩包内未发现可播放的音频文件 (.flac / .ape / .wav / .mp3 / .m4a 等)',
-                          style: TextStyle(color: VideoPlatformTheme.textSecondary),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      CircularProgressIndicator(
+                        color: VideoPlatformTheme.accent,
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        '正在通过 HTTP Range 读取压缩包中央目录...',
+                        style: TextStyle(
+                          color: VideoPlatformTheme.textSecondary,
                         ),
-                      )
-                    : Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 8,
+                      ),
+                    ],
+                  ),
+                )
+                : (_error != null
+                    ? Center(
+                      child: Text(
+                        '解析压缩包失败：$_error',
+                        style: TextStyle(color: VideoPlatformTheme.danger),
+                      ),
+                    )
+                    : (_audioEntries.isEmpty
+                        ? Center(
+                          child: Text(
+                            '该压缩包内未发现可播放的音频文件 (.flac / .ape / .wav / .mp3 / .m4a 等)',
+                            style: TextStyle(
+                              color: VideoPlatformTheme.textSecondary,
                             ),
-                            decoration: BoxDecoration(
-                              color: VideoPlatformTheme.accent
-                                  .withValues(alpha: 0.14),
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: Row(
-                              children: [
-                                Icon(
-                                  Icons.bolt_rounded,
-                                  color: VideoPlatformTheme.accent,
-                                  size: 18,
+                          ),
+                        )
+                        : Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                color: VideoPlatformTheme.accent.withValues(
+                                  alpha: 0.14,
                                 ),
-                                const SizedBox(width: 6),
-                                Expanded(
-                                  child: Text(
-                                    '共发现 ${_audioEntries.length} 首音乐（总计 ${_allEntries.length} 个文件）· 免下载整包，点击任意曲目即按需分片解压播放',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: VideoPlatformTheme.accent,
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    Icons.bolt_rounded,
+                                    color: VideoPlatformTheme.accent,
+                                    size: 18,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      '共发现 ${_audioEntries.length} 首音乐（总计 ${_allEntries.length} 个文件）· 免下载整包，点击任意曲目即按需分片解压播放',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: VideoPlatformTheme.accent,
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Expanded(
-                            child: ListView.separated(
-                              itemCount: _audioEntries.length,
-                              separatorBuilder: (_, __) => Divider(
-                                height: 1,
-                                color: VideoPlatformTheme.borderSubtle,
+                                ],
                               ),
-                              itemBuilder: (context, idx) {
-                                final track = _audioEntries[idx];
-                                final meta =
-                                    CloudMusicController.parseTrackMetadata(
-                                  track,
-                                  fallbackArtist: widget.archiveEntry.name,
-                                );
-                                return StatefulBuilder(
-                                  builder: (arcRowCtx, setArcRowState) {
-                                    return Focus(
-                                      canRequestFocus: false,
-                                      onFocusChange: (_) {
-                                        if (arcRowCtx.mounted) {
-                                          setArcRowState(() {});
-                                        }
-                                      },
-                                      child: Builder(
-                                        builder: (ctx) {
-                                          final isFocused =
-                                              Focus.of(ctx).hasFocus;
-                                          return Container(
-                                            decoration: BoxDecoration(
-                                              color: isFocused
-                                                  ? VideoPlatformTheme.accent
-                                                      .withValues(alpha: 0.24)
-                                                  : Colors.transparent,
-                                              borderRadius:
-                                                  BorderRadius.circular(8),
-                                              border: isFocused
-                                                  ? Border.all(
-                                                      color: const Color(
-                                                        0xFFFFE066,
-                                                      ),
-                                                      width: 2.2,
-                                                    )
-                                                  : null,
-                                            ),
-                                            child: ListTile(
-                                              dense: true,
-                                              autofocus: idx == 0,
-                                              focusColor: VideoPlatformTheme
-                                                  .accent
-                                                  .withValues(alpha: 0.28),
-                                              shape: RoundedRectangleBorder(
+                            ),
+                            const SizedBox(height: 8),
+                            Expanded(
+                              child: ListView.separated(
+                                itemCount: _audioEntries.length,
+                                separatorBuilder:
+                                    (_, __) => Divider(
+                                      height: 1,
+                                      color: VideoPlatformTheme.borderSubtle,
+                                    ),
+                                itemBuilder: (context, idx) {
+                                  final track = _audioEntries[idx];
+                                  final meta =
+                                      CloudMusicController.parseTrackMetadata(
+                                        track,
+                                        fallbackArtist:
+                                            widget.archiveEntry.name,
+                                      );
+                                  return StatefulBuilder(
+                                    builder: (arcRowCtx, setArcRowState) {
+                                      return Focus(
+                                        canRequestFocus: false,
+                                        onFocusChange: (_) {
+                                          if (arcRowCtx.mounted) {
+                                            setArcRowState(() {});
+                                          }
+                                        },
+                                        child: Builder(
+                                          builder: (ctx) {
+                                            final isFocused =
+                                                Focus.of(ctx).hasFocus;
+                                            return Container(
+                                              decoration: BoxDecoration(
+                                                color:
+                                                    isFocused
+                                                        ? VideoPlatformTheme
+                                                            .accent
+                                                            .withValues(
+                                                              alpha: 0.24,
+                                                            )
+                                                        : Colors.transparent,
                                                 borderRadius:
                                                     BorderRadius.circular(8),
+                                                border:
+                                                    isFocused
+                                                        ? Border.all(
+                                                          color: const Color(
+                                                            0xFFFFE066,
+                                                          ),
+                                                          width: 2.2,
+                                                        )
+                                                        : null,
                                               ),
-                                              leading: CircleAvatar(
-                                                radius: 14,
-                                                backgroundColor:
-                                                    VideoPlatformTheme.accent
-                                                        .withValues(alpha: 0.2),
-                                                child: Text(
-                                                  '${idx + 1}',
-                                                  style: TextStyle(
-                                                    fontSize: 11,
-                                                    color: isFocused
-                                                        ? Colors.white
-                                                        : VideoPlatformTheme
-                                                            .accent,
-                                                    fontWeight: FontWeight.w700,
+                                              child: ListTile(
+                                                dense: true,
+                                                autofocus: idx == 0,
+                                                focusColor: VideoPlatformTheme
+                                                    .accent
+                                                    .withValues(alpha: 0.28),
+                                                shape: RoundedRectangleBorder(
+                                                  borderRadius:
+                                                      BorderRadius.circular(8),
+                                                ),
+                                                leading: CircleAvatar(
+                                                  radius: 14,
+                                                  backgroundColor:
+                                                      VideoPlatformTheme.accent
+                                                          .withValues(
+                                                            alpha: 0.2,
+                                                          ),
+                                                  child: Text(
+                                                    '${idx + 1}',
+                                                    style: TextStyle(
+                                                      fontSize: 11,
+                                                      color:
+                                                          isFocused
+                                                              ? Colors.white
+                                                              : VideoPlatformTheme
+                                                                  .accent,
+                                                      fontWeight:
+                                                          FontWeight.w700,
+                                                    ),
                                                   ),
                                                 ),
-                                              ),
-                                              title: Text(
-                                                meta.title,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(
-                                                  fontSize: 13.5,
-                                                  fontWeight: isFocused
-                                                      ? FontWeight.w700
-                                                      : FontWeight.w600,
-                                                  color: isFocused
-                                                      ? Colors.white
-                                                      : VideoPlatformTheme
-                                                          .textPrimary,
+                                                title: Text(
+                                                  meta.title,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    fontSize: 13.5,
+                                                    fontWeight:
+                                                        isFocused
+                                                            ? FontWeight.w700
+                                                            : FontWeight.w600,
+                                                    color:
+                                                        isFocused
+                                                            ? Colors.white
+                                                            : VideoPlatformTheme
+                                                                .textPrimary,
+                                                  ),
                                                 ),
-                                              ),
-                                              subtitle: Text(
-                                                '${meta.artist.isNotEmpty ? "${meta.artist} · " : ""}${track.archiveInnerPath} · ${track.formattedSize}',
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(
-                                                  fontSize: 11,
-                                                  color: isFocused
-                                                      ? Colors.white70
-                                                      : VideoPlatformTheme
-                                                          .textMuted,
+                                                subtitle: Text(
+                                                  '${meta.artist.isNotEmpty ? "${meta.artist} · " : ""}${track.archiveInnerPath} · ${track.formattedSize}',
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    color:
+                                                        isFocused
+                                                            ? Colors.white70
+                                                            : VideoPlatformTheme
+                                                                .textMuted,
+                                                  ),
                                                 ),
+                                                trailing: Icon(
+                                                  Icons
+                                                      .play_circle_fill_rounded,
+                                                  color:
+                                                      isFocused
+                                                          ? Colors.white
+                                                          : VideoPlatformTheme
+                                                              .accent,
+                                                  size: 22,
+                                                ),
+                                                onTap: () async {
+                                                  Navigator.of(context).pop();
+                                                  widget.controller
+                                                      .registerDirectoryContext(
+                                                        mounts:
+                                                            widget
+                                                                .controller
+                                                                .availableMounts,
+                                                        directoryEntries:
+                                                            _allEntries,
+                                                      );
+                                                  await widget.controller
+                                                      .playFromDirectory(
+                                                        targetTrack: track,
+                                                        directoryEntries:
+                                                            _allEntries,
+                                                        mounts:
+                                                            widget
+                                                                .controller
+                                                                .availableMounts,
+                                                      );
+                                                  widget.onOpenFullscreenHall
+                                                      ?.call();
+                                                },
                                               ),
-                                              trailing: Icon(
-                                                Icons.play_circle_fill_rounded,
-                                                color: isFocused
-                                                    ? Colors.white
-                                                    : VideoPlatformTheme.accent,
-                                                size: 22,
-                                              ),
-                                              onTap: () async {
-                                                Navigator.of(context).pop();
-                                                widget.controller
-                                                    .registerDirectoryContext(
-                                                  mounts: widget.controller
-                                                      .availableMounts,
-                                                  directoryEntries: _allEntries,
-                                                );
-                                                await widget.controller
-                                                    .playFromDirectory(
-                                                  targetTrack: track,
-                                                  directoryEntries: _allEntries,
-                                                  mounts: widget.controller
-                                                      .availableMounts,
-                                                );
-                                                widget.onOpenFullscreenHall
-                                                    ?.call();
-                                              },
-                                            ),
-                                          );
-                                        },
-                                      ),
-                                    );
-                                  },
-                                );
-                              },
+                                            );
+                                          },
+                                        ),
+                                      );
+                                    },
+                                  );
+                                },
+                              ),
                             ),
-                          ),
-                        ],
-                      ))),
+                          ],
+                        ))),
       ),
       actions: [
         TextButton(
@@ -7378,18 +7843,12 @@ class _CloudArchiveMusicBrowserDialogState
 class CloudMusicStandaloneScreen extends StatelessWidget {
   final AppState appState;
 
-  const CloudMusicStandaloneScreen({
-    super.key,
-    required this.appState,
-  });
+  const CloudMusicStandaloneScreen({super.key, required this.appState});
 
   @override
   Widget build(BuildContext context) {
     final controller = CloudMusicController(appState: appState);
-    return CloudMusicHallBody(
-      controller: controller,
-      isStandalonePage: true,
-    );
+    return CloudMusicHallBody(controller: controller, isStandalonePage: true);
   }
 }
 
@@ -7491,9 +7950,10 @@ class CloudMusicBottomDockBar extends StatelessWidget {
           activeTrack,
           fallbackArtist: controller.mountNameFor(activeTrack),
         );
-        final durMs = controller.duration.inMilliseconds > 0
-            ? controller.duration.inMilliseconds
-            : 1;
+        final durMs =
+            controller.duration.inMilliseconds > 0
+                ? controller.duration.inMilliseconds
+                : 1;
         final posMs = controller.position.inMilliseconds.clamp(0, durMs);
         final progress = (posMs / durMs).clamp(0.0, 1.0);
         final lyricLine = controller.currentLyricLineText;
@@ -7579,25 +8039,26 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                             borderRadius: BorderRadius.circular(10),
                             child: Builder(
                               builder: (ctx) {
-                                final isFocused =
-                                    Focus.of(ctx).hasPrimaryFocus;
+                                final isFocused = Focus.of(ctx).hasPrimaryFocus;
                                 return Container(
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 6,
                                     vertical: 3,
                                   ),
                                   decoration: BoxDecoration(
-                                    color: isFocused
-                                        ? VideoPlatformTheme.accent
-                                            .withValues(alpha: 0.25)
-                                        : Colors.transparent,
+                                    color:
+                                        isFocused
+                                            ? VideoPlatformTheme.accent
+                                                .withValues(alpha: 0.25)
+                                            : Colors.transparent,
                                     borderRadius: BorderRadius.circular(10),
-                                    border: isFocused
-                                        ? Border.all(
-                                            color: const Color(0xFFFFE066),
-                                            width: 2.0,
-                                          )
-                                        : null,
+                                    border:
+                                        isFocused
+                                            ? Border.all(
+                                              color: const Color(0xFFFFE066),
+                                              width: 2.0,
+                                            )
+                                            : null,
                                   ),
                                   child: Row(
                                     children: [
@@ -7625,10 +8086,11 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                                                 style: TextStyle(
                                                   fontSize: 13,
                                                   fontWeight: FontWeight.w700,
-                                                  color: isFocused
-                                                      ? Colors.white
-                                                      : VideoPlatformTheme
-                                                          .textPrimary,
+                                                  color:
+                                                      isFocused
+                                                          ? Colors.white
+                                                          : VideoPlatformTheme
+                                                              .textPrimary,
                                                 ),
                                               )
                                             else
@@ -7637,38 +8099,40 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                                                   ConstrainedBox(
                                                     constraints:
                                                         const BoxConstraints(
-                                                      maxWidth: 115,
-                                                    ),
+                                                          maxWidth: 115,
+                                                        ),
                                                     child: Container(
-                                                      padding: const EdgeInsets
-                                                          .symmetric(
-                                                        horizontal: 5,
-                                                        vertical: 1.5,
-                                                      ),
+                                                      padding:
+                                                          const EdgeInsets.symmetric(
+                                                            horizontal: 5,
+                                                            vertical: 1.5,
+                                                          ),
                                                       decoration: BoxDecoration(
                                                         color:
                                                             VideoPlatformTheme
                                                                 .accent
                                                                 .withValues(
-                                                                    alpha:
-                                                                        0.18),
+                                                                  alpha: 0.18,
+                                                                ),
                                                         borderRadius:
-                                                            BorderRadius
-                                                                .circular(4),
+                                                            BorderRadius.circular(
+                                                              4,
+                                                            ),
                                                         border: Border.all(
                                                           color:
                                                               VideoPlatformTheme
                                                                   .accent
                                                                   .withValues(
-                                                                      alpha:
-                                                                          0.5),
+                                                                    alpha: 0.5,
+                                                                  ),
                                                         ),
                                                       ),
                                                       child: Text(
                                                         meta.qualityTag,
                                                         maxLines: 1,
-                                                        overflow: TextOverflow
-                                                            .ellipsis,
+                                                        overflow:
+                                                            TextOverflow
+                                                                .ellipsis,
                                                         style: TextStyle(
                                                           fontSize: 9.5,
                                                           fontWeight:
@@ -7691,10 +8155,11 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                                                         fontSize: 13,
                                                         fontWeight:
                                                             FontWeight.w700,
-                                                        color: isFocused
-                                                            ? Colors.white
-                                                            : VideoPlatformTheme
-                                                                .textPrimary,
+                                                        color:
+                                                            isFocused
+                                                                ? Colors.white
+                                                                : VideoPlatformTheme
+                                                                    .textPrimary,
                                                       ),
                                                     ),
                                                   ),
@@ -7713,14 +8178,17 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                                               overflow: TextOverflow.ellipsis,
                                               style: TextStyle(
                                                 fontSize: 11,
-                                                color: controller
-                                                        .errorText.isNotEmpty
-                                                    ? VideoPlatformTheme.danger
-                                                    : (lyricLine.isNotEmpty
+                                                color:
+                                                    controller
+                                                            .errorText
+                                                            .isNotEmpty
                                                         ? VideoPlatformTheme
-                                                            .accent
-                                                        : VideoPlatformTheme
-                                                            .textSecondary),
+                                                            .danger
+                                                        : (lyricLine.isNotEmpty
+                                                            ? VideoPlatformTheme
+                                                                .accent
+                                                            : VideoPlatformTheme
+                                                                .textSecondary),
                                               ),
                                             ),
                                           ],
@@ -7749,8 +8217,7 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                             customBorder: const CircleBorder(),
                             child: Builder(
                               builder: (ctx) {
-                                final isFocused =
-                                    Focus.of(ctx).hasPrimaryFocus;
+                                final isFocused = Focus.of(ctx).hasPrimaryFocus;
                                 return Container(
                                   width: size,
                                   height: size,
@@ -7762,12 +8229,13 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                                         VideoPlatformTheme.accentHover,
                                       ],
                                     ),
-                                    border: isFocused
-                                        ? Border.all(
-                                            color: const Color(0xFFFFE066),
-                                            width: 2.2,
-                                          )
-                                        : null,
+                                    border:
+                                        isFocused
+                                            ? Border.all(
+                                              color: const Color(0xFFFFE066),
+                                              width: 2.2,
+                                            )
+                                            : null,
                                     boxShadow: [
                                       BoxShadow(
                                         color: VideoPlatformTheme.accent
@@ -7776,21 +8244,22 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                                       ),
                                     ],
                                   ),
-                                  child: controller.isLoadingTrack
-                                      ? const Padding(
-                                          padding: EdgeInsets.all(9),
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 2,
+                                  child:
+                                      controller.isLoadingTrack
+                                          ? const Padding(
+                                            padding: EdgeInsets.all(9),
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                              color: Colors.white,
+                                            ),
+                                          )
+                                          : Icon(
+                                            controller.isPlaying
+                                                ? Icons.pause_rounded
+                                                : Icons.play_arrow_rounded,
                                             color: Colors.white,
+                                            size: size * 0.56,
                                           ),
-                                        )
-                                      : Icon(
-                                          controller.isPlaying
-                                              ? Icons.pause_rounded
-                                              : Icons.play_arrow_rounded,
-                                          color: Colors.white,
-                                          size: size * 0.56,
-                                        ),
                                 );
                               },
                             ),
@@ -7837,7 +8306,30 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                               color: VideoPlatformTheme.textPrimary,
                             ),
                           ),
-                          const SizedBox(width: 4),
+                          IconButton(
+                            tooltip: '开源在线音源',
+                            visualDensity: VisualDensity.compact,
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                              minWidth: 30,
+                              minHeight: 30,
+                            ),
+                            onPressed: () {
+                              showDialog<bool>(
+                                context: context,
+                                builder:
+                                    (_) => CloudOnlineMusicBrowserDialog(
+                                      controller: controller,
+                                    ),
+                              );
+                            },
+                            icon: Icon(
+                              Icons.public_rounded,
+                              size: 18,
+                              color: VideoPlatformTheme.success,
+                            ),
+                          ),
+                          const SizedBox(width: 2),
                           InkWell(
                             borderRadius: BorderRadius.circular(14),
                             onTap: onExpandFullscreen,
@@ -7898,10 +8390,7 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                     return Row(
                       children: [
                         // Zone 1 (Left): Track Metadata & Live Lyric
-                        Expanded(
-                          flex: 4,
-                          child: buildTrackInfoButton(),
-                        ),
+                        Expanded(flex: 4, child: buildTrackInfoButton()),
                         const SizedBox(width: 12),
 
                         // Zone 2 (Center): Core Transport Controls Capsule
@@ -7911,8 +8400,9 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                             vertical: 3,
                           ),
                           decoration: BoxDecoration(
-                            color: VideoPlatformTheme.bgCard
-                                .withValues(alpha: 0.72),
+                            color: VideoPlatformTheme.bgCard.withValues(
+                              alpha: 0.72,
+                            ),
                             borderRadius: BorderRadius.circular(24),
                             border: Border.all(
                               color: VideoPlatformTheme.borderSubtle,
@@ -7976,29 +8466,35 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                                             vertical: 4,
                                           ),
                                           decoration: BoxDecoration(
-                                            color: isFocused
-                                                ? VideoPlatformTheme.accent
-                                                    .withValues(alpha: 0.34)
-                                                : VideoPlatformTheme.bgHover,
-                                            borderRadius:
-                                                BorderRadius.circular(10),
-                                            border: isFocused
-                                                ? Border.all(
-                                                    color:
-                                                        const Color(0xFFFFE066),
-                                                    width: 1.8,
-                                                  )
-                                                : null,
+                                            color:
+                                                isFocused
+                                                    ? VideoPlatformTheme.accent
+                                                        .withValues(alpha: 0.34)
+                                                    : VideoPlatformTheme
+                                                        .bgHover,
+                                            borderRadius: BorderRadius.circular(
+                                              10,
+                                            ),
+                                            border:
+                                                isFocused
+                                                    ? Border.all(
+                                                      color: const Color(
+                                                        0xFFFFE066,
+                                                      ),
+                                                      width: 1.8,
+                                                    )
+                                                    : null,
                                           ),
                                           child: Text(
                                             '${controller.speed}x',
                                             style: TextStyle(
                                               fontSize: 11,
                                               fontWeight: FontWeight.w700,
-                                              color: isFocused
-                                                  ? Colors.white
-                                                  : VideoPlatformTheme
-                                                      .textPrimary,
+                                              color:
+                                                  isFocused
+                                                      ? Colors.white
+                                                      : VideoPlatformTheme
+                                                          .textPrimary,
                                             ),
                                           ),
                                         );
@@ -8012,62 +8508,111 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                         ),
                         const SizedBox(width: 12),
 
-                        // Zone 3 (Right): Time, Volume Control, Lyrics Hall Button & Close
+                        // Zone 3 (Right): Time, Volume Control, Online Sources, Lyrics Hall Button & Close
                         Expanded(
                           flex: 4,
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.end,
-                            children: [
-                              if (screenW >= 980) ...[
-                                Text(
-                                  '${formatDuration(controller.position)} / ${formatDuration(controller.duration)}',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontFeatures: const [
-                                      FontFeature.tabularFigures(),
-                                    ],
-                                    color: VideoPlatformTheme.textSecondary,
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerRight,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                mainAxisAlignment: MainAxisAlignment.end,
+                                children: [
+                                  if (screenW >= 1060) ...[
+                                    Text(
+                                      '${formatDuration(controller.position)} / ${formatDuration(controller.duration)}',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures(),
+                                        ],
+                                        color: VideoPlatformTheme.textSecondary,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                  ],
+                                  if (controller.player != null) ...[
+                                    PlayerVolumeControl(
+                                      player: controller.player!,
+                                      compact: true,
+                                      sliderWidth: screenW > 1320 ? 72 : 52,
+                                      showPercentage: screenW > 1360,
+                                      onVolumeChanged:
+                                          (v) => controller.setVolume(v),
+                                    ),
+                                    const SizedBox(width: 8),
+                                  ],
+                                  OutlinedButton.icon(
+                                    style: OutlinedButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 4,
+                                      ),
+                                    ),
+                                    onPressed: () {
+                                      showDialog<bool>(
+                                        context: context,
+                                        builder:
+                                            (_) =>
+                                                CloudOnlineMusicBrowserDialog(
+                                                  controller: controller,
+                                                ),
+                                      );
+                                    },
+                                    icon: Icon(
+                                      Icons.public_rounded,
+                                      size: 15,
+                                      color: VideoPlatformTheme.success,
+                                    ),
+                                    label: const Text(
+                                      '开源音源',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
                                   ),
-                                ),
-                                const SizedBox(width: 10),
-                              ],
-                              if (controller.player != null) ...[
-                                PlayerVolumeControl(
-                                  player: controller.player!,
-                                  compact: true,
-                                  sliderWidth: screenW > 1080 ? 72 : 52,
-                                  showPercentage: screenW > 1160,
-                                  onVolumeChanged: (v) =>
-                                      controller.setVolume(v),
-                                ),
-                                const SizedBox(width: 10),
-                              ],
-                              OutlinedButton.icon(
-                                onPressed: onExpandFullscreen,
-                                icon:
-                                    const Icon(Icons.lyrics_rounded, size: 15),
-                                label: Text(
-                                  screenW < 920
-                                      ? '歌词厅 (${controller.currentIndex + 1}/${controller.queue.length})'
-                                      : '黑胶歌词厅 (${controller.currentIndex + 1}/${controller.queue.length})',
-                                  style: const TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w700,
+                                  const SizedBox(width: 6),
+                                  OutlinedButton.icon(
+                                    style: OutlinedButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 4,
+                                      ),
+                                    ),
+                                    onPressed: onExpandFullscreen,
+                                    icon: const Icon(
+                                      Icons.lyrics_rounded,
+                                      size: 15,
+                                    ),
+                                    label: Text(
+                                      screenW < 960
+                                          ? '歌词厅 (${controller.currentIndex + 1}/${controller.queue.length})'
+                                          : '黑胶歌词厅 (${controller.currentIndex + 1}/${controller.queue.length})',
+                                      style: const TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
                                   ),
-                                ),
+                                  const SizedBox(width: 4),
+                                  IconButton(
+                                    tooltip: '停止并关闭音乐播放器',
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: controller.stopAndClose,
+                                    icon: Icon(
+                                      Icons.close_rounded,
+                                      size: 18,
+                                      color: VideoPlatformTheme.textMuted,
+                                    ),
+                                  ),
+                                ],
                               ),
-                              const SizedBox(width: 4),
-                              IconButton(
-                                tooltip: '停止并关闭音乐播放器',
-                                visualDensity: VisualDensity.compact,
-                                onPressed: controller.stopAndClose,
-                                icon: Icon(
-                                  Icons.close_rounded,
-                                  size: 18,
-                                  color: VideoPlatformTheme.textMuted,
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
                         ),
                       ],
@@ -8143,11 +8688,7 @@ class _MiniSpinningVinylAvatarState extends State<_MiniSpinningVinylAvatar>
         decoration: BoxDecoration(
           shape: BoxShape.circle,
           gradient: const RadialGradient(
-            colors: [
-              Color(0xFF27272A),
-              Color(0xFF09090B),
-              Color(0xFF18181B),
-            ],
+            colors: [Color(0xFF27272A), Color(0xFF09090B), Color(0xFF18181B)],
           ),
           border: Border.all(
             color: VideoPlatformTheme.accent.withValues(alpha: 0.6),
@@ -8162,11 +8703,7 @@ class _MiniSpinningVinylAvatarState extends State<_MiniSpinningVinylAvatar>
         ),
         child: Center(
           child: ClipOval(
-            child: SizedBox(
-              width: 26,
-              height: 26,
-              child: _buildCoverImage(),
-            ),
+            child: SizedBox(width: 26, height: 26, child: _buildCoverImage()),
           ),
         ),
       ),
@@ -8220,10 +8757,7 @@ class _MiniSpinningVinylAvatarState extends State<_MiniSpinningVinylAvatar>
 class CloudMusicFullscreenModal extends StatelessWidget {
   final CloudMusicController controller;
 
-  const CloudMusicFullscreenModal({
-    super.key,
-    required this.controller,
-  });
+  const CloudMusicFullscreenModal({super.key, required this.controller});
 
   @override
   Widget build(BuildContext context) {
@@ -8292,7 +8826,8 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
   final FocusNode _topPickerBtnFocusNode = FocusNode();
 
   int _rightTabIndex = 0; // Desktop right pane: 0 = 实时同步歌词, 1 = 播放队列
-  int _mobileViewIndex = 0; // Mobile 3-pane switcher: 0 = 黑胶唱盘, 1 = 同步歌词, 2 = 播放队列
+  int _mobileViewIndex =
+      0; // Mobile 3-pane switcher: 0 = 黑胶唱盘, 1 = 同步歌词, 2 = 播放队列
   int _queuePageIndex = 0;
   static const int _queuePageSize = 100;
   String _queueSearch = '';
@@ -8371,18 +8906,13 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
     super.dispose();
   }
 
-  Future<T?> _showHallOverlayDialog<T>({
-    required WidgetBuilder builder,
-  }) async {
+  Future<T?> _showHallOverlayDialog<T>({required WidgetBuilder builder}) async {
     _activeOverlayDialogCount++;
     if (_vinylController.isAnimating) {
       _vinylController.stop();
     }
     try {
-      return await showDialog<T>(
-        context: context,
-        builder: builder,
-      );
+      return await showDialog<T>(context: context, builder: builder);
     } finally {
       _activeOverlayDialogCount = math.max(0, _activeOverlayDialogCount - 1);
       if (_activeOverlayDialogCount == 0 && mounted) {
@@ -8403,10 +8933,11 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
 
   Future<void> _openQuickSearchDialog({String initialQuery = ''}) async {
     final switchedQueue = await _showHallOverlayDialog<bool>(
-      builder: (_) => CloudMusicQuickSearchDialog(
-        controller: _ctrl,
-        initialQuery: initialQuery,
-      ),
+      builder:
+          (_) => CloudMusicQuickSearchDialog(
+            controller: _ctrl,
+            initialQuery: initialQuery,
+          ),
     );
     if (switchedQueue == true && mounted) {
       _showPlaylistQueue();
@@ -8431,11 +8962,12 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
       Navigator.of(managerContext).pop();
     }
     final created = await _showHallOverlayDialog<bool>(
-      builder: (_) => CloudMusicSmartPlaylistDialog(
-        controller: _ctrl,
-        initialTab: initialTab,
-        initialSources: initialSources,
-      ),
+      builder:
+          (_) => CloudMusicSmartPlaylistDialog(
+            controller: _ctrl,
+            initialTab: initialTab,
+            initialSources: initialSources,
+          ),
     );
     if (created == true && mounted) {
       _showPlaylistQueue();
@@ -8575,8 +9107,10 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   SizedBox(
                     width: double.infinity,
                     child: FilledButton.icon(
-                      onPressed: () =>
-                          _promptCreatePlaylist(managerContext: managerContext),
+                      onPressed:
+                          () => _promptCreatePlaylist(
+                            managerContext: managerContext,
+                          ),
                       icon: const Icon(Icons.add_rounded),
                       label: const Text('新建列表'),
                     ),
@@ -8586,10 +9120,11 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     children: [
                       Expanded(
                         child: OutlinedButton.icon(
-                          onPressed: () => _openSmartPlaylistDialog(
-                            initialTab: 0,
-                            managerContext: managerContext,
-                          ),
+                          onPressed:
+                              () => _openSmartPlaylistDialog(
+                                initialTab: 0,
+                                managerContext: managerContext,
+                              ),
                           icon: const Icon(
                             Icons.manage_search_rounded,
                             size: 16,
@@ -8603,10 +9138,11 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                       const SizedBox(width: 8),
                       Expanded(
                         child: OutlinedButton.icon(
-                          onPressed: () => _openSmartPlaylistDialog(
-                            initialTab: 1,
-                            managerContext: managerContext,
-                          ),
+                          onPressed:
+                              () => _openSmartPlaylistDialog(
+                                initialTab: 1,
+                                managerContext: managerContext,
+                              ),
                           icon: const Icon(
                             Icons.auto_awesome_rounded,
                             size: 16,
@@ -8793,19 +9329,21 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
             return _cachedBackgroundChildWhileDialogOpen!;
           }
           final track = _ctrl.currentTrack;
-          final meta = track != null
-              ? CloudMusicController.parseTrackMetadata(
-                  track,
-                  fallbackArtist: _ctrl.mountNameFor(track),
-                )
-              : (
-                  title: '流光 Hi-Fi 云端音乐播放器',
-                  artist: '支持 115 · AList · WebDAV · 压缩包直读',
-                  qualityTag: 'Hi-Fi',
-                );
-          final durMs = _ctrl.duration.inMilliseconds > 0
-              ? _ctrl.duration.inMilliseconds
-              : 1;
+          final meta =
+              track != null
+                  ? CloudMusicController.parseTrackMetadata(
+                    track,
+                    fallbackArtist: _ctrl.mountNameFor(track),
+                  )
+                  : (
+                    title: '流光 Hi-Fi 云端音乐播放器',
+                    artist: '支持 115 · AList · WebDAV · 压缩包直读',
+                    qualityTag: 'Hi-Fi',
+                  );
+          final durMs =
+              _ctrl.duration.inMilliseconds > 0
+                  ? _ctrl.duration.inMilliseconds
+                  : 1;
           final posMs = _ctrl.position.inMilliseconds.clamp(0, durMs);
           final progress = (posMs / durMs).clamp(0.0, 1.0);
           final mqSize = MediaQuery.sizeOf(context);
@@ -8815,7 +9353,8 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
               !isWide &&
               (_mobileViewIndex == 2 ||
                   (track == null && _ctrl.activePlaylist != null));
-          final queueKeyboardVisible = showMobileQueue &&
+          final queueKeyboardVisible =
+              showMobileQueue &&
               (MediaQuery.viewInsetsOf(context).bottom > 0 ||
                   View.of(context).viewInsets.bottom > 0);
 
@@ -8825,14 +9364,15 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
           } else if (showMobileQueue) {
             content = _buildMobilePlaylistQueue();
           } else if (track == null) {
-            content = _ctrl.activePlaylist == null
-                ? _buildEmptyStandaloneLauncherBody(isWide: isWide)
-                : Center(
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.all(20),
-                      child: _buildEmptyPlaylistState(showName: true),
-                    ),
-                  );
+            content =
+                _ctrl.activePlaylist == null
+                    ? _buildEmptyStandaloneLauncherBody(isWide: isWide)
+                    : Center(
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.all(20),
+                        child: _buildEmptyPlaylistState(showName: true),
+                      ),
+                    );
           } else if (isWide) {
             content = Row(
               children: [
@@ -8869,7 +9409,10 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                         _buildSavedMusicFoldersStrip(isWide: isWide),
                       if (!isWide && track != null && !_ctrl.isScanningFolders)
                         _buildMobileThreePaneSwitcherBar(),
-                      Divider(height: 1, color: VideoPlatformTheme.borderSubtle),
+                      Divider(
+                        height: 1,
+                        color: VideoPlatformTheme.borderSubtle,
+                      ),
                       Expanded(child: content),
                       if (track != null && !queueKeyboardVisible) ...[
                         Divider(
@@ -8883,17 +9426,14 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   // Right-edge vertical swipe gesture zone for volume adjustment on mobile / touch screens
                   if (!isWide && track != null && !queueKeyboardVisible)
                     _buildRightEdgeVolumeGestureZone(),
-                  if (_showGestureVolumeHud)
-                    _buildGestureVolumeHudOverlay(),
+                  if (_showGestureVolumeHud) _buildGestureVolumeHudOverlay(),
                   // Floating movable / hideable / closable real-time speed tag on Music Hall modal
                   if (!widget.isStandalonePage)
                     Positioned(
                       top: isWide ? 56 : null,
                       bottom: isWide ? null : 96,
                       right: 14,
-                      child: const GlobalFloatingSpeedBadge(
-                        compact: true,
-                      ),
+                      child: const GlobalFloatingSpeedBadge(compact: true),
                     ),
                 ],
               ),
@@ -8984,9 +9524,12 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     widthFactor: 1.0,
                     child: Container(
                       decoration: BoxDecoration(
-                        color: _isDraggingRightEdgeVolume
-                            ? VideoPlatformTheme.accentHover
-                            : VideoPlatformTheme.accent.withValues(alpha: 0.55),
+                        color:
+                            _isDraggingRightEdgeVolume
+                                ? VideoPlatformTheme.accentHover
+                                : VideoPlatformTheme.accent.withValues(
+                                  alpha: 0.55,
+                                ),
                         borderRadius: BorderRadius.circular(4),
                       ),
                     ),
@@ -9002,9 +9545,10 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
 
   Widget _buildGestureVolumeHudOverlay() {
     final vol = _ctrl.volume.round().clamp(0, 100);
-    final IconData icon = vol <= 0
-        ? Icons.volume_off_rounded
-        : (vol < 50 ? Icons.volume_down_rounded : Icons.volume_up_rounded);
+    final IconData icon =
+        vol <= 0
+            ? Icons.volume_off_rounded
+            : (vol < 50 ? Icons.volume_down_rounded : Icons.volume_up_rounded);
     return Positioned.fill(
       child: IgnorePointer(
         child: Center(
@@ -9031,9 +9575,10 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 Icon(
                   icon,
                   size: 28,
-                  color: vol <= 0
-                      ? VideoPlatformTheme.danger
-                      : VideoPlatformTheme.accentHover,
+                  color:
+                      vol <= 0
+                          ? VideoPlatformTheme.danger
+                          : VideoPlatformTheme.accentHover,
                 ),
                 const SizedBox(height: 8),
                 Text(
@@ -9101,20 +9646,24 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                           duration: const Duration(milliseconds: 180),
                           padding: const EdgeInsets.symmetric(vertical: 6),
                           decoration: BoxDecoration(
-                            color: isFocused
-                                ? VideoPlatformTheme.accent
-                                    .withValues(alpha: 0.34)
-                                : (isSelected
-                                    ? VideoPlatformTheme.accent
-                                        .withValues(alpha: 0.2)
-                                    : VideoPlatformTheme.bgCard),
+                            color:
+                                isFocused
+                                    ? VideoPlatformTheme.accent.withValues(
+                                      alpha: 0.34,
+                                    )
+                                    : (isSelected
+                                        ? VideoPlatformTheme.accent.withValues(
+                                          alpha: 0.2,
+                                        )
+                                        : VideoPlatformTheme.bgCard),
                             borderRadius: BorderRadius.circular(16),
                             border: Border.all(
-                              color: isFocused
-                                  ? const Color(0xFFFFE066)
-                                  : (isSelected
-                                      ? VideoPlatformTheme.accent
-                                      : VideoPlatformTheme.borderSubtle),
+                              color:
+                                  isFocused
+                                      ? const Color(0xFFFFE066)
+                                      : (isSelected
+                                          ? VideoPlatformTheme.accent
+                                          : VideoPlatformTheme.borderSubtle),
                               width: isFocused ? 2.2 : 1.0,
                             ),
                           ),
@@ -9124,11 +9673,12 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                               Icon(
                                 items[i].$2,
                                 size: 14,
-                                color: isFocused
-                                    ? Colors.white
-                                    : (isSelected
-                                        ? VideoPlatformTheme.accent
-                                        : VideoPlatformTheme.textSecondary),
+                                color:
+                                    isFocused
+                                        ? Colors.white
+                                        : (isSelected
+                                            ? VideoPlatformTheme.accent
+                                            : VideoPlatformTheme.textSecondary),
                               ),
                               const SizedBox(width: 4),
                               Flexible(
@@ -9138,14 +9688,17 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                     fontSize: 11.5,
-                                    fontWeight: (isSelected || isFocused)
-                                        ? FontWeight.w700
-                                        : FontWeight.w500,
-                                    color: isFocused
-                                        ? Colors.white
-                                        : (isSelected
-                                            ? VideoPlatformTheme.accent
-                                            : VideoPlatformTheme.textSecondary),
+                                    fontWeight:
+                                        (isSelected || isFocused)
+                                            ? FontWeight.w700
+                                            : FontWeight.w500,
+                                    color:
+                                        isFocused
+                                            ? Colors.white
+                                            : (isSelected
+                                                ? VideoPlatformTheme.accent
+                                                : VideoPlatformTheme
+                                                    .textSecondary),
                                   ),
                                 ),
                               ),
@@ -9179,17 +9732,15 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
         final discSize = (availH * 0.44).clamp(120.0, 210.0);
         final activeLyricIdx = _ctrl.activeLyricIndex;
         final currentLyric = _ctrl.currentLyricLineText;
-        final nextLyric = (activeLyricIdx >= 0 &&
-                activeLyricIdx + 1 < _ctrl.lyrics.length)
-            ? _ctrl.lyrics[activeLyricIdx + 1].text
-            : '';
+        final nextLyric =
+            (activeLyricIdx >= 0 && activeLyricIdx + 1 < _ctrl.lyrics.length)
+                ? _ctrl.lyrics[activeLyricIdx + 1].text
+                : '';
 
         return SingleChildScrollView(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
           child: ConstrainedBox(
-            constraints: BoxConstraints(
-              minHeight: math.max(0.0, availH - 20),
-            ),
+            constraints: BoxConstraints(minHeight: math.max(0.0, availH - 20)),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
@@ -9236,8 +9787,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                   ],
                                 ),
                                 border: Border.all(
-                                  color: VideoPlatformTheme.accent
-                                      .withValues(alpha: 0.45),
+                                  color: VideoPlatformTheme.accent.withValues(
+                                    alpha: 0.45,
+                                  ),
                                   width: 2.5,
                                 ),
                                 boxShadow: [
@@ -9257,8 +9809,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                       decoration: BoxDecoration(
                                         shape: BoxShape.circle,
                                         border: Border.all(
-                                          color:
-                                              Colors.white.withValues(alpha: 0.06),
+                                          color: Colors.white.withValues(
+                                            alpha: 0.06,
+                                          ),
                                           width: 1,
                                         ),
                                       ),
@@ -9341,7 +9894,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     decoration: BoxDecoration(
                       color: VideoPlatformTheme.bgCard.withValues(alpha: 0.75),
                       borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: VideoPlatformTheme.borderSubtle),
+                      border: Border.all(
+                        color: VideoPlatformTheme.borderSubtle,
+                      ),
                     ),
                     child: Column(
                       children: [
@@ -9357,9 +9912,10 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                           style: TextStyle(
                             fontSize: 13.5,
                             fontWeight: FontWeight.w700,
-                            color: currentLyric.isNotEmpty
-                                ? VideoPlatformTheme.accent
-                                : VideoPlatformTheme.textSecondary,
+                            color:
+                                currentLyric.isNotEmpty
+                                    ? VideoPlatformTheme.accent
+                                    : VideoPlatformTheme.textSecondary,
                           ),
                         ),
                         if (nextLyric.isNotEmpty) ...[
@@ -9535,8 +10091,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
             const SizedBox(width: 8),
             FilledButton.tonalIcon(
               style: FilledButton.styleFrom(
-                backgroundColor:
-                    VideoPlatformTheme.accent.withValues(alpha: 0.22),
+                backgroundColor: VideoPlatformTheme.accent.withValues(
+                  alpha: 0.22,
+                ),
                 foregroundColor: VideoPlatformTheme.accent,
                 side: BorderSide(
                   color: VideoPlatformTheme.accent.withValues(alpha: 0.65),
@@ -9552,8 +10109,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
             const SizedBox(width: 8),
             FilledButton.tonalIcon(
               style: FilledButton.styleFrom(
-                backgroundColor:
-                    VideoPlatformTheme.success.withValues(alpha: 0.18),
+                backgroundColor: VideoPlatformTheme.success.withValues(
+                  alpha: 0.18,
+                ),
                 foregroundColor: VideoPlatformTheme.success,
                 side: BorderSide(
                   color: VideoPlatformTheme.success.withValues(alpha: 0.58),
@@ -9662,8 +10220,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   side: BorderSide(
                     color: VideoPlatformTheme.danger.withValues(alpha: 0.55),
                   ),
-                  backgroundColor:
-                      VideoPlatformTheme.danger.withValues(alpha: 0.10),
+                  backgroundColor: VideoPlatformTheme.danger.withValues(
+                    alpha: 0.10,
+                  ),
                 ),
                 icon: const Icon(Icons.power_settings_new_rounded, size: 15),
                 label: Text(
@@ -9689,9 +10248,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
       padding: EdgeInsets.symmetric(horizontal: isWide ? 18 : 12),
       decoration: BoxDecoration(
         color: VideoPlatformTheme.bgCard.withValues(alpha: 0.6),
-        border: Border(
-          top: BorderSide(color: VideoPlatformTheme.borderSubtle),
-        ),
+        border: Border(top: BorderSide(color: VideoPlatformTheme.borderSubtle)),
       ),
       child: Row(
         children: [
@@ -9725,11 +10282,12 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                           onFocusChange: (_) {
                             if (plCtx.mounted) setPlState(() {});
                           },
-                          onTap: () => _ctrl.switchAndPlayPlaylist(
-                            pl.id,
-                            autoPlay: true,
-                            shuffle: false,
-                          ),
+                          onTap:
+                              () => _ctrl.switchAndPlayPlaylist(
+                                pl.id,
+                                autoPlay: true,
+                                shuffle: false,
+                              ),
                           onLongPress: _openPlaylistManagerDialog,
                           child: Builder(
                             builder: (ctx) {
@@ -9740,19 +10298,22 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                   vertical: 4,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: isFocused
-                                      ? VideoPlatformTheme.accent
-                                      : (isActive
+                                  color:
+                                      isFocused
                                           ? VideoPlatformTheme.accent
-                                              .withValues(alpha: 0.22)
-                                          : VideoPlatformTheme.bgCard),
+                                          : (isActive
+                                              ? VideoPlatformTheme.accent
+                                                  .withValues(alpha: 0.22)
+                                              : VideoPlatformTheme.bgCard),
                                   borderRadius: BorderRadius.circular(14),
                                   border: Border.all(
-                                    color: isFocused
-                                        ? const Color(0xFFFFE066)
-                                        : (isActive
-                                            ? VideoPlatformTheme.accent
-                                            : VideoPlatformTheme.borderSubtle),
+                                    color:
+                                        isFocused
+                                            ? const Color(0xFFFFE066)
+                                            : (isActive
+                                                ? VideoPlatformTheme.accent
+                                                : VideoPlatformTheme
+                                                    .borderSubtle),
                                     width: isFocused ? 2.2 : 1.0,
                                   ),
                                 ),
@@ -9764,12 +10325,13 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                           ? Icons.push_pin_rounded
                                           : Icons.queue_music_rounded,
                                       size: 13,
-                                      color: isFocused
-                                          ? Colors.white
-                                          : (isActive
-                                              ? VideoPlatformTheme.accent
-                                              : VideoPlatformTheme
-                                                  .textSecondary),
+                                      color:
+                                          isFocused
+                                              ? Colors.white
+                                              : (isActive
+                                                  ? VideoPlatformTheme.accent
+                                                  : VideoPlatformTheme
+                                                      .textSecondary),
                                     ),
                                     const SizedBox(width: 4),
                                     Text(
@@ -9777,15 +10339,17 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                       style: TextStyle(
                                         fontSize: 11.5,
                                         height: 1.2,
-                                        fontWeight: (isActive || isFocused)
-                                            ? FontWeight.w700
-                                            : FontWeight.w500,
-                                        color: isFocused
-                                            ? Colors.white
-                                            : (isActive
-                                                ? VideoPlatformTheme.accent
-                                                : VideoPlatformTheme
-                                                    .textPrimary),
+                                        fontWeight:
+                                            (isActive || isFocused)
+                                                ? FontWeight.w700
+                                                : FontWeight.w500,
+                                        color:
+                                            isFocused
+                                                ? Colors.white
+                                                : (isActive
+                                                    ? VideoPlatformTheme.accent
+                                                    : VideoPlatformTheme
+                                                        .textPrimary),
                                       ),
                                     ),
                                   ],
@@ -9846,16 +10410,18 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                   vertical: 4,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: isFocused
-                                      ? VideoPlatformTheme.accent
-                                      : VideoPlatformTheme.accent
-                                          .withValues(alpha: 0.18),
+                                  color:
+                                      isFocused
+                                          ? VideoPlatformTheme.accent
+                                          : VideoPlatformTheme.accent
+                                              .withValues(alpha: 0.18),
                                   borderRadius: BorderRadius.circular(14),
                                   border: Border.all(
-                                    color: isFocused
-                                        ? const Color(0xFFFFE066)
-                                        : VideoPlatformTheme.accent
-                                            .withValues(alpha: 0.5),
+                                    color:
+                                        isFocused
+                                            ? const Color(0xFFFFE066)
+                                            : VideoPlatformTheme.accent
+                                                .withValues(alpha: 0.5),
                                     width: isFocused ? 2.2 : 1.0,
                                   ),
                                 ),
@@ -9865,9 +10431,10 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                     Icon(
                                       Icons.shuffle_rounded,
                                       size: 13,
-                                      color: isFocused
-                                          ? Colors.white
-                                          : VideoPlatformTheme.accent,
+                                      color:
+                                          isFocused
+                                              ? Colors.white
+                                              : VideoPlatformTheme.accent,
                                     ),
                                     const SizedBox(width: 4),
                                     Text(
@@ -9876,9 +10443,10 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                         fontSize: 11,
                                         height: 1.2,
                                         fontWeight: FontWeight.w700,
-                                        color: isFocused
-                                            ? Colors.white
-                                            : VideoPlatformTheme.accent,
+                                        color:
+                                            isFocused
+                                                ? Colors.white
+                                                : VideoPlatformTheme.accent,
                                       ),
                                     ),
                                   ],
@@ -9900,31 +10468,33 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                             onFocusChange: (_) {
                               if (svCtx.mounted) setSvState(() {});
                             },
-                            onTap: () => _ctrl.scanAndPlayFoldersOrArchives(
-                              sources: [item],
-                              shuffle: true,
-                            ),
-                            onLongPress: () =>
-                                _ctrl.addOrToggleSavedMusicFolder(item),
+                            onTap:
+                                () => _ctrl.scanAndPlayFoldersOrArchives(
+                                  sources: [item],
+                                  shuffle: true,
+                                ),
+                            onLongPress:
+                                () => _ctrl.addOrToggleSavedMusicFolder(item),
                             child: Builder(
                               builder: (ctx) {
-                                final isFocused =
-                                    Focus.of(ctx).hasPrimaryFocus;
+                                final isFocused = Focus.of(ctx).hasPrimaryFocus;
                                 return Container(
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 9,
                                     vertical: 4,
                                   ),
                                   decoration: BoxDecoration(
-                                    color: isFocused
-                                        ? VideoPlatformTheme.accent
-                                            .withValues(alpha: 0.34)
-                                        : VideoPlatformTheme.bgCard,
+                                    color:
+                                        isFocused
+                                            ? VideoPlatformTheme.accent
+                                                .withValues(alpha: 0.34)
+                                            : VideoPlatformTheme.bgCard,
                                     borderRadius: BorderRadius.circular(14),
                                     border: Border.all(
-                                      color: isFocused
-                                          ? const Color(0xFFFFE066)
-                                          : VideoPlatformTheme.borderSubtle,
+                                      color:
+                                          isFocused
+                                              ? const Color(0xFFFFE066)
+                                              : VideoPlatformTheme.borderSubtle,
                                       width: isFocused ? 2.2 : 1.0,
                                     ),
                                   ),
@@ -9936,11 +10506,14 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                             ? Icons.folder_zip_rounded
                                             : Icons.folder_special_rounded,
                                         size: 13,
-                                        color: isFocused
-                                            ? Colors.white
-                                            : (item.isArchive
-                                                ? VideoPlatformTheme.badgeHot
-                                                : VideoPlatformTheme.warning),
+                                        color:
+                                            isFocused
+                                                ? Colors.white
+                                                : (item.isArchive
+                                                    ? VideoPlatformTheme
+                                                        .badgeHot
+                                                    : VideoPlatformTheme
+                                                        .warning),
                                       ),
                                       const SizedBox(width: 5),
                                       Text(
@@ -9948,12 +10521,15 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                         style: TextStyle(
                                           fontSize: 11.5,
                                           height: 1.2,
-                                          fontWeight: isFocused
-                                              ? FontWeight.w700
-                                              : FontWeight.w500,
-                                          color: isFocused
-                                              ? Colors.white
-                                              : VideoPlatformTheme.textPrimary,
+                                          fontWeight:
+                                              isFocused
+                                                  ? FontWeight.w700
+                                                  : FontWeight.w500,
+                                          color:
+                                              isFocused
+                                                  ? Colors.white
+                                                  : VideoPlatformTheme
+                                                      .textPrimary,
                                         ),
                                       ),
                                     ],
@@ -10040,7 +10616,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     ],
                   ),
                   border: Border.all(
-                    color: VideoPlatformTheme.accentHover.withValues(alpha: 0.6),
+                    color: VideoPlatformTheme.accentHover.withValues(
+                      alpha: 0.6,
+                    ),
                     width: 2,
                   ),
                   boxShadow: [
@@ -10115,11 +10693,14 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   FilledButton.tonalIcon(
                     style: FilledButton.styleFrom(
                       minimumSize: const Size(160, 40),
-                      backgroundColor:
-                          VideoPlatformTheme.accent.withValues(alpha: 0.22),
+                      backgroundColor: VideoPlatformTheme.accent.withValues(
+                        alpha: 0.22,
+                      ),
                       foregroundColor: VideoPlatformTheme.accent,
                       side: BorderSide(
-                        color: VideoPlatformTheme.accent.withValues(alpha: 0.65),
+                        color: VideoPlatformTheme.accent.withValues(
+                          alpha: 0.65,
+                        ),
                       ),
                       padding: const EdgeInsets.symmetric(
                         horizontal: 18,
@@ -10140,11 +10721,14 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   FilledButton.tonalIcon(
                     style: FilledButton.styleFrom(
                       minimumSize: const Size(160, 40),
-                      backgroundColor:
-                          VideoPlatformTheme.success.withValues(alpha: 0.18),
+                      backgroundColor: VideoPlatformTheme.success.withValues(
+                        alpha: 0.18,
+                      ),
                       foregroundColor: VideoPlatformTheme.success,
                       side: BorderSide(
-                        color: VideoPlatformTheme.success.withValues(alpha: 0.6),
+                        color: VideoPlatformTheme.success.withValues(
+                          alpha: 0.6,
+                        ),
                       ),
                       padding: const EdgeInsets.symmetric(
                         horizontal: 18,
@@ -10261,9 +10845,8 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
   }) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final availH = constraints.maxHeight.isFinite
-            ? constraints.maxHeight
-            : 480.0;
+        final availH =
+            constraints.maxHeight.isFinite ? constraints.maxHeight : 480.0;
         final maxDisc = compact ? 155.0 : 270.0;
         final discSize = (availH * 0.52).clamp(110.0, maxDisc);
         return SingleChildScrollView(
@@ -10316,8 +10899,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                 ],
                               ),
                               border: Border.all(
-                                color: VideoPlatformTheme.accent
-                                    .withValues(alpha: 0.45),
+                                color: VideoPlatformTheme.accent.withValues(
+                                  alpha: 0.45,
+                                ),
                                 width: 3,
                               ),
                               boxShadow: [
@@ -10337,8 +10921,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                     decoration: BoxDecoration(
                                       shape: BoxShape.circle,
                                       border: Border.all(
-                                        color:
-                                            Colors.white.withValues(alpha: 0.06),
+                                        color: Colors.white.withValues(
+                                          alpha: 0.06,
+                                        ),
                                         width: 1,
                                       ),
                                     ),
@@ -10456,7 +11041,8 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
       }
       return Image.network(
         url,
-        headers: _ctrl.coverImageHeaders.isEmpty ? null : _ctrl.coverImageHeaders,
+        headers:
+            _ctrl.coverImageHeaders.isEmpty ? null : _ctrl.coverImageHeaders,
         fit: BoxFit.cover,
         errorBuilder: (_, __, ___) => _defaultAlbumArt(),
       );
@@ -10478,11 +11064,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
         ),
       ),
       child: const Center(
-        child: Icon(
-          Icons.music_note_rounded,
-          size: 46,
-          color: Colors.white,
-        ),
+        child: Icon(Icons.music_note_rounded, size: 46, color: Colors.white),
       ),
     );
   }
@@ -10560,21 +11142,27 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
             builder: (ctx) {
               final isFocused = Focus.of(ctx).hasPrimaryFocus;
               return Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 7,
+                ),
                 decoration: BoxDecoration(
-                  color: isFocused
-                      ? VideoPlatformTheme.accent.withValues(alpha: 0.34)
-                      : (selected
-                          ? VideoPlatformTheme.accent.withValues(alpha: 0.22)
-                          : VideoPlatformTheme.bgCard),
+                  color:
+                      isFocused
+                          ? VideoPlatformTheme.accent.withValues(alpha: 0.34)
+                          : (selected
+                              ? VideoPlatformTheme.accent.withValues(
+                                alpha: 0.22,
+                              )
+                              : VideoPlatformTheme.bgCard),
                   borderRadius: BorderRadius.circular(18),
                   border: Border.all(
-                    color: isFocused
-                        ? const Color(0xFFFFE066)
-                        : (selected
-                            ? VideoPlatformTheme.accent
-                            : VideoPlatformTheme.borderSubtle),
+                    color:
+                        isFocused
+                            ? const Color(0xFFFFE066)
+                            : (selected
+                                ? VideoPlatformTheme.accent
+                                : VideoPlatformTheme.borderSubtle),
                     width: isFocused ? 2.2 : 1.0,
                   ),
                 ),
@@ -10584,11 +11172,12 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     Icon(
                       icon,
                       size: 16,
-                      color: isFocused
-                          ? Colors.white
-                          : (selected
-                              ? VideoPlatformTheme.accent
-                              : VideoPlatformTheme.textSecondary),
+                      color:
+                          isFocused
+                              ? Colors.white
+                              : (selected
+                                  ? VideoPlatformTheme.accent
+                                  : VideoPlatformTheme.textSecondary),
                     ),
                     const SizedBox(width: 6),
                     Text(
@@ -10596,14 +11185,16 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                       style: TextStyle(
                         fontSize: 12.5,
                         height: 1.2,
-                        fontWeight: (selected || isFocused)
-                            ? FontWeight.w700
-                            : FontWeight.w500,
-                        color: isFocused
-                            ? Colors.white
-                            : (selected
-                                ? VideoPlatformTheme.accent
-                                : VideoPlatformTheme.textSecondary),
+                        fontWeight:
+                            (selected || isFocused)
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                        color:
+                            isFocused
+                                ? Colors.white
+                                : (selected
+                                    ? VideoPlatformTheme.accent
+                                    : VideoPlatformTheme.textSecondary),
                       ),
                     ),
                   ],
@@ -10672,10 +11263,11 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
               ),
               const SizedBox(height: 16),
               OutlinedButton.icon(
-                onPressed: () => setState(() {
-                  _rightTabIndex = 1;
-                  _mobileViewIndex = 2;
-                }),
+                onPressed:
+                    () => setState(() {
+                      _rightTabIndex = 1;
+                      _mobileViewIndex = 2;
+                    }),
                 icon: const Icon(Icons.queue_music_rounded, size: 16),
                 label: Text('查看当前播放队列 (${_ctrl.queue.length} 首)'),
               ),
@@ -10700,9 +11292,10 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
             duration: const Duration(milliseconds: 220),
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             decoration: BoxDecoration(
-              color: isActive
-                  ? VideoPlatformTheme.accent.withValues(alpha: 0.14)
-                  : Colors.transparent,
+              color:
+                  isActive
+                      ? VideoPlatformTheme.accent.withValues(alpha: 0.14)
+                      : Colors.transparent,
               borderRadius: BorderRadius.circular(8),
             ),
             child: Row(
@@ -10712,9 +11305,10 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   style: TextStyle(
                     fontSize: 11,
                     fontFeatures: const [FontFeature.tabularFigures()],
-                    color: isActive
-                        ? VideoPlatformTheme.accent
-                        : VideoPlatformTheme.textMuted,
+                    color:
+                        isActive
+                            ? VideoPlatformTheme.accent
+                            : VideoPlatformTheme.textMuted,
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -10724,20 +11318,22 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       fontSize: isActive ? 16.5 : 13.5,
-                      fontWeight:
-                          isActive ? FontWeight.w800 : FontWeight.w400,
-                      color: isActive
-                          ? VideoPlatformTheme.accent
-                          : VideoPlatformTheme.textSecondary,
-                      shadows: isActive
-                          ? [
-                              Shadow(
-                                color: VideoPlatformTheme.accent
-                                    .withValues(alpha: 0.45),
-                                blurRadius: 12,
-                              ),
-                            ]
-                          : null,
+                      fontWeight: isActive ? FontWeight.w800 : FontWeight.w400,
+                      color:
+                          isActive
+                              ? VideoPlatformTheme.accent
+                              : VideoPlatformTheme.textSecondary,
+                      shadows:
+                          isActive
+                              ? [
+                                Shadow(
+                                  color: VideoPlatformTheme.accent.withValues(
+                                    alpha: 0.45,
+                                  ),
+                                  blurRadius: 12,
+                                ),
+                              ]
+                              : null,
                     ),
                   ),
                 ),
@@ -10849,26 +11445,27 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                       count == 0
                           ? _buildEmptyPlaylistState()
                           : Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const Text('未找到匹配的歌曲'),
-                                if (_queueSearch.trim().isNotEmpty) ...[
-                                  const SizedBox(height: 12),
-                                  FilledButton.tonalIcon(
-                                    onPressed: () => _openQuickSearchDialog(
-                                      initialQuery: _queueSearch.trim(),
-                                    ),
-                                    icon: const Icon(
-                                      Icons.bolt_rounded,
-                                      size: 16,
-                                    ),
-                                    label: Text(
-                                      '去云端快速搜索「${_queueSearch.trim()}」',
-                                    ),
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Text('未找到匹配的歌曲'),
+                              if (_queueSearch.trim().isNotEmpty) ...[
+                                const SizedBox(height: 12),
+                                FilledButton.tonalIcon(
+                                  onPressed:
+                                      () => _openQuickSearchDialog(
+                                        initialQuery: _queueSearch.trim(),
+                                      ),
+                                  icon: const Icon(
+                                    Icons.bolt_rounded,
+                                    size: 16,
                                   ),
-                                ],
+                                  label: Text(
+                                    '去云端快速搜索「${_queueSearch.trim()}」',
+                                  ),
+                                ),
                               ],
-                            ),
+                            ],
+                          ),
                 ),
               ),
             )
@@ -10877,10 +11474,11 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
               padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
               sliver: SliverList.builder(
                 itemCount: items.length,
-                itemBuilder: (_, index) => Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: _buildQueueTrackCard(items[index], compact: true),
-                ),
+                itemBuilder:
+                    (_, index) => Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: _buildQueueTrackCard(items[index], compact: true),
+                    ),
               ),
             ),
         ],
@@ -10923,13 +11521,17 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
   Widget _buildPlaylistQueueView() {
     final allMatching = _matchingQueueTracks();
     final totalCount = allMatching.length;
-    final pageCount = math.max(1, (totalCount + _queuePageSize - 1) ~/ _queuePageSize);
+    final pageCount = math.max(
+      1,
+      (totalCount + _queuePageSize - 1) ~/ _queuePageSize,
+    );
     final safePage = _queuePageIndex.clamp(0, pageCount - 1);
     final pageStart = safePage * _queuePageSize;
     final pageEnd = math.min(totalCount, pageStart + _queuePageSize);
-    final pageItems = pageStart < pageEnd
-        ? allMatching.sublist(pageStart, pageEnd)
-        : const <({int index, FileEntry entry})>[];
+    final pageItems =
+        pageStart < pageEnd
+            ? allMatching.sublist(pageStart, pageEnd)
+            : const <({int index, FileEntry entry})>[];
 
     return Column(
       children: [
@@ -10942,29 +11544,35 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   height: 36,
                   child: TextField(
                     controller: _queueFilterCtrl,
-                    onChanged: (v) => setState(() {
-                      _queueSearch = v;
-                      _queuePageIndex = 0;
-                    }),
+                    onChanged:
+                        (v) => setState(() {
+                          _queueSearch = v;
+                          _queuePageIndex = 0;
+                        }),
                     style: const TextStyle(fontSize: 13),
                     decoration: InputDecoration(
                       hintText: '在播放队列中搜索歌曲...',
                       prefixIcon: const Icon(Icons.search_rounded, size: 17),
-                      suffixIcon: _queueSearch.isNotEmpty
-                          ? IconButton(
-                              icon: const Icon(Icons.clear_rounded, size: 15),
-                              onPressed: () {
-                                _queueFilterCtrl.clear();
-                                setState(() {
-                                  _queueSearch = '';
-                                  _queuePageIndex = _ctrl.currentIndex >= 0
-                                      ? _ctrl.currentIndex ~/ _queuePageSize
-                                      : 0;
-                                });
-                              },
-                            )
-                          : null,
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 10),
+                      suffixIcon:
+                          _queueSearch.isNotEmpty
+                              ? IconButton(
+                                icon: const Icon(Icons.clear_rounded, size: 15),
+                                onPressed: () {
+                                  _queueFilterCtrl.clear();
+                                  setState(() {
+                                    _queueSearch = '';
+                                    _queuePageIndex =
+                                        _ctrl.currentIndex >= 0
+                                            ? _ctrl.currentIndex ~/
+                                                _queuePageSize
+                                            : 0;
+                                  });
+                                },
+                              )
+                              : null,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                      ),
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(8),
                       ),
@@ -11020,26 +11628,32 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                         vertical: 4,
                       ),
                       decoration: BoxDecoration(
-                        color: isSelectedPage
-                            ? VideoPlatformTheme.accent.withValues(alpha: 0.22)
-                            : VideoPlatformTheme.bgCard,
+                        color:
+                            isSelectedPage
+                                ? VideoPlatformTheme.accent.withValues(
+                                  alpha: 0.22,
+                                )
+                                : VideoPlatformTheme.bgCard,
                         borderRadius: BorderRadius.circular(14),
                         border: Border.all(
-                          color: isSelectedPage
-                              ? VideoPlatformTheme.accent
-                              : VideoPlatformTheme.borderSubtle,
+                          color:
+                              isSelectedPage
+                                  ? VideoPlatformTheme.accent
+                                  : VideoPlatformTheme.borderSubtle,
                         ),
                       ),
                       child: Text(
                         '$s-$e',
                         style: TextStyle(
                           fontSize: 11.5,
-                          fontWeight: isSelectedPage
-                              ? FontWeight.w700
-                              : FontWeight.w500,
-                          color: isSelectedPage
-                              ? VideoPlatformTheme.accent
-                              : VideoPlatformTheme.textSecondary,
+                          fontWeight:
+                              isSelectedPage
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                          color:
+                              isSelectedPage
+                                  ? VideoPlatformTheme.accent
+                                  : VideoPlatformTheme.textSecondary,
                         ),
                       ),
                     ),
@@ -11049,50 +11663,53 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
             ),
           ),
         Expanded(
-          child: pageItems.isEmpty
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(20),
-                    child: _ctrl.queue.isEmpty
-                        ? _buildEmptyPlaylistState()
-                        : Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                '当前播放队列中未找到「${_queueSearch.trim()}」',
-                                style: TextStyle(
-                                  color: VideoPlatformTheme.textSecondary,
-                                ),
+          child:
+              pageItems.isEmpty
+                  ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(20),
+                      child:
+                          _ctrl.queue.isEmpty
+                              ? _buildEmptyPlaylistState()
+                              : Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '当前播放队列中未找到「${_queueSearch.trim()}」',
+                                    style: TextStyle(
+                                      color: VideoPlatformTheme.textSecondary,
+                                    ),
+                                  ),
+                                  if (_queueSearch.trim().isNotEmpty) ...[
+                                    const SizedBox(height: 12),
+                                    FilledButton.tonalIcon(
+                                      onPressed:
+                                          () => _openQuickSearchDialog(
+                                            initialQuery: _queueSearch.trim(),
+                                          ),
+                                      icon: const Icon(
+                                        Icons.bolt_rounded,
+                                        size: 16,
+                                      ),
+                                      label: Text(
+                                        '去云端全盘秒搜「${_queueSearch.trim()}」',
+                                      ),
+                                    ),
+                                  ],
+                                ],
                               ),
-                              if (_queueSearch.trim().isNotEmpty) ...[
-                                const SizedBox(height: 12),
-                                FilledButton.tonalIcon(
-                                  onPressed: () => _openQuickSearchDialog(
-                                    initialQuery: _queueSearch.trim(),
-                                  ),
-                                  icon: const Icon(
-                                    Icons.bolt_rounded,
-                                    size: 16,
-                                  ),
-                                  label: Text(
-                                    '去云端全盘秒搜「${_queueSearch.trim()}」',
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
+                    ),
+                  )
+                  : ListView.separated(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    itemCount: pageItems.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 4),
+                    itemBuilder:
+                        (_, index) => _buildQueueTrackCard(pageItems[index]),
                   ),
-                )
-              : ListView.separated(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                  itemCount: pageItems.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 4),
-                  itemBuilder: (_, index) =>
-                      _buildQueueTrackCard(pageItems[index]),
-                ),
         ),
       ],
     );
@@ -11113,7 +11730,8 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
       if (mountTitle.isNotEmpty && mountTitle != meta.artist) mountTitle,
       item.entry.formattedSize,
     ];
-    final extension = item.entry.normalizedExt.replaceAll('.', '').toUpperCase();
+    final extension =
+        item.entry.normalizedExt.replaceAll('.', '').toUpperCase();
     final format = item.entry.isInsideArchive ? '📦 $extension' : extension;
 
     return StatefulBuilder(
@@ -11133,21 +11751,24 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   vertical: 9,
                 ),
                 decoration: BoxDecoration(
-                  color: isFocused
-                      ? VideoPlatformTheme.accent
-                          .withValues(alpha: 0.30)
-                      : (isCurrent
-                          ? VideoPlatformTheme.accent
-                              .withValues(alpha: 0.16)
-                          : VideoPlatformTheme.bgCard),
+                  color:
+                      isFocused
+                          ? VideoPlatformTheme.accent.withValues(alpha: 0.30)
+                          : (isCurrent
+                              ? VideoPlatformTheme.accent.withValues(
+                                alpha: 0.16,
+                              )
+                              : VideoPlatformTheme.bgCard),
                   borderRadius: BorderRadius.circular(10),
                   border: Border.all(
-                    color: isFocused
-                        ? const Color(0xFFFFE066)
-                        : (isCurrent
-                            ? VideoPlatformTheme.accent
-                                .withValues(alpha: 0.65)
-                            : VideoPlatformTheme.borderSubtle),
+                    color:
+                        isFocused
+                            ? const Color(0xFFFFE066)
+                            : (isCurrent
+                                ? VideoPlatformTheme.accent.withValues(
+                                  alpha: 0.65,
+                                )
+                                : VideoPlatformTheme.borderSubtle),
                     width: isFocused ? 2.2 : 1.0,
                   ),
                 ),
@@ -11155,23 +11776,26 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   children: [
                     SizedBox(
                       width: 28,
-                      child: isCurrent
-                          ? Icon(
-                              Icons.equalizer_rounded,
-                              color: isFocused
-                                  ? Colors.white
-                                  : VideoPlatformTheme.accent,
-                              size: 20,
-                            )
-                          : Text(
-                              '${item.index + 1}'.padLeft(2, '0'),
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: isFocused
-                                    ? Colors.white70
-                                    : VideoPlatformTheme.textMuted,
+                      child:
+                          isCurrent
+                              ? Icon(
+                                Icons.equalizer_rounded,
+                                color:
+                                    isFocused
+                                        ? Colors.white
+                                        : VideoPlatformTheme.accent,
+                                size: 20,
+                              )
+                              : Text(
+                                '${item.index + 1}'.padLeft(2, '0'),
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color:
+                                      isFocused
+                                          ? Colors.white70
+                                          : VideoPlatformTheme.textMuted,
+                                ),
                               ),
-                            ),
                     ),
                     Expanded(
                       child: Column(
@@ -11183,15 +11807,16 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: 13.5,
-                              fontWeight: (isCurrent || isFocused)
-                                  ? FontWeight.w700
-                                  : FontWeight.w500,
-                              color: isFocused
-                                  ? Colors.white
-                                  : (isCurrent
-                                      ? VideoPlatformTheme.accent
-                                      : VideoPlatformTheme
-                                          .textPrimary),
+                              fontWeight:
+                                  (isCurrent || isFocused)
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                              color:
+                                  isFocused
+                                      ? Colors.white
+                                      : (isCurrent
+                                          ? VideoPlatformTheme.accent
+                                          : VideoPlatformTheme.textPrimary),
                             ),
                           ),
                           const SizedBox(height: 2),
@@ -11201,9 +11826,10 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: 11,
-                              color: isFocused
-                                  ? Colors.white70
-                                  : VideoPlatformTheme.textMuted,
+                              color:
+                                  isFocused
+                                      ? Colors.white70
+                                      : VideoPlatformTheme.textMuted,
                             ),
                           ),
                         ],
@@ -11231,9 +11857,10 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     const SizedBox(width: 4),
                     IconButton(
                       tooltip: '从队列移除',
-                      visualDensity: compact
-                          ? VisualDensity.standard
-                          : VisualDensity.compact,
+                      visualDensity:
+                          compact
+                              ? VisualDensity.standard
+                              : VisualDensity.compact,
                       onPressed: () => _ctrl.removeTrackAt(item.index),
                       icon: Icon(
                         Icons.close_rounded,
@@ -11283,8 +11910,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     }
                     if (event is KeyDownEvent &&
                         event.logicalKey == LogicalKeyboardKey.arrowUp) {
-                      final moved =
-                          node.focusInDirection(TraversalDirection.up);
+                      final moved = node.focusInDirection(
+                        TraversalDirection.up,
+                      );
                       if (!moved || node.hasPrimaryFocus) {
                         if (_topPickerBtnFocusNode.canRequestFocus) {
                           _topPickerBtnFocusNode.requestFocus();
@@ -11296,8 +11924,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     }
                     if (event is KeyDownEvent &&
                         event.logicalKey == LogicalKeyboardKey.arrowDown) {
-                      final moved =
-                          node.focusInDirection(TraversalDirection.down);
+                      final moved = node.focusInDirection(
+                        TraversalDirection.down,
+                      );
                       if (!moved || node.hasPrimaryFocus) {
                         if (_playPauseBtnFocusNode.canRequestFocus) {
                           _playPauseBtnFocusNode.requestFocus();
@@ -11330,14 +11959,18 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                         vertical: 2,
                       ),
                       decoration: BoxDecoration(
-                        color: hasBarFocus
-                            ? VideoPlatformTheme.accent.withValues(alpha: 0.16)
-                            : Colors.transparent,
+                        color:
+                            hasBarFocus
+                                ? VideoPlatformTheme.accent.withValues(
+                                  alpha: 0.16,
+                                )
+                                : Colors.transparent,
                         borderRadius: BorderRadius.circular(8),
                         border: Border.all(
-                          color: hasBarFocus
-                              ? const Color(0xFFFFE066)
-                              : Colors.transparent,
+                          color:
+                              hasBarFocus
+                                  ? const Color(0xFFFFE066)
+                                  : Colors.transparent,
                           width: 1.5,
                         ),
                       ),
@@ -11351,15 +11984,17 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                               ),
                               style: TextStyle(
                                 fontSize: 11.5,
-                                fontWeight: hasBarFocus
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
+                                fontWeight:
+                                    hasBarFocus
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
                                 fontFeatures: const [
                                   FontFeature.tabularFigures(),
                                 ],
-                                color: hasBarFocus
-                                    ? Colors.white
-                                    : VideoPlatformTheme.textSecondary,
+                                color:
+                                    hasBarFocus
+                                        ? Colors.white
+                                        : VideoPlatformTheme.textSecondary,
                               ),
                             ),
                           ),
@@ -11369,17 +12004,18 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                 data: SliderTheme.of(context).copyWith(
                                   trackHeight: hasBarFocus ? 5.0 : 3.5,
                                   thumbShape: RoundSliderThumbShape(
-                                    enabledThumbRadius:
-                                        hasBarFocus ? 8.5 : 6.5,
+                                    enabledThumbRadius: hasBarFocus ? 8.5 : 6.5,
                                   ),
-                                  activeTrackColor: hasBarFocus
-                                      ? const Color(0xFFFFE066)
-                                      : VideoPlatformTheme.accent,
+                                  activeTrackColor:
+                                      hasBarFocus
+                                          ? const Color(0xFFFFE066)
+                                          : VideoPlatformTheme.accent,
                                   inactiveTrackColor:
                                       VideoPlatformTheme.borderStrong,
-                                  thumbColor: hasBarFocus
-                                      ? const Color(0xFFFFE066)
-                                      : VideoPlatformTheme.accentHover,
+                                  thumbColor:
+                                      hasBarFocus
+                                          ? const Color(0xFFFFE066)
+                                          : VideoPlatformTheme.accentHover,
                                 ),
                                 child: Slider(
                                   value: progress,
@@ -11387,9 +12023,12 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                     if (_ctrl.duration > Duration.zero) {
                                       _ctrl.seekTo(
                                         Duration(
-                                          milliseconds: (v *
-                                                  _ctrl.duration.inMilliseconds)
-                                              .round(),
+                                          milliseconds:
+                                              (v *
+                                                      _ctrl
+                                                          .duration
+                                                          .inMilliseconds)
+                                                  .round(),
                                         ),
                                       );
                                     }
@@ -11410,9 +12049,10 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                 fontFeatures: const [
                                   FontFeature.tabularFigures(),
                                 ],
-                                color: hasBarFocus
-                                    ? Colors.white
-                                    : VideoPlatformTheme.textSecondary,
+                                color:
+                                    hasBarFocus
+                                        ? Colors.white
+                                        : VideoPlatformTheme.textSecondary,
                               ),
                             ),
                           ),
@@ -11482,8 +12122,8 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                         minWidth: 32,
                         minHeight: 32,
                       ),
-                      onPressed: () =>
-                          _ctrl.seekRelative(const Duration(seconds: -5)),
+                      onPressed:
+                          () => _ctrl.seekRelative(const Duration(seconds: -5)),
                       icon: Icon(
                         Icons.replay_5_rounded,
                         color: VideoPlatformTheme.textSecondary,
@@ -11531,37 +12171,39 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                       VideoPlatformTheme.accentHover,
                                     ],
                                   ),
-                                  border: isFocused
-                                      ? Border.all(
-                                          color: const Color(0xFFFFE066),
-                                          width: 2.6,
-                                        )
-                                      : null,
+                                  border:
+                                      isFocused
+                                          ? Border.all(
+                                            color: const Color(0xFFFFE066),
+                                            width: 2.6,
+                                          )
+                                          : null,
                                   boxShadow: [
                                     BoxShadow(
-                                      color:
-                                          VideoPlatformTheme.accent.withValues(
-                                        alpha: isFocused ? 0.75 : 0.4,
-                                      ),
+                                      color: VideoPlatformTheme.accent
+                                          .withValues(
+                                            alpha: isFocused ? 0.75 : 0.4,
+                                          ),
                                       blurRadius: isFocused ? 18 : 12,
                                     ),
                                   ],
                                 ),
-                                child: _ctrl.isLoadingTrack
-                                    ? const Padding(
-                                        padding: EdgeInsets.all(11),
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2.2,
+                                child:
+                                    _ctrl.isLoadingTrack
+                                        ? const Padding(
+                                          padding: EdgeInsets.all(11),
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2.2,
+                                            color: Colors.white,
+                                          ),
+                                        )
+                                        : Icon(
+                                          _ctrl.isPlaying
+                                              ? Icons.pause_rounded
+                                              : Icons.play_arrow_rounded,
                                           color: Colors.white,
+                                          size: 25,
                                         ),
-                                      )
-                                    : Icon(
-                                        _ctrl.isPlaying
-                                            ? Icons.pause_rounded
-                                            : Icons.play_arrow_rounded,
-                                        color: Colors.white,
-                                        size: 25,
-                                      ),
                               );
                             },
                           ),
@@ -11597,8 +12239,8 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                         minWidth: 32,
                         minHeight: 32,
                       ),
-                      onPressed: () =>
-                          _ctrl.seekRelative(const Duration(seconds: 5)),
+                      onPressed:
+                          () => _ctrl.seekRelative(const Duration(seconds: 5)),
                       icon: Icon(
                         Icons.forward_5_rounded,
                         color: VideoPlatformTheme.textSecondary,
@@ -11742,9 +12384,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   decoration: BoxDecoration(
                     color: VideoPlatformTheme.bgCard.withValues(alpha: 0.7),
                     borderRadius: BorderRadius.circular(28),
-                    border: Border.all(
-                      color: VideoPlatformTheme.borderSubtle,
-                    ),
+                    border: Border.all(color: VideoPlatformTheme.borderSubtle),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -11752,8 +12392,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                       IconButton(
                         tooltip: '快退 5 秒',
                         visualDensity: VisualDensity.compact,
-                        onPressed: () =>
-                            _ctrl.seekRelative(const Duration(seconds: -5)),
+                        onPressed:
+                            () =>
+                                _ctrl.seekRelative(const Duration(seconds: -5)),
                         icon: Icon(
                           Icons.replay_5_rounded,
                           color: VideoPlatformTheme.textSecondary,
@@ -11782,8 +12423,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                             customBorder: const CircleBorder(),
                             child: Builder(
                               builder: (ctx) {
-                                final isFocused =
-                                    Focus.of(ctx).hasPrimaryFocus;
+                                final isFocused = Focus.of(ctx).hasPrimaryFocus;
                                 return Container(
                                   width: 48,
                                   height: 48,
@@ -11795,37 +12435,39 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                         VideoPlatformTheme.accentHover,
                                       ],
                                     ),
-                                    border: isFocused
-                                        ? Border.all(
-                                            color: const Color(0xFFFFE066),
-                                            width: 2.8,
-                                          )
-                                        : null,
+                                    border:
+                                        isFocused
+                                            ? Border.all(
+                                              color: const Color(0xFFFFE066),
+                                              width: 2.8,
+                                            )
+                                            : null,
                                     boxShadow: [
                                       BoxShadow(
                                         color: VideoPlatformTheme.accent
                                             .withValues(
-                                          alpha: isFocused ? 0.75 : 0.4,
-                                        ),
+                                              alpha: isFocused ? 0.75 : 0.4,
+                                            ),
                                         blurRadius: isFocused ? 18 : 12,
                                       ),
                                     ],
                                   ),
-                                  child: _ctrl.isLoadingTrack
-                                      ? const Padding(
-                                          padding: EdgeInsets.all(13),
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 2.4,
+                                  child:
+                                      _ctrl.isLoadingTrack
+                                          ? const Padding(
+                                            padding: EdgeInsets.all(13),
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2.4,
+                                              color: Colors.white,
+                                            ),
+                                          )
+                                          : Icon(
+                                            _ctrl.isPlaying
+                                                ? Icons.pause_rounded
+                                                : Icons.play_arrow_rounded,
                                             color: Colors.white,
+                                            size: 28,
                                           ),
-                                        )
-                                      : Icon(
-                                          _ctrl.isPlaying
-                                              ? Icons.pause_rounded
-                                              : Icons.play_arrow_rounded,
-                                          color: Colors.white,
-                                          size: 28,
-                                        ),
                                 );
                               },
                             ),
@@ -11846,8 +12488,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                       IconButton(
                         tooltip: '快进 5 秒',
                         visualDensity: VisualDensity.compact,
-                        onPressed: () =>
-                            _ctrl.seekRelative(const Duration(seconds: 5)),
+                        onPressed:
+                            () =>
+                                _ctrl.seekRelative(const Duration(seconds: 5)),
                         icon: Icon(
                           Icons.forward_5_rounded,
                           color: VideoPlatformTheme.textSecondary,
@@ -11907,8 +12550,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                             visualDensity: VisualDensity.compact,
                             foregroundColor: VideoPlatformTheme.danger,
                             side: BorderSide(
-                              color: VideoPlatformTheme.danger
-                                  .withValues(alpha: 0.55),
+                              color: VideoPlatformTheme.danger.withValues(
+                                alpha: 0.55,
+                              ),
                             ),
                             backgroundColor: VideoPlatformTheme.danger
                                 .withValues(alpha: 0.10),
@@ -11944,39 +12588,37 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
 class _VinylTonearmPainter extends CustomPainter {
   final Color accentColor;
 
-  const _VinylTonearmPainter({
-    required this.accentColor,
-  });
+  const _VinylTonearmPainter({required this.accentColor});
 
   @override
   void paint(Canvas canvas, Size size) {
-    final basePaint = Paint()
-      ..color = const Color(0xFF3F3F46)
-      ..style = PaintingStyle.fill;
-    final armPaint = Paint()
-      ..color = const Color(0xFFD4D4D8)
-      ..strokeWidth = 4.0
-      ..strokeCap = StrokeCap.round
-      ..style = PaintingStyle.stroke;
+    final basePaint =
+        Paint()
+          ..color = const Color(0xFF3F3F46)
+          ..style = PaintingStyle.fill;
+    final armPaint =
+        Paint()
+          ..color = const Color(0xFFD4D4D8)
+          ..strokeWidth = 4.0
+          ..strokeCap = StrokeCap.round
+          ..style = PaintingStyle.stroke;
 
     final pivot = Offset(size.width - 16, 16);
     canvas.drawCircle(pivot, 12, basePaint);
-    canvas.drawCircle(
-      pivot,
-      6,
-      Paint()..color = accentColor,
-    );
+    canvas.drawCircle(pivot, 6, Paint()..color = accentColor);
 
-    final path = Path()
-      ..moveTo(pivot.dx, pivot.dy)
-      ..lineTo(pivot.dx - 16, size.height * 0.68)
-      ..lineTo(pivot.dx - 38, size.height * 0.90);
+    final path =
+        Path()
+          ..moveTo(pivot.dx, pivot.dy)
+          ..lineTo(pivot.dx - 16, size.height * 0.68)
+          ..lineTo(pivot.dx - 38, size.height * 0.90);
     canvas.drawPath(path, armPaint);
 
-    final headPaint = Paint()
-      ..color = accentColor
-      ..strokeWidth = 7.0
-      ..strokeCap = StrokeCap.round;
+    final headPaint =
+        Paint()
+          ..color = accentColor
+          ..strokeWidth = 7.0
+          ..strokeCap = StrokeCap.round;
     canvas.drawLine(
       Offset(pivot.dx - 32, size.height * 0.85),
       Offset(pivot.dx - 42, size.height * 0.93),
@@ -12083,7 +12725,8 @@ class _CloudMusicQuickSearchDialogState
     extends State<CloudMusicQuickSearchDialog> {
   late final TextEditingController _queryCtrl;
   final FocusNode _inputFocusNode = FocusNode();
-  late final ValueNotifier<({String key, bool isPlaying})> _playIdentityNotifier;
+  late final ValueNotifier<({String key, bool isPlaying})>
+  _playIdentityNotifier;
   Timer? _debounceTimer;
 
   // Scope mode: 'all' | 'online_all' | 'saved' | 'custom' | 'mount:<mountId>'
@@ -12321,7 +12964,7 @@ class _CloudMusicQuickSearchDialogState
       if (_scopeMode == 'online_all') {
         matched = await OpenMusicSourcesService.instance.searchAllOnlineSources(
           query: query,
-          perSourceLimit: 18,
+          perSourceLimit: 35,
         );
       } else {
         final sources = _resolveActiveSources();
@@ -12363,20 +13006,15 @@ class _CloudMusicQuickSearchDialogState
           ),
           if (_scopeMode == 'all' && _includeOnlineInAll)
             OpenMusicSourcesService.instance
-                .searchAllOnlineSources(
-                  query: query,
-                  perSourceLimit: 12,
-                )
+                .searchAllOnlineSources(query: query, perSourceLimit: 22)
                 .then((onlineList) {
-              latestOnlinePartial = onlineList;
-              pushMergedPartial();
-              return onlineList;
-            }),
+                  latestOnlinePartial = onlineList;
+                  pushMergedPartial();
+                  return onlineList;
+                }),
         ];
         final lists = await Future.wait(futures);
-        matched = [
-          for (final l in lists) ...l,
-        ];
+        matched = [for (final l in lists) ...l];
       }
       sw.stop();
       if (!mounted || seq != _searchSeq) return;
@@ -12404,10 +13042,11 @@ class _CloudMusicQuickSearchDialogState
     if (!mounted) return;
     final picked = await showDialog<List<SavedMusicFolderItem>>(
       context: context,
-      builder: (_) => _SmartPlaylistDirectoryPickerDialog(
-        controller: _ctrl,
-        initialSelected: _customSources,
-      ),
+      builder:
+          (_) => _SmartPlaylistDirectoryPickerDialog(
+            controller: _ctrl,
+            initialSelected: _customSources,
+          ),
     );
     if (picked != null && picked.isNotEmpty && mounted) {
       setState(() {
@@ -12422,9 +13061,8 @@ class _CloudMusicQuickSearchDialogState
 
   Future<void> _saveResultsAsPlaylist() async {
     if (_results.isEmpty) return;
-    final defaultName = _queryCtrl.text.trim().isNotEmpty
-        ? _queryCtrl.text.trim()
-        : '搜索精选歌单';
+    final defaultName =
+        _queryCtrl.text.trim().isNotEmpty ? _queryCtrl.text.trim() : '搜索精选歌单';
     final sources =
         _resolveActiveSources() ?? _ctrl.buildDefaultQuickSearchSources();
     final created = await _ctrl.createPlaylistWithTracks(
@@ -12450,9 +13088,10 @@ class _CloudMusicQuickSearchDialogState
     final screenSize = MediaQuery.sizeOf(context);
     final viewInsets = MediaQuery.viewInsetsOf(context);
     final isMobile = screenSize.width < 760;
-    final availableHeight =
-        (screenSize.height - viewInsets.bottom - (isMobile ? 76 : 112))
-            .clamp(240.0, isMobile ? 640.0 : 680.0);
+    final availableHeight = (screenSize.height -
+            viewInsets.bottom -
+            (isMobile ? 76 : 112))
+        .clamp(240.0, isMobile ? 640.0 : 680.0);
     final has115Cookie = Local115DirectService.instance.hasLocalCookie;
     final elapsedSecStr = (_elapsedMs / 1000.0).toStringAsFixed(2);
     final visibleCount = math.min(_rowVms.length, _displayLimit);
@@ -12492,9 +13131,7 @@ class _CloudMusicQuickSearchDialogState
           const SizedBox(width: 6),
           Expanded(
             child: Text(
-              isMobile
-                  ? '音乐快速搜索'
-                  : '流光音乐快速搜索 (支持 115 原生引擎 · AList · 本地秒搜)',
+              isMobile ? '音乐快速搜索' : '流光音乐快速搜索 (支持 115 原生引擎 · AList · 本地秒搜)',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
@@ -12548,25 +13185,29 @@ class _CloudMusicQuickSearchDialogState
                           onSubmitted: (_) => _executeSearch(),
                           style: TextStyle(fontSize: isMobile ? 13 : 14),
                           decoration: InputDecoration(
-                            hintText: isMobile
-                                ? '输入歌名、歌手名秒搜...'
-                                : '输入歌名、歌手或专辑名实时快搜 (支持空格/逗号多词搜索)...',
-                            prefixIcon:
-                                const Icon(Icons.search_rounded, size: 19),
-                            suffixIcon: val.text.isNotEmpty
-                                ? IconButton(
-                                    tooltip: '清空关键词',
-                                    icon: const Icon(
-                                      Icons.clear_rounded,
-                                      size: 16,
-                                    ),
-                                    onPressed: () {
-                                      _queryCtrl.clear();
-                                      _onQueryChanged('');
-                                      _inputFocusNode.requestFocus();
-                                    },
-                                  )
-                                : null,
+                            hintText:
+                                isMobile
+                                    ? '输入歌名、歌手名秒搜...'
+                                    : '输入歌名、歌手或专辑名实时快搜 (支持空格/逗号多词搜索)...',
+                            prefixIcon: const Icon(
+                              Icons.search_rounded,
+                              size: 19,
+                            ),
+                            suffixIcon:
+                                val.text.isNotEmpty
+                                    ? IconButton(
+                                      tooltip: '清空关键词',
+                                      icon: const Icon(
+                                        Icons.clear_rounded,
+                                        size: 16,
+                                      ),
+                                      onPressed: () {
+                                        _queryCtrl.clear();
+                                        _onQueryChanged('');
+                                        _inputFocusNode.requestFocus();
+                                      },
+                                    )
+                                    : null,
                             filled: true,
                             fillColor: VideoPlatformTheme.bgCard,
                             contentPadding: const EdgeInsets.symmetric(
@@ -12598,10 +13239,7 @@ class _CloudMusicQuickSearchDialogState
                           ),
                         ),
                         onPressed: _cancelActiveSearch,
-                        child: const Text(
-                          '停止',
-                          style: TextStyle(fontSize: 12),
-                        ),
+                        child: const Text('停止', style: TextStyle(fontSize: 12)),
                       ),
                     ),
                   ),
@@ -12732,17 +13370,22 @@ class _CloudMusicQuickSearchDialogState
                       avatar: Icon(
                         Icons.folder_open_rounded,
                         size: 14,
-                        color: _scopeMode == 'custom'
-                            ? VideoPlatformTheme.accent
-                            : VideoPlatformTheme.textSecondary,
+                        color:
+                            _scopeMode == 'custom'
+                                ? VideoPlatformTheme.accent
+                                : VideoPlatformTheme.textSecondary,
                       ),
-                      backgroundColor: _scopeMode == 'custom'
-                          ? VideoPlatformTheme.accent.withValues(alpha: 0.20)
-                          : null,
+                      backgroundColor:
+                          _scopeMode == 'custom'
+                              ? VideoPlatformTheme.accent.withValues(
+                                alpha: 0.20,
+                              )
+                              : null,
                       side: BorderSide(
-                        color: _scopeMode == 'custom'
-                            ? VideoPlatformTheme.accent
-                            : VideoPlatformTheme.borderSubtle,
+                        color:
+                            _scopeMode == 'custom'
+                                ? VideoPlatformTheme.accent
+                                : VideoPlatformTheme.borderSubtle,
                       ),
                       label: Text(
                         _scopeMode == 'custom' && _customSources.isNotEmpty
@@ -12750,12 +13393,14 @@ class _CloudMusicQuickSearchDialogState
                             : '指定目录...',
                         style: TextStyle(
                           fontSize: 11.5,
-                          fontWeight: _scopeMode == 'custom'
-                              ? FontWeight.w700
-                              : FontWeight.w500,
-                          color: _scopeMode == 'custom'
-                              ? VideoPlatformTheme.accent
-                              : null,
+                          fontWeight:
+                              _scopeMode == 'custom'
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                          color:
+                              _scopeMode == 'custom'
+                                  ? VideoPlatformTheme.accent
+                                  : null,
                         ),
                       ),
                       onPressed: _pickCustomDirectories,
@@ -12805,8 +13450,9 @@ class _CloudMusicQuickSearchDialogState
                 child: LinearProgressIndicator(
                   minHeight: 2.5,
                   color: VideoPlatformTheme.accent,
-                  backgroundColor:
-                      VideoPlatformTheme.accent.withValues(alpha: 0.14),
+                  backgroundColor: VideoPlatformTheme.accent.withValues(
+                    alpha: 0.14,
+                  ),
                 ),
               ),
             ],
@@ -12814,495 +13460,515 @@ class _CloudMusicQuickSearchDialogState
 
             // 3. Body: Progressive Results List (never blocked if partial/RAM hits exist!) / Loading / Error / Empty
             Expanded(
-              child: _rowVms.isNotEmpty
-                  ? Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        // Summary & Quick Actions Bar
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            Text(
-                              _isSearching
-                                  ? '⚡ 已秒出 ${_results.length} 首歌曲 · 正在补充检索...'
-                                  : '⚡ 找到 ${_results.length} 首歌曲 · 耗时 ${elapsedSecStr}s',
-                              style: TextStyle(
-                                fontSize: isMobile ? 12 : 12.5,
-                                fontWeight: FontWeight.w700,
-                                color: VideoPlatformTheme.accent,
-                              ),
-                            ),
-                            FilledButton.tonalIcon(
-                              style: FilledButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 4,
-                                ),
-                              ),
-                              onPressed: () async {
-                                unawaited(
-                                  _ctrl.playSearchResults(
-                                    tracks: _results,
-                                    startIndex: 0,
-                                    shuffle: false,
-                                  ),
-                                );
-                                Navigator.of(context).pop(true);
-                              },
-                              icon: const Icon(
-                                Icons.play_arrow_rounded,
-                                size: 16,
-                              ),
-                              label: const Text(
-                                '播放全部',
-                                style: TextStyle(fontSize: 11.5),
-                              ),
-                            ),
-                            OutlinedButton.icon(
-                              style: OutlinedButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 4,
-                                ),
-                              ),
-                              onPressed: () async {
-                                unawaited(
-                                  _ctrl.playSearchResults(
-                                    tracks: _results,
-                                    startIndex: 0,
-                                    shuffle: true,
-                                  ),
-                                );
-                                Navigator.of(context).pop(true);
-                              },
-                              icon: const Icon(
-                                Icons.shuffle_rounded,
-                                size: 14,
-                              ),
-                              label: const Text(
-                                '随机播放',
-                                style: TextStyle(fontSize: 11.5),
-                              ),
-                            ),
-                            OutlinedButton.icon(
-                              style: OutlinedButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 4,
-                                ),
-                              ),
-                              onPressed: _saveResultsAsPlaylist,
-                              icon: const Icon(
-                                Icons.playlist_add_check_rounded,
-                                size: 15,
-                              ),
-                              label: const Text(
-                                '存为歌单',
-                                style: TextStyle(fontSize: 11.5),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        Expanded(
-                          child: RepaintBoundary(
-                            child: ValueListenableBuilder<
-                                ({String key, bool isPlaying})>(
-                              valueListenable: _playIdentityNotifier,
-                              builder: (context, playState, _) {
-                                return Material(
-                                  color: VideoPlatformTheme.bgCard,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(10),
-                                    side: BorderSide(
-                                      color: VideoPlatformTheme.borderSubtle,
-                                    ),
-                                  ),
-                                  clipBehavior: Clip.antiAlias,
-                                  child: ListView.builder(
-                                    itemExtent: 54,
-                                    itemCount:
-                                        visibleCount + (hasMoreRows ? 1 : 0),
-                                    itemBuilder: (context, idx) {
-                                      if (idx >= visibleCount) {
-                                        final remaining =
-                                            _rowVms.length - visibleCount;
-                                        return Center(
-                                          child: TextButton.icon(
-                                            onPressed: () {
-                                              setState(() {
-                                                _displayLimit += 250;
-                                              });
-                                            },
-                                            icon: const Icon(
-                                              Icons.expand_more_rounded,
-                                              size: 18,
-                                            ),
-                                            label: Text(
-                                              '展开其余 $remaining 首匹配歌曲',
-                                              style:
-                                                  const TextStyle(fontSize: 12),
-                                            ),
-                                          ),
-                                        );
-                                      }
-                                      final row = _rowVms[idx];
-                                      final track = row.track;
-                                      final isPlayingThis =
-                                          playState.key.isNotEmpty &&
-                                              playState.key == row.identityKey;
-
-                                      return InkWell(
-                                        onTap: () {
-                                          unawaited(
-                                            _ctrl.playSearchResults(
-                                              tracks: _results,
-                                              startIndex: idx,
-                                              shuffle: false,
-                                            ),
-                                          );
-                                        },
-                                        child: Container(
-                                          padding: EdgeInsets.symmetric(
-                                            horizontal: isMobile ? 10 : 14,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: isPlayingThis
-                                                ? VideoPlatformTheme.accent
-                                                    .withValues(alpha: 0.12)
-                                                : null,
-                                            border: Border(
-                                              bottom: BorderSide(
-                                                color: VideoPlatformTheme
-                                                    .borderSubtle,
-                                                width: 0.7,
-                                              ),
-                                            ),
-                                          ),
-                                          child: Row(
-                                            children: [
-                                              Icon(
-                                                isPlayingThis
-                                                    ? (playState.isPlaying
-                                                        ? Icons
-                                                            .graphic_eq_rounded
-                                                        : Icons
-                                                            .pause_circle_filled_rounded)
-                                                    : (row.isLive
-                                                        ? Icons.radio_rounded
-                                                        : Icons
-                                                            .play_circle_outline_rounded),
-                                                color: isPlayingThis
-                                                    ? VideoPlatformTheme.accent
-                                                    : VideoPlatformTheme
-                                                        .textSecondary,
-                                                size: 22,
-                                              ),
-                                              const SizedBox(width: 10),
-                                              Expanded(
-                                                child: Column(
-                                                  mainAxisAlignment:
-                                                      MainAxisAlignment.center,
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment.start,
-                                                  children: [
-                                                    Row(
-                                                      children: [
-                                                        Expanded(
-                                                          child: Text(
-                                                            row.title,
-                                                            maxLines: 1,
-                                                            overflow:
-                                                                TextOverflow
-                                                                    .ellipsis,
-                                                            style: TextStyle(
-                                                              fontSize: 13,
-                                                              fontWeight:
-                                                                  isPlayingThis
-                                                                      ? FontWeight
-                                                                          .w800
-                                                                      : FontWeight
-                                                                          .w600,
-                                                              color: isPlayingThis
-                                                                  ? VideoPlatformTheme
-                                                                      .accent
-                                                                  : VideoPlatformTheme
-                                                                      .textPrimary,
-                                                            ),
-                                                          ),
-                                                        ),
-                                                        const SizedBox(
-                                                          width: 6,
-                                                        ),
-                                                        Container(
-                                                          padding:
-                                                              const EdgeInsets
-                                                                  .symmetric(
-                                                            horizontal: 5,
-                                                            vertical: 1,
-                                                          ),
-                                                          decoration:
-                                                              BoxDecoration(
-                                                            color: (row.isLive
-                                                                    ? VideoPlatformTheme
-                                                                        .success
-                                                                    : VideoPlatformTheme
-                                                                        .accent)
-                                                                .withValues(
-                                                              alpha: 0.14,
-                                                            ),
-                                                            borderRadius:
-                                                                BorderRadius
-                                                                    .circular(
-                                                              4,
-                                                            ),
-                                                          ),
-                                                          child: Text(
-                                                            row.qualityTag,
-                                                            style: TextStyle(
-                                                              fontSize: 10,
-                                                              fontWeight:
-                                                                  FontWeight
-                                                                      .w700,
-                                                              color: row.isLive
-                                                                  ? VideoPlatformTheme
-                                                                      .success
-                                                                  : VideoPlatformTheme
-                                                                      .accent,
-                                                            ),
-                                                          ),
-                                                        ),
-                                                      ],
-                                                    ),
-                                                    const SizedBox(height: 2),
-                                                    Text(
-                                                      row.subtitleText,
-                                                      maxLines: 1,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                      style: TextStyle(
-                                                        fontSize: 11,
-                                                        color:
-                                                            VideoPlatformTheme
-                                                                .textMuted,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ),
-                                              const SizedBox(width: 4),
-                                              IconButton(
-                                                visualDensity:
-                                                    VisualDensity.compact,
-                                                constraints:
-                                                    const BoxConstraints(
-                                                  minWidth: 32,
-                                                  minHeight: 32,
-                                                ),
-                                                padding:
-                                                    const EdgeInsets.all(4),
-                                                tooltip: '下一首播放',
-                                                onPressed: () async {
-                                                  await _ctrl.addToQueue(
-                                                    track,
-                                                    playNext: true,
-                                                  );
-                                                  if (!context.mounted) return;
-                                                  ScaffoldMessenger.of(
-                                                    context,
-                                                  ).showSnackBar(
-                                                    SnackBar(
-                                                      duration: const Duration(
-                                                        milliseconds: 1200,
-                                                      ),
-                                                      content: Text(
-                                                        '已设为下一首播放：${row.title}',
-                                                      ),
-                                                    ),
-                                                  );
-                                                },
-                                                icon: const Icon(
-                                                  Icons.playlist_play_rounded,
-                                                  size: 19,
-                                                ),
-                                              ),
-                                              IconButton(
-                                                visualDensity:
-                                                    VisualDensity.compact,
-                                                constraints:
-                                                    const BoxConstraints(
-                                                  minWidth: 32,
-                                                  minHeight: 32,
-                                                ),
-                                                padding:
-                                                    const EdgeInsets.all(4),
-                                                tooltip: '加入当前播放队列',
-                                                onPressed: () async {
-                                                  await _ctrl.addToQueue(
-                                                    track,
-                                                    playNext: false,
-                                                  );
-                                                  if (!context.mounted) return;
-                                                  ScaffoldMessenger.of(
-                                                    context,
-                                                  ).showSnackBar(
-                                                    SnackBar(
-                                                      duration: const Duration(
-                                                        milliseconds: 1200,
-                                                      ),
-                                                      content: Text(
-                                                        '已加入播放队列：${row.title}',
-                                                      ),
-                                                    ),
-                                                  );
-                                                },
-                                                icon: const Icon(
-                                                  Icons.add_to_queue_rounded,
-                                                  size: 17,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      );
-                                    },
-                                  ),
-                                );
-                              },
-                            ),
-                          ),
-                        ),
-                      ],
-                    )
-                  : (_isSearching
-                      ? Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
+              child:
+                  _rowVms.isNotEmpty
+                      ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          // Summary & Quick Actions Bar
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
-                              CircularProgressIndicator(
-                                color: VideoPlatformTheme.accent,
-                              ),
-                              const SizedBox(height: 12),
                               Text(
-                                _progressText,
-                                textAlign: TextAlign.center,
+                                _isSearching
+                                    ? '⚡ 已秒出 ${_results.length} 首歌曲 · 正在补充检索...'
+                                    : '⚡ 找到 ${_results.length} 首歌曲 · 耗时 ${elapsedSecStr}s',
                                 style: TextStyle(
-                                  fontSize: 13,
-                                  color: VideoPlatformTheme.textSecondary,
+                                  fontSize: isMobile ? 12 : 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: VideoPlatformTheme.accent,
+                                ),
+                              ),
+                              FilledButton.tonalIcon(
+                                style: FilledButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 4,
+                                  ),
+                                ),
+                                onPressed: () async {
+                                  unawaited(
+                                    _ctrl.playSearchResults(
+                                      tracks: _results,
+                                      startIndex: 0,
+                                      shuffle: false,
+                                    ),
+                                  );
+                                  Navigator.of(context).pop(true);
+                                },
+                                icon: const Icon(
+                                  Icons.play_arrow_rounded,
+                                  size: 16,
+                                ),
+                                label: const Text(
+                                  '播放全部',
+                                  style: TextStyle(fontSize: 11.5),
+                                ),
+                              ),
+                              OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 4,
+                                  ),
+                                ),
+                                onPressed: () async {
+                                  unawaited(
+                                    _ctrl.playSearchResults(
+                                      tracks: _results,
+                                      startIndex: 0,
+                                      shuffle: true,
+                                    ),
+                                  );
+                                  Navigator.of(context).pop(true);
+                                },
+                                icon: const Icon(
+                                  Icons.shuffle_rounded,
+                                  size: 14,
+                                ),
+                                label: const Text(
+                                  '随机播放',
+                                  style: TextStyle(fontSize: 11.5),
+                                ),
+                              ),
+                              OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 4,
+                                  ),
+                                ),
+                                onPressed: _saveResultsAsPlaylist,
+                                icon: const Icon(
+                                  Icons.playlist_add_check_rounded,
+                                  size: 15,
+                                ),
+                                label: const Text(
+                                  '存为歌单',
+                                  style: TextStyle(fontSize: 11.5),
                                 ),
                               ),
                             ],
                           ),
-                        )
-                      : (_errorText != null
+                          const SizedBox(height: 6),
+                          Expanded(
+                            child: RepaintBoundary(
+                              child: ValueListenableBuilder<
+                                ({String key, bool isPlaying})
+                              >(
+                                valueListenable: _playIdentityNotifier,
+                                builder: (context, playState, _) {
+                                  return Material(
+                                    color: VideoPlatformTheme.bgCard,
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(10),
+                                      side: BorderSide(
+                                        color: VideoPlatformTheme.borderSubtle,
+                                      ),
+                                    ),
+                                    clipBehavior: Clip.antiAlias,
+                                    child: ListView.builder(
+                                      itemExtent: 54,
+                                      itemCount:
+                                          visibleCount + (hasMoreRows ? 1 : 0),
+                                      itemBuilder: (context, idx) {
+                                        if (idx >= visibleCount) {
+                                          final remaining =
+                                              _rowVms.length - visibleCount;
+                                          return Center(
+                                            child: TextButton.icon(
+                                              onPressed: () {
+                                                setState(() {
+                                                  _displayLimit += 250;
+                                                });
+                                              },
+                                              icon: const Icon(
+                                                Icons.expand_more_rounded,
+                                                size: 18,
+                                              ),
+                                              label: Text(
+                                                '展开其余 $remaining 首匹配歌曲',
+                                                style: const TextStyle(
+                                                  fontSize: 12,
+                                                ),
+                                              ),
+                                            ),
+                                          );
+                                        }
+                                        final row = _rowVms[idx];
+                                        final track = row.track;
+                                        final isPlayingThis =
+                                            playState.key.isNotEmpty &&
+                                            playState.key == row.identityKey;
+
+                                        return InkWell(
+                                          onTap: () {
+                                            unawaited(
+                                              _ctrl.playSearchResults(
+                                                tracks: _results,
+                                                startIndex: idx,
+                                                shuffle: false,
+                                              ),
+                                            );
+                                          },
+                                          child: Container(
+                                            padding: EdgeInsets.symmetric(
+                                              horizontal: isMobile ? 10 : 14,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color:
+                                                  isPlayingThis
+                                                      ? VideoPlatformTheme
+                                                          .accent
+                                                          .withValues(
+                                                            alpha: 0.12,
+                                                          )
+                                                      : null,
+                                              border: Border(
+                                                bottom: BorderSide(
+                                                  color:
+                                                      VideoPlatformTheme
+                                                          .borderSubtle,
+                                                  width: 0.7,
+                                                ),
+                                              ),
+                                            ),
+                                            child: Row(
+                                              children: [
+                                                Icon(
+                                                  isPlayingThis
+                                                      ? (playState.isPlaying
+                                                          ? Icons
+                                                              .graphic_eq_rounded
+                                                          : Icons
+                                                              .pause_circle_filled_rounded)
+                                                      : (row.isLive
+                                                          ? Icons.radio_rounded
+                                                          : Icons
+                                                              .play_circle_outline_rounded),
+                                                  color:
+                                                      isPlayingThis
+                                                          ? VideoPlatformTheme
+                                                              .accent
+                                                          : VideoPlatformTheme
+                                                              .textSecondary,
+                                                  size: 22,
+                                                ),
+                                                const SizedBox(width: 10),
+                                                Expanded(
+                                                  child: Column(
+                                                    mainAxisAlignment:
+                                                        MainAxisAlignment
+                                                            .center,
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .start,
+                                                    children: [
+                                                      Row(
+                                                        children: [
+                                                          Expanded(
+                                                            child: Text(
+                                                              row.title,
+                                                              maxLines: 1,
+                                                              overflow:
+                                                                  TextOverflow
+                                                                      .ellipsis,
+                                                              style: TextStyle(
+                                                                fontSize: 13,
+                                                                fontWeight:
+                                                                    isPlayingThis
+                                                                        ? FontWeight
+                                                                            .w800
+                                                                        : FontWeight
+                                                                            .w600,
+                                                                color:
+                                                                    isPlayingThis
+                                                                        ? VideoPlatformTheme
+                                                                            .accent
+                                                                        : VideoPlatformTheme
+                                                                            .textPrimary,
+                                                              ),
+                                                            ),
+                                                          ),
+                                                          const SizedBox(
+                                                            width: 6,
+                                                          ),
+                                                          Container(
+                                                            padding:
+                                                                const EdgeInsets.symmetric(
+                                                                  horizontal: 5,
+                                                                  vertical: 1,
+                                                                ),
+                                                            decoration: BoxDecoration(
+                                                              color: (row.isLive
+                                                                      ? VideoPlatformTheme
+                                                                          .success
+                                                                      : VideoPlatformTheme
+                                                                          .accent)
+                                                                  .withValues(
+                                                                    alpha: 0.14,
+                                                                  ),
+                                                              borderRadius:
+                                                                  BorderRadius.circular(
+                                                                    4,
+                                                                  ),
+                                                            ),
+                                                            child: Text(
+                                                              row.qualityTag,
+                                                              style: TextStyle(
+                                                                fontSize: 10,
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .w700,
+                                                                color:
+                                                                    row.isLive
+                                                                        ? VideoPlatformTheme
+                                                                            .success
+                                                                        : VideoPlatformTheme
+                                                                            .accent,
+                                                              ),
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ),
+                                                      const SizedBox(height: 2),
+                                                      Text(
+                                                        row.subtitleText,
+                                                        maxLines: 1,
+                                                        overflow:
+                                                            TextOverflow
+                                                                .ellipsis,
+                                                        style: TextStyle(
+                                                          fontSize: 11,
+                                                          color:
+                                                              VideoPlatformTheme
+                                                                  .textMuted,
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 4),
+                                                IconButton(
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                  constraints:
+                                                      const BoxConstraints(
+                                                        minWidth: 32,
+                                                        minHeight: 32,
+                                                      ),
+                                                  padding: const EdgeInsets.all(
+                                                    4,
+                                                  ),
+                                                  tooltip: '下一首播放',
+                                                  onPressed: () async {
+                                                    await _ctrl.addToQueue(
+                                                      track,
+                                                      playNext: true,
+                                                    );
+                                                    if (!context.mounted)
+                                                      return;
+                                                    ScaffoldMessenger.of(
+                                                      context,
+                                                    ).showSnackBar(
+                                                      SnackBar(
+                                                        duration:
+                                                            const Duration(
+                                                              milliseconds:
+                                                                  1200,
+                                                            ),
+                                                        content: Text(
+                                                          '已设为下一首播放：${row.title}',
+                                                        ),
+                                                      ),
+                                                    );
+                                                  },
+                                                  icon: const Icon(
+                                                    Icons.playlist_play_rounded,
+                                                    size: 19,
+                                                  ),
+                                                ),
+                                                IconButton(
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                  constraints:
+                                                      const BoxConstraints(
+                                                        minWidth: 32,
+                                                        minHeight: 32,
+                                                      ),
+                                                  padding: const EdgeInsets.all(
+                                                    4,
+                                                  ),
+                                                  tooltip: '加入当前播放队列',
+                                                  onPressed: () async {
+                                                    await _ctrl.addToQueue(
+                                                      track,
+                                                      playNext: false,
+                                                    );
+                                                    if (!context.mounted)
+                                                      return;
+                                                    ScaffoldMessenger.of(
+                                                      context,
+                                                    ).showSnackBar(
+                                                      SnackBar(
+                                                        duration:
+                                                            const Duration(
+                                                              milliseconds:
+                                                                  1200,
+                                                            ),
+                                                        content: Text(
+                                                          '已加入播放队列：${row.title}',
+                                                        ),
+                                                      ),
+                                                    );
+                                                  },
+                                                  icon: const Icon(
+                                                    Icons.add_to_queue_rounded,
+                                                    size: 17,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                  );
+                                },
+                              ),
+                            ),
+                          ),
+                        ],
+                      )
+                      : (_isSearching
                           ? Center(
-                              child: Padding(
-                                padding: const EdgeInsets.all(16),
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      _errorText!,
-                                      textAlign: TextAlign.center,
-                                      style: TextStyle(
-                                        color: VideoPlatformTheme.danger,
-                                      ),
-                                    ),
-                                    if (!has115Cookie) ...[
-                                      const SizedBox(height: 12),
-                                      FilledButton.icon(
-                                        onPressed: () async {
-                                          final ok =
-                                              await show115QuickLoginDialog(
-                                            context: context,
-                                            api: _ctrl.boundAppState?.api,
-                                          );
-                                          if (ok && mounted) {
-                                            setState(() {});
-                                            if (_queryCtrl.text
-                                                .trim()
-                                                .isNotEmpty) {
-                                              await _executeSearch(
-                                                forceRefresh: true,
-                                              );
-                                            }
-                                          }
-                                        },
-                                        icon: const Icon(
-                                          Icons.qr_code_scanner_rounded,
-                                          size: 16,
-                                        ),
-                                        label: const Text('扫码登录 115 网盘开启秒搜'),
-                                      ),
-                                    ],
-                                  ],
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                CircularProgressIndicator(
+                                  color: VideoPlatformTheme.accent,
                                 ),
-                              ),
-                            )
-                          : Center(
-                              child: Padding(
-                                padding: const EdgeInsets.all(16),
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      _hasSearchedOnce
-                                          ? Icons.search_off_rounded
-                                          : Icons.library_music_rounded,
-                                      size: 40,
-                                      color: VideoPlatformTheme.textMuted
-                                          .withValues(alpha: 0.65),
-                                    ),
-                                    const SizedBox(height: 10),
-                                    Text(
-                                      _hasSearchedOnce
-                                          ? '未找到包含「${_queryCtrl.text.trim()}」的音乐文件'
-                                          : (has115Cookie
-                                              ? '直接输入歌名或歌手（如“周杰伦”、“七里香”），\n即可调用 115 网盘原生搜索接口毫秒级直达播放'
-                                              : '输入歌名或歌手即可快速检索全部音乐源；\n登录 115 网盘后支持全盘毫秒级云端搜歌'),
-                                      textAlign: TextAlign.center,
-                                      style: TextStyle(
-                                        fontSize: isMobile ? 12.5 : 13.5,
-                                        height: 1.5,
-                                        color: VideoPlatformTheme.textMuted,
-                                      ),
-                                    ),
-                                    if (!has115Cookie) ...[
-                                      const SizedBox(height: 12),
-                                      OutlinedButton.icon(
-                                        onPressed: () async {
-                                          final ok =
-                                              await show115QuickLoginDialog(
-                                            context: context,
-                                            api: _ctrl.boundAppState?.api,
-                                          );
-                                          if (ok && mounted) {
-                                            setState(() {});
-                                            if (_queryCtrl.text
-                                                .trim()
-                                                .isNotEmpty) {
-                                              await _executeSearch(
-                                                forceRefresh: true,
-                                              );
-                                            }
-                                          }
-                                        },
-                                        icon: const Icon(
-                                          Icons.qr_code_scanner_rounded,
-                                          size: 16,
-                                        ),
-                                        label: const Text('登录 115 网盘'),
-                                      ),
-                                    ],
-                                  ],
+                                const SizedBox(height: 12),
+                                Text(
+                                  _progressText,
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    color: VideoPlatformTheme.textSecondary,
+                                  ),
                                 ),
-                              ),
-                            ))),
+                              ],
+                            ),
+                          )
+                          : (_errorText != null
+                              ? Center(
+                                child: Padding(
+                                  padding: const EdgeInsets.all(16),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        _errorText!,
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          color: VideoPlatformTheme.danger,
+                                        ),
+                                      ),
+                                      if (!has115Cookie) ...[
+                                        const SizedBox(height: 12),
+                                        FilledButton.icon(
+                                          onPressed: () async {
+                                            final ok =
+                                                await show115QuickLoginDialog(
+                                                  context: context,
+                                                  api: _ctrl.boundAppState?.api,
+                                                );
+                                            if (ok && mounted) {
+                                              setState(() {});
+                                              if (_queryCtrl.text
+                                                  .trim()
+                                                  .isNotEmpty) {
+                                                await _executeSearch(
+                                                  forceRefresh: true,
+                                                );
+                                              }
+                                            }
+                                          },
+                                          icon: const Icon(
+                                            Icons.qr_code_scanner_rounded,
+                                            size: 16,
+                                          ),
+                                          label: const Text('扫码登录 115 网盘开启秒搜'),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              )
+                              : Center(
+                                child: Padding(
+                                  padding: const EdgeInsets.all(16),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        _hasSearchedOnce
+                                            ? Icons.search_off_rounded
+                                            : Icons.library_music_rounded,
+                                        size: 40,
+                                        color: VideoPlatformTheme.textMuted
+                                            .withValues(alpha: 0.65),
+                                      ),
+                                      const SizedBox(height: 10),
+                                      Text(
+                                        _hasSearchedOnce
+                                            ? '未找到包含「${_queryCtrl.text.trim()}」的音乐文件'
+                                            : (has115Cookie
+                                                ? '直接输入歌名或歌手（如“周杰伦”、“七里香”），\n即可调用 115 网盘原生搜索接口毫秒级直达播放'
+                                                : '输入歌名或歌手即可快速检索全部音乐源；\n登录 115 网盘后支持全盘毫秒级云端搜歌'),
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          fontSize: isMobile ? 12.5 : 13.5,
+                                          height: 1.5,
+                                          color: VideoPlatformTheme.textMuted,
+                                        ),
+                                      ),
+                                      if (!has115Cookie) ...[
+                                        const SizedBox(height: 12),
+                                        OutlinedButton.icon(
+                                          onPressed: () async {
+                                            final ok =
+                                                await show115QuickLoginDialog(
+                                                  context: context,
+                                                  api: _ctrl.boundAppState?.api,
+                                                );
+                                            if (ok && mounted) {
+                                              setState(() {});
+                                              if (_queryCtrl.text
+                                                  .trim()
+                                                  .isNotEmpty) {
+                                                await _executeSearch(
+                                                  forceRefresh: true,
+                                                );
+                                              }
+                                            }
+                                          },
+                                          icon: const Icon(
+                                            Icons.qr_code_scanner_rounded,
+                                            size: 16,
+                                          ),
+                                          label: const Text('登录 115 网盘'),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ))),
             ),
           ],
         ),
@@ -13324,11 +13990,13 @@ class _CloudMusicQuickSearchDialogState
 class CloudOnlineMusicBrowserDialog extends StatefulWidget {
   final CloudMusicController controller;
   final String? initialSourceId;
+  final bool isTvMode;
 
   const CloudOnlineMusicBrowserDialog({
     super.key,
     required this.controller,
     this.initialSourceId,
+    this.isTvMode = false,
   });
 
   @override
@@ -13338,14 +14006,21 @@ class CloudOnlineMusicBrowserDialog extends StatefulWidget {
 
 class _CloudOnlineMusicBrowserDialogState
     extends State<CloudOnlineMusicBrowserDialog> {
+  static const int _pageSize = 60;
+
   final TextEditingController _searchCtrl = TextEditingController();
-  late final ValueNotifier<({String key, bool isPlaying})> _playIdentityNotifier;
+  final ScrollController _trackScrollCtrl = ScrollController();
+  late final ValueNotifier<({String key, bool isPlaying})>
+  _playIdentityNotifier;
   late OpenMusicSourceConfig _selectedSource;
   String _selectedCategoryId = '';
   bool _isAggregatedSearch = false;
 
   int _reqSeq = 0;
+  int _currentPage = 1;
   bool _isLoading = false;
+  bool _isLoadingMore = false;
+  bool _hasMore = true;
   String? _errorText;
   List<FileEntry> _tracks = const [];
 
@@ -13361,13 +14036,30 @@ class _CloudOnlineMusicBrowserDialogState
       isPlaying: _ctrl.isPlaying,
     ));
     _ctrl.addListener(_onCtrlPlayCheck);
-    _selectedSource = (widget.initialSourceId != null
+    _trackScrollCtrl.addListener(_onTrackListScrolled);
+    _selectedSource =
+        (widget.initialSourceId != null
             ? _svc.sourceById(widget.initialSourceId!)
             : null) ??
         OpenMusicSourcesService.builtInSources.first;
     _selectedCategoryId = _selectedSource.categories.firstOrNull?.id ?? '';
     _svc.addListener(_onServiceUpdated);
     _initAndLoadDefaultCategory();
+  }
+
+  void _onTrackListScrolled() {
+    if (!_trackScrollCtrl.hasClients ||
+        _isLoading ||
+        _isLoadingMore ||
+        !_hasMore) {
+      return;
+    }
+    final pos = _trackScrollCtrl.position;
+    if (pos.maxScrollExtent > 0 &&
+        pos.pixels > 40 &&
+        pos.pixels >= pos.maxScrollExtent - 180) {
+      unawaited(_loadMoreTracks());
+    }
   }
 
   void _onCtrlPlayCheck() {
@@ -13401,6 +14093,8 @@ class _CloudOnlineMusicBrowserDialogState
   void dispose() {
     _reqSeq++;
     _ctrl.removeListener(_onCtrlPlayCheck);
+    _trackScrollCtrl.removeListener(_onTrackListScrolled);
+    _trackScrollCtrl.dispose();
     _playIdentityNotifier.dispose();
     _svc.removeListener(_onServiceUpdated);
     _searchCtrl.dispose();
@@ -13418,24 +14112,36 @@ class _CloudOnlineMusicBrowserDialogState
     await _loadCategory(firstCat);
   }
 
-  Future<void> _loadCategory(String categoryId) async {
+  Future<void> _loadCategory(
+    String categoryId, {
+    bool randomize = false,
+  }) async {
     final seq = ++_reqSeq;
     setState(() {
       _selectedCategoryId = categoryId;
       _isAggregatedSearch = false;
+      _currentPage = 1;
       _isLoading = true;
+      _isLoadingMore = false;
+      _hasMore = true;
       _errorText = null;
     });
     try {
       final list = await _svc.browseCategory(
         source: _selectedSource,
         categoryId: categoryId,
-        limit: 35,
+        limit: _pageSize,
+        page: 1,
+        randomize: randomize,
       );
       if (!mounted || seq != _reqSeq) return;
+      if (_trackScrollCtrl.hasClients) {
+        _trackScrollCtrl.jumpTo(0);
+      }
       setState(() {
         _tracks = list;
         _isLoading = false;
+        _hasMore = list.isNotEmpty;
       });
     } catch (e) {
       if (!mounted || seq != _reqSeq) return;
@@ -13446,40 +14152,140 @@ class _CloudOnlineMusicBrowserDialogState
     }
   }
 
-  Future<void> _runSearch({required bool aggregateAll}) async {
+  Future<void> _runSearch({
+    required bool aggregateAll,
+    bool randomize = false,
+  }) async {
     final q = _searchCtrl.text.trim();
     if (q.isEmpty) {
       await _loadCategory(
         _selectedCategoryId.isNotEmpty
             ? _selectedCategoryId
             : (_selectedSource.categories.firstOrNull?.id ?? ''),
+        randomize: randomize,
       );
       return;
     }
     final seq = ++_reqSeq;
+    final startPage = randomize ? (_currentPage + 1) : 1;
     setState(() {
       _isAggregatedSearch = aggregateAll;
+      _currentPage = startPage;
       _isLoading = true;
+      _isLoadingMore = false;
+      _hasMore = true;
       _errorText = null;
     });
     try {
-      final list = aggregateAll
-          ? await _svc.searchAllOnlineSources(query: q, perSourceLimit: 15)
-          : await _svc.searchSource(
-              source: _selectedSource,
-              query: q,
-              limit: 35,
-            );
+      final list =
+          aggregateAll
+              ? await _svc.searchAllOnlineSources(
+                query: q,
+                perSourceLimit: 28,
+                page: startPage,
+              )
+              : await _svc.searchSource(
+                source: _selectedSource,
+                query: q,
+                limit: _pageSize,
+                page: startPage,
+                randomize: randomize,
+              );
       if (!mounted || seq != _reqSeq) return;
+      if (_trackScrollCtrl.hasClients) {
+        _trackScrollCtrl.jumpTo(0);
+      }
       setState(() {
         _tracks = list;
         _isLoading = false;
+        _hasMore = list.isNotEmpty;
       });
     } catch (e) {
       if (!mounted || seq != _reqSeq) return;
       setState(() {
         _isLoading = false;
         _errorText = '在线搜索失败：$e';
+      });
+    }
+  }
+
+  Future<void> _refreshWithRandomBatch() async {
+    if (_isLoading) return;
+    final q = _searchCtrl.text.trim();
+    if (q.isNotEmpty) {
+      await _runSearch(aggregateAll: _isAggregatedSearch, randomize: true);
+    } else {
+      await _loadCategory(
+        _selectedCategoryId.isNotEmpty
+            ? _selectedCategoryId
+            : (_selectedSource.categories.firstOrNull?.id ?? ''),
+        randomize: true,
+      );
+    }
+  }
+
+  Future<void> _loadMoreTracks() async {
+    if (_isLoading || _isLoadingMore) return;
+    final seq = _reqSeq;
+    final nextPage = _currentPage + 1;
+    setState(() {
+      _isLoadingMore = true;
+    });
+    try {
+      final q = _searchCtrl.text.trim();
+      final List<FileEntry> more;
+      if (q.isNotEmpty) {
+        more =
+            _isAggregatedSearch
+                ? await _svc.searchAllOnlineSources(
+                  query: q,
+                  perSourceLimit: 28,
+                  page: nextPage,
+                )
+                : await _svc.searchSource(
+                  source: _selectedSource,
+                  query: q,
+                  limit: _pageSize,
+                  page: nextPage,
+                );
+      } else {
+        more = await _svc.browseCategory(
+          source: _selectedSource,
+          categoryId:
+              _selectedCategoryId.isNotEmpty
+                  ? _selectedCategoryId
+                  : (_selectedSource.categories.firstOrNull?.id ?? ''),
+          limit: _pageSize,
+          page: nextPage,
+        );
+      }
+      if (!mounted || seq != _reqSeq) return;
+      final existingKeys =
+          _tracks
+              .map((t) => '${t.mountId}::${t.path}::${t.name.toLowerCase()}')
+              .toSet();
+      final appended = <FileEntry>[];
+      for (final item in more) {
+        if (existingKeys.add(
+          '${item.mountId}::${item.path}::${item.name.toLowerCase()}',
+        )) {
+          appended.add(item);
+        }
+      }
+      setState(() {
+        _currentPage = nextPage;
+        _isLoadingMore = false;
+        if (appended.isNotEmpty) {
+          _tracks = [..._tracks, ...appended];
+          _hasMore = true;
+        } else {
+          _hasMore = false;
+        }
+      });
+    } catch (_) {
+      if (!mounted || seq != _reqSeq) return;
+      setState(() {
+        _isLoadingMore = false;
       });
     }
   }
@@ -13500,14 +14306,16 @@ class _CloudOnlineMusicBrowserDialogState
   Future<void> _saveCurrentListAsPlaylist() async {
     if (_tracks.isEmpty) return;
     final q = _searchCtrl.text.trim();
-    final catLabel = _selectedSource.categories
+    final catLabel =
+        _selectedSource.categories
             .where((c) => c.id == _selectedCategoryId)
             .firstOrNull
             ?.label ??
         _selectedSource.name;
-    final playlistName = q.isNotEmpty
-        ? '${_isAggregatedSearch ? "开源聚合" : _selectedSource.name}: $q'
-        : '${_selectedSource.name} · $catLabel';
+    final playlistName =
+        q.isNotEmpty
+            ? '${_isAggregatedSearch ? "开源聚合" : _selectedSource.name}: $q'
+            : '${_selectedSource.name} · $catLabel';
     final created = await _ctrl.createPlaylistWithTracks(
       name: playlistName,
       tracks: _tracks,
@@ -13530,9 +14338,10 @@ class _CloudOnlineMusicBrowserDialogState
     final screenSize = MediaQuery.sizeOf(context);
     final viewInsets = MediaQuery.viewInsetsOf(context);
     final isMobile = screenSize.width < 760;
-    final availableHeight =
-        (screenSize.height - viewInsets.bottom - (isMobile ? 76 : 110))
-            .clamp(260.0, isMobile ? 650.0 : 700.0);
+    final availableHeight = (screenSize.height -
+            viewInsets.bottom -
+            (isMobile ? 76 : 110))
+        .clamp(260.0, isMobile ? 650.0 : 700.0);
     final sources = _svc.allSources;
 
     return AlertDialog(
@@ -13633,38 +14442,48 @@ class _CloudOnlineMusicBrowserDialogState
                       Padding(
                         padding: const EdgeInsets.only(right: 6),
                         child: InputChip(
+                          autofocus:
+                              (widget.isTvMode ||
+                                  (_ctrl.boundAppState?.tvMode ?? false)) &&
+                              _selectedSource.categories.isEmpty &&
+                              _selectedSource.id == src.id,
                           showCheckmark: false,
                           visualDensity: VisualDensity.compact,
                           materialTapTargetSize:
                               MaterialTapTargetSize.shrinkWrap,
-                          selected: !_isAggregatedSearch &&
+                          selected:
+                              !_isAggregatedSearch &&
                               _selectedSource.id == src.id,
-                          selectedColor: VideoPlatformTheme.accent
-                              .withValues(alpha: 0.24),
+                          selectedColor: VideoPlatformTheme.accent.withValues(
+                            alpha: 0.24,
+                          ),
                           avatar: Icon(
                             src.isLiveRadio
                                 ? Icons.radio_rounded
                                 : Icons.music_note_rounded,
                             size: 14,
-                            color: (!_isAggregatedSearch &&
-                                    _selectedSource.id == src.id)
-                                ? VideoPlatformTheme.accent
-                                : VideoPlatformTheme.textSecondary,
+                            color:
+                                (!_isAggregatedSearch &&
+                                        _selectedSource.id == src.id)
+                                    ? VideoPlatformTheme.accent
+                                    : VideoPlatformTheme.textSecondary,
                           ),
                           label: Text(
                             '${src.name} (${src.badge})',
                             style: TextStyle(
                               fontSize: 11.5,
-                              fontWeight: (!_isAggregatedSearch &&
-                                      _selectedSource.id == src.id)
-                                  ? FontWeight.w700
-                                  : FontWeight.w500,
+                              fontWeight:
+                                  (!_isAggregatedSearch &&
+                                          _selectedSource.id == src.id)
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
                             ),
                           ),
                           onSelected: (_) => _selectSource(src),
-                          onDeleted: src.isBuiltIn
-                              ? null
-                              : () => _svc.removeCustomSource(src.id),
+                          onDeleted:
+                              src.isBuiltIn
+                                  ? null
+                                  : () => _svc.removeCustomSource(src.id),
                         ),
                       ),
                   ],
@@ -13683,28 +14502,33 @@ class _CloudOnlineMusicBrowserDialogState
                       valueListenable: _searchCtrl,
                       builder: (context, val, _) {
                         return TextField(
+                          autofocus: false,
                           controller: _searchCtrl,
                           textInputAction: TextInputAction.search,
                           onSubmitted: (_) => _runSearch(aggregateAll: false),
                           style: TextStyle(fontSize: isMobile ? 12.5 : 13),
                           decoration: InputDecoration(
-                            hintText: _selectedSource.supportsSearch
-                                ? '在「${_selectedSource.name}」搜索歌手、歌名或风格...'
-                                : '在当前歌单中筛选曲目...',
-                            prefixIcon:
-                                const Icon(Icons.search_rounded, size: 17),
-                            suffixIcon: val.text.isNotEmpty
-                                ? IconButton(
-                                    icon: const Icon(
-                                      Icons.clear_rounded,
-                                      size: 15,
-                                    ),
-                                    onPressed: () {
-                                      _searchCtrl.clear();
-                                      _loadCategory(_selectedCategoryId);
-                                    },
-                                  )
-                                : null,
+                            hintText:
+                                _selectedSource.supportsSearch
+                                    ? '在「${_selectedSource.name}」搜索歌手、歌名或风格...'
+                                    : '在当前歌单中筛选曲目...',
+                            prefixIcon: const Icon(
+                              Icons.search_rounded,
+                              size: 17,
+                            ),
+                            suffixIcon:
+                                val.text.isNotEmpty
+                                    ? IconButton(
+                                      icon: const Icon(
+                                        Icons.clear_rounded,
+                                        size: 15,
+                                      ),
+                                      onPressed: () {
+                                        _searchCtrl.clear();
+                                        _loadCategory(_selectedCategoryId);
+                                      },
+                                    )
+                                    : null,
                             filled: true,
                             fillColor: VideoPlatformTheme.bgCard,
                             contentPadding: const EdgeInsets.symmetric(
@@ -13732,9 +14556,10 @@ class _CloudOnlineMusicBrowserDialogState
                         horizontal: isMobile ? 10 : 14,
                       ),
                     ),
-                    onPressed: _isLoading
-                        ? null
-                        : () => _runSearch(aggregateAll: false),
+                    onPressed:
+                        _isLoading
+                            ? null
+                            : () => _runSearch(aggregateAll: false),
                     child: Text(
                       isMobile ? '搜本源' : '搜索当前源',
                       style: const TextStyle(fontSize: 12),
@@ -13751,7 +14576,9 @@ class _CloudOnlineMusicBrowserDialogState
                       ),
                     ),
                     onPressed:
-                        _isLoading ? null : () => _runSearch(aggregateAll: true),
+                        _isLoading
+                            ? null
+                            : () => _runSearch(aggregateAll: true),
                     child: Text(
                       isMobile ? '全网搜' : '聚合搜全部开源源',
                       style: const TextStyle(fontSize: 12),
@@ -13774,6 +14601,10 @@ class _CloudOnlineMusicBrowserDialogState
                         Padding(
                           padding: const EdgeInsets.only(right: 6),
                           child: ChoiceChip(
+                            autofocus:
+                                (widget.isTvMode ||
+                                    (_ctrl.boundAppState?.tvMode ?? false)) &&
+                                _selectedCategoryId == cat.id,
                             showCheckmark: false,
                             visualDensity: VisualDensity.compact,
                             materialTapTargetSize:
@@ -13782,12 +14613,17 @@ class _CloudOnlineMusicBrowserDialogState
                               cat.label,
                               style: const TextStyle(fontSize: 11),
                             ),
-                            selected: !_isAggregatedSearch &&
+                            selected:
+                                !_isAggregatedSearch &&
                                 _searchCtrl.text.trim().isEmpty &&
                                 _selectedCategoryId == cat.id,
                             onSelected: (_) {
+                              final alreadySelected =
+                                  !_isAggregatedSearch &&
+                                  _searchCtrl.text.trim().isEmpty &&
+                                  _selectedCategoryId == cat.id;
                               _searchCtrl.clear();
-                              _loadCategory(cat.id);
+                              _loadCategory(cat.id, randomize: alreadySelected);
                             },
                           ),
                         ),
@@ -13800,396 +14636,343 @@ class _CloudOnlineMusicBrowserDialogState
 
             // 4. Track List Body
             Expanded(
-              child: _isLoading
-                  ? Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          CircularProgressIndicator(
-                            color: VideoPlatformTheme.accent,
-                          ),
-                          const SizedBox(height: 10),
-                          Text(
-                            _isAggregatedSearch
-                                ? '正在并发检索全部开源音乐源...'
-                                : '正在连接「${_selectedSource.name}」获取曲目...',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              color: VideoPlatformTheme.textSecondary,
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                  : (_errorText != null
+              child:
+                  _isLoading
                       ? Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                _errorText!,
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: VideoPlatformTheme.danger,
-                                ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            CircularProgressIndicator(
+                              color: VideoPlatformTheme.accent,
+                            ),
+                            const SizedBox(height: 10),
+                            Text(
+                              _isAggregatedSearch
+                                  ? '正在并发检索全部开源音乐源...'
+                                  : '正在连接「${_selectedSource.name}」获取曲目...',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: VideoPlatformTheme.textSecondary,
                               ),
-                              const SizedBox(height: 10),
-                              OutlinedButton.icon(
-                                onPressed: () => _searchCtrl.text.trim().isEmpty
-                                    ? _loadCategory(_selectedCategoryId)
-                                    : _runSearch(
-                                        aggregateAll: _isAggregatedSearch,
-                                      ),
-                                icon: const Icon(
-                                  Icons.refresh_rounded,
-                                  size: 16,
-                                ),
-                                label: const Text('重试'),
-                              ),
-                            ],
-                          ),
-                        )
-                      : (_tracks.isEmpty
+                            ),
+                          ],
+                        ),
+                      )
+                      : (_errorText != null
                           ? Center(
-                              child: Text(
-                                '暂无匹配曲目，请尝试更换关键词或切换上方其他开源音源',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  color: VideoPlatformTheme.textMuted,
-                                ),
-                              ),
-                            )
-                          : Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
                               children: [
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 6,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    Text(
-                                      '共 ${_tracks.length} 首在线直连曲目',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w700,
-                                        color: VideoPlatformTheme.success,
-                                      ),
-                                    ),
-                                    FilledButton.tonalIcon(
-                                      style: FilledButton.styleFrom(
-                                        visualDensity: VisualDensity.compact,
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 10,
-                                          vertical: 4,
-                                        ),
-                                      ),
-                                      onPressed: () {
-                                        unawaited(
-                                          _ctrl.playSearchResults(
-                                            tracks: _tracks,
-                                            startIndex: 0,
-                                            shuffle: false,
-                                          ),
-                                        );
-                                        Navigator.of(context).pop(true);
-                                      },
-                                      icon: const Icon(
-                                        Icons.play_arrow_rounded,
-                                        size: 15,
-                                      ),
-                                      label: const Text(
-                                        '顺序播放全部',
-                                        style: TextStyle(fontSize: 11.5),
-                                      ),
-                                    ),
-                                    OutlinedButton.icon(
-                                      style: OutlinedButton.styleFrom(
-                                        visualDensity: VisualDensity.compact,
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 10,
-                                          vertical: 4,
-                                        ),
-                                      ),
-                                      onPressed: () {
-                                        unawaited(
-                                          _ctrl.playSearchResults(
-                                            tracks: _tracks,
-                                            startIndex: 0,
-                                            shuffle: true,
-                                          ),
-                                        );
-                                        Navigator.of(context).pop(true);
-                                      },
-                                      icon: const Icon(
-                                        Icons.shuffle_rounded,
-                                        size: 14,
-                                      ),
-                                      label: const Text(
-                                        '随机播放',
-                                        style: TextStyle(fontSize: 11.5),
-                                      ),
-                                    ),
-                                    OutlinedButton.icon(
-                                      style: OutlinedButton.styleFrom(
-                                        visualDensity: VisualDensity.compact,
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 10,
-                                          vertical: 4,
-                                        ),
-                                      ),
-                                      onPressed: _saveCurrentListAsPlaylist,
-                                      icon: const Icon(
-                                        Icons.playlist_add_check_rounded,
-                                        size: 15,
-                                      ),
-                                      label: const Text(
-                                        '存为本地歌单',
-                                        style: TextStyle(fontSize: 11.5),
-                                      ),
-                                    ),
-                                  ],
+                                Text(
+                                  _errorText!,
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: VideoPlatformTheme.danger,
+                                  ),
                                 ),
-                                const SizedBox(height: 6),
-                                Expanded(
-                                  child: RepaintBoundary(
-                                    child: ValueListenableBuilder<
-                                        ({String key, bool isPlaying})>(
-                                      valueListenable: _playIdentityNotifier,
-                                      builder: (context, playState, _) {
-                                        return Material(
-                                          color: VideoPlatformTheme.bgCard,
-                                          shape: RoundedRectangleBorder(
-                                            borderRadius:
-                                                BorderRadius.circular(10),
-                                            side: BorderSide(
-                                              color:
-                                                  VideoPlatformTheme.borderSubtle,
-                                            ),
-                                          ),
-                                          clipBehavior: Clip.antiAlias,
-                                          child: ListView.builder(
-                                            itemExtent: 54,
-                                            itemCount: _tracks.length,
-                                            itemBuilder: (context, idx) {
-                                              final track = _tracks[idx];
-                                              final isPlayingThis =
-                                                  playState.key.isNotEmpty &&
-                                                  playState.key ==
-                                                      _QuickSearchRowVm.keyFor(
-                                                        track,
-                                                      );
-                                              final meta = CloudMusicController
-                                                  .parseTrackMetadata(
-                                                track,
-                                                fallbackArtist:
-                                                    _ctrl.mountNameFor(track),
-                                              );
-                                              final loc = _ctrl
-                                                  .displayLocationForTrack(track);
-                                              final isLive =
-                                                  OpenMusicSourcesService
-                                                      .isLiveStreamTrack(track);
-
-                                              return ListTile(
-                                                dense: true,
-                                                selected: isPlayingThis,
-                                                selectedTileColor:
-                                                    VideoPlatformTheme.accent
-                                                        .withValues(alpha: 0.12),
-                                                contentPadding:
-                                                    EdgeInsets.symmetric(
-                                                  horizontal: isMobile ? 10 : 14,
-                                                  vertical: 2,
-                                                ),
-                                                leading: Icon(
-                                                  isPlayingThis
-                                                      ? (playState.isPlaying
-                                                          ? Icons
-                                                              .graphic_eq_rounded
-                                                          : Icons
-                                                              .pause_circle_filled_rounded)
-                                                      : (isLive
-                                                          ? Icons.radio_rounded
-                                                          : Icons
-                                                              .play_circle_outline_rounded),
-                                                color: isPlayingThis
-                                                    ? VideoPlatformTheme.accent
-                                                    : VideoPlatformTheme
-                                                        .textSecondary,
-                                                size: 22,
+                                const SizedBox(height: 10),
+                                OutlinedButton.icon(
+                                  onPressed:
+                                      () =>
+                                          _searchCtrl.text.trim().isEmpty
+                                              ? _loadCategory(
+                                                _selectedCategoryId,
+                                              )
+                                              : _runSearch(
+                                                aggregateAll:
+                                                    _isAggregatedSearch,
                                               ),
-                                              title: Row(
-                                                children: [
-                                                  Expanded(
-                                                    child: Text(
-                                                      meta.title,
-                                                      maxLines: 1,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                      style: TextStyle(
-                                                        fontSize: 13,
-                                                        fontWeight: isPlayingThis
-                                                            ? FontWeight.w800
-                                                            : FontWeight.w600,
-                                                        color: isPlayingThis
-                                                            ? VideoPlatformTheme
-                                                                .accent
-                                                            : VideoPlatformTheme
-                                                                .textPrimary,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  const SizedBox(width: 6),
-                                                  Container(
-                                                    padding: const EdgeInsets
-                                                        .symmetric(
-                                                      horizontal: 5,
-                                                      vertical: 1,
-                                                    ),
-                                                    decoration: BoxDecoration(
-                                                      color: (isLive
-                                                              ? VideoPlatformTheme
-                                                                  .success
-                                                              : VideoPlatformTheme
-                                                                  .accent)
-                                                          .withValues(
-                                                              alpha: 0.15),
-                                                      borderRadius:
-                                                          BorderRadius.circular(
-                                                        4,
-                                                      ),
-                                                    ),
-                                                    child: Text(
-                                                      isLive
-                                                          ? 'LIVE 电台'
-                                                          : meta.qualityTag,
-                                                      style: TextStyle(
-                                                        fontSize: 10,
-                                                        fontWeight:
-                                                            FontWeight.w700,
-                                                        color: isLive
-                                                            ? VideoPlatformTheme
-                                                                .success
-                                                            : VideoPlatformTheme
-                                                                .accent,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                              subtitle: Text(
-                                                '${meta.artist} · $loc',
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(
-                                                  fontSize: 11,
-                                                  color: VideoPlatformTheme
-                                                      .textMuted,
-                                                ),
-                                              ),
-                                              onTap: () {
-                                                unawaited(
-                                                  _ctrl.playSearchResults(
-                                                    tracks: _tracks,
-                                                    startIndex: idx,
-                                                    shuffle: false,
-                                                  ),
-                                                );
-                                              },
-                                              trailing: Row(
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  IconButton(
-                                                    visualDensity:
-                                                        VisualDensity.compact,
-                                                    constraints:
-                                                        const BoxConstraints(
-                                                      minWidth: 32,
-                                                      minHeight: 32,
-                                                    ),
-                                                    padding:
-                                                        const EdgeInsets.all(4),
-                                                    tooltip: '下一首播放',
-                                                    onPressed: () async {
-                                                      await _ctrl.addToQueue(
-                                                        track,
-                                                        playNext: true,
-                                                      );
-                                                      if (!context.mounted) {
-                                                        return;
-                                                      }
-                                                      ScaffoldMessenger.of(
-                                                        context,
-                                                      ).showSnackBar(
-                                                        SnackBar(
-                                                          duration:
-                                                              const Duration(
-                                                            milliseconds: 1200,
-                                                          ),
-                                                          content: Text(
-                                                            '已设为下一首播放：${meta.title}',
-                                                          ),
-                                                        ),
-                                                      );
-                                                    },
-                                                    icon: const Icon(
-                                                      Icons
-                                                          .playlist_play_rounded,
-                                                      size: 19,
-                                                    ),
-                                                  ),
-                                                  IconButton(
-                                                    visualDensity:
-                                                        VisualDensity.compact,
-                                                    constraints:
-                                                        const BoxConstraints(
-                                                      minWidth: 32,
-                                                      minHeight: 32,
-                                                    ),
-                                                    padding:
-                                                        const EdgeInsets.all(4),
-                                                    tooltip: '加入播放队列',
-                                                    onPressed: () async {
-                                                      await _ctrl.addToQueue(
-                                                        track,
-                                                        playNext: false,
-                                                      );
-                                                      if (!context.mounted) {
-                                                        return;
-                                                      }
-                                                      ScaffoldMessenger.of(
-                                                        context,
-                                                      ).showSnackBar(
-                                                        SnackBar(
-                                                          duration:
-                                                              const Duration(
-                                                            milliseconds: 1200,
-                                                          ),
-                                                          content: Text(
-                                                            '已加入播放队列：${meta.title}',
-                                                          ),
-                                                        ),
-                                                      );
-                                                    },
-                                                    icon: const Icon(
-                                                      Icons
-                                                          .add_to_queue_rounded,
-                                                      size: 17,
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            );
-                                          },
-                                        ),
-                                      );
-                                    },
+                                  icon: const Icon(
+                                    Icons.refresh_rounded,
+                                    size: 16,
                                   ),
-                                  ),
+                                  label: const Text('重试'),
                                 ),
                               ],
-                            ))),
+                            ),
+                          )
+                          : (_tracks.isEmpty
+                              ? Center(
+                                child: Text(
+                                  '暂无匹配曲目，请尝试更换关键词或切换上方其他开源音源',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    color: VideoPlatformTheme.textMuted,
+                                  ),
+                                ),
+                              )
+                              : Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 6,
+                                    crossAxisAlignment:
+                                        WrapCrossAlignment.center,
+                                    children: [
+                                      Text(
+                                        '共 ${_tracks.length} 首在线直连曲目',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          color: VideoPlatformTheme.success,
+                                        ),
+                                      ),
+                                      FilledButton.tonalIcon(
+                                        style: FilledButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 4,
+                                          ),
+                                        ),
+                                        onPressed: () {
+                                          unawaited(
+                                            _ctrl.playSearchResults(
+                                              tracks: _tracks,
+                                              startIndex: 0,
+                                              shuffle: false,
+                                            ),
+                                          );
+                                          Navigator.of(context).pop(true);
+                                        },
+                                        icon: const Icon(
+                                          Icons.play_arrow_rounded,
+                                          size: 15,
+                                        ),
+                                        label: const Text(
+                                          '顺序播放全部',
+                                          style: TextStyle(fontSize: 11.5),
+                                        ),
+                                      ),
+                                      OutlinedButton.icon(
+                                        style: OutlinedButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 4,
+                                          ),
+                                        ),
+                                        onPressed: () {
+                                          unawaited(
+                                            _ctrl.playSearchResults(
+                                              tracks: _tracks,
+                                              startIndex: 0,
+                                              shuffle: true,
+                                            ),
+                                          );
+                                          Navigator.of(context).pop(true);
+                                        },
+                                        icon: const Icon(
+                                          Icons.shuffle_rounded,
+                                          size: 14,
+                                        ),
+                                        label: const Text(
+                                          '随机播放',
+                                          style: TextStyle(fontSize: 11.5),
+                                        ),
+                                      ),
+                                      OutlinedButton.icon(
+                                        style: OutlinedButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 4,
+                                          ),
+                                        ),
+                                        onPressed: _refreshWithRandomBatch,
+                                        icon: const Icon(
+                                          Icons.autorenew_rounded,
+                                          size: 15,
+                                        ),
+                                        label: const Text(
+                                          '换一批',
+                                          style: TextStyle(fontSize: 11.5),
+                                        ),
+                                      ),
+                                      OutlinedButton.icon(
+                                        style: OutlinedButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 4,
+                                          ),
+                                        ),
+                                        onPressed:
+                                            _isLoadingMore
+                                                ? null
+                                                : _loadMoreTracks,
+                                        icon: const Icon(
+                                          Icons.add_rounded,
+                                          size: 15,
+                                        ),
+                                        label: Text(
+                                          _isLoadingMore ? '获取中...' : '获取更多',
+                                          style: const TextStyle(
+                                            fontSize: 11.5,
+                                          ),
+                                        ),
+                                      ),
+                                      OutlinedButton.icon(
+                                        style: OutlinedButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 4,
+                                          ),
+                                        ),
+                                        onPressed: _saveCurrentListAsPlaylist,
+                                        icon: const Icon(
+                                          Icons.playlist_add_check_rounded,
+                                          size: 15,
+                                        ),
+                                        label: const Text(
+                                          '存为本地歌单',
+                                          style: TextStyle(fontSize: 11.5),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Expanded(
+                                    child: RepaintBoundary(
+                                      child: ValueListenableBuilder<
+                                        ({String key, bool isPlaying})
+                                      >(
+                                        valueListenable: _playIdentityNotifier,
+                                        builder: (context, playState, _) {
+                                          return Material(
+                                            color: VideoPlatformTheme.bgCard,
+                                            shape: RoundedRectangleBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(10),
+                                              side: BorderSide(
+                                                color:
+                                                    VideoPlatformTheme
+                                                        .borderSubtle,
+                                              ),
+                                            ),
+                                            clipBehavior: Clip.antiAlias,
+                                            child: ListView.builder(
+                                              controller: _trackScrollCtrl,
+                                              itemExtent:
+                                                  MediaQuery.textScalerOf(
+                                                    context,
+                                                  ).scale(54).clamp(54.0, 74.0),
+                                              itemCount: _tracks.length + 1,
+                                              itemBuilder: (context, idx) {
+                                                if (idx >= _tracks.length) {
+                                                  return _OnlineMusicDpadLoadMoreFooter(
+                                                    isLoadingMore:
+                                                        _isLoadingMore,
+                                                    hasMore: _hasMore,
+                                                    loadedCount: _tracks.length,
+                                                    onActivate:
+                                                        _isLoadingMore
+                                                            ? null
+                                                            : (_hasMore
+                                                                ? _loadMoreTracks
+                                                                : _refreshWithRandomBatch),
+                                                  );
+                                                }
+                                                final track = _tracks[idx];
+                                                final isPlayingThis =
+                                                    playState.key.isNotEmpty &&
+                                                    playState.key ==
+                                                        _QuickSearchRowVm.keyFor(
+                                                          track,
+                                                        );
+                                                final meta =
+                                                    CloudMusicController.parseTrackMetadata(
+                                                      track,
+                                                      fallbackArtist: _ctrl
+                                                          .mountNameFor(track),
+                                                    );
+                                                final loc = _ctrl
+                                                    .displayLocationForTrack(
+                                                      track,
+                                                    );
+                                                final isLive =
+                                                    OpenMusicSourcesService.isLiveStreamTrack(
+                                                      track,
+                                                    );
+
+                                                return _OnlineMusicDpadTrackRow(
+                                                  title: meta.title,
+                                                  artist: meta.artist,
+                                                  qualityTag: meta.qualityTag,
+                                                  locationLabel: loc,
+                                                  isLive: isLive,
+                                                  isPlayingThis: isPlayingThis,
+                                                  isActivelyPlaying:
+                                                      playState.isPlaying,
+                                                  isMobile: isMobile,
+                                                  onPlay: () {
+                                                    unawaited(
+                                                      _ctrl.playSearchResults(
+                                                        tracks: _tracks,
+                                                        startIndex: idx,
+                                                        shuffle: false,
+                                                      ),
+                                                    );
+                                                  },
+                                                  onPlayNext: () async {
+                                                    await _ctrl.addToQueue(
+                                                      track,
+                                                      playNext: true,
+                                                    );
+                                                    if (!context.mounted) {
+                                                      return;
+                                                    }
+                                                    ScaffoldMessenger.of(
+                                                      context,
+                                                    ).showSnackBar(
+                                                      SnackBar(
+                                                        duration:
+                                                            const Duration(
+                                                              milliseconds:
+                                                                  1200,
+                                                            ),
+                                                        content: Text(
+                                                          '已设为下一首播放：${meta.title}',
+                                                        ),
+                                                      ),
+                                                    );
+                                                  },
+                                                  onEnqueue: () async {
+                                                    await _ctrl.addToQueue(
+                                                      track,
+                                                      playNext: false,
+                                                    );
+                                                    if (!context.mounted) {
+                                                      return;
+                                                    }
+                                                    ScaffoldMessenger.of(
+                                                      context,
+                                                    ).showSnackBar(
+                                                      SnackBar(
+                                                        duration:
+                                                            const Duration(
+                                                              milliseconds:
+                                                                  1200,
+                                                            ),
+                                                        content: Text(
+                                                          '已加入播放队列：${meta.title}',
+                                                        ),
+                                                      ),
+                                                    );
+                                                  },
+                                                );
+                                              },
+                                            ),
+                                          );
+                                        },
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ))),
             ),
           ],
         ),
@@ -14200,6 +14983,277 @@ class _CloudOnlineMusicBrowserDialogState
           child: const Text('关闭'),
         ),
       ],
+    );
+  }
+}
+
+class _OnlineMusicDpadTrackRow extends StatefulWidget {
+  final String title;
+  final String artist;
+  final String qualityTag;
+  final String locationLabel;
+  final bool isLive;
+  final bool isPlayingThis;
+  final bool isActivelyPlaying;
+  final bool isMobile;
+  final VoidCallback onPlay;
+  final VoidCallback onPlayNext;
+  final VoidCallback onEnqueue;
+
+  const _OnlineMusicDpadTrackRow({
+    required this.title,
+    required this.artist,
+    required this.qualityTag,
+    required this.locationLabel,
+    required this.isLive,
+    required this.isPlayingThis,
+    required this.isActivelyPlaying,
+    required this.isMobile,
+    required this.onPlay,
+    required this.onPlayNext,
+    required this.onEnqueue,
+  });
+
+  @override
+  State<_OnlineMusicDpadTrackRow> createState() =>
+      _OnlineMusicDpadTrackRowState();
+}
+
+class _OnlineMusicDpadTrackRowState extends State<_OnlineMusicDpadTrackRow> {
+  bool _isPrimaryFocused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = VideoPlatformTheme.accent;
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+      decoration: BoxDecoration(
+        color:
+            _isPrimaryFocused
+                ? accent.withValues(alpha: 0.18)
+                : (widget.isPlayingThis
+                    ? accent.withValues(alpha: 0.12)
+                    : Colors.transparent),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color:
+              _isPrimaryFocused
+                  ? accent
+                  : (widget.isPlayingThis
+                      ? accent.withValues(alpha: 0.35)
+                      : Colors.transparent),
+          width: _isPrimaryFocused ? 1.8 : 1.0,
+        ),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onFocusChange: (focused) {
+                if (_isPrimaryFocused != focused) {
+                  setState(() => _isPrimaryFocused = focused);
+                }
+              },
+              onTap: widget.onPlay,
+              child: Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: widget.isMobile ? 8 : 12,
+                  vertical: 2,
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      widget.isPlayingThis
+                          ? (widget.isActivelyPlaying
+                              ? Icons.graphic_eq_rounded
+                              : Icons.pause_circle_filled_rounded)
+                          : (widget.isLive
+                              ? Icons.radio_rounded
+                              : Icons.play_circle_outline_rounded),
+                      color:
+                          (widget.isPlayingThis || _isPrimaryFocused)
+                              ? accent
+                              : VideoPlatformTheme.textSecondary,
+                      size: 22,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  widget.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight:
+                                        (widget.isPlayingThis ||
+                                                _isPrimaryFocused)
+                                            ? FontWeight.w800
+                                            : FontWeight.w600,
+                                    color:
+                                        widget.isPlayingThis
+                                            ? accent
+                                            : VideoPlatformTheme.textPrimary,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: (widget.isLive
+                                          ? VideoPlatformTheme.success
+                                          : accent)
+                                      .withValues(alpha: 0.15),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(
+                                  widget.isLive ? 'LIVE 电台' : widget.qualityTag,
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                    color:
+                                        widget.isLive
+                                            ? VideoPlatformTheme.success
+                                            : accent,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 1),
+                          Text(
+                            '${widget.artist} · ${widget.locationLabel}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: VideoPlatformTheme.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            focusColor: accent.withValues(alpha: 0.28),
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            padding: const EdgeInsets.all(4),
+            tooltip: '下一首播放',
+            onPressed: widget.onPlayNext,
+            icon: const Icon(Icons.playlist_play_rounded, size: 19),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            focusColor: accent.withValues(alpha: 0.28),
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            padding: const EdgeInsets.all(4),
+            tooltip: '加入播放队列',
+            onPressed: widget.onEnqueue,
+            icon: const Icon(Icons.add_to_queue_rounded, size: 17),
+          ),
+          SizedBox(width: widget.isMobile ? 4 : 8),
+        ],
+      ),
+    );
+  }
+}
+
+class _OnlineMusicDpadLoadMoreFooter extends StatefulWidget {
+  final bool isLoadingMore;
+  final bool hasMore;
+  final int loadedCount;
+  final VoidCallback? onActivate;
+
+  const _OnlineMusicDpadLoadMoreFooter({
+    required this.isLoadingMore,
+    required this.hasMore,
+    required this.loadedCount,
+    required this.onActivate,
+  });
+
+  @override
+  State<_OnlineMusicDpadLoadMoreFooter> createState() =>
+      _OnlineMusicDpadLoadMoreFooterState();
+}
+
+class _OnlineMusicDpadLoadMoreFooterState
+    extends State<_OnlineMusicDpadLoadMoreFooter> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = VideoPlatformTheme.accent;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onFocusChange: (f) {
+          if (_focused != f) setState(() => _focused = f);
+        },
+        onTap: widget.onActivate,
+        child: Container(
+          decoration: BoxDecoration(
+            color:
+                _focused
+                    ? accent.withValues(alpha: 0.20)
+                    : accent.withValues(alpha: 0.06),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: _focused ? accent : accent.withValues(alpha: 0.22),
+              width: _focused ? 1.8 : 1.0,
+            ),
+          ),
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                widget.isLoadingMore
+                    ? Icons.hourglass_top_rounded
+                    : (widget.hasMore
+                        ? Icons.expand_more_rounded
+                        : Icons.autorenew_rounded),
+                size: 16,
+                color: accent,
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  widget.isLoadingMore
+                      ? '正在获取更多在线曲目...'
+                      : (widget.hasMore
+                          ? '点击获取更多曲目 (已加载 ${widget.loadedCount} 首)'
+                          : '点击换一批探索更多新曲目'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: _focused ? FontWeight.w800 : FontWeight.w600,
+                    color: accent,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
@@ -14242,9 +15296,10 @@ class _AddCustomOpenMusicSourceDialogState
       setState(() => _error = 'OpenSubsonic / Navidrome 需要填写用户名和密码');
       return;
     }
-    final name = _nameCtrl.text.trim().isNotEmpty
-        ? _nameCtrl.text.trim()
-        : _protocol.label;
+    final name =
+        _nameCtrl.text.trim().isNotEmpty
+            ? _nameCtrl.text.trim()
+            : _protocol.label;
     final cfg = OpenMusicSourceConfig.fromJson({
       'id': 'online_custom_${DateTime.now().millisecondsSinceEpoch}',
       'name': name,
@@ -14289,10 +15344,11 @@ class _AddCustomOpenMusicSourceDialogState
                     visualDensity: VisualDensity.compact,
                     label: Text(p.label, style: const TextStyle(fontSize: 12)),
                     selected: _protocol == p,
-                    onSelected: (_) => setState(() {
-                      _protocol = p;
-                      _error = null;
-                    }),
+                    onSelected:
+                        (_) => setState(() {
+                          _protocol = p;
+                          _error = null;
+                        }),
                   ),
               ],
             ),
@@ -14341,11 +15397,13 @@ class _AddCustomOpenMusicSourceDialogState
                     ChoiceChip(
                       showCheckmark: false,
                       visualDensity: VisualDensity.compact,
-                      label:
-                          Text(item.$2, style: const TextStyle(fontSize: 11.5)),
+                      label: Text(
+                        item.$2,
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
                       selected: _metingServer == item.$1,
-                      onSelected: (_) =>
-                          setState(() => _metingServer = item.$1),
+                      onSelected:
+                          (_) => setState(() => _metingServer = item.$1),
                     ),
                 ],
               ),
@@ -14387,10 +15445,7 @@ class _AddCustomOpenMusicSourceDialogState
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),
-        FilledButton(
-          onPressed: _submit,
-          child: const Text('添加并启用'),
-        ),
+        FilledButton(onPressed: _submit, child: const Text('添加并启用')),
       ],
     );
   }
@@ -14476,9 +15531,10 @@ class _CloudMusicSmartPlaylistDialogState
   }
 
   SavedMusicFolderItem _build115FullDriveSource() {
-    final mount115 = _ctrl.availableMounts
-        .where((m) => m.kind == StorageSourceKind.cloud115)
-        .firstOrNull;
+    final mount115 =
+        _ctrl.availableMounts
+            .where((m) => m.kind == StorageSourceKind.cloud115)
+            .firstOrNull;
     return SavedMusicFolderItem(
       mountId: mount115?.id ?? 'builtin_115',
       mountName: mount115?.name ?? '115 网盘直连',
@@ -14518,8 +15574,9 @@ class _CloudMusicSmartPlaylistDialogState
     await Local115DirectService.instance.ensureInitialized();
     if (!Local115DirectService.instance.hasLocalCookie &&
         _ctrl.boundAppState?.api != null) {
-      await Local115DirectService.instance
-          .syncCookieFromServerIfNeeded(_ctrl.boundAppState?.api);
+      await Local115DirectService.instance.syncCookieFromServerIfNeeded(
+        _ctrl.boundAppState?.api,
+      );
     }
     await _ctrl.refreshAvailableMounts(force: false);
     if (!mounted) return;
@@ -14555,24 +15612,25 @@ class _CloudMusicSmartPlaylistDialogState
 
   void _applyMatchedTracks(List<FileEntry> tracks) {
     _matchedTracks = tracks;
-    _matchedTrackVms = List<({String key, String title, String subtitle})>.generate(
-      tracks.length,
-      (i) {
-        final track = tracks[i];
-        final meta = CloudMusicController.parseTrackMetadata(
-          track,
-          fallbackArtist: _ctrl.mountNameFor(track),
+    _matchedTrackVms =
+        List<({String key, String title, String subtitle})>.generate(
+          tracks.length,
+          (i) {
+            final track = tracks[i];
+            final meta = CloudMusicController.parseTrackMetadata(
+              track,
+              fallbackArtist: _ctrl.mountNameFor(track),
+            );
+            final loc = _ctrl.displayLocationForTrack(track);
+            final sizePart = track.size > 0 ? ' · ${track.formattedSize}' : '';
+            return (
+              key: _trackKey(track),
+              title: meta.title,
+              subtitle: '${meta.artist} · $loc$sizePart',
+            );
+          },
+          growable: false,
         );
-        final loc = _ctrl.displayLocationForTrack(track);
-        final sizePart = track.size > 0 ? ' · ${track.formattedSize}' : '';
-        return (
-          key: _trackKey(track),
-          title: meta.title,
-          subtitle: '${meta.artist} · $loc$sizePart',
-        );
-      },
-      growable: false,
-    );
   }
 
   void _stopKeywordSearch() {
@@ -14590,10 +15648,11 @@ class _CloudMusicSmartPlaylistDialogState
     if (!mounted) return;
     final picked = await showDialog<List<SavedMusicFolderItem>>(
       context: context,
-      builder: (_) => _SmartPlaylistDirectoryPickerDialog(
-        controller: _ctrl,
-        initialSelected: _selectedSources,
-      ),
+      builder:
+          (_) => _SmartPlaylistDirectoryPickerDialog(
+            controller: _ctrl,
+            initialSelected: _selectedSources,
+          ),
     );
     if (picked != null && picked.isNotEmpty && mounted) {
       setState(() {
@@ -14621,8 +15680,9 @@ class _CloudMusicSmartPlaylistDialogState
 
     final seq = ++_searchSeq;
     final sw = Stopwatch()..start();
-    final has115Source =
-        _selectedSources.any((s) => s.sourceKind == StorageSourceKind.cloud115);
+    final has115Source = _selectedSources.any(
+      (s) => s.sourceKind == StorageSourceKind.cloud115,
+    );
 
     List<FileEntry> seedHits = const [];
     if (!forceRefresh &&
@@ -14644,9 +15704,8 @@ class _CloudMusicSmartPlaylistDialogState
           _newPlaylistNameCtrl.text.trim().isEmpty) {
         _newPlaylistNameCtrl.text = query;
       }
-      _searchProgressText = has115Source
-          ? '⚡ 正在通过 115 快速接口秒搜所选目录...'
-          : '⚡ 正在快速检索所选目录中的音乐...';
+      _searchProgressText =
+          has115Source ? '⚡ 正在通过 115 快速接口秒搜所选目录...' : '⚡ 正在快速检索所选目录中的音乐...';
     });
 
     try {
@@ -14705,20 +15764,24 @@ class _CloudMusicSmartPlaylistDialogState
     }
   }
 
-  Future<void> _createPlaylistFromMatchedTracks({required bool autoPlay}) async {
-    final chosenTracks = _matchedTracks
-        .where((t) => !_uncheckedTrackKeys.contains(_trackKey(t)))
-        .toList();
+  Future<void> _createPlaylistFromMatchedTracks({
+    required bool autoPlay,
+  }) async {
+    final chosenTracks =
+        _matchedTracks
+            .where((t) => !_uncheckedTrackKeys.contains(_trackKey(t)))
+            .toList();
     if (chosenTracks.isEmpty) {
       setState(() => _searchError = '请至少勾选一首歌曲以创建播放列表');
       return;
     }
     final rawName = _newPlaylistNameCtrl.text.trim();
-    final name = rawName.isNotEmpty
-        ? rawName
-        : (_keywordCtrl.text.trim().isNotEmpty
-            ? _keywordCtrl.text.trim()
-            : '目录搜歌歌单');
+    final name =
+        rawName.isNotEmpty
+            ? rawName
+            : (_keywordCtrl.text.trim().isNotEmpty
+                ? _keywordCtrl.text.trim()
+                : '目录搜歌歌单');
 
     final created = await _ctrl.createPlaylistWithTracks(
       name: name,
@@ -14766,9 +15829,10 @@ class _CloudMusicSmartPlaylistDialogState
     if (_showInlineAiConfig && _inlineAiKeyCtrl.text.trim().isNotEmpty) {
       await _saveInlineAiSettings();
     }
-    final effectiveKey = _inlineAiKeyCtrl.text.trim().isNotEmpty
-        ? _inlineAiKeyCtrl.text.trim()
-        : (state?.aiApiKey ?? '');
+    final effectiveKey =
+        _inlineAiKeyCtrl.text.trim().isNotEmpty
+            ? _inlineAiKeyCtrl.text.trim()
+            : (state?.aiApiKey ?? '');
 
     if (effectiveKey.isEmpty && _ctrl.customAiCompletionHandler == null) {
       setState(() {
@@ -14785,17 +15849,18 @@ class _CloudMusicSmartPlaylistDialogState
     });
 
     try {
-      final allTracks = _scannedAllTracks.isNotEmpty
-          ? _scannedAllTracks
-          : await _ctrl.collectTracksFromSources(
-              sources: _selectedSources,
-              includeSubfolders: _includeSubfolders,
-              onProgress: (status, count) {
-                if (mounted) {
-                  setState(() => _aiProgressText = status);
-                }
-              },
-            );
+      final allTracks =
+          _scannedAllTracks.isNotEmpty
+              ? _scannedAllTracks
+              : await _ctrl.collectTracksFromSources(
+                sources: _selectedSources,
+                includeSubfolders: _includeSubfolders,
+                onProgress: (status, count) {
+                  if (mounted) {
+                    setState(() => _aiProgressText = status);
+                  }
+                },
+              );
       if (!mounted) return;
       if (allTracks.isEmpty) {
         setState(() {
@@ -14808,8 +15873,7 @@ class _CloudMusicSmartPlaylistDialogState
 
       setState(() {
         _scannedAllTracks = allTracks;
-        _aiProgressText =
-            '已扫描 ${allTracks.length} 首歌曲，正在请求 AI 按分类智能规划播放列表...';
+        _aiProgressText = '已扫描 ${allTracks.length} 首歌曲，正在请求 AI 按分类智能规划播放列表...';
       });
 
       final drafts = await _ctrl.analyzeTracksWithAi(
@@ -14887,9 +15951,10 @@ class _CloudMusicSmartPlaylistDialogState
     final screenSize = MediaQuery.sizeOf(context);
     final viewInsets = MediaQuery.viewInsetsOf(context);
     final isMobile = screenSize.width < 760;
-    final availableHeight =
-        (screenSize.height - viewInsets.bottom - (isMobile ? 84 : 120))
-            .clamp(220.0, isMobile ? 640.0 : 680.0);
+    final availableHeight = (screenSize.height -
+            viewInsets.bottom -
+            (isMobile ? 84 : 120))
+        .clamp(220.0, isMobile ? 640.0 : 680.0);
 
     return AlertDialog(
       backgroundColor: VideoPlatformTheme.bgElevated,
@@ -14979,111 +16044,123 @@ class _CloudMusicSmartPlaylistDialogState
             _buildTargetDirectoriesCard(isMobile: isMobile),
             SizedBox(height: isMobile ? 8 : 10),
             Expanded(
-              child: _activeTab == 0
-                  ? _buildKeywordSearchTabBody(isMobile: isMobile)
-                  : _buildAiCategorizeTabBody(isMobile: isMobile),
+              child:
+                  _activeTab == 0
+                      ? _buildKeywordSearchTabBody(isMobile: isMobile)
+                      : _buildAiCategorizeTabBody(isMobile: isMobile),
             ),
           ],
         ),
       ),
-      actions: isMobile
-          ? [
-              if (_activeTab == 0 && _matchedTracks.isNotEmpty)
-                SizedBox(
-                  width: double.infinity,
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          style: OutlinedButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 8,
+      actions:
+          isMobile
+              ? [
+                if (_activeTab == 0 && _matchedTracks.isNotEmpty)
+                  SizedBox(
+                    width: double.infinity,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 8,
+                              ),
+                            ),
+                            onPressed:
+                                () => _createPlaylistFromMatchedTracks(
+                                  autoPlay: false,
+                                ),
+                            icon: const Icon(
+                              Icons.playlist_add_check_rounded,
+                              size: 16,
+                            ),
+                            label: Text(
+                              '新建列表 (${_matchedTracks.length - _uncheckedTrackKeys.length}首)',
+                              style: const TextStyle(fontSize: 12),
                             ),
                           ),
-                          onPressed: () =>
-                              _createPlaylistFromMatchedTracks(autoPlay: false),
-                          icon: const Icon(
-                            Icons.playlist_add_check_rounded,
-                            size: 16,
-                          ),
-                          label: Text(
-                            '新建列表 (${_matchedTracks.length - _uncheckedTrackKeys.length}首)',
-                            style: const TextStyle(fontSize: 12),
-                          ),
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: FilledButton.icon(
-                          style: FilledButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 8,
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 8,
+                              ),
+                            ),
+                            onPressed:
+                                () => _createPlaylistFromMatchedTracks(
+                                  autoPlay: true,
+                                ),
+                            icon: const Icon(
+                              Icons.play_arrow_rounded,
+                              size: 16,
+                            ),
+                            label: const Text(
+                              '新建并播放',
+                              style: TextStyle(fontSize: 12),
                             ),
                           ),
-                          onPressed: () =>
-                              _createPlaylistFromMatchedTracks(autoPlay: true),
-                          icon: const Icon(Icons.play_arrow_rounded, size: 16),
-                          label: const Text(
-                            '新建并播放',
-                            style: TextStyle(fontSize: 12),
-                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                )
-              else if (_activeTab == 1 && _aiDrafts.isNotEmpty)
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    onPressed: _createSelectedAiPlaylists,
-                    icon: const Icon(Icons.auto_awesome_rounded, size: 16),
-                    label: Text(
-                      '一键生成所选 ${_selectedAiDraftIndices.length} 个分类列表',
-                      style: const TextStyle(fontSize: 12.5),
+                      ],
                     ),
+                  )
+                else if (_activeTab == 1 && _aiDrafts.isNotEmpty)
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed: _createSelectedAiPlaylists,
+                      icon: const Icon(Icons.auto_awesome_rounded, size: 16),
+                      label: Text(
+                        '一键生成所选 ${_selectedAiDraftIndices.length} 个分类列表',
+                        style: const TextStyle(fontSize: 12.5),
+                      ),
+                    ),
+                  )
+                else
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(false),
+                    child: const Text('关闭'),
                   ),
-                )
-              else
+              ]
+              : [
                 TextButton(
                   onPressed: () => Navigator.of(context).pop(false),
                   child: const Text('关闭'),
                 ),
-            ]
-          : [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(false),
-                child: const Text('关闭'),
-              ),
-              if (_activeTab == 0 && _matchedTracks.isNotEmpty) ...[
-                OutlinedButton.icon(
-                  onPressed: () =>
-                      _createPlaylistFromMatchedTracks(autoPlay: false),
-                  icon: const Icon(Icons.playlist_add_check_rounded, size: 17),
-                  label: Text(
-                    '新建播放列表 (${_matchedTracks.length - _uncheckedTrackKeys.length} 首)',
+                if (_activeTab == 0 && _matchedTracks.isNotEmpty) ...[
+                  OutlinedButton.icon(
+                    onPressed:
+                        () => _createPlaylistFromMatchedTracks(autoPlay: false),
+                    icon: const Icon(
+                      Icons.playlist_add_check_rounded,
+                      size: 17,
+                    ),
+                    label: Text(
+                      '新建播放列表 (${_matchedTracks.length - _uncheckedTrackKeys.length} 首)',
+                    ),
                   ),
-                ),
-                FilledButton.icon(
-                  onPressed: () =>
-                      _createPlaylistFromMatchedTracks(autoPlay: true),
-                  icon: const Icon(Icons.play_arrow_rounded, size: 17),
-                  label: const Text('新建列表并立即播放'),
-                ),
+                  FilledButton.icon(
+                    onPressed:
+                        () => _createPlaylistFromMatchedTracks(autoPlay: true),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 17),
+                    label: const Text('新建列表并立即播放'),
+                  ),
+                ],
+                if (_activeTab == 1 && _aiDrafts.isNotEmpty)
+                  FilledButton.icon(
+                    onPressed: _createSelectedAiPlaylists,
+                    icon: const Icon(Icons.auto_awesome_rounded, size: 17),
+                    label: Text(
+                      '一键生成所选 ${_selectedAiDraftIndices.length} 个分类播放列表',
+                    ),
+                  ),
               ],
-              if (_activeTab == 1 && _aiDrafts.isNotEmpty)
-                FilledButton.icon(
-                  onPressed: _createSelectedAiPlaylists,
-                  icon: const Icon(Icons.auto_awesome_rounded, size: 17),
-                  label: Text(
-                    '一键生成所选 ${_selectedAiDraftIndices.length} 个分类播放列表',
-                  ),
-                ),
-            ],
     );
   }
 
@@ -15100,14 +16177,16 @@ class _CloudMusicSmartPlaylistDialogState
         height: 36,
         padding: const EdgeInsets.symmetric(horizontal: 10),
         decoration: BoxDecoration(
-          color: selected
-              ? VideoPlatformTheme.accent.withValues(alpha: 0.22)
-              : VideoPlatformTheme.bgCard,
+          color:
+              selected
+                  ? VideoPlatformTheme.accent.withValues(alpha: 0.22)
+                  : VideoPlatformTheme.bgCard,
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: selected
-                ? VideoPlatformTheme.accent
-                : VideoPlatformTheme.borderSubtle,
+            color:
+                selected
+                    ? VideoPlatformTheme.accent
+                    : VideoPlatformTheme.borderSubtle,
             width: 1.2,
           ),
         ),
@@ -15117,9 +16196,10 @@ class _CloudMusicSmartPlaylistDialogState
             Icon(
               icon,
               size: 15,
-              color: selected
-                  ? VideoPlatformTheme.accent
-                  : VideoPlatformTheme.textSecondary,
+              color:
+                  selected
+                      ? VideoPlatformTheme.accent
+                      : VideoPlatformTheme.textSecondary,
             ),
             const SizedBox(width: 5),
             Flexible(
@@ -15130,9 +16210,10 @@ class _CloudMusicSmartPlaylistDialogState
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                  color: selected
-                      ? VideoPlatformTheme.accent
-                      : VideoPlatformTheme.textSecondary,
+                  color:
+                      selected
+                          ? VideoPlatformTheme.accent
+                          : VideoPlatformTheme.textSecondary,
                 ),
               ),
             ),
@@ -15144,8 +16225,10 @@ class _CloudMusicSmartPlaylistDialogState
 
   Widget _buildTargetDirectoriesCard({required bool isMobile}) {
     final full115Item = _build115FullDriveSource();
-    final has115Mount = _ctrl.availableMounts
-            .any((m) => m.kind == StorageSourceKind.cloud115) ||
+    final has115Mount =
+        _ctrl.availableMounts.any(
+          (m) => m.kind == StorageSourceKind.cloud115,
+        ) ||
         Local115DirectService.instance.hasLocalCookie;
     final is115FullSelected = _selectedSources.any(
       (s) =>
@@ -15153,8 +16236,9 @@ class _CloudMusicSmartPlaylistDialogState
           !s.isArchive &&
           (s.path.isEmpty || s.path == '0' || s.path == '/'),
     );
-    final hasAny115Selected =
-        _selectedSources.any((s) => s.sourceKind == StorageSourceKind.cloud115);
+    final hasAny115Selected = _selectedSources.any(
+      (s) => s.sourceKind == StorageSourceKind.cloud115,
+    );
 
     Widget buildSelectedChipsStrip() {
       if (_selectedSources.isEmpty) {
@@ -15162,10 +16246,7 @@ class _CloudMusicSmartPlaylistDialogState
           '尚未选择目录，请点击「选择指定目录」或开启「⚡ 115 全盘」',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontSize: 11.5,
-            color: VideoPlatformTheme.danger,
-          ),
+          style: TextStyle(fontSize: 11.5, color: VideoPlatformTheme.danger),
         );
       }
       return SingleChildScrollView(
@@ -15178,24 +16259,26 @@ class _CloudMusicSmartPlaylistDialogState
                 child: InputChip(
                   visualDensity: VisualDensity.compact,
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  avatar: _selectedSources[i].sourceKind ==
-                          StorageSourceKind.cloud115
-                      ? Icon(
-                          Icons.bolt_rounded,
-                          size: 14,
-                          color: VideoPlatformTheme.accent,
-                        )
-                      : null,
+                  avatar:
+                      _selectedSources[i].sourceKind ==
+                              StorageSourceKind.cloud115
+                          ? Icon(
+                            Icons.bolt_rounded,
+                            size: 14,
+                            color: VideoPlatformTheme.accent,
+                          )
+                          : null,
                   label: Text(
                     '${_selectedSources[i].mountName}: ${_selectedSources[i].title}',
                     style: const TextStyle(fontSize: 11),
                   ),
-                  onDeleted: _selectedSources.length > 1
-                      ? () => setState(() {
+                  onDeleted:
+                      _selectedSources.length > 1
+                          ? () => setState(() {
                             _selectedSources.removeAt(i);
                             _scannedAllTracks = const [];
                           })
-                      : null,
+                          : null,
                 ),
               ),
           ],
@@ -15385,13 +16468,15 @@ class _CloudMusicSmartPlaylistDialogState
                             '${fav.mountName}: ${fav.title}',
                             style: const TextStyle(fontSize: 11),
                           ),
-                          selected: _selectedSources
-                              .any((s) => s.uniqueKey == fav.uniqueKey),
+                          selected: _selectedSources.any(
+                            (s) => s.uniqueKey == fav.uniqueKey,
+                          ),
                           onSelected: (sel) {
                             setState(() {
                               if (sel) {
-                                if (!_selectedSources
-                                    .any((s) => s.uniqueKey == fav.uniqueKey)) {
+                                if (!_selectedSources.any(
+                                  (s) => s.uniqueKey == fav.uniqueKey,
+                                )) {
                                   _selectedSources.add(fav);
                                 }
                               } else {
@@ -15490,25 +16575,20 @@ class _CloudMusicSmartPlaylistDialogState
                   showCheckmark: false,
                   visualDensity: VisualDensity.compact,
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  label: const Text(
-                    '含子目录',
-                    style: TextStyle(fontSize: 11),
-                  ),
+                  label: const Text('含子目录', style: TextStyle(fontSize: 11)),
                   selected: _includeSubfolders,
-                  onSelected: (v) => setState(() {
-                    _includeSubfolders = v;
-                    _scannedAllTracks = const [];
-                  }),
+                  onSelected:
+                      (v) => setState(() {
+                        _includeSubfolders = v;
+                        _scannedAllTracks = const [];
+                      }),
                 ),
                 const SizedBox(width: 6),
                 FilterChip(
                   showCheckmark: false,
                   visualDensity: VisualDensity.compact,
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  label: const Text(
-                    '深度扫压缩包',
-                    style: TextStyle(fontSize: 11),
-                  ),
+                  label: const Text('深度扫压缩包', style: TextStyle(fontSize: 11)),
                   selected: _deepScanArchives,
                   onSelected: (v) => setState(() => _deepScanArchives = v),
                 ),
@@ -15527,10 +16607,12 @@ class _CloudMusicSmartPlaylistDialogState
                       vertical: 8,
                     ),
                   ),
-                  onPressed: _isSearchingTracks
-                      ? null
-                      : () =>
-                          _runKeywordSearchInSources(createImmediately: false),
+                  onPressed:
+                      _isSearchingTracks
+                          ? null
+                          : () => _runKeywordSearchInSources(
+                            createImmediately: false,
+                          ),
                   icon: const Icon(Icons.search_rounded, size: 15),
                   label: const Text(
                     '在指定目录中查找歌曲',
@@ -15548,15 +16630,14 @@ class _CloudMusicSmartPlaylistDialogState
                       vertical: 8,
                     ),
                   ),
-                  onPressed: _isSearchingTracks
-                      ? null
-                      : () =>
-                          _runKeywordSearchInSources(createImmediately: true),
+                  onPressed:
+                      _isSearchingTracks
+                          ? null
+                          : () => _runKeywordSearchInSources(
+                            createImmediately: true,
+                          ),
                   icon: const Icon(Icons.playlist_add_rounded, size: 15),
-                  label: const Text(
-                    '查找并直接建表',
-                    style: TextStyle(fontSize: 12),
-                  ),
+                  label: const Text('查找并直接建表', style: TextStyle(fontSize: 12)),
                 ),
               ),
             ],
@@ -15634,37 +16715,37 @@ class _CloudMusicSmartPlaylistDialogState
               FilterChip(
                 showCheckmark: false,
                 visualDensity: VisualDensity.compact,
-                label: const Text(
-                  '包含子目录',
-                  style: TextStyle(fontSize: 11.5),
-                ),
+                label: const Text('包含子目录', style: TextStyle(fontSize: 11.5)),
                 selected: _includeSubfolders,
-                onSelected: (v) => setState(() {
-                  _includeSubfolders = v;
-                  _scannedAllTracks = const [];
-                }),
+                onSelected:
+                    (v) => setState(() {
+                      _includeSubfolders = v;
+                      _scannedAllTracks = const [];
+                    }),
               ),
               FilterChip(
                 showCheckmark: false,
                 visualDensity: VisualDensity.compact,
-                label: const Text(
-                  '深度扫压缩包',
-                  style: TextStyle(fontSize: 11.5),
-                ),
+                label: const Text('深度扫压缩包', style: TextStyle(fontSize: 11.5)),
                 selected: _deepScanArchives,
                 onSelected: (v) => setState(() => _deepScanArchives = v),
               ),
               FilledButton.icon(
-                onPressed: _isSearchingTracks
-                    ? null
-                    : () => _runKeywordSearchInSources(createImmediately: false),
+                onPressed:
+                    _isSearchingTracks
+                        ? null
+                        : () => _runKeywordSearchInSources(
+                          createImmediately: false,
+                        ),
                 icon: const Icon(Icons.search_rounded, size: 16),
                 label: const Text('在指定目录中查找歌曲'),
               ),
               OutlinedButton.icon(
-                onPressed: _isSearchingTracks
-                    ? null
-                    : () => _runKeywordSearchInSources(createImmediately: true),
+                onPressed:
+                    _isSearchingTracks
+                        ? null
+                        : () =>
+                            _runKeywordSearchInSources(createImmediately: true),
                 icon: const Icon(Icons.playlist_add_rounded, size: 16),
                 label: const Text('查找并直接新建播放列表'),
               ),
@@ -15761,14 +16842,17 @@ class _CloudMusicSmartPlaylistDialogState
                     else
                       IconButton(
                         visualDensity: VisualDensity.compact,
-                        constraints:
-                            const BoxConstraints(minWidth: 28, minHeight: 28),
+                        constraints: const BoxConstraints(
+                          minWidth: 28,
+                          minHeight: 28,
+                        ),
                         padding: const EdgeInsets.all(4),
                         tooltip: '强制刷新重搜（忽略缓存）',
-                        onPressed: () => _runKeywordSearchInSources(
-                          createImmediately: false,
-                          forceRefresh: true,
-                        ),
+                        onPressed:
+                            () => _runKeywordSearchInSources(
+                              createImmediately: false,
+                              forceRefresh: true,
+                            ),
                         icon: Icon(
                           Icons.refresh_rounded,
                           size: 16,
@@ -15779,24 +16863,25 @@ class _CloudMusicSmartPlaylistDialogState
                       style: TextButton.styleFrom(
                         visualDensity: VisualDensity.compact,
                       ),
-                      onPressed: () =>
-                          setState(() => _uncheckedTrackKeys.clear()),
+                      onPressed:
+                          () => setState(() => _uncheckedTrackKeys.clear()),
                       child: const Text('全选', style: TextStyle(fontSize: 12)),
                     ),
                     TextButton(
                       style: TextButton.styleFrom(
                         visualDensity: VisualDensity.compact,
                       ),
-                      onPressed: () => setState(() {
-                        if (_uncheckedTrackKeys.length ==
-                            _matchedTracks.length) {
-                          _uncheckedTrackKeys.clear();
-                        } else {
-                          _uncheckedTrackKeys
-                            ..clear()
-                            ..addAll(_matchedTracks.map(_trackKey));
-                        }
-                      }),
+                      onPressed:
+                          () => setState(() {
+                            if (_uncheckedTrackKeys.length ==
+                                _matchedTracks.length) {
+                              _uncheckedTrackKeys.clear();
+                            } else {
+                              _uncheckedTrackKeys
+                                ..clear()
+                                ..addAll(_matchedTracks.map(_trackKey));
+                            }
+                          }),
                       child: const Text('反选', style: TextStyle(fontSize: 12)),
                     ),
                   ],
@@ -15811,10 +16896,11 @@ class _CloudMusicSmartPlaylistDialogState
                     clipBehavior: Clip.antiAlias,
                     child: ListView.separated(
                       itemCount: _matchedTrackVms.length,
-                      separatorBuilder: (_, __) => Divider(
-                        height: 1,
-                        color: VideoPlatformTheme.borderSubtle,
-                      ),
+                      separatorBuilder:
+                          (_, __) => Divider(
+                            height: 1,
+                            color: VideoPlatformTheme.borderSubtle,
+                          ),
                       itemBuilder: (context, idx) {
                         final vm = _matchedTrackVms[idx];
                         final checked = !_uncheckedTrackKeys.contains(vm.key);
@@ -15882,7 +16968,8 @@ class _CloudMusicSmartPlaylistDialogState
   Widget _buildAiCategorizeTabBody({required bool isMobile}) {
     final state = _ctrl.boundAppState;
     final hasKey =
-        (state?.hasAiApiKey ?? false) || _inlineAiKeyCtrl.text.trim().isNotEmpty;
+        (state?.hasAiApiKey ?? false) ||
+        _inlineAiKeyCtrl.text.trim().isNotEmpty;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -15897,9 +16984,10 @@ class _CloudMusicSmartPlaylistDialogState
             color: VideoPlatformTheme.bgCard,
             borderRadius: BorderRadius.circular(8),
             border: Border.all(
-              color: hasKey
-                  ? VideoPlatformTheme.accent.withValues(alpha: 0.45)
-                  : VideoPlatformTheme.warning.withValues(alpha: 0.6),
+              color:
+                  hasKey
+                      ? VideoPlatformTheme.accent.withValues(alpha: 0.45)
+                      : VideoPlatformTheme.warning.withValues(alpha: 0.6),
             ),
           ),
           child: Column(
@@ -15910,9 +16998,10 @@ class _CloudMusicSmartPlaylistDialogState
                   Icon(
                     hasKey ? Icons.verified_rounded : Icons.key_rounded,
                     size: 15,
-                    color: hasKey
-                        ? VideoPlatformTheme.success
-                        : VideoPlatformTheme.warning,
+                    color:
+                        hasKey
+                            ? VideoPlatformTheme.success
+                            : VideoPlatformTheme.warning,
                   ),
                   const SizedBox(width: 6),
                   Expanded(
@@ -15927,9 +17016,10 @@ class _CloudMusicSmartPlaylistDialogState
                       style: TextStyle(
                         fontSize: isMobile ? 11.5 : 12,
                         fontWeight: FontWeight.w600,
-                        color: hasKey
-                            ? VideoPlatformTheme.textPrimary
-                            : VideoPlatformTheme.warning,
+                        color:
+                            hasKey
+                                ? VideoPlatformTheme.textPrimary
+                                : VideoPlatformTheme.warning,
                       ),
                     ),
                   ),
@@ -15938,9 +17028,10 @@ class _CloudMusicSmartPlaylistDialogState
                       visualDensity: VisualDensity.compact,
                       padding: const EdgeInsets.symmetric(horizontal: 6),
                     ),
-                    onPressed: () => setState(
-                      () => _showInlineAiConfig = !_showInlineAiConfig,
-                    ),
+                    onPressed:
+                        () => setState(
+                          () => _showInlineAiConfig = !_showInlineAiConfig,
+                        ),
                     icon: Icon(
                       _showInlineAiConfig
                           ? Icons.expand_less_rounded
@@ -16147,9 +17238,11 @@ class _CloudMusicSmartPlaylistDialogState
                       vertical: 8,
                     ),
                   ),
-                  onPressed: _isAnalyzingAi
-                      ? null
-                      : () => _runAiDirectoryAnalysis(createImmediately: false),
+                  onPressed:
+                      _isAnalyzingAi
+                          ? null
+                          : () =>
+                              _runAiDirectoryAnalysis(createImmediately: false),
                   icon: const Icon(Icons.auto_awesome_rounded, size: 15),
                   label: const Text(
                     'AI 分析目录并预览分类',
@@ -16167,9 +17260,11 @@ class _CloudMusicSmartPlaylistDialogState
                       vertical: 8,
                     ),
                   ),
-                  onPressed: _isAnalyzingAi
-                      ? null
-                      : () => _runAiDirectoryAnalysis(createImmediately: true),
+                  onPressed:
+                      _isAnalyzingAi
+                          ? null
+                          : () =>
+                              _runAiDirectoryAnalysis(createImmediately: true),
                   icon: const Icon(Icons.playlist_add_check_rounded, size: 15),
                   label: const Text(
                     'AI 分析并直接生成列表',
@@ -16197,17 +17292,21 @@ class _CloudMusicSmartPlaylistDialogState
                 ),
                 const SizedBox(width: 10),
                 FilledButton.icon(
-                  onPressed: _isAnalyzingAi
-                      ? null
-                      : () => _runAiDirectoryAnalysis(createImmediately: false),
+                  onPressed:
+                      _isAnalyzingAi
+                          ? null
+                          : () =>
+                              _runAiDirectoryAnalysis(createImmediately: false),
                   icon: const Icon(Icons.auto_awesome_rounded, size: 16),
                   label: const Text('AI 分析目录并预览分类'),
                 ),
                 const SizedBox(width: 8),
                 OutlinedButton.icon(
-                  onPressed: _isAnalyzingAi
-                      ? null
-                      : () => _runAiDirectoryAnalysis(createImmediately: true),
+                  onPressed:
+                      _isAnalyzingAi
+                          ? null
+                          : () =>
+                              _runAiDirectoryAnalysis(createImmediately: true),
                   icon: const Icon(Icons.playlist_add_check_rounded, size: 16),
                   label: const Text('AI 分析并直接生成列表'),
                 ),
@@ -16265,7 +17364,9 @@ class _CloudMusicSmartPlaylistDialogState
                 final checked = _selectedAiDraftIndices.contains(idx);
                 final previewNames = draft.tracks
                     .take(6)
-                    .map((t) => CloudMusicController.parseTrackMetadata(t).title)
+                    .map(
+                      (t) => CloudMusicController.parseTrackMetadata(t).title,
+                    )
                     .join('、');
 
                 return Material(
@@ -16273,9 +17374,10 @@ class _CloudMusicSmartPlaylistDialogState
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(10),
                     side: BorderSide(
-                      color: checked
-                          ? VideoPlatformTheme.accent
-                          : VideoPlatformTheme.borderSubtle,
+                      color:
+                          checked
+                              ? VideoPlatformTheme.accent
+                              : VideoPlatformTheme.borderSubtle,
                     ),
                   ),
                   clipBehavior: Clip.antiAlias,
@@ -16317,8 +17419,9 @@ class _CloudMusicSmartPlaylistDialogState
                             vertical: 2,
                           ),
                           decoration: BoxDecoration(
-                            color: VideoPlatformTheme.accent
-                                .withValues(alpha: 0.16),
+                            color: VideoPlatformTheme.accent.withValues(
+                              alpha: 0.16,
+                            ),
                             borderRadius: BorderRadius.circular(10),
                           ),
                           child: Text(
@@ -16402,17 +17505,18 @@ class _SmartPlaylistDirectoryPickerDialogState
     _selected = List<SavedMusicFolderItem>.from(widget.initialSelected);
     if (widget.controller.availableMounts.isNotEmpty) {
       final mounts = widget.controller.availableMounts;
-      final preferred = _selected.isNotEmpty
-          ? (mounts
-                  .where((m) => m.id == _selected.first.mountId)
-                  .firstOrNull ??
-              mounts.first)
-          : (Local115DirectService.instance.hasLocalCookie
+      final preferred =
+          _selected.isNotEmpty
               ? (mounts
-                      .where((m) => m.kind == StorageSourceKind.cloud115)
+                      .where((m) => m.id == _selected.first.mountId)
                       .firstOrNull ??
                   mounts.first)
-              : mounts.first);
+              : (Local115DirectService.instance.hasLocalCookie
+                  ? (mounts
+                          .where((m) => m.kind == StorageSourceKind.cloud115)
+                          .firstOrNull ??
+                      mounts.first)
+                  : mounts.first);
       _selectMount(preferred);
     }
   }
@@ -16456,7 +17560,8 @@ class _SmartPlaylistDirectoryPickerDialogState
         );
       } else if (mount.kind == StorageSourceKind.alist &&
           widget.controller.customDirectoryLister == null) {
-        hits = await RemoteStorageService.instance.searchAlistFiles(
+        hits =
+            await RemoteStorageService.instance.searchAlistFiles(
               mount,
               keyword: kw,
               parentPath: _currentPath,
@@ -16465,18 +17570,18 @@ class _SmartPlaylistDirectoryPickerDialogState
             const [];
       } else {
         final lowerKw = kw.toLowerCase();
-        hits = _entries
-            .where((e) => e.name.toLowerCase().contains(lowerKw))
-            .toList();
+        hits =
+            _entries
+                .where((e) => e.name.toLowerCase().contains(lowerKw))
+                .toList();
       }
       if (!mounted) return;
-      final filtered = hits
-          .where((e) => e.isDir || e.isStreamableMusicArchive)
-          .toList()
-        ..sort((a, b) {
-          if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
-          return a.name.toLowerCase().compareTo(b.name.toLowerCase());
-        });
+      final filtered =
+          hits.where((e) => e.isDir || e.isStreamableMusicArchive).toList()
+            ..sort((a, b) {
+              if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+              return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+            });
       setState(() {
         _searchedEntries = filtered;
         _isSearchingDir = false;
@@ -16535,13 +17640,12 @@ class _SmartPlaylistDirectoryPickerDialogState
     try {
       final list = await widget.controller.listDirectoryForMount(mount, path);
       if (!mounted) return;
-      final filtered = list
-          .where((e) => e.isDir || e.isStreamableMusicArchive)
-          .toList()
-        ..sort((a, b) {
-          if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
-          return a.name.toLowerCase().compareTo(b.name.toLowerCase());
-        });
+      final filtered =
+          list.where((e) => e.isDir || e.isStreamableMusicArchive).toList()
+            ..sort((a, b) {
+              if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+              return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+            });
       setState(() {
         _entries = filtered;
         _isLoading = false;
@@ -16715,22 +17819,27 @@ class _SmartPlaylistDirectoryPickerDialogState
                                         vertical: 6,
                                       ),
                                       decoration: BoxDecoration(
-                                        color: isSelected
-                                            ? (isFocused
-                                                ? VideoPlatformTheme.accentHover
-                                                : VideoPlatformTheme.accent)
-                                            : (isFocused
-                                                ? VideoPlatformTheme.accent
-                                                    .withValues(alpha: 0.32)
-                                                : VideoPlatformTheme.bgCard),
+                                        color:
+                                            isSelected
+                                                ? (isFocused
+                                                    ? VideoPlatformTheme
+                                                        .accentHover
+                                                    : VideoPlatformTheme.accent)
+                                                : (isFocused
+                                                    ? VideoPlatformTheme.accent
+                                                        .withValues(alpha: 0.32)
+                                                    : VideoPlatformTheme
+                                                        .bgCard),
                                         borderRadius: BorderRadius.circular(16),
                                         border: Border.all(
-                                          color: isFocused
-                                              ? const Color(0xFFFFE066)
-                                              : (isSelected
-                                                  ? VideoPlatformTheme.accent
-                                                  : VideoPlatformTheme
-                                                      .borderSubtle),
+                                          color:
+                                              isFocused
+                                                  ? const Color(0xFFFFE066)
+                                                  : (isSelected
+                                                      ? VideoPlatformTheme
+                                                          .accent
+                                                      : VideoPlatformTheme
+                                                          .borderSubtle),
                                           width: 1.5,
                                         ),
                                       ),
@@ -16739,9 +17848,11 @@ class _SmartPlaylistDirectoryPickerDialogState
                                         style: TextStyle(
                                           fontSize: isMobile ? 11.5 : 12.5,
                                           fontWeight: FontWeight.w700,
-                                          color: (isSelected || isFocused)
-                                              ? Colors.white
-                                              : VideoPlatformTheme.textPrimary,
+                                          color:
+                                              (isSelected || isFocused)
+                                                  ? Colors.white
+                                                  : VideoPlatformTheme
+                                                      .textPrimary,
                                         ),
                                       ),
                                     );
@@ -16780,14 +17891,17 @@ class _SmartPlaylistDirectoryPickerDialogState
                                       vertical: 5,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: isFocused
-                                          ? VideoPlatformTheme.accent
-                                          : VideoPlatformTheme.bgCard,
+                                      color:
+                                          isFocused
+                                              ? VideoPlatformTheme.accent
+                                              : VideoPlatformTheme.bgCard,
                                       borderRadius: BorderRadius.circular(6),
                                       border: Border.all(
-                                        color: isFocused
-                                            ? const Color(0xFFFFE066)
-                                            : VideoPlatformTheme.borderSubtle,
+                                        color:
+                                            isFocused
+                                                ? const Color(0xFFFFE066)
+                                                : VideoPlatformTheme
+                                                    .borderSubtle,
                                         width: 1.5,
                                       ),
                                     ),
@@ -16797,13 +17911,14 @@ class _SmartPlaylistDirectoryPickerDialogState
                                         Icon(
                                           Icons.arrow_back_rounded,
                                           size: 13,
-                                          color: isFocused
-                                              ? Colors.white
-                                              : (canGoUp
-                                                  ? VideoPlatformTheme
-                                                      .textPrimary
-                                                  : VideoPlatformTheme
-                                                      .textMuted),
+                                          color:
+                                              isFocused
+                                                  ? Colors.white
+                                                  : (canGoUp
+                                                      ? VideoPlatformTheme
+                                                          .textPrimary
+                                                      : VideoPlatformTheme
+                                                          .textMuted),
                                         ),
                                         const SizedBox(width: 3),
                                         Text(
@@ -16811,13 +17926,14 @@ class _SmartPlaylistDirectoryPickerDialogState
                                           style: TextStyle(
                                             fontSize: 11.5,
                                             fontWeight: FontWeight.w600,
-                                            color: isFocused
-                                                ? Colors.white
-                                                : (canGoUp
-                                                    ? VideoPlatformTheme
-                                                        .textPrimary
-                                                    : VideoPlatformTheme
-                                                        .textMuted),
+                                            color:
+                                                isFocused
+                                                    ? Colors.white
+                                                    : (canGoUp
+                                                        ? VideoPlatformTheme
+                                                            .textPrimary
+                                                        : VideoPlatformTheme
+                                                            .textMuted),
                                           ),
                                         ),
                                       ],
@@ -16859,20 +17975,22 @@ class _SmartPlaylistDirectoryPickerDialogState
                                       vertical: 5,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: isFocused
-                                          ? VideoPlatformTheme.accent
-                                          : (currentDirChecked
+                                      color:
+                                          isFocused
                                               ? VideoPlatformTheme.accent
-                                                  .withValues(alpha: 0.22)
-                                              : VideoPlatformTheme.bgCard),
+                                              : (currentDirChecked
+                                                  ? VideoPlatformTheme.accent
+                                                      .withValues(alpha: 0.22)
+                                                  : VideoPlatformTheme.bgCard),
                                       borderRadius: BorderRadius.circular(8),
                                       border: Border.all(
-                                        color: isFocused
-                                            ? const Color(0xFFFFE066)
-                                            : (currentDirChecked
-                                                ? VideoPlatformTheme.accent
-                                                : VideoPlatformTheme
-                                                    .borderStrong),
+                                        color:
+                                            isFocused
+                                                ? const Color(0xFFFFE066)
+                                                : (currentDirChecked
+                                                    ? VideoPlatformTheme.accent
+                                                    : VideoPlatformTheme
+                                                        .borderStrong),
                                         width: 1.5,
                                       ),
                                     ),
@@ -16884,31 +18002,31 @@ class _SmartPlaylistDirectoryPickerDialogState
                                               ? Icons.check_box_rounded
                                               : Icons.add_box_outlined,
                                           size: 15,
-                                          color: isFocused
-                                              ? Colors.white
-                                              : (currentDirChecked
-                                                  ? VideoPlatformTheme.accent
-                                                  : VideoPlatformTheme
-                                                      .textPrimary),
+                                          color:
+                                              isFocused
+                                                  ? Colors.white
+                                                  : (currentDirChecked
+                                                      ? VideoPlatformTheme
+                                                          .accent
+                                                      : VideoPlatformTheme
+                                                          .textPrimary),
                                         ),
                                         const SizedBox(width: 4),
                                         Text(
                                           currentDirChecked
-                                              ? (isMobile
-                                                  ? '已选当前'
-                                                  : '已勾选当前目录')
-                                              : (isMobile
-                                                  ? '选此目录'
-                                                  : '勾选当前目录'),
+                                              ? (isMobile ? '已选当前' : '已勾选当前目录')
+                                              : (isMobile ? '选此目录' : '勾选当前目录'),
                                           style: TextStyle(
                                             fontSize: 11.5,
                                             fontWeight: FontWeight.w700,
-                                            color: isFocused
-                                                ? Colors.white
-                                                : (currentDirChecked
-                                                    ? VideoPlatformTheme.accent
-                                                    : VideoPlatformTheme
-                                                        .textPrimary),
+                                            color:
+                                                isFocused
+                                                    ? Colors.white
+                                                    : (currentDirChecked
+                                                        ? VideoPlatformTheme
+                                                            .accent
+                                                        : VideoPlatformTheme
+                                                            .textPrimary),
                                           ),
                                         ),
                                       ],
@@ -16936,30 +18054,33 @@ class _SmartPlaylistDirectoryPickerDialogState
                             style: const TextStyle(fontSize: 12),
                             onSubmitted: (_) => _runFastFolderSearch(),
                             decoration: InputDecoration(
-                              hintText: activeMount.kind ==
-                                      StorageSourceKind.cloud115
-                                  ? '⚡ 输入目录名，用 115 快速接口秒搜深层文件夹...'
-                                  : '⚡ 输入目录名，通过 AList 索引快速定位文件夹...',
+                              hintText:
+                                  activeMount.kind == StorageSourceKind.cloud115
+                                      ? '⚡ 输入目录名，用 115 快速接口秒搜深层文件夹...'
+                                      : '⚡ 输入目录名，通过 AList 索引快速定位文件夹...',
                               prefixIcon: Icon(
                                 Icons.bolt_rounded,
                                 size: 16,
                                 color: VideoPlatformTheme.accent,
                               ),
-                              suffixIcon: _searchedEntries != null
-                                  ? IconButton(
-                                      padding: EdgeInsets.zero,
-                                      visualDensity: VisualDensity.compact,
-                                      tooltip: '清除搜索返回目录列表',
-                                      onPressed: () {
-                                        _dirSearchCtrl.clear();
-                                        setState(() => _searchedEntries = null);
-                                      },
-                                      icon: const Icon(
-                                        Icons.close_rounded,
-                                        size: 15,
-                                      ),
-                                    )
-                                  : null,
+                              suffixIcon:
+                                  _searchedEntries != null
+                                      ? IconButton(
+                                        padding: EdgeInsets.zero,
+                                        visualDensity: VisualDensity.compact,
+                                        tooltip: '清除搜索返回目录列表',
+                                        onPressed: () {
+                                          _dirSearchCtrl.clear();
+                                          setState(
+                                            () => _searchedEntries = null,
+                                          );
+                                        },
+                                        icon: const Icon(
+                                          Icons.close_rounded,
+                                          size: 15,
+                                        ),
+                                      )
+                                      : null,
                               isDense: true,
                               contentPadding: const EdgeInsets.symmetric(
                                 horizontal: 10,
@@ -16996,375 +18117,413 @@ class _SmartPlaylistDirectoryPickerDialogState
                     builder: (context) {
                       final activeEntries = _searchedEntries ?? _entries;
                       return Material(
-                    color: VideoPlatformTheme.bgCard,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      side: BorderSide(color: VideoPlatformTheme.borderSubtle),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: (_isLoading || _isSearchingDir)
-                        ? const Center(child: CircularProgressIndicator())
-                        : (_error != null
-                            ? Center(
-                                child: Padding(
-                                  padding: const EdgeInsets.all(16),
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Text(
-                                        '加载目录失败：$_error',
-                                        textAlign: TextAlign.center,
-                                        style: TextStyle(
-                                          fontSize: 12.5,
-                                          color: VideoPlatformTheme.danger,
+                        color: VideoPlatformTheme.bgCard,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          side: BorderSide(
+                            color: VideoPlatformTheme.borderSubtle,
+                          ),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child:
+                            (_isLoading || _isSearchingDir)
+                                ? const Center(
+                                  child: CircularProgressIndicator(),
+                                )
+                                : (_error != null
+                                    ? Center(
+                                      child: Padding(
+                                        padding: const EdgeInsets.all(16),
+                                        child: Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(
+                                              '加载目录失败：$_error',
+                                              textAlign: TextAlign.center,
+                                              style: TextStyle(
+                                                fontSize: 12.5,
+                                                color:
+                                                    VideoPlatformTheme.danger,
+                                              ),
+                                            ),
+                                            const SizedBox(height: 12),
+                                            Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                if (activeMount?.kind ==
+                                                    StorageSourceKind
+                                                        .cloud115) ...[
+                                                  FilledButton.icon(
+                                                    onPressed: () async {
+                                                      final ok =
+                                                          await show115QuickLoginDialog(
+                                                            context: context,
+                                                            api:
+                                                                widget
+                                                                    .controller
+                                                                    .boundAppState
+                                                                    ?.api,
+                                                          );
+                                                      if (ok && mounted) {
+                                                        await _loadDir(
+                                                          _currentPath.isEmpty
+                                                              ? '0'
+                                                              : _currentPath,
+                                                          title: _currentTitle,
+                                                          pushCrumb: false,
+                                                        );
+                                                      }
+                                                    },
+                                                    icon: const Icon(
+                                                      Icons
+                                                          .qr_code_scanner_rounded,
+                                                      size: 16,
+                                                    ),
+                                                    label: const Text(
+                                                      '立即扫码登录 115 网盘',
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                ],
+                                                OutlinedButton.icon(
+                                                  onPressed:
+                                                      () => _loadDir(
+                                                        _currentPath,
+                                                        title: _currentTitle,
+                                                        pushCrumb: false,
+                                                      ),
+                                                  icon: const Icon(
+                                                    Icons.refresh_rounded,
+                                                    size: 16,
+                                                  ),
+                                                  label: const Text('重试'),
+                                                ),
+                                              ],
+                                            ),
+                                          ],
                                         ),
                                       ),
-                                      const SizedBox(height: 12),
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          if (activeMount?.kind ==
-                                              StorageSourceKind.cloud115) ...[
-                                            FilledButton.icon(
-                                              onPressed: () async {
-                                                final ok =
-                                                    await show115QuickLoginDialog(
-                                                  context: context,
-                                                  api: widget.controller
-                                                      .boundAppState?.api,
-                                                );
-                                                if (ok && mounted) {
-                                                  await _loadDir(
-                                                    _currentPath.isEmpty
-                                                        ? '0'
-                                                        : _currentPath,
-                                                    title: _currentTitle,
-                                                    pushCrumb: false,
-                                                  );
-                                                }
-                                              },
-                                              icon: const Icon(
-                                                Icons.qr_code_scanner_rounded,
-                                                size: 16,
-                                              ),
-                                              label: const Text(
-                                                '立即扫码登录 115 网盘',
-                                              ),
+                                    )
+                                    : (activeEntries.isEmpty
+                                        ? Center(
+                                          child: Text(
+                                            _searchedEntries != null
+                                                ? '未找到匹配「${_dirSearchCtrl.text.trim()}」的子目录（可清除搜索词返回目录列表）'
+                                                : '当前目录下暂无子文件夹（可直接点击右上角「勾选当前目录」或底部「确定选择」）',
+                                            textAlign: TextAlign.center,
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              color:
+                                                  VideoPlatformTheme.textMuted,
                                             ),
-                                            const SizedBox(width: 8),
-                                          ],
-                                          OutlinedButton.icon(
-                                            onPressed: () => _loadDir(
-                                              _currentPath,
-                                              title: _currentTitle,
-                                              pushCrumb: false,
-                                            ),
-                                            icon: const Icon(
-                                              Icons.refresh_rounded,
-                                              size: 16,
-                                            ),
-                                            label: const Text('重试'),
                                           ),
-                                        ],
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              )
-                            : (activeEntries.isEmpty
-                            ? Center(
-                                child: Text(
-                                  _searchedEntries != null
-                                      ? '未找到匹配「${_dirSearchCtrl.text.trim()}」的子目录（可清除搜索词返回目录列表）'
-                                      : '当前目录下暂无子文件夹（可直接点击右上角「勾选当前目录」或底部「确定选择」）',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    color: VideoPlatformTheme.textMuted,
-                                  ),
-                                ),
-                              )
-                            : ListView.separated(
-                                padding: const EdgeInsets.all(6),
-                                itemCount: activeEntries.length,
-                                separatorBuilder: (_, __) => Divider(
-                                  height: 1,
-                                  color: VideoPlatformTheme.borderSubtle,
-                                ),
-                                itemBuilder: (context, idx) {
-                                  final e = activeEntries[idx];
-                                  final item = SavedMusicFolderItem(
-                                    mountId: activeMount!.id,
-                                    mountName: activeMount.name,
-                                    sourceKind: activeMount.kind,
-                                    path: e.path,
-                                    title: e.name,
-                                    isArchive: e.isStreamableMusicArchive,
-                                    size: e.size,
-                                    pickcode115: e.pickcode115,
-                                  );
-                                  final checked = _isItemSelected(item);
-                                  return Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 2,
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        // Left Action: Enter Folder (or Toggle Archive)
-                                        Expanded(
-                                          child: StatefulBuilder(
-                                            builder: (rowCtx, setRowState) {
-                                              return InkWell(
-                                                autofocus: idx == 0,
-                                                borderRadius:
-                                                    BorderRadius.circular(8),
-                                                onFocusChange: (_) {
-                                                  if (rowCtx.mounted) {
-                                                    setRowState(() {});
-                                                  }
-                                                },
-                                                onTap: e.isDir
-                                                    ? () => _loadDir(
-                                                          e.path,
-                                                          title: e.name,
-                                                        )
-                                                    : () => _toggleItem(item),
-                                                child: Builder(
-                                                  builder: (ctx) {
-                                                    final isFocused =
-                                                        Focus.of(ctx)
-                                                            .hasPrimaryFocus;
-                                                    return Container(
-                                                      padding:
-                                                          const EdgeInsets
-                                                              .symmetric(
-                                                        horizontal: 10,
-                                                        vertical: 8,
-                                                      ),
-                                                      decoration: BoxDecoration(
-                                                        color: isFocused
-                                                            ? VideoPlatformTheme
-                                                                .accent
-                                                                .withValues(
-                                                                    alpha: 0.24)
-                                                            : (checked
-                                                                ? VideoPlatformTheme
-                                                                    .accent
-                                                                    .withValues(
-                                                                        alpha:
-                                                                            0.12)
-                                                                : Colors
-                                                                    .transparent),
-                                                        borderRadius:
-                                                            BorderRadius
-                                                                .circular(8),
-                                                        border: Border.all(
-                                                          color: isFocused
-                                                              ? const Color(
-                                                                  0xFFFFE066,
-                                                                )
-                                                              : (checked
-                                                                  ? VideoPlatformTheme
-                                                                      .accent
-                                                                      .withValues(
-                                                                          alpha:
-                                                                              0.5)
-                                                                  : Colors
-                                                                      .transparent),
-                                                          width: 1.5,
-                                                        ),
-                                                      ),
-                                                      child: Row(
-                                                        children: [
-                                                          Icon(
-                                                            e.isDir
-                                                                ? Icons
-                                                                    .folder_rounded
-                                                                : Icons
-                                                                    .folder_zip_rounded,
-                                                            color:
-                                                                VideoPlatformTheme
-                                                                    .warning,
-                                                            size: 20,
-                                                          ),
-                                                          const SizedBox(
-                                                            width: 10,
-                                                          ),
-                                                          Expanded(
-                                                            child: Column(
-                                                              crossAxisAlignment:
-                                                                  CrossAxisAlignment
-                                                                      .start,
-                                                              mainAxisSize:
-                                                                  MainAxisSize
-                                                                      .min,
-                                                              children: [
-                                                                Text(
-                                                                  e.name,
-                                                                  maxLines: 1,
-                                                                  overflow:
-                                                                      TextOverflow
-                                                                          .ellipsis,
-                                                                  style:
-                                                                      TextStyle(
-                                                                    fontSize:
-                                                                        13,
-                                                                    fontWeight:
-                                                                        FontWeight
-                                                                            .w600,
-                                                                    color: isFocused
-                                                                        ? Colors
-                                                                            .white
-                                                                        : VideoPlatformTheme
-                                                                            .textPrimary,
+                                        )
+                                        : ListView.separated(
+                                          padding: const EdgeInsets.all(6),
+                                          itemCount: activeEntries.length,
+                                          separatorBuilder:
+                                              (_, __) => Divider(
+                                                height: 1,
+                                                color:
+                                                    VideoPlatformTheme
+                                                        .borderSubtle,
+                                              ),
+                                          itemBuilder: (context, idx) {
+                                            final e = activeEntries[idx];
+                                            final item = SavedMusicFolderItem(
+                                              mountId: activeMount!.id,
+                                              mountName: activeMount.name,
+                                              sourceKind: activeMount.kind,
+                                              path: e.path,
+                                              title: e.name,
+                                              isArchive:
+                                                  e.isStreamableMusicArchive,
+                                              size: e.size,
+                                              pickcode115: e.pickcode115,
+                                            );
+                                            final checked = _isItemSelected(
+                                              item,
+                                            );
+                                            return Padding(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    vertical: 2,
+                                                  ),
+                                              child: Row(
+                                                children: [
+                                                  // Left Action: Enter Folder (or Toggle Archive)
+                                                  Expanded(
+                                                    child: StatefulBuilder(
+                                                      builder: (
+                                                        rowCtx,
+                                                        setRowState,
+                                                      ) {
+                                                        return InkWell(
+                                                          autofocus: idx == 0,
+                                                          borderRadius:
+                                                              BorderRadius.circular(
+                                                                8,
+                                                              ),
+                                                          onFocusChange: (_) {
+                                                            if (rowCtx
+                                                                .mounted) {
+                                                              setRowState(
+                                                                () {},
+                                                              );
+                                                            }
+                                                          },
+                                                          onTap:
+                                                              e.isDir
+                                                                  ? () => _loadDir(
+                                                                    e.path,
+                                                                    title:
+                                                                        e.name,
+                                                                  )
+                                                                  : () =>
+                                                                      _toggleItem(
+                                                                        item,
+                                                                      ),
+                                                          child: Builder(
+                                                            builder: (ctx) {
+                                                              final isFocused =
+                                                                  Focus.of(
+                                                                    ctx,
+                                                                  ).hasPrimaryFocus;
+                                                              return Container(
+                                                                padding:
+                                                                    const EdgeInsets.symmetric(
+                                                                      horizontal:
+                                                                          10,
+                                                                      vertical:
+                                                                          8,
+                                                                    ),
+                                                                decoration: BoxDecoration(
+                                                                  color:
+                                                                      isFocused
+                                                                          ? VideoPlatformTheme.accent.withValues(
+                                                                            alpha:
+                                                                                0.24,
+                                                                          )
+                                                                          : (checked
+                                                                              ? VideoPlatformTheme.accent.withValues(
+                                                                                alpha:
+                                                                                    0.12,
+                                                                              )
+                                                                              : Colors.transparent),
+                                                                  borderRadius:
+                                                                      BorderRadius.circular(
+                                                                        8,
+                                                                      ),
+                                                                  border: Border.all(
+                                                                    color:
+                                                                        isFocused
+                                                                            ? const Color(
+                                                                              0xFFFFE066,
+                                                                            )
+                                                                            : (checked
+                                                                                ? VideoPlatformTheme.accent.withValues(
+                                                                                  alpha:
+                                                                                      0.5,
+                                                                                )
+                                                                                : Colors.transparent),
+                                                                    width: 1.5,
                                                                   ),
                                                                 ),
-                                                                if (e.isDir)
+                                                                child: Row(
+                                                                  children: [
+                                                                    Icon(
+                                                                      e.isDir
+                                                                          ? Icons
+                                                                              .folder_rounded
+                                                                          : Icons
+                                                                              .folder_zip_rounded,
+                                                                      color:
+                                                                          VideoPlatformTheme
+                                                                              .warning,
+                                                                      size: 20,
+                                                                    ),
+                                                                    const SizedBox(
+                                                                      width: 10,
+                                                                    ),
+                                                                    Expanded(
+                                                                      child: Column(
+                                                                        crossAxisAlignment:
+                                                                            CrossAxisAlignment.start,
+                                                                        mainAxisSize:
+                                                                            MainAxisSize.min,
+                                                                        children: [
+                                                                          Text(
+                                                                            e.name,
+                                                                            maxLines:
+                                                                                1,
+                                                                            overflow:
+                                                                                TextOverflow.ellipsis,
+                                                                            style: TextStyle(
+                                                                              fontSize:
+                                                                                  13,
+                                                                              fontWeight:
+                                                                                  FontWeight.w600,
+                                                                              color:
+                                                                                  isFocused
+                                                                                      ? Colors.white
+                                                                                      : VideoPlatformTheme.textPrimary,
+                                                                            ),
+                                                                          ),
+                                                                          if (e
+                                                                              .isDir)
+                                                                            Text(
+                                                                              '点击进入子目录 · 右侧按钮可直接勾选此目录',
+                                                                              maxLines:
+                                                                                  1,
+                                                                              overflow:
+                                                                                  TextOverflow.ellipsis,
+                                                                              style: TextStyle(
+                                                                                fontSize:
+                                                                                    10.5,
+                                                                                color:
+                                                                                    isFocused
+                                                                                        ? Colors.white70
+                                                                                        : VideoPlatformTheme.textMuted,
+                                                                              ),
+                                                                            ),
+                                                                        ],
+                                                                      ),
+                                                                    ),
+                                                                    if (e.isDir)
+                                                                      Icon(
+                                                                        Icons
+                                                                            .chevron_right_rounded,
+                                                                        size:
+                                                                            18,
+                                                                        color:
+                                                                            isFocused
+                                                                                ? Colors.white
+                                                                                : VideoPlatformTheme.textMuted,
+                                                                      ),
+                                                                  ],
+                                                                ),
+                                                              );
+                                                            },
+                                                          ),
+                                                        );
+                                                      },
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                  // Right Action: Dedicated Focusable & Clickable Check/Uncheck Button
+                                                  StatefulBuilder(
+                                                    builder: (
+                                                      chkCtx,
+                                                      setChkState,
+                                                    ) {
+                                                      return InkWell(
+                                                        borderRadius:
+                                                            BorderRadius.circular(
+                                                              8,
+                                                            ),
+                                                        onFocusChange: (_) {
+                                                          if (chkCtx.mounted) {
+                                                            setChkState(() {});
+                                                          }
+                                                        },
+                                                        onTap:
+                                                            () => _toggleItem(
+                                                              item,
+                                                            ),
+                                                        child: Builder(
+                                                          builder: (ctx) {
+                                                            final isFocused =
+                                                                Focus.of(
+                                                                  ctx,
+                                                                ).hasPrimaryFocus;
+                                                            return Container(
+                                                              padding:
+                                                                  const EdgeInsets.symmetric(
+                                                                    horizontal:
+                                                                        10,
+                                                                    vertical: 8,
+                                                                  ),
+                                                              decoration: BoxDecoration(
+                                                                color:
+                                                                    isFocused
+                                                                        ? VideoPlatformTheme
+                                                                            .accent
+                                                                        : (checked
+                                                                            ? VideoPlatformTheme.accent.withValues(
+                                                                              alpha:
+                                                                                  0.22,
+                                                                            )
+                                                                            : VideoPlatformTheme.bgElevated),
+                                                                borderRadius:
+                                                                    BorderRadius.circular(
+                                                                      8,
+                                                                    ),
+                                                                border: Border.all(
+                                                                  color:
+                                                                      isFocused
+                                                                          ? const Color(
+                                                                            0xFFFFE066,
+                                                                          )
+                                                                          : (checked
+                                                                              ? VideoPlatformTheme.accent
+                                                                              : VideoPlatformTheme.borderStrong),
+                                                                  width: 1.5,
+                                                                ),
+                                                              ),
+                                                              child: Row(
+                                                                mainAxisSize:
+                                                                    MainAxisSize
+                                                                        .min,
+                                                                children: [
+                                                                  Icon(
+                                                                    checked
+                                                                        ? Icons
+                                                                            .check_box_rounded
+                                                                        : Icons
+                                                                            .check_box_outline_blank_rounded,
+                                                                    size: 17,
+                                                                    color:
+                                                                        isFocused
+                                                                            ? Colors.white
+                                                                            : (checked
+                                                                                ? VideoPlatformTheme.accent
+                                                                                : VideoPlatformTheme.textSecondary),
+                                                                  ),
+                                                                  const SizedBox(
+                                                                    width: 4,
+                                                                  ),
                                                                   Text(
-                                                                    '点击进入子目录 · 右侧按钮可直接勾选此目录',
-                                                                    maxLines: 1,
-                                                                    overflow:
-                                                                        TextOverflow
-                                                                            .ellipsis,
-                                                                    style:
-                                                                        TextStyle(
+                                                                    checked
+                                                                        ? '已勾选'
+                                                                        : '勾选目录',
+                                                                    style: TextStyle(
                                                                       fontSize:
-                                                                          10.5,
-                                                                      color: isFocused
-                                                                          ? Colors
-                                                                              .white70
-                                                                          : VideoPlatformTheme
-                                                                              .textMuted,
+                                                                          12,
+                                                                      fontWeight:
+                                                                          FontWeight
+                                                                              .w700,
+                                                                      color:
+                                                                          isFocused
+                                                                              ? Colors.white
+                                                                              : (checked
+                                                                                  ? VideoPlatformTheme.accent
+                                                                                  : VideoPlatformTheme.textPrimary),
                                                                     ),
                                                                   ),
-                                                              ],
-                                                            ),
-                                                          ),
-                                                          if (e.isDir)
-                                                            Icon(
-                                                              Icons
-                                                                  .chevron_right_rounded,
-                                                              size: 18,
-                                                              color: isFocused
-                                                                  ? Colors.white
-                                                                  : VideoPlatformTheme
-                                                                      .textMuted,
-                                                            ),
-                                                        ],
-                                                      ),
-                                                    );
-                                                  },
-                                                ),
-                                              );
-                                            },
-                                          ),
-                                        ),
-                                        const SizedBox(width: 8),
-                                        // Right Action: Dedicated Focusable & Clickable Check/Uncheck Button
-                                        StatefulBuilder(
-                                          builder: (chkCtx, setChkState) {
-                                            return InkWell(
-                                              borderRadius:
-                                                  BorderRadius.circular(8),
-                                              onFocusChange: (_) {
-                                                if (chkCtx.mounted) {
-                                                  setChkState(() {});
-                                                }
-                                              },
-                                              onTap: () => _toggleItem(item),
-                                              child: Builder(
-                                                builder: (ctx) {
-                                                  final isFocused =
-                                                      Focus.of(ctx)
-                                                          .hasPrimaryFocus;
-                                                  return Container(
-                                                    padding: const EdgeInsets
-                                                        .symmetric(
-                                                      horizontal: 10,
-                                                      vertical: 8,
-                                                    ),
-                                                    decoration: BoxDecoration(
-                                                      color: isFocused
-                                                          ? VideoPlatformTheme
-                                                              .accent
-                                                          : (checked
-                                                              ? VideoPlatformTheme
-                                                                  .accent
-                                                                  .withValues(
-                                                                      alpha:
-                                                                          0.22)
-                                                              : VideoPlatformTheme
-                                                                  .bgElevated),
-                                                      borderRadius:
-                                                          BorderRadius.circular(
-                                                        8,
-                                                      ),
-                                                      border: Border.all(
-                                                        color: isFocused
-                                                            ? const Color(
-                                                                0xFFFFE066,
-                                                              )
-                                                            : (checked
-                                                                ? VideoPlatformTheme
-                                                                    .accent
-                                                                : VideoPlatformTheme
-                                                                    .borderStrong),
-                                                        width: 1.5,
-                                                      ),
-                                                    ),
-                                                    child: Row(
-                                                      mainAxisSize:
-                                                          MainAxisSize.min,
-                                                      children: [
-                                                        Icon(
-                                                          checked
-                                                              ? Icons
-                                                                  .check_box_rounded
-                                                              : Icons
-                                                                  .check_box_outline_blank_rounded,
-                                                          size: 17,
-                                                          color: isFocused
-                                                              ? Colors.white
-                                                              : (checked
-                                                                  ? VideoPlatformTheme
-                                                                      .accent
-                                                                  : VideoPlatformTheme
-                                                                      .textSecondary),
+                                                                ],
+                                                              ),
+                                                            );
+                                                          },
                                                         ),
-                                                        const SizedBox(
-                                                          width: 4,
-                                                        ),
-                                                        Text(
-                                                          checked
-                                                              ? '已勾选'
-                                                              : '勾选目录',
-                                                          style: TextStyle(
-                                                            fontSize: 12,
-                                                            fontWeight:
-                                                                FontWeight.w700,
-                                                            color: isFocused
-                                                                ? Colors.white
-                                                                : (checked
-                                                                    ? VideoPlatformTheme
-                                                                        .accent
-                                                                    : VideoPlatformTheme
-                                                                        .textPrimary),
-                                                          ),
-                                                        ),
-                                                      ],
-                                                    ),
-                                                  );
-                                                },
+                                                      );
+                                                    },
+                                                  ),
+                                                ],
                                               ),
                                             );
                                           },
-                                        ),
-                                      ],
-                                    ),
-                                  );
-                                },
-                              ))),
-                    );
+                                        ))),
+                      );
                     },
                   ),
                 ),
@@ -17389,9 +18548,7 @@ class _SmartPlaylistDirectoryPickerDialogState
                 Navigator.of(context).pop(_selected);
               },
               child: Text(
-                _selected.isEmpty
-                    ? '选择当前打开目录'
-                    : '确定选择 (${_selected.length})',
+                _selected.isEmpty ? '选择当前打开目录' : '确定选择 (${_selected.length})',
               ),
             ),
           ],

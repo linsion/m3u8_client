@@ -349,6 +349,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
           self.appState.showMusicFolderPickerSheet = false
           return
         }
+        if self.appState.showOnlineMusicBrowserSheet {
+          self.appState.showOnlineMusicBrowserSheet = false
+          return
+        }
         if self.appState.activeArchiveMusicBrowserEntry != nil {
           self.appState.activeArchiveMusicBrowserEntry = nil
           return
@@ -512,6 +516,10 @@ struct TvRootView: View {
               .padding(.horizontal, 48)
               .padding(.bottom, 12)
               .focusSection()
+              .sheet(isPresented: $appState.showOnlineMusicBrowserSheet) {
+                TvOnlineMusicBrowserSheet()
+                  .environmentObject(appState)
+              }
           }
         }
         .frame(width: UIScreen.main.bounds.width, height: UIScreen.main.bounds.height)
@@ -8521,6 +8529,15 @@ struct TvMediaLibrarySectionView: View {
       TvMusicFolderPickerSheet()
         .environmentObject(appState)
     }
+    .sheet(
+      isPresented: Binding(
+        get: { appState.showOnlineMusicBrowserSheet && !appState.showCloudMusicFullscreen },
+        set: { appState.showOnlineMusicBrowserSheet = $0 }
+      )
+    ) {
+      TvOnlineMusicBrowserSheet()
+        .environmentObject(appState)
+    }
     .sheet(isPresented: $appState.showMusicPlaylistManagerSheet) {
       TvMusicPlaylistManagerSheet()
         .environmentObject(appState)
@@ -13333,6 +13350,13 @@ struct TvCloudMusicBottomDockBar: View {
             .buttonStyle(TvApplePillButtonStyle(isSelected: appState.cloudMusicIsMuted, compact: true))
 
             Button {
+              appState.showOnlineMusicBrowserSheet = true
+            } label: {
+              Label("开源音源", systemImage: "globe")
+            }
+            .buttonStyle(TvApplePillButtonStyle(compact: true))
+
+            Button {
               if appState.selectedSection == .mediaLibrary {
                 appState.showCloudMusicFullscreen = true
               } else {
@@ -13555,6 +13579,14 @@ struct TvCloudMusicFullscreenHallView: View {
                 )
               )
               .clipShape(Capsule())
+              .fixedSize(horizontal: true, vertical: false)
+
+              Button {
+                appState.showOnlineMusicBrowserSheet = true
+              } label: {
+                Label("开源在线音源", systemImage: "globe")
+              }
+              .buttonStyle(TvApplePillButtonStyle(isPrimary: true, compact: true))
               .fixedSize(horizontal: true, vertical: false)
 
               Button {
@@ -13884,6 +13916,10 @@ struct TvCloudMusicFullscreenHallView: View {
       TvMusicFolderPickerSheet()
         .environmentObject(appState)
     }
+    .sheet(isPresented: $appState.showOnlineMusicBrowserSheet) {
+      TvOnlineMusicBrowserSheet()
+        .environmentObject(appState)
+    }
     .sheet(isPresented: $appState.showMusicPlaylistManagerSheet) {
       TvMusicPlaylistManagerSheet()
         .environmentObject(appState)
@@ -14025,13 +14061,23 @@ struct TvCloudMusicFullscreenHallView: View {
         .font(.system(size: 32, weight: .heavy))
         .foregroundColor(.white)
 
-      Text("支持 115 网盘直连 · AList / OpenList · WebDAV · Apple TV 本机缓存\n支持直接读取 .zip / .tar 压缩包内的无损音乐（免整包下载），支持自选多文件夹一键随机播放")
+      Text("支持开源在线无损音源（JOOX 无损 · 开放热歌榜 · 全球电台 · Archive 无损馆）及 115 网盘 · AList · WebDAV · 本机缓存\n支持免配置在线直连与歌词同步，支持直接读取 .zip / .tar 压缩包内的无损音乐与多目录随机播放")
         .font(.system(size: 17))
         .foregroundColor(.white.opacity(0.72))
         .multilineTextAlignment(.center)
         .lineSpacing(6)
 
       HStack(spacing: 18) {
+        Button {
+          appState.showOnlineMusicBrowserSheet = true
+        } label: {
+          Label("开源在线音源（免配置直连）", systemImage: "globe")
+            .font(.system(size: 19, weight: .heavy))
+            .padding(.horizontal, 14)
+        }
+        .buttonStyle(TvApplePillButtonStyle(isPrimary: true))
+        .focused($initialFocus, equals: "music_play_pause")
+
         Button {
           appState.showMusicFolderPickerSheet = true
         } label: {
@@ -14040,7 +14086,6 @@ struct TvCloudMusicFullscreenHallView: View {
             .padding(.horizontal, 14)
         }
         .buttonStyle(TvApplePillButtonStyle(isPrimary: true))
-        .focused($initialFocus, equals: "music_play_pause")
 
         Button {
           appState.openMusicSmartAiSheet(tab: 1)
@@ -16240,7 +16285,7 @@ struct TvPeerMeshSectionView: View {
               .lineLimit(1)
           }
           Spacer()
-          Text(appState.peerPairingCode)
+          Text(appState.peerWanConnected ? "跨网已通 · \(appState.peerPairingCode)" : appState.peerPairingCode)
             .font(.system(size: 13, weight: .bold))
             .foregroundColor(Color(red: 0.30, green: 0.92, blue: 0.65))
             .padding(.horizontal, 10)
@@ -16346,7 +16391,7 @@ struct TvPeerMeshSectionView: View {
                     .font(.system(size: 18, weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
-                  Text("\(dev.platform) · \(dev.host):\(dev.port)")
+                  Text("\(dev.connectionModeLabel) · \(dev.platform) · \(dev.host)")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundColor(.white.opacity(0.65))
                     .lineLimit(1)
@@ -16892,4 +16937,811 @@ struct TvPeerMeshSectionView: View {
     }
   }
 }
+
+// MARK: - 14. Open Online Music Browser Sheet (JOOX 2000k FLAC / NetEase / Charts / Radio Browser / SomaFM / Archive / HearThis / Custom Meting & Navidrome)
+
+struct TvOnlineMusicBrowserSheet: View {
+  @EnvironmentObject var appState: TvAppState
+
+  @State private var sources: [TvOpenMusicSourceConfig] = TvOpenMusicSourcesService.shared.allSources
+  @State private var selectedSource: TvOpenMusicSourceConfig = TvOpenMusicSourcesService.builtInSources[0]
+  @State private var activeCategory: String = TvOpenMusicSourcesService.builtInSources[0].categories.first?.id ?? "popular"
+  @State private var searchQuery: String = ""
+  @State private var isSearchMode: Bool = false
+  @State private var isAllSourcesSearch: Bool = false
+  @State private var isLoading: Bool = false
+  @State private var isLoadingMore: Bool = false
+  @State private var hasMore: Bool = true
+  @State private var currentPage: Int = 1
+  @State private var errorText: String? = nil
+  @State private var tracks: [TvFileEntry] = []
+  @State private var requestSeq: Int = 0
+  @State private var showAddCustomSheet: Bool = false
+
+  private let pageSize: Int = 60
+
+  private func refreshSourcesList(selectId: String? = nil) {
+    let all = TvOpenMusicSourcesService.shared.allSources
+    sources = all
+    if let sid = selectId, let found = all.first(where: { $0.id == sid }) {
+      switchSource(found)
+    } else if !all.contains(where: { $0.id == selectedSource.id }), let first = all.first {
+      switchSource(first)
+    }
+  }
+
+  private func switchSource(_ src: TvOpenMusicSourceConfig) {
+    selectedSource = src
+    activeCategory = src.categories.first?.id ?? "popular"
+    isSearchMode = false
+    isAllSourcesSearch = false
+    loadBrowse(category: activeCategory, randomize: false)
+  }
+
+  private func loadBrowse(category: String, randomize: Bool = false) {
+    requestSeq &+= 1
+    let seq = requestSeq
+    let src = selectedSource
+    activeCategory = category
+    isSearchMode = false
+    isAllSourcesSearch = false
+    currentPage = 1
+    hasMore = true
+    isLoading = true
+    isLoadingMore = false
+    errorText = nil
+
+    Task {
+      do {
+        let list = try await TvOpenMusicSourcesService.shared.browseCategory(
+          source: src,
+          categoryId: category,
+          limit: pageSize,
+          page: 1,
+          randomize: randomize
+        )
+        guard seq == requestSeq else { return }
+        tracks = list
+        isLoading = false
+        hasMore = !list.isEmpty && src.sourceProtocol != .customPlaylistUrl
+        if list.isEmpty {
+          errorText = "当前音源分类暂未返回曲目，可点击「换一批」或切换其他开源音源"
+        }
+      } catch {
+        guard seq == requestSeq else { return }
+        isLoading = false
+        errorText = "加载音源失败：\(error.localizedDescription)"
+      }
+    }
+  }
+
+  private func performSearch(allSources: Bool) {
+    let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    if q.isEmpty {
+      loadBrowse(category: activeCategory, randomize: false)
+      return
+    }
+    requestSeq &+= 1
+    let seq = requestSeq
+    let src = selectedSource
+    isSearchMode = true
+    isAllSourcesSearch = allSources
+    currentPage = 1
+    hasMore = true
+    isLoading = true
+    isLoadingMore = false
+    errorText = nil
+
+    Task {
+      do {
+        let list: [TvFileEntry]
+        if allSources {
+          list = await TvOpenMusicSourcesService.shared.searchAllOnlineSources(
+            query: q,
+            perSourceLimit: 28,
+            page: 1
+          )
+        } else {
+          list = try await TvOpenMusicSourcesService.shared.searchSource(
+            source: src,
+            query: q,
+            limit: pageSize,
+            page: 1
+          )
+        }
+        guard seq == requestSeq else { return }
+        tracks = list
+        isLoading = false
+        hasMore = !list.isEmpty && (allSources || src.sourceProtocol != .customPlaylistUrl)
+        if list.isEmpty {
+          errorText = "未找到与「\(q)」相关的在线曲目，建议尝试「聚合搜全网」"
+        }
+      } catch {
+        guard seq == requestSeq else { return }
+        isLoading = false
+        errorText = "搜索失败：\(error.localizedDescription)"
+      }
+    }
+  }
+
+  private func loadMoreNextPage() {
+    guard !isLoading && !isLoadingMore && hasMore else { return }
+    let seq = requestSeq
+    let nextPage = currentPage + 1
+    let src = selectedSource
+    let cat = activeCategory
+    let searchMode = isSearchMode
+    let allSearch = isAllSourcesSearch
+    let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    isLoadingMore = true
+
+    Task {
+      do {
+        let more: [TvFileEntry]
+        if searchMode && !q.isEmpty {
+          if allSearch {
+            more = await TvOpenMusicSourcesService.shared.searchAllOnlineSources(
+              query: q,
+              perSourceLimit: 28,
+              page: nextPage
+            )
+          } else {
+            more = try await TvOpenMusicSourcesService.shared.searchSource(
+              source: src,
+              query: q,
+              limit: pageSize,
+              page: nextPage
+            )
+          }
+        } else {
+          more = try await TvOpenMusicSourcesService.shared.browseCategory(
+            source: src,
+            categoryId: cat,
+            limit: pageSize,
+            page: nextPage,
+            randomize: false
+          )
+        }
+        guard seq == requestSeq else { return }
+        var existingKeys = Set(tracks.map { "\($0.mountId)::\($0.path)::\($0.name.lowercased())" })
+        var appendedCount = 0
+        var updated = tracks
+        for item in more {
+          let key = "\(item.mountId)::\(item.path)::\(item.name.lowercased())"
+          if existingKeys.insert(key).inserted {
+            updated.append(item)
+            appendedCount += 1
+          }
+        }
+        tracks = updated
+        currentPage = nextPage
+        isLoadingMore = false
+        if more.isEmpty || (appendedCount == 0 && nextPage >= 5) {
+          hasMore = false
+          appState.showToast("已加载当前列表全部可用曲目（共 \(updated.count) 首）")
+        } else if appendedCount > 0 {
+          appState.showToast("✓ 已加载更多 \(appendedCount) 首（当前共 \(updated.count) 首）")
+        }
+      } catch {
+        guard seq == requestSeq else { return }
+        isLoadingMore = false
+        appState.showToast("⚠️ 获取更多失败：\(error.localizedDescription)")
+      }
+    }
+  }
+
+  private func saveCurrentListAsPlaylist() {
+    guard !tracks.isEmpty else { return }
+    let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    let defaultTitle: String
+    if isSearchMode && !q.isEmpty {
+      defaultTitle = "\(isAllSourcesSearch ? "开源聚合" : selectedSource.name) · \(q)"
+    } else {
+      let catLabel = selectedSource.categories.first(where: { $0.id == activeCategory })?.label ?? activeCategory
+      defaultTitle = "\(selectedSource.name) · \(catLabel)"
+    }
+    _ = appState.saveOnlineTracksAsMusicPlaylist(
+      name: defaultTitle,
+      tracks: tracks,
+      playImmediately: false
+    )
+  }
+
+  var body: some View {
+    let theme = appState.activeTheme
+
+    ZStack {
+      TvAmbientBackdropView(imageUrl: appState.ambientBackdropUrl)
+
+      VStack(alignment: .leading, spacing: 12) {
+        // 1. Top Header
+        HStack(spacing: 14) {
+          Label("开源在线音源 · 免配置直连播放", systemImage: "globe")
+            .font(.system(size: 24, weight: .heavy))
+            .foregroundColor(theme.accentHover)
+
+          Text("共 \(tracks.count) 首在线曲目\(currentPage > 1 ? " · 第 \(currentPage) 页" : "")")
+            .font(.system(size: 13, weight: .bold))
+            .foregroundColor(.white.opacity(0.76))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.08))
+            .clipShape(Capsule())
+
+          Spacer()
+
+          Button {
+            showAddCustomSheet = true
+          } label: {
+            Label("添加自建音源", systemImage: "plus.circle.fill")
+          }
+          .buttonStyle(TvApplePillButtonStyle(isPrimary: true, compact: true))
+
+          Button("关闭窗口") {
+            appState.showOnlineMusicBrowserSheet = false
+          }
+          .buttonStyle(TvApplePillButtonStyle(compact: true))
+        }
+        .focusSection()
+
+        // 2. Source Selector Strip
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 10) {
+            ForEach(sources) { src in
+              let isSel = (!isAllSourcesSearch && src.id == selectedSource.id)
+              let iconName: String = {
+                if src.isLiveRadio { return "antenna.radiowaves.left.and.right" }
+                if !src.isBuiltIn { return "server.rack" }
+                return src.id == "online_gd_joox" ? "waveform.badge.plus" : "music.quarternote.3"
+              }()
+              Button {
+                switchSource(src)
+              } label: {
+                HStack(spacing: 6) {
+                  Image(systemName: iconName)
+                  Text(src.name)
+                  Text(src.badge)
+                    .font(.system(size: 11, weight: .heavy))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.white.opacity(isSel ? 0.24 : 0.12))
+                    .clipShape(Capsule())
+                }
+              }
+              .buttonStyle(TvApplePillButtonStyle(isSelected: isSel, isPrimary: isSel, compact: true))
+
+              if !src.isBuiltIn && isSel {
+                Button {
+                  TvOpenMusicSourcesService.shared.removeCustomSource(src.id)
+                  refreshSourcesList()
+                  appState.showToast("🗑 已移除自定义音源：\(src.name)")
+                } label: {
+                  Image(systemName: "trash")
+                }
+                .buttonStyle(TvApplePillButtonStyle(isDestructive: true, compact: true))
+              }
+            }
+          }
+          .padding(.vertical, 2)
+        }
+        .focusSection()
+
+        // 3. Search Bar + QR Quick Input + Aggregate Search
+        HStack(spacing: 10) {
+          HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+              .foregroundColor(.white.opacity(0.65))
+            TextField(
+              selectedSource.supportsSearch
+                ? "输入歌名 / 歌手 / 专辑 / 电台流派..."
+                : "在当前自定义歌单中筛选曲目...",
+              text: $searchQuery
+            )
+            .font(.system(size: 15))
+            .onSubmit {
+              performSearch(allSources: false)
+            }
+            if !searchQuery.isEmpty {
+              Button {
+                searchQuery = ""
+                if isSearchMode {
+                  loadBrowse(category: activeCategory, randomize: false)
+                }
+              } label: {
+                Image(systemName: "xmark.circle.fill")
+                  .foregroundColor(.white.opacity(0.65))
+              }
+              .buttonStyle(TvApplePillButtonStyle(compact: true))
+            }
+          }
+          .padding(.horizontal, 14)
+          .padding(.vertical, 7)
+          .frame(maxWidth: 480)
+          .background(Color.white.opacity(0.08))
+          .clipShape(Capsule())
+
+          TvQrInputTriggerButton(
+            prompt: "搜索开源在线音乐（歌手 / 歌名 / 专辑）",
+            placeholder: "例如：周杰伦、陈奕迅、粤语金曲...",
+            labelText: "扫码搜歌"
+          ) { text in
+            searchQuery = text
+            performSearch(allSources: false)
+          }
+
+          Button {
+            performSearch(allSources: false)
+          } label: {
+            Label("搜当前源", systemImage: "magnifyingglass")
+          }
+          .buttonStyle(TvApplePillButtonStyle(isPrimary: isSearchMode && !isAllSourcesSearch, compact: true))
+
+          Button {
+            performSearch(allSources: true)
+          } label: {
+            Label("聚合搜全网", systemImage: "globe.americas.fill")
+          }
+          .buttonStyle(TvApplePillButtonStyle(isPrimary: isAllSourcesSearch, compact: true))
+
+          if isSearchMode {
+            Button {
+              loadBrowse(category: activeCategory, randomize: false)
+            } label: {
+              Label("返回推荐榜单", systemImage: "arrow.uturn.backward")
+            }
+            .buttonStyle(TvApplePillButtonStyle(compact: true))
+          }
+
+          Spacer()
+        }
+        .focusSection()
+
+        // 4. Category Pills Strip
+        if !isSearchMode && !selectedSource.categories.isEmpty {
+          ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+              ForEach(selectedSource.categories) { cat in
+                let active = (cat.id == activeCategory)
+                Button {
+                  loadBrowse(category: cat.id, randomize: active)
+                } label: {
+                  Text(cat.label)
+                }
+                .buttonStyle(TvApplePillButtonStyle(isSelected: active, isPrimary: active, compact: true))
+              }
+            }
+            .padding(.vertical, 2)
+          }
+          .focusSection()
+        }
+
+        // 5. Action Toolbar (Play All / Shuffle / Refresh Batch / Load More / Save Playlist)
+        HStack(spacing: 10) {
+          Text(isAllSourcesSearch ? "全网多开源音源并发检索结果" : selectedSource.subtitle)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundColor(.white.opacity(0.68))
+            .lineLimit(1)
+
+          Spacer()
+
+          if !tracks.isEmpty {
+            Button {
+              appState.playOnlineMusicResults(tracks: tracks, startIndex: 0, shuffle: false, openFullscreen: false)
+              appState.showOnlineMusicBrowserSheet = false
+            } label: {
+              Label("顺序播放 (\(tracks.count))", systemImage: "play.fill")
+            }
+            .buttonStyle(TvApplePillButtonStyle(isPrimary: true, compact: true))
+
+            Button {
+              appState.playOnlineMusicResults(tracks: tracks, startIndex: 0, shuffle: true, openFullscreen: false)
+              appState.showOnlineMusicBrowserSheet = false
+            } label: {
+              Label("随机播放", systemImage: "shuffle")
+            }
+            .buttonStyle(TvApplePillButtonStyle(isPrimary: true, compact: true))
+          }
+
+          if !isSearchMode {
+            Button {
+              loadBrowse(category: activeCategory, randomize: true)
+            } label: {
+              Label("换一批", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .buttonStyle(TvApplePillButtonStyle(compact: true))
+            .disabled(isLoading || isLoadingMore)
+          }
+
+          Button {
+            loadMoreNextPage()
+          } label: {
+            Label(isLoadingMore ? "加载中..." : "获取更多", systemImage: "plus.circle")
+          }
+          .buttonStyle(TvApplePillButtonStyle(compact: true))
+          .disabled(isLoading || isLoadingMore || !hasMore)
+
+          if !tracks.isEmpty {
+            Button {
+              saveCurrentListAsPlaylist()
+            } label: {
+              Label("存为本地歌单", systemImage: "plus.rectangle.on.folder.fill")
+            }
+            .buttonStyle(TvApplePillButtonStyle(compact: true))
+          }
+        }
+        .focusSection()
+
+        // 6. Track Results List
+        Group {
+          if isLoading {
+            VStack(spacing: 14) {
+              ProgressView()
+              Text("正在连接开源音源并解析高品质音频流...")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundColor(.white.opacity(0.72))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+          } else if let err = errorText, tracks.isEmpty {
+            VStack(spacing: 16) {
+              Image(systemName: "wifi.exclamationmark")
+                .font(.system(size: 44))
+                .foregroundColor(.orange)
+              Text(err)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundColor(.white.opacity(0.86))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 40)
+              HStack(spacing: 14) {
+                Button {
+                  if isSearchMode {
+                    performSearch(allSources: isAllSourcesSearch)
+                  } else {
+                    loadBrowse(category: activeCategory, randomize: true)
+                  }
+                } label: {
+                  Label("换一批 / 重试", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(TvApplePillButtonStyle(isPrimary: true, compact: true))
+
+                if !isAllSourcesSearch && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                  Button {
+                    performSearch(allSources: true)
+                  } label: {
+                    Label("聚合搜全网", systemImage: "globe.americas.fill")
+                  }
+                  .buttonStyle(TvApplePillButtonStyle(compact: true))
+                }
+              }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+          } else {
+            ScrollView {
+              LazyVStack(spacing: 10) {
+                ForEach(Array(tracks.enumerated()), id: \.offset) { idx, track in
+                  let srcName = TvOpenMusicSourcesService.shared.sourceDisplayName(track.mountId)
+                  let meta = TvAppState.parseCloudTrackMetadata(track, fallbackArtist: srcName)
+                  let isFlac = track.normalizedExt == ".flac"
+
+                  HStack(spacing: 10) {
+                    Button {
+                      appState.playOnlineMusicResults(
+                        tracks: tracks,
+                        startIndex: idx,
+                        shuffle: false,
+                        openFullscreen: false
+                      )
+                      appState.showToast("🎵 正在播放：\(meta.title)")
+                    } label: {
+                      HStack(spacing: 14) {
+                        Text(String(format: "%02d", idx + 1))
+                          .font(.system(size: 14, weight: .bold, design: .monospaced))
+                          .foregroundColor(.white.opacity(0.5))
+                          .frame(width: 34, alignment: .trailing)
+
+                        Image(systemName: track.isLiveRadioStream ? "antenna.radiowaves.left.and.right" : "music.note")
+                          .font(.system(size: 20, weight: .bold))
+                          .foregroundColor(track.isLiveRadioStream ? .orange : theme.accentHover)
+                          .frame(width: 28)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                          Text(meta.title)
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                          Text(isAllSourcesSearch ? "\(meta.artist) · [\(srcName)]" : meta.artist)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(.white.opacity(0.65))
+                            .lineLimit(1)
+                        }
+
+                        Spacer()
+
+                        Text(track.isLiveRadioStream ? "LIVE 电台" : (isFlac ? "FLAC 无损" : meta.qualityTag))
+                          .font(.system(size: 12, weight: .heavy))
+                          .foregroundColor(
+                            track.isLiveRadioStream
+                              ? .orange
+                              : (isFlac ? Color(red: 0.98, green: 0.78, blue: 0.22) : theme.accentHover)
+                          )
+                          .padding(.horizontal, 10)
+                          .padding(.vertical, 4)
+                          .background(Color.white.opacity(0.09), in: Capsule())
+                      }
+                      .padding(.horizontal, 16)
+                      .padding(.vertical, 12)
+                      .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(TvAppleSurfaceButtonStyle(cornerRadius: 14))
+
+                    Button {
+                      appState.addCloudMusicToQueue(track, playNext: true)
+                      appState.showToast("⏭ 已设为下一首：\(meta.title)")
+                    } label: {
+                      Text("下一首")
+                        .font(.system(size: 14, weight: .bold))
+                    }
+                    .buttonStyle(TvApplePillButtonStyle(compact: true))
+
+                    Button {
+                      appState.addCloudMusicToQueue(track, playNext: false)
+                      appState.showToast("➕ 已加入队列：\(meta.title)")
+                    } label: {
+                      Text("+队列")
+                        .font(.system(size: 14, weight: .bold))
+                    }
+                    .buttonStyle(TvApplePillButtonStyle(compact: true))
+                  }
+                }
+
+                if hasMore && !tracks.isEmpty {
+                  Button {
+                    loadMoreNextPage()
+                  } label: {
+                    HStack(spacing: 10) {
+                      if isLoadingMore {
+                        ProgressView()
+                      } else {
+                        Image(systemName: "plus.circle.fill")
+                          .font(.system(size: 20, weight: .bold))
+                      }
+                      Text(
+                        isLoadingMore
+                          ? "正在加载更多曲目..."
+                          : "点击获取更多曲目（当前已加载 \(tracks.count) 首）"
+                      )
+                      .font(.system(size: 16, weight: .bold))
+                    }
+                    .foregroundColor(theme.accentHover)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(theme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                  }
+                  .buttonStyle(TvAppleSurfaceButtonStyle(cornerRadius: 14))
+                  .disabled(isLoadingMore)
+                  .padding(.top, 6)
+                }
+              }
+              .padding(.vertical, 4)
+            }
+            .focusSection()
+          }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+      .padding(.horizontal, 44)
+      .padding(.vertical, 26)
+    }
+    .sheet(isPresented: $showAddCustomSheet) {
+      TvAddCustomOpenMusicSourceSheet { added in
+        refreshSourcesList(selectId: added.id)
+      }
+      .environmentObject(appState)
+    }
+    .onAppear {
+      refreshSourcesList()
+      if tracks.isEmpty {
+        loadBrowse(category: activeCategory, randomize: false)
+      }
+    }
+  }
+}
+
+struct TvAddCustomOpenMusicSourceSheet: View {
+  @EnvironmentObject var appState: TvAppState
+  @Environment(\.dismiss) private var dismiss
+
+  let onAdded: (TvOpenMusicSourceConfig) -> Void
+
+  @State private var selectedProto: TvOpenMusicSourceProtocol = .customMeting
+  @State private var name: String = ""
+  @State private var baseUrl: String = ""
+  @State private var serverParam: String = "netease"
+  @State private var username: String = ""
+  @State private var password: String = ""
+  @State private var errorHint: String = ""
+
+  private var urlPlaceholder: String {
+    switch selectedProto {
+    case .customMeting:
+      return "https://your-meting.example.com/api"
+    case .openSubsonic:
+      return "https://music.example.com"
+    default:
+      return "https://example.com/music.m3u"
+    }
+  }
+
+  private func submitCustomSource() {
+    let url = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard url.hasPrefix("http://") || url.hasPrefix("https://") else {
+      errorHint = "请输入以 http:// 或 https:// 开头的有效地址"
+      return
+    }
+    if selectedProto == .openSubsonic && username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      errorHint = "Navidrome / OpenSubsonic 音源需要填写用户名"
+      return
+    }
+    let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let badgeText: String = {
+      switch selectedProto {
+      case .openSubsonic: return "Navidrome"
+      case .customMeting: return "自建 Meting"
+      default: return "M3U 歌单"
+      }
+    }()
+    let dict: [String: Any] = [
+      "id": "online_custom_\(Int64(Date().timeIntervalSince1970 * 1000))",
+      "name": cleanName.isEmpty ? selectedProto.label : cleanName,
+      "subtitle": "\(selectedProto.label) · \(url)",
+      "badge": badgeText,
+      "protocol": selectedProto.rawValue,
+      "base_url": url,
+      "server_param": serverParam.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        ? "netease"
+        : serverParam.trimmingCharacters(in: .whitespacesAndNewlines),
+      "username": username.trimmingCharacters(in: .whitespacesAndNewlines),
+      "password": password
+    ]
+    let config = TvOpenMusicSourceConfig.fromCustomDict(dict)
+    TvOpenMusicSourcesService.shared.addCustomSource(config)
+    appState.showToast("✓ 已添加开源音源：\(config.name)")
+    onAdded(config)
+    dismiss()
+  }
+
+  var body: some View {
+    let theme = appState.activeTheme
+    let protocols: [TvOpenMusicSourceProtocol] = [.customMeting, .openSubsonic, .customPlaylistUrl]
+
+    ZStack {
+      TvAmbientBackdropView(imageUrl: appState.ambientBackdropUrl)
+
+      VStack(alignment: .leading, spacing: 18) {
+        HStack {
+          Label("添加自建 / 开源音乐源", systemImage: "server.rack")
+            .font(.system(size: 26, weight: .heavy))
+            .foregroundColor(theme.accentHover)
+          Spacer()
+          Button("取消") {
+            dismiss()
+          }
+          .buttonStyle(TvApplePillButtonStyle(compact: true))
+        }
+
+        Text("支持接入您自建的开源 Meting-API、Navidrome / Subsonic 音乐服，或任意公开 M3U / M3U8 / JSON 音乐直链歌单")
+          .font(.system(size: 15))
+          .foregroundColor(.white.opacity(0.72))
+
+        HStack(spacing: 12) {
+          ForEach(protocols, id: \.rawValue) { proto in
+            let isSel = (selectedProto == proto)
+            Button {
+              selectedProto = proto
+              errorHint = ""
+            } label: {
+              Text(proto.label)
+            }
+            .buttonStyle(TvApplePillButtonStyle(isSelected: isSel, isPrimary: isSel))
+          }
+        }
+        .focusSection()
+
+        VStack(alignment: .leading, spacing: 14) {
+          HStack(spacing: 12) {
+            Text("音源名称")
+              .font(.system(size: 16, weight: .bold))
+              .foregroundColor(.white.opacity(0.85))
+              .frame(width: 150, alignment: .leading)
+            TextField("例如：家里 Navidrome 无损库", text: $name)
+              .font(.system(size: 16))
+            TvQrInputTriggerButton(prompt: "输入自定义音源名称", placeholder: selectedProto.label, labelText: "扫码填") {
+              name = $0
+            }
+          }
+
+          HStack(spacing: 12) {
+            Text("接口 / 歌单 URL")
+              .font(.system(size: 16, weight: .bold))
+              .foregroundColor(.white.opacity(0.85))
+              .frame(width: 150, alignment: .leading)
+            TextField(urlPlaceholder, text: $baseUrl)
+              .font(.system(size: 16))
+            TvQrInputTriggerButton(prompt: "输入开源音乐接口或 M3U 歌单 URL", placeholder: urlPlaceholder, labelText: "扫码填 URL") {
+              baseUrl = $0
+            }
+          }
+
+          if selectedProto == .customMeting {
+            HStack(spacing: 12) {
+              Text("平台参数 (server)")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundColor(.white.opacity(0.85))
+                .frame(width: 150, alignment: .leading)
+              ForEach(["netease", "tencent", "kugou", "kuwo"], id: \.self) { srv in
+                Button(srv) {
+                  serverParam = srv
+                }
+                .buttonStyle(TvApplePillButtonStyle(isSelected: serverParam == srv, isPrimary: serverParam == srv, compact: true))
+              }
+            }
+          }
+
+          if selectedProto == .openSubsonic {
+            HStack(spacing: 12) {
+              Text("用户名")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundColor(.white.opacity(0.85))
+                .frame(width: 150, alignment: .leading)
+              TextField("Navidrome 登录账号", text: $username)
+                .font(.system(size: 16))
+              TvQrInputTriggerButton(prompt: "输入 Navidrome 用户名", labelText: "扫码填") {
+                username = $0
+              }
+            }
+            HStack(spacing: 12) {
+              Text("密码")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundColor(.white.opacity(0.85))
+                .frame(width: 150, alignment: .leading)
+              SecureField("Navidrome 登录密码", text: $password)
+                .font(.system(size: 16))
+              TvQrInputTriggerButton(prompt: "输入 Navidrome 密码", labelText: "扫码填") {
+                password = $0
+              }
+            }
+          }
+        }
+        .padding(22)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .focusSection()
+
+        if !errorHint.isEmpty {
+          Text("⚠️ \(errorHint)")
+            .font(.system(size: 15, weight: .bold))
+            .foregroundColor(.orange)
+        }
+
+        HStack(spacing: 16) {
+          Spacer()
+          Button("取消") {
+            dismiss()
+          }
+          .buttonStyle(TvApplePillButtonStyle())
+
+          Button {
+            submitCustomSource()
+          } label: {
+            Label("保存并启用音源", systemImage: "checkmark.circle.fill")
+          }
+          .buttonStyle(TvApplePillButtonStyle(isPrimary: true))
+        }
+        .focusSection()
+
+        Spacer()
+      }
+      .padding(48)
+    }
+  }
+}
+
 

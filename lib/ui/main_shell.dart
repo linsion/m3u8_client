@@ -38,10 +38,7 @@ import 'widgets/video_proxy_node_selector.dart';
 class MainShell extends StatefulWidget {
   final AppState appState;
 
-  const MainShell({
-    super.key,
-    required this.appState,
-  });
+  const MainShell({super.key, required this.appState});
 
   @override
   State<MainShell> createState() => _MainShellState();
@@ -249,9 +246,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     if (isForeground) {
       unawaited(WakelockPlus.enable().catchError((_) {}));
       widget.appState.updateTelegramReadingContext(isAppForeground: true);
-      unawaited(
-        widget.appState.handleAppLifecycleStateChanged(true),
-      );
+      unawaited(widget.appState.handleAppLifecycleStateChanged(true));
       if (widget.appState.isAuthenticated) {
         _sniffClipboardOnResume();
       }
@@ -263,9 +258,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
-      unawaited(
-        widget.appState.handleAppLifecycleStateChanged(false),
-      );
+      unawaited(widget.appState.handleAppLifecycleStateChanged(false));
     }
   }
 
@@ -277,9 +270,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       final raw = data?.text?.trim() ?? '';
       // Avoid scanning huge clipboard payloads (e.g. logs, base64, code, tables)
       // that could stall the main UI isolate on window focus click.
-      if (raw.isEmpty ||
-          raw.length > 2048 ||
-          raw == _lastSniffedClipboardUrl) {
+      if (raw.isEmpty || raw.length > 2048 || raw == _lastSniffedClipboardUrl) {
         return;
       }
       final lower = raw.toLowerCase();
@@ -325,25 +316,27 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   void _openCommandPalette() {
     showDialog<void>(
       context: context,
-      builder: (_) => _GlobalCommandPaletteDialog(
-        appState: widget.appState,
-        onNavigateTab: (tabIdx) {
-          setState(() => _selectedIndex = tabIdx);
-        },
-        onOpenVodDetail: (source, vodId, title, poster) {
-          Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => VodDetailPlayerScreen(
-                appState: widget.appState,
-                source: source,
-                vodId: vodId,
-                initialTitle: title,
-                initialPoster: poster,
-              ),
-            ),
-          );
-        },
-      ),
+      builder:
+          (_) => _GlobalCommandPaletteDialog(
+            appState: widget.appState,
+            onNavigateTab: (tabIdx) {
+              setState(() => _selectedIndex = tabIdx);
+            },
+            onOpenVodDetail: (source, vodId, title, poster) {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder:
+                      (_) => VodDetailPlayerScreen(
+                        appState: widget.appState,
+                        source: source,
+                        vodId: vodId,
+                        initialTitle: title,
+                        initialPoster: poster,
+                      ),
+                ),
+              );
+            },
+          ),
     );
   }
 
@@ -440,13 +433,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   child: Builder(
                     builder: (innerCtx) {
                       final isFocused = Focus.of(innerCtx).hasPrimaryFocus;
-                      final bgColor = isPrimaryDanger
-                          ? (isFocused
-                              ? VideoPlatformTheme.danger
-                              : VideoPlatformTheme.accent)
-                          : (isFocused
-                              ? VideoPlatformTheme.accent.withValues(alpha: 0.25)
-                              : VideoPlatformTheme.bgCard);
+                      final bgColor =
+                          isPrimaryDanger
+                              ? (isFocused
+                                  ? VideoPlatformTheme.danger
+                                  : VideoPlatformTheme.accent)
+                              : (isFocused
+                                  ? VideoPlatformTheme.accent.withValues(
+                                    alpha: 0.25,
+                                  )
+                                  : VideoPlatformTheme.bgCard);
                       return GestureDetector(
                         onTap: onTap,
                         child: Container(
@@ -458,39 +454,38 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                             color: bgColor,
                             borderRadius: BorderRadius.circular(10),
                             border: Border.all(
-                              color: isFocused
-                                  ? const Color(0xFFFFE066)
-                                  : VideoPlatformTheme.borderStrong,
+                              color:
+                                  isFocused
+                                      ? const Color(0xFFFFE066)
+                                      : VideoPlatformTheme.borderStrong,
                               width: isFocused ? 2.4 : 1.0,
                             ),
-                            boxShadow: isFocused
-                                ? [
-                                    BoxShadow(
-                                      color: (isPrimaryDanger
-                                              ? VideoPlatformTheme.danger
-                                              : VideoPlatformTheme.accent)
-                                          .withValues(alpha: 0.45),
-                                      blurRadius: 12,
-                                    ),
-                                  ]
-                                : null,
+                            boxShadow:
+                                isFocused
+                                    ? [
+                                      BoxShadow(
+                                        color: (isPrimaryDanger
+                                                ? VideoPlatformTheme.danger
+                                                : VideoPlatformTheme.accent)
+                                            .withValues(alpha: 0.45),
+                                        blurRadius: 12,
+                                      ),
+                                    ]
+                                    : null,
                           ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(
-                                icon,
-                                size: 17,
-                                color: Colors.white,
-                              ),
+                              Icon(icon, size: 17, color: Colors.white),
                               const SizedBox(width: 6),
                               Text(
                                 label,
                                 style: TextStyle(
                                   fontSize: 13.5,
-                                  fontWeight: isFocused
-                                      ? FontWeight.w700
-                                      : FontWeight.w600,
+                                  fontWeight:
+                                      isFocused
+                                          ? FontWeight.w700
+                                          : FontWeight.w600,
                                   color: Colors.white,
                                 ),
                               ),
@@ -690,7 +685,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         final effectiveTvMode = state.tvMode && screenWidth >= 680;
         final isDesktop = screenWidth >= 860 || effectiveTvMode;
         final isImmersive = state.isImmersiveFullscreen;
-        final isSidebarOpen = !isImmersive &&
+        final isSidebarOpen =
+            !isImmersive &&
             (isDesktop ? !_isSidebarCollapsed : _isMobileSidebarOpen);
         final useOverlaySidebar = screenWidth < 860 && !effectiveTvMode;
         final miniSession = state.miniPlayerSession;
@@ -719,233 +715,252 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               return KeyEventResult.ignored;
             },
             child: CallbackShortcuts(
-            bindings: <ShortcutActivator, VoidCallback>{
-              const SingleActivator(LogicalKeyboardKey.keyK, meta: true):
-                  _openCommandPalette,
-              const SingleActivator(LogicalKeyboardKey.keyK, control: true):
-                  _openCommandPalette,
-            },
-            child: MobileEdgeSwipeBack(
-              enabled: !state.tvMode,
-              onBack: () => _handleRootPop(state, fromEdgeSwipe: true),
-              child: Scaffold(
-              backgroundColor:
-                  isImmersive ? Colors.black : VideoPlatformTheme.bgPrimary,
-              body: SafeArea(
-                top: !isImmersive,
-                bottom: !isImmersive,
-                left: !isImmersive,
-                right: !isImmersive,
-                child: Stack(
-                  children: [
-                    Column(
+              bindings: <ShortcutActivator, VoidCallback>{
+                const SingleActivator(LogicalKeyboardKey.keyK, meta: true):
+                    _openCommandPalette,
+                const SingleActivator(LogicalKeyboardKey.keyK, control: true):
+                    _openCommandPalette,
+              },
+              child: MobileEdgeSwipeBack(
+                enabled: !state.tvMode,
+                onBack: () => _handleRootPop(state, fromEdgeSwipe: true),
+                child: Scaffold(
+                  backgroundColor:
+                      isImmersive ? Colors.black : VideoPlatformTheme.bgPrimary,
+                  body: SafeArea(
+                    top: !isImmersive,
+                    bottom: !isImmersive,
+                    left: !isImmersive,
+                    right: !isImmersive,
+                    child: Stack(
                       children: [
-                        if (!isImmersive)
-                          FocusTraversalGroup(
-                            child: _buildTopHeader(
-                              state,
-                              isDesktop,
-                              screenWidth,
-                            ),
-                          ),
-                        Expanded(
-                          key: const ValueKey('main_shell_body_expanded'),
-                          child: Stack(
-                            children: [
-                              Row(
+                        Column(
+                          children: [
+                            if (!isImmersive)
+                              FocusTraversalGroup(
+                                child: _buildTopHeader(
+                                  state,
+                                  isDesktop,
+                                  screenWidth,
+                                ),
+                              ),
+                            Expanded(
+                              key: const ValueKey('main_shell_body_expanded'),
+                              child: Stack(
                                 children: [
+                                  Row(
+                                    children: [
+                                      if (!isImmersive &&
+                                          !state.tvMode &&
+                                          !useOverlaySidebar &&
+                                          isSidebarOpen)
+                                        FocusTraversalGroup(
+                                          child: _buildDesktopSidebar(
+                                            state,
+                                            onCollapse:
+                                                () => setState(() {
+                                                  _isSidebarCollapsed = true;
+                                                  _isMobileSidebarOpen = false;
+                                                }),
+                                          ),
+                                        ),
+                                      Expanded(
+                                        key: const ValueKey(
+                                          'main_shell_content_expanded',
+                                        ),
+                                        child: Stack(
+                                          fit: StackFit.expand,
+                                          children: [
+                                            Offstage(
+                                              offstage: _selectedIndex != 5,
+                                              child: TickerMode(
+                                                enabled: _selectedIndex == 5,
+                                                child: ExcludeFocus(
+                                                  excluding:
+                                                      _selectedIndex != 5,
+                                                  child: FocusTraversalGroup(
+                                                    child: KeyedSubtree(
+                                                      key: const ValueKey(
+                                                        'persistent_telegram_screen',
+                                                      ),
+                                                      child: TelegramScreen(
+                                                        appState: state,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                            if (_lastPrimaryTabIndex != 5 &&
+                                                (_selectedIndex ==
+                                                        _lastPrimaryTabIndex ||
+                                                    _isUtilityTab(
+                                                      _selectedIndex,
+                                                    )))
+                                              Offstage(
+                                                offstage:
+                                                    _selectedIndex !=
+                                                    _lastPrimaryTabIndex,
+                                                child: TickerMode(
+                                                  enabled:
+                                                      _selectedIndex ==
+                                                      _lastPrimaryTabIndex,
+                                                  child: ExcludeFocus(
+                                                    excluding:
+                                                        _selectedIndex !=
+                                                        _lastPrimaryTabIndex,
+                                                    child: FocusTraversalGroup(
+                                                      child: KeyedSubtree(
+                                                        key: ValueKey(
+                                                          'primary_${_lastPrimaryTabIndex}_${state.themeId}',
+                                                        ),
+                                                        child: _buildScreenForTab(
+                                                          _lastPrimaryTabIndex,
+                                                          state,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            if (_isUtilityTab(_selectedIndex))
+                                              FocusTraversalGroup(
+                                                child: KeyedSubtree(
+                                                  key: ValueKey(
+                                                    _selectedIndex == 8
+                                                        ? 'settings'
+                                                        : 'utility_${_selectedIndex}_${state.themeId}',
+                                                  ),
+                                                  child: _buildScreenForTab(
+                                                    _selectedIndex,
+                                                    state,
+                                                  ),
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                   if (!isImmersive &&
                                       !state.tvMode &&
                                       !useOverlaySidebar &&
-                                      isSidebarOpen)
-                                    FocusTraversalGroup(
-                                      child: _buildDesktopSidebar(
-                                        state,
-                                        onCollapse: () => setState(() {
-                                          _isSidebarCollapsed = true;
-                                          _isMobileSidebarOpen = false;
-                                        }),
+                                      !isSidebarOpen)
+                                    Positioned(
+                                      left: 0,
+                                      top: 12,
+                                      child:
+                                          _buildCollapsedSidebarExpandHandle(),
+                                    ),
+                                  if (!isImmersive &&
+                                      useOverlaySidebar &&
+                                      isSidebarOpen) ...[
+                                    Positioned.fill(
+                                      child: GestureDetector(
+                                        behavior: HitTestBehavior.opaque,
+                                        onTap:
+                                            () => setState(() {
+                                              _isSidebarCollapsed = true;
+                                              _isMobileSidebarOpen = false;
+                                            }),
+                                        child: Container(color: Colors.black54),
                                       ),
                                     ),
-                                  Expanded(
-                                    key: const ValueKey(
-                                      'main_shell_content_expanded',
-                                    ),
-                                    child: Stack(
-                                      fit: StackFit.expand,
-                                      children: [
-                                        Offstage(
-                                          offstage: _selectedIndex != 5,
-                                          child: TickerMode(
-                                            enabled: _selectedIndex == 5,
-                                            child: ExcludeFocus(
-                                              excluding: _selectedIndex != 5,
-                                              child: FocusTraversalGroup(
-                                                child: KeyedSubtree(
-                                                  key: const ValueKey(
-                                                    'persistent_telegram_screen',
-                                                  ),
-                                                  child: TelegramScreen(
-                                                    appState: state,
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          ),
+                                    Positioned(
+                                      left: 0,
+                                      top: 0,
+                                      bottom: 0,
+                                      child: FocusTraversalGroup(
+                                        child: _buildDesktopSidebar(
+                                          state,
+                                          onCollapse:
+                                              () => setState(() {
+                                                _isSidebarCollapsed = true;
+                                                _isMobileSidebarOpen = false;
+                                              }),
                                         ),
-                                        if (_lastPrimaryTabIndex != 5 &&
-                                            (_selectedIndex ==
-                                                    _lastPrimaryTabIndex ||
-                                                _isUtilityTab(_selectedIndex)))
-                                          Offstage(
-                                            offstage: _selectedIndex !=
-                                                _lastPrimaryTabIndex,
-                                            child: TickerMode(
-                                              enabled: _selectedIndex ==
-                                                  _lastPrimaryTabIndex,
-                                              child: ExcludeFocus(
-                                                excluding: _selectedIndex !=
-                                                    _lastPrimaryTabIndex,
-                                                child: FocusTraversalGroup(
-                                                  child: KeyedSubtree(
-                                                    key: ValueKey(
-                                                      'primary_${_lastPrimaryTabIndex}_${state.themeId}',
-                                                    ),
-                                                    child: _buildScreenForTab(
-                                                      _lastPrimaryTabIndex,
-                                                      state,
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                        if (_isUtilityTab(_selectedIndex))
-                                          FocusTraversalGroup(
-                                            child: KeyedSubtree(
-                                              key: ValueKey(
-                                                _selectedIndex == 8
-                                                    ? 'settings'
-                                                    : 'utility_${_selectedIndex}_${state.themeId}',
-                                              ),
-                                              child: _buildScreenForTab(
-                                                _selectedIndex,
-                                                state,
-                                              ),
-                                            ),
-                                          ),
-                                      ],
+                                      ),
                                     ),
-                                  ),
+                                  ],
                                 ],
                               ),
-                              if (!isImmersive &&
-                                  !state.tvMode &&
-                                  !useOverlaySidebar &&
-                                  !isSidebarOpen)
-                                Positioned(
-                                  left: 0,
-                                  top: 12,
-                                  child: _buildCollapsedSidebarExpandHandle(),
+                            ),
+                            if (!isImmersive &&
+                                _selectedIndex != 3 &&
+                                _selectedIndex != 9)
+                              CloudMusicBottomDockBar(
+                                controller: CloudMusicController(
+                                  appState: state,
                                 ),
-                              if (!isImmersive &&
-                                  useOverlaySidebar &&
-                                  isSidebarOpen) ...[
-                                Positioned.fill(
-                                  child: GestureDetector(
-                                    behavior: HitTestBehavior.opaque,
-                                    onTap: () => setState(() {
-                                      _isSidebarCollapsed = true;
-                                      _isMobileSidebarOpen = false;
-                                    }),
-                                    child: Container(
-                                      color: Colors.black54,
-                                    ),
-                                  ),
-                                ),
-                                Positioned(
-                                  left: 0,
-                                  top: 0,
-                                  bottom: 0,
-                                  child: FocusTraversalGroup(
-                                    child: _buildDesktopSidebar(
-                                      state,
-                                      onCollapse: () => setState(() {
-                                        _isSidebarCollapsed = true;
-                                        _isMobileSidebarOpen = false;
-                                      }),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
+                                onExpandFullscreen: () => _selectTab(9),
+                              ),
+                          ],
                         ),
-                        if (!isImmersive &&
-                            _selectedIndex != 3 &&
-                            _selectedIndex != 9)
-                          CloudMusicBottomDockBar(
-                            controller: CloudMusicController(appState: state),
-                            onExpandFullscreen: () => _selectTab(9),
+                        if (miniSession != null && !isImmersive)
+                          _FloatingMiniPlayerOverlay(
+                            key: ValueKey(miniSession.streamUrl),
+                            appState: state,
+                            session: miniSession,
+                            onRestoreFullScreen: (currentPosSec) {
+                              state.closeMiniPlayer();
+                              if (miniSession.isLive) {
+                                _selectTab(1);
+                              } else if (miniSession.vodSource != null &&
+                                  miniSession.vodId != null &&
+                                  miniSession.vodId!.isNotEmpty) {
+                                Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                    builder:
+                                        (_) => VodDetailPlayerScreen(
+                                          appState: state,
+                                          source: miniSession.vodSource!,
+                                          vodId: miniSession.vodId!,
+                                          initialTitle:
+                                              miniSession.vodTitle ??
+                                              miniSession.title,
+                                          initialPoster:
+                                              miniSession.vodPoster ?? '',
+                                          initialGroupIndex:
+                                              miniSession.groupIndex,
+                                          initialEpisodeIndex:
+                                              miniSession.episodeIndex,
+                                          initialResumeSeconds:
+                                              currentPosSec.toDouble(),
+                                        ),
+                                  ),
+                                );
+                              } else if (miniSession.streamUrl.contains(
+                                '/api/telegram/',
+                              )) {
+                                _selectTab(5);
+                              }
+                            },
+                          ),
+                        if (!isImmersive)
+                          _buildTelegramFloatingNotifications(state, isDesktop),
+                        if (!isImmersive)
+                          _buildPeerFloatingNotifications(state, isDesktop),
+                        if (!isImmersive && _selectedIndex != 1)
+                          Positioned(
+                            top: isDesktop ? 64 : 52,
+                            right: 12,
+                            child: const GlobalFloatingSpeedBadge(
+                              compact: true,
+                            ),
                           ),
                       ],
                     ),
-                    if (miniSession != null && !isImmersive)
-                      _FloatingMiniPlayerOverlay(
-                        key: ValueKey(miniSession.streamUrl),
-                        appState: state,
-                        session: miniSession,
-                        onRestoreFullScreen: (currentPosSec) {
-                          state.closeMiniPlayer();
-                          if (miniSession.isLive) {
-                            _selectTab(1);
-                          } else if (miniSession.vodSource != null &&
-                              miniSession.vodId != null &&
-                              miniSession.vodId!.isNotEmpty) {
-                            Navigator.of(context).push(
-                              MaterialPageRoute(
-                                builder: (_) => VodDetailPlayerScreen(
-                                  appState: state,
-                                  source: miniSession.vodSource!,
-                                  vodId: miniSession.vodId!,
-                                  initialTitle: miniSession.vodTitle ??
-                                      miniSession.title,
-                                  initialPoster: miniSession.vodPoster ?? '',
-                                  initialGroupIndex: miniSession.groupIndex,
-                                  initialEpisodeIndex: miniSession.episodeIndex,
-                                  initialResumeSeconds:
-                                      currentPosSec.toDouble(),
-                                ),
-                              ),
-                            );
-                          } else if (miniSession.streamUrl
-                              .contains('/api/telegram/')) {
-                            _selectTab(5);
-                          }
-                        },
-                      ),
-                    if (!isImmersive)
-                      _buildTelegramFloatingNotifications(state, isDesktop),
-                    if (!isImmersive)
-                      _buildPeerFloatingNotifications(state, isDesktop),
-                    if (!isImmersive && _selectedIndex != 1)
-                      Positioned(
-                        top: isDesktop ? 64 : 52,
-                        right: 12,
-                        child: const GlobalFloatingSpeedBadge(compact: true),
-                      ),
-                  ],
+                  ),
+                  bottomNavigationBar:
+                      (isDesktop || isImmersive)
+                          ? null
+                          : _buildMobileBottomBar(state),
                 ),
               ),
-              bottomNavigationBar: (isDesktop || isImmersive)
-                  ? null
-                  : _buildMobileBottomBar(state),
-            ),
             ),
           ),
-        ),
-      );
-    },
+        );
+      },
     );
   }
 
@@ -970,20 +985,21 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         onFocusChange: (_) {
           if (mounted) setState(() {});
         },
-        onTap: state.sources.isEmpty
-            ? null
-            : () {
-                SourcePickerDialog.show(
-                  context,
-                  sources: state.visibleSources,
-                  selectedSource: state.selectedSource,
-                  appState: state,
-                  onSelect: (src) {
-                    setState(() => _selectedIndex = 0);
-                    state.selectVodSource(src);
-                  },
-                );
-              },
+        onTap:
+            state.sources.isEmpty
+                ? null
+                : () {
+                  SourcePickerDialog.show(
+                    context,
+                    sources: state.visibleSources,
+                    selectedSource: state.selectedSource,
+                    appState: state,
+                    onSelect: (src) {
+                      setState(() => _selectedIndex = 0);
+                      state.selectVodSource(src);
+                    },
+                  );
+                },
         child: Builder(
           builder: (ctx) {
             final isFocused = Focus.of(ctx).hasPrimaryFocus;
@@ -991,14 +1007,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               height: 36,
               padding: const EdgeInsets.symmetric(horizontal: 11),
               decoration: BoxDecoration(
-                color: isFocused
-                    ? VideoPlatformTheme.accent.withValues(alpha: 0.24)
-                    : VideoPlatformTheme.bgCard,
+                color:
+                    isFocused
+                        ? VideoPlatformTheme.accent.withValues(alpha: 0.24)
+                        : VideoPlatformTheme.bgCard,
                 borderRadius: BorderRadius.circular(18),
                 border: Border.all(
-                  color: isFocused
-                      ? VideoPlatformTheme.accent
-                      : VideoPlatformTheme.accent.withValues(alpha: 0.35),
+                  color:
+                      isFocused
+                          ? VideoPlatformTheme.accent
+                          : VideoPlatformTheme.accent.withValues(alpha: 0.35),
                   width: isFocused ? 2.0 : 1.0,
                 ),
               ),
@@ -1050,9 +1068,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           onSubmitted: _submitSearch,
           style: const TextStyle(fontSize: 13),
           decoration: InputDecoration(
-            hintText: state.aggregatedSearch
-                ? '全网多源搜索电影、剧集、综艺、动漫...'
-                : '搜索当前站点影视资源...',
+            hintText:
+                state.aggregatedSearch
+                    ? '全网多源搜索电影、剧集、综艺、动漫...'
+                    : '搜索当前站点影视资源...',
             prefixIcon: Icon(
               Icons.search,
               size: 17,
@@ -1073,9 +1092,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     },
                   ),
                 InkWell(
-                  onTap: () => state.setAggregatedSearch(
-                    !state.aggregatedSearch,
-                  ),
+                  onTap:
+                      () => state.setAggregatedSearch(!state.aggregatedSearch),
                   child: Container(
                     margin: const EdgeInsets.only(right: 6),
                     padding: const EdgeInsets.symmetric(
@@ -1083,26 +1101,30 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       vertical: 3,
                     ),
                     decoration: BoxDecoration(
-                      color: state.aggregatedSearch
-                          ? VideoPlatformTheme.accent.withValues(alpha: 0.2)
-                          : VideoPlatformTheme.bgCard,
+                      color:
+                          state.aggregatedSearch
+                              ? VideoPlatformTheme.accent.withValues(alpha: 0.2)
+                              : VideoPlatformTheme.bgCard,
                       borderRadius: BorderRadius.circular(4),
                       border: Border.all(
-                        color: state.aggregatedSearch
-                            ? VideoPlatformTheme.accent
-                            : VideoPlatformTheme.borderStrong,
+                        color:
+                            state.aggregatedSearch
+                                ? VideoPlatformTheme.accent
+                                : VideoPlatformTheme.borderStrong,
                       ),
                     ),
                     child: Text(
                       '全网搜',
                       style: TextStyle(
                         fontSize: 11,
-                        color: state.aggregatedSearch
-                            ? VideoPlatformTheme.accent
-                            : VideoPlatformTheme.textSecondary,
-                        fontWeight: state.aggregatedSearch
-                            ? FontWeight.w600
-                            : FontWeight.w400,
+                        color:
+                            state.aggregatedSearch
+                                ? VideoPlatformTheme.accent
+                                : VideoPlatformTheme.textSecondary,
+                        fontWeight:
+                            state.aggregatedSearch
+                                ? FontWeight.w600
+                                : FontWeight.w400,
                       ),
                     ),
                   ),
@@ -1152,9 +1174,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
             icon: Icon(
               isSidebarOpen ? Icons.menu_open_rounded : Icons.menu_rounded,
               size: 20,
-              color: isSidebarOpen
-                  ? VideoPlatformTheme.accent
-                  : VideoPlatformTheme.textSecondary,
+              color:
+                  isSidebarOpen
+                      ? VideoPlatformTheme.accent
+                      : VideoPlatformTheme.textSecondary,
             ),
           ),
           const SizedBox(width: 4),
@@ -1192,7 +1215,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       color: VideoPlatformTheme.accent.withValues(alpha: 0.14),
                       borderRadius: BorderRadius.circular(4),
                       border: Border.all(
-                        color: VideoPlatformTheme.accent.withValues(alpha: 0.35),
+                        color: VideoPlatformTheme.accent.withValues(
+                          alpha: 0.35,
+                        ),
                       ),
                     ),
                     child: Text(
@@ -1246,18 +1271,22 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                             final isFocused = Focus.of(ctx).hasPrimaryFocus;
                             return Container(
                               height: 34,
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 10),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                              ),
                               decoration: BoxDecoration(
-                                color: isFocused
-                                    ? VideoPlatformTheme.accent
-                                        .withValues(alpha: 0.24)
-                                    : VideoPlatformTheme.bgCard,
+                                color:
+                                    isFocused
+                                        ? VideoPlatformTheme.accent.withValues(
+                                          alpha: 0.24,
+                                        )
+                                        : VideoPlatformTheme.bgCard,
                                 borderRadius: BorderRadius.circular(6),
                                 border: Border.all(
-                                  color: isFocused
-                                      ? VideoPlatformTheme.accent
-                                      : VideoPlatformTheme.borderSubtle,
+                                  color:
+                                      isFocused
+                                          ? VideoPlatformTheme.accent
+                                          : VideoPlatformTheme.borderSubtle,
                                   width: isFocused ? 2.0 : 1.0,
                                 ),
                               ),
@@ -1273,9 +1302,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                                     '命令面板 ⌘K',
                                     style: TextStyle(
                                       fontSize: 12,
-                                      color: isFocused
-                                          ? VideoPlatformTheme.accent
-                                          : VideoPlatformTheme.textSecondary,
+                                      color:
+                                          isFocused
+                                              ? VideoPlatformTheme.accent
+                                              : VideoPlatformTheme
+                                                  .textSecondary,
                                     ),
                                   ),
                                 ],
@@ -1300,15 +1331,18 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                             height: 34,
                             padding: const EdgeInsets.symmetric(horizontal: 10),
                             decoration: BoxDecoration(
-                              color: isFocused
-                                  ? VideoPlatformTheme.accent
-                                      .withValues(alpha: 0.24)
-                                  : VideoPlatformTheme.bgCard,
+                              color:
+                                  isFocused
+                                      ? VideoPlatformTheme.accent.withValues(
+                                        alpha: 0.24,
+                                      )
+                                      : VideoPlatformTheme.bgCard,
                               borderRadius: BorderRadius.circular(6),
                               border: Border.all(
-                                color: isFocused
-                                    ? VideoPlatformTheme.accent
-                                    : VideoPlatformTheme.borderSubtle,
+                                color:
+                                    isFocused
+                                        ? VideoPlatformTheme.accent
+                                        : VideoPlatformTheme.borderSubtle,
                                 width: isFocused ? 2.0 : 1.0,
                               ),
                             ),
@@ -1329,9 +1363,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                                       : '下载队列',
                                   style: TextStyle(
                                     fontSize: 12,
-                                    color: isFocused
-                                        ? VideoPlatformTheme.accent
-                                        : VideoPlatformTheme.textSecondary,
+                                    color:
+                                        isFocused
+                                            ? VideoPlatformTheme.accent
+                                            : VideoPlatformTheme.textSecondary,
                                   ),
                                 ),
                               ],
@@ -1351,9 +1386,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       icon: const Icon(Icons.history_rounded, size: 20),
                     ),
                     IconButton(
-                      tooltip: _selectedIndex == 8
-                          ? '返回${_tabDisplayName(_resolvePreviousTabIndex())}'
-                          : '系统设置',
+                      tooltip:
+                          _selectedIndex == 8
+                              ? '返回${_tabDisplayName(_resolvePreviousTabIndex())}'
+                              : '系统设置',
                       onPressed: () {
                         if (_selectedIndex == 8) {
                           _navigateBackToPreviousTab();
@@ -1366,9 +1402,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                             ? Icons.settings_rounded
                             : Icons.settings_outlined,
                         size: 20,
-                        color: _selectedIndex == 8
-                            ? VideoPlatformTheme.accent
-                            : null,
+                        color:
+                            _selectedIndex == 8
+                                ? VideoPlatformTheme.accent
+                                : null,
                       ),
                     ),
                     IconButton(
@@ -1393,8 +1430,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     final proxySvc = state.proxyService;
     final proxyEnabled = proxySvc.proxyEnabled;
     final activeProxyNode = proxySvc.activeNode;
-    final tgUnread =
-        state.telegramNotifications.totalUnreadNotificationCount;
+    final tgUnread = state.telegramNotifications.totalUnreadNotificationCount;
 
     return Focus(
       canRequestFocus: false,
@@ -1470,174 +1506,178 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 ),
               ],
             ),
-          const SizedBox(width: 22),
-          // Center: NetEase Filmly Floating Capsule Navigation Bar
-          Expanded(
-            child: Center(
-              child: Container(
-                height: 48,
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                decoration: BoxDecoration(
-                  color: VideoPlatformTheme.bgElevated,
-                  borderRadius: BorderRadius.circular(24),
-                  border: Border.all(
-                    color: VideoPlatformTheme.borderSubtle,
+            const SizedBox(width: 22),
+            // Center: NetEase Filmly Floating Capsule Navigation Bar
+            Expanded(
+              child: Center(
+                child: Container(
+                  height: 48,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 4,
                   ),
-                ),
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _buildTvNavTabButton(
-                        index: 0,
-                        icon: Icons.video_library_rounded,
-                        label: '媒体库',
-                      ),
-                      const SizedBox(width: 4),
-                      _buildTvNavTabButton(
-                        index: 1,
-                        icon: Icons.live_tv_rounded,
-                        label: '电视直播',
-                      ),
-                      const SizedBox(width: 4),
-                      _buildTvNavTabButton(
-                        index: 4,
-                        icon: Icons.bookmarks_rounded,
-                        label: '我的片单',
-                      ),
-                      const SizedBox(width: 4),
-                      _buildTvNavTabButton(
-                        index: 5,
-                        icon: Icons.send_rounded,
-                        label: 'Telegram',
-                        badgeCount: tgUnread,
-                      ),
-                      const SizedBox(width: 4),
-                      _buildTvNavTabButton(
-                        index: 3,
-                        icon: Icons.folder_copy_outlined,
-                        label: '本地视频',
-                      ),
-                      const SizedBox(width: 4),
-                      _buildTvNavTabButton(
-                        index: 9,
-                        icon: Icons.album_rounded,
-                        label: '流光音乐',
-                      ),
-                      const SizedBox(width: 4),
-                      _buildTvNavTabButton(
-                        index: 2,
-                        icon: Icons.downloading_rounded,
-                        label: '下载',
-                        badgeCount: state.activeTasksCount,
-                      ),
-                      const SizedBox(width: 4),
-                      _buildTvNavTabButton(
-                        index: 6,
-                        icon: Icons.bolt_rounded,
-                        label: '代理加速',
-                      ),
-                      const SizedBox(width: 4),
-                      _buildTvNavTabButton(
-                        index: 10,
-                        icon: Icons.hub_rounded,
-                        label: '设备互联',
-                        badgeCount:
-                            PeerMeshService.instance.unreadMessageCount,
-                      ),
-                      const SizedBox(width: 4),
-                      _buildTvNavTabButton(
-                        index: 8,
-                        icon: Icons.settings_outlined,
-                        label: '设置',
-                      ),
-                    ],
+                  decoration: BoxDecoration(
+                    color: VideoPlatformTheme.bgElevated,
+                    borderRadius: BorderRadius.circular(24),
+                    border: Border.all(color: VideoPlatformTheme.borderSubtle),
+                  ),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _buildTvNavTabButton(
+                          index: 0,
+                          icon: Icons.video_library_rounded,
+                          label: '媒体库',
+                        ),
+                        const SizedBox(width: 4),
+                        _buildTvNavTabButton(
+                          index: 1,
+                          icon: Icons.live_tv_rounded,
+                          label: '电视直播',
+                        ),
+                        const SizedBox(width: 4),
+                        _buildTvNavTabButton(
+                          index: 4,
+                          icon: Icons.bookmarks_rounded,
+                          label: '我的片单',
+                        ),
+                        const SizedBox(width: 4),
+                        _buildTvNavTabButton(
+                          index: 5,
+                          icon: Icons.send_rounded,
+                          label: 'Telegram',
+                          badgeCount: tgUnread,
+                        ),
+                        const SizedBox(width: 4),
+                        _buildTvNavTabButton(
+                          index: 3,
+                          icon: Icons.folder_copy_outlined,
+                          label: '本地视频',
+                        ),
+                        const SizedBox(width: 4),
+                        _buildTvNavTabButton(
+                          index: 9,
+                          icon: Icons.album_rounded,
+                          label: '流光音乐',
+                        ),
+                        const SizedBox(width: 4),
+                        _buildTvNavTabButton(
+                          index: 2,
+                          icon: Icons.downloading_rounded,
+                          label: '下载',
+                          badgeCount: state.activeTasksCount,
+                        ),
+                        const SizedBox(width: 4),
+                        _buildTvNavTabButton(
+                          index: 6,
+                          icon: Icons.bolt_rounded,
+                          label: '代理加速',
+                        ),
+                        const SizedBox(width: 4),
+                        _buildTvNavTabButton(
+                          index: 10,
+                          icon: Icons.hub_rounded,
+                          label: '设备互联',
+                          badgeCount:
+                              PeerMeshService.instance.unreadMessageCount,
+                        ),
+                        const SizedBox(width: 4),
+                        _buildTvNavTabButton(
+                          index: 8,
+                          icon: Icons.settings_outlined,
+                          label: '设置',
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-          const SizedBox(width: 14),
-          // Right: Unified Floating Capsule Action Strip (1:1 matched height, capsule container, and pill button style with Center Tab Strip)
-          Container(
-            height: 48,
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-            decoration: BoxDecoration(
-              color: VideoPlatformTheme.bgElevated,
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(
-                color: VideoPlatformTheme.borderSubtle,
+            const SizedBox(width: 14),
+            // Right: Unified Floating Capsule Action Strip (1:1 matched height, capsule container, and pill button style with Center Tab Strip)
+            Container(
+              height: 48,
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              decoration: BoxDecoration(
+                color: VideoPlatformTheme.bgElevated,
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(color: VideoPlatformTheme.borderSubtle),
               ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _buildTvHeaderActionPill(
-                  icon: Icons.video_library_rounded,
-                  label: activeSource?.name ??
-                      (state.isConnecting ? '加载中...' : '切换媒体库'),
-                  highlighted: activeSource != null,
-                  onTap: state.sources.isEmpty
-                      ? null
-                      : () {
-                          SourcePickerDialog.show(
-                            context,
-                            sources: state.visibleSources,
-                            selectedSource: state.selectedSource,
-                            appState: state,
-                            onSelect: (src) {
-                              _selectTab(0);
-                              state.selectVodSource(src);
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _buildTvHeaderActionPill(
+                    icon: Icons.video_library_rounded,
+                    label:
+                        activeSource?.name ??
+                        (state.isConnecting ? '加载中...' : '切换媒体库'),
+                    highlighted: activeSource != null,
+                    onTap:
+                        state.sources.isEmpty
+                            ? null
+                            : () {
+                              SourcePickerDialog.show(
+                                context,
+                                sources: state.visibleSources,
+                                selectedSource: state.selectedSource,
+                                appState: state,
+                                onSelect: (src) {
+                                  _selectTab(0);
+                                  state.selectVodSource(src);
+                                },
+                              );
                             },
-                          );
-                        },
-                ),
-                const SizedBox(width: 4),
-                _buildTvHeaderActionPill(
-                  icon: Icons.search_rounded,
-                  label: state.searchKeyword.isNotEmpty
-                      ? '搜索: ${state.searchKeyword}'
-                      : '搜索',
-                  highlighted: state.searchKeyword.isNotEmpty,
-                  onTap: () {
-                    if (_selectedIndex != 0) {
-                      _selectTab(0);
-                    }
-                    _showTvSearchInputDialog(state);
-                  },
-                ),
-                const SizedBox(width: 4),
-                _buildTvHeaderActionPill(
-                  icon: proxyEnabled
-                      ? Icons.vpn_lock_rounded
-                      : Icons.public_off_rounded,
-                  label: proxyEnabled
-                      ? (activeProxyNode?.displayTitle ?? '代理已开')
-                      : '直连',
-                  highlighted: proxyEnabled,
-                  onTap: () => _selectTab(6),
-                ),
-                const SizedBox(width: 4),
-                _buildTvHeaderActionPill(
-                  icon: Icons.tv_rounded,
-                  label: 'TV模式',
-                  highlighted: false,
-                  onTap: () {
-                    state.setTvMode(false);
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        duration: Duration(seconds: 2),
-                        content: Text('已切换回标准桌面/触屏模式'),
-                      ),
-                    );
-                  },
-                ),
-              ],
+                  ),
+                  const SizedBox(width: 4),
+                  _buildTvHeaderActionPill(
+                    icon: Icons.search_rounded,
+                    label:
+                        state.searchKeyword.isNotEmpty
+                            ? '搜索: ${state.searchKeyword}'
+                            : '搜索',
+                    highlighted: state.searchKeyword.isNotEmpty,
+                    onTap: () {
+                      if (_selectedIndex != 0) {
+                        _selectTab(0);
+                      }
+                      _showTvSearchInputDialog(state);
+                    },
+                  ),
+                  const SizedBox(width: 4),
+                  _buildTvHeaderActionPill(
+                    icon:
+                        proxyEnabled
+                            ? Icons.vpn_lock_rounded
+                            : Icons.public_off_rounded,
+                    label:
+                        proxyEnabled
+                            ? (activeProxyNode?.displayTitle ?? '代理已开')
+                            : '直连',
+                    highlighted: proxyEnabled,
+                    onTap: () => _selectTab(6),
+                  ),
+                  const SizedBox(width: 4),
+                  _buildTvHeaderActionPill(
+                    icon: Icons.tv_rounded,
+                    label: 'TV模式',
+                    highlighted: false,
+                    onTap: () {
+                      state.setTvMode(false);
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          duration: Duration(seconds: 2),
+                          content: Text('已切换回标准桌面/触屏模式'),
+                        ),
+                      );
+                    },
+                  ),
+                ],
+              ),
             ),
-          ),
-        ],
-      ),
+          ],
+        ),
       ),
     );
   }
@@ -1683,30 +1723,34 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               height: 38,
               padding: const EdgeInsets.symmetric(horizontal: 14),
               decoration: BoxDecoration(
-                color: isFocused
-                    ? VideoPlatformTheme.accent
-                    : (selected
-                        ? VideoPlatformTheme.accent.withValues(alpha: 0.20)
-                        : Colors.transparent),
+                color:
+                    isFocused
+                        ? VideoPlatformTheme.accent
+                        : (selected
+                            ? VideoPlatformTheme.accent.withValues(alpha: 0.20)
+                            : Colors.transparent),
                 borderRadius: BorderRadius.circular(20),
                 border: Border.all(
-                  color: isFocused
-                      ? Colors.white
-                      : (selected
-                          ? VideoPlatformTheme.accent
-                          : Colors.transparent),
+                  color:
+                      isFocused
+                          ? Colors.white
+                          : (selected
+                              ? VideoPlatformTheme.accent
+                              : Colors.transparent),
                   width: isFocused ? 2.2 : 1.4,
                 ),
-                boxShadow: isFocused
-                    ? [
-                        BoxShadow(
-                          color:
-                              VideoPlatformTheme.accent.withValues(alpha: 0.55),
-                          blurRadius: 12,
-                          spreadRadius: 1,
-                        ),
-                      ]
-                    : null,
+                boxShadow:
+                    isFocused
+                        ? [
+                          BoxShadow(
+                            color: VideoPlatformTheme.accent.withValues(
+                              alpha: 0.55,
+                            ),
+                            blurRadius: 12,
+                            spreadRadius: 1,
+                          ),
+                        ]
+                        : null,
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
@@ -1714,25 +1758,28 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   Icon(
                     icon,
                     size: 17,
-                    color: isFocused
-                        ? Colors.black
-                        : (selected
-                            ? VideoPlatformTheme.accent
-                            : VideoPlatformTheme.textSecondary),
+                    color:
+                        isFocused
+                            ? Colors.black
+                            : (selected
+                                ? VideoPlatformTheme.accent
+                                : VideoPlatformTheme.textSecondary),
                   ),
                   const SizedBox(width: 6),
                   Text(
                     label,
                     style: TextStyle(
                       fontSize: 14,
-                      fontWeight: (selected || isFocused)
-                          ? FontWeight.w800
-                          : FontWeight.w500,
-                      color: isFocused
-                          ? Colors.black
-                          : (selected
-                              ? VideoPlatformTheme.accent
-                              : VideoPlatformTheme.textPrimary),
+                      fontWeight:
+                          (selected || isFocused)
+                              ? FontWeight.w800
+                              : FontWeight.w500,
+                      color:
+                          isFocused
+                              ? Colors.black
+                              : (selected
+                                  ? VideoPlatformTheme.accent
+                                  : VideoPlatformTheme.textPrimary),
                     ),
                   ),
                   if (badgeCount > 0) ...[
@@ -1743,9 +1790,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                         vertical: 1,
                       ),
                       decoration: BoxDecoration(
-                        color: isFocused
-                            ? Colors.black
-                            : VideoPlatformTheme.accent,
+                        color:
+                            isFocused
+                                ? Colors.black
+                                : VideoPlatformTheme.accent,
                         borderRadius: BorderRadius.circular(10),
                       ),
                       child: Text(
@@ -1753,9 +1801,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                         style: TextStyle(
                           fontSize: 10,
                           fontWeight: FontWeight.w800,
-                          color: isFocused
-                              ? VideoPlatformTheme.accent
-                              : Colors.black,
+                          color:
+                              isFocused
+                                  ? VideoPlatformTheme.accent
+                                  : Colors.black,
                         ),
                       ),
                     ),
@@ -1791,30 +1840,34 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               height: 38,
               padding: const EdgeInsets.symmetric(horizontal: 14),
               decoration: BoxDecoration(
-                color: isFocused
-                    ? VideoPlatformTheme.accent
-                    : (highlighted
-                        ? VideoPlatformTheme.accent.withValues(alpha: 0.20)
-                        : Colors.transparent),
+                color:
+                    isFocused
+                        ? VideoPlatformTheme.accent
+                        : (highlighted
+                            ? VideoPlatformTheme.accent.withValues(alpha: 0.20)
+                            : Colors.transparent),
                 borderRadius: BorderRadius.circular(20),
                 border: Border.all(
-                  color: isFocused
-                      ? Colors.white
-                      : (highlighted
-                          ? VideoPlatformTheme.accent
-                          : Colors.transparent),
+                  color:
+                      isFocused
+                          ? Colors.white
+                          : (highlighted
+                              ? VideoPlatformTheme.accent
+                              : Colors.transparent),
                   width: isFocused ? 2.2 : 1.4,
                 ),
-                boxShadow: isFocused
-                    ? [
-                        BoxShadow(
-                          color:
-                              VideoPlatformTheme.accent.withValues(alpha: 0.55),
-                          blurRadius: 12,
-                          spreadRadius: 1,
-                        ),
-                      ]
-                    : null,
+                boxShadow:
+                    isFocused
+                        ? [
+                          BoxShadow(
+                            color: VideoPlatformTheme.accent.withValues(
+                              alpha: 0.55,
+                            ),
+                            blurRadius: 12,
+                            spreadRadius: 1,
+                          ),
+                        ]
+                        : null,
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
@@ -1822,11 +1875,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   Icon(
                     icon,
                     size: 17,
-                    color: isFocused
-                        ? Colors.black
-                        : (highlighted
-                            ? VideoPlatformTheme.accent
-                            : VideoPlatformTheme.textSecondary),
+                    color:
+                        isFocused
+                            ? Colors.black
+                            : (highlighted
+                                ? VideoPlatformTheme.accent
+                                : VideoPlatformTheme.textSecondary),
                   ),
                   const SizedBox(width: 6),
                   ConstrainedBox(
@@ -1837,14 +1891,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 14,
-                        fontWeight: (isFocused || highlighted)
-                            ? FontWeight.w800
-                            : FontWeight.w500,
-                        color: isFocused
-                            ? Colors.black
-                            : (highlighted
-                                ? VideoPlatformTheme.accent
-                                : VideoPlatformTheme.textPrimary),
+                        fontWeight:
+                            (isFocused || highlighted)
+                                ? FontWeight.w800
+                                : FontWeight.w500,
+                        color:
+                            isFocused
+                                ? Colors.black
+                                : (highlighted
+                                    ? VideoPlatformTheme.accent
+                                    : VideoPlatformTheme.textPrimary),
                       ),
                     ),
                   ),
@@ -1912,9 +1968,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                         focusedBorder: InputBorder.none,
                         filled: false,
                         contentPadding: EdgeInsets.zero,
-                        hintText: state.aggregatedSearch
-                            ? '全网搜电影、剧集、演员...'
-                            : '搜索当前媒体库...',
+                        hintText:
+                            state.aggregatedSearch
+                                ? '全网搜电影、剧集、演员...'
+                                : '搜索当前媒体库...',
                         hintStyle: TextStyle(
                           fontSize: 12.5,
                           color: VideoPlatformTheme.textMuted,
@@ -1942,9 +1999,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     ),
                   InkWell(
                     borderRadius: BorderRadius.circular(14),
-                    onTap: () => state.setAggregatedSearch(
-                      !state.aggregatedSearch,
-                    ),
+                    onTap:
+                        () =>
+                            state.setAggregatedSearch(!state.aggregatedSearch),
                     child: Container(
                       margin: const EdgeInsets.only(right: 4),
                       padding: const EdgeInsets.symmetric(
@@ -1952,14 +2009,18 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                         vertical: 3,
                       ),
                       decoration: BoxDecoration(
-                        color: state.aggregatedSearch
-                            ? VideoPlatformTheme.accent.withValues(alpha: 0.18)
-                            : VideoPlatformTheme.bgElevated,
+                        color:
+                            state.aggregatedSearch
+                                ? VideoPlatformTheme.accent.withValues(
+                                  alpha: 0.18,
+                                )
+                                : VideoPlatformTheme.bgElevated,
                         borderRadius: BorderRadius.circular(12),
                         border: Border.all(
-                          color: state.aggregatedSearch
-                              ? VideoPlatformTheme.accent
-                              : VideoPlatformTheme.borderSubtle,
+                          color:
+                              state.aggregatedSearch
+                                  ? VideoPlatformTheme.accent
+                                  : VideoPlatformTheme.borderSubtle,
                         ),
                       ),
                       child: Text(
@@ -1967,9 +2028,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                         style: TextStyle(
                           fontSize: 10.5,
                           fontWeight: FontWeight.w700,
-                          color: state.aggregatedSearch
-                              ? VideoPlatformTheme.accent
-                              : VideoPlatformTheme.textSecondary,
+                          color:
+                              state.aggregatedSearch
+                                  ? VideoPlatformTheme.accent
+                                  : VideoPlatformTheme.textSecondary,
                         ),
                       ),
                     ),
@@ -1989,20 +2051,22 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 _selectTab(6);
               }
             },
-            onLongPress: () =>
-                state.proxyService.setProxyEnabled(!proxyEnabled),
+            onLongPress:
+                () => state.proxyService.setProxyEnabled(!proxyEnabled),
             child: Container(
               width: 34,
               height: 34,
               decoration: BoxDecoration(
-                color: proxyEnabled
-                    ? VideoPlatformTheme.accent.withValues(alpha: 0.16)
-                    : VideoPlatformTheme.bgCard,
+                color:
+                    proxyEnabled
+                        ? VideoPlatformTheme.accent.withValues(alpha: 0.16)
+                        : VideoPlatformTheme.bgCard,
                 shape: BoxShape.circle,
                 border: Border.all(
-                  color: proxyEnabled
-                      ? VideoPlatformTheme.accent
-                      : VideoPlatformTheme.borderSubtle,
+                  color:
+                      proxyEnabled
+                          ? VideoPlatformTheme.accent
+                          : VideoPlatformTheme.borderSubtle,
                 ),
               ),
               child: Stack(
@@ -2013,9 +2077,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                         ? Icons.bolt_rounded
                         : Icons.public_off_rounded,
                     size: 17,
-                    color: proxyEnabled
-                        ? VideoPlatformTheme.accent
-                        : VideoPlatformTheme.textSecondary,
+                    color:
+                        proxyEnabled
+                            ? VideoPlatformTheme.accent
+                            : VideoPlatformTheme.textSecondary,
                   ),
                   if (proxyEnabled)
                     Positioned(
@@ -2123,14 +2188,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   height: 36,
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                   decoration: BoxDecoration(
-                    color: isFocused
-                        ? VideoPlatformTheme.accent.withValues(alpha: 0.22)
-                        : VideoPlatformTheme.bgCard,
+                    color:
+                        isFocused
+                            ? VideoPlatformTheme.accent.withValues(alpha: 0.22)
+                            : VideoPlatformTheme.bgCard,
                     borderRadius: BorderRadius.circular(6),
                     border: Border.all(
-                      color: isFocused
-                          ? VideoPlatformTheme.accent
-                          : VideoPlatformTheme.borderSubtle,
+                      color:
+                          isFocused
+                              ? VideoPlatformTheme.accent
+                              : VideoPlatformTheme.borderSubtle,
                       width: isFocused ? 2.0 : 1.0,
                     ),
                   ),
@@ -2139,9 +2206,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       Icon(
                         Icons.search_rounded,
                         size: 17,
-                        color: isFocused
-                            ? VideoPlatformTheme.accent
-                            : VideoPlatformTheme.textMuted,
+                        color:
+                            isFocused
+                                ? VideoPlatformTheme.accent
+                                : VideoPlatformTheme.textMuted,
                       ),
                       const SizedBox(width: 8),
                       Expanded(
@@ -2155,9 +2223,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 12.5,
-                            color: state.searchKeyword.isNotEmpty
-                                ? VideoPlatformTheme.textPrimary
-                                : VideoPlatformTheme.textMuted,
+                            color:
+                                state.searchKeyword.isNotEmpty
+                                    ? VideoPlatformTheme.textPrimary
+                                    : VideoPlatformTheme.textMuted,
                           ),
                         ),
                       ),
@@ -2183,16 +2252,20 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 padding: const EdgeInsets.symmetric(horizontal: 10),
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
-                  color: isFocused
-                      ? VideoPlatformTheme.accent.withValues(alpha: 0.28)
-                      : (state.aggregatedSearch
-                          ? VideoPlatformTheme.accent.withValues(alpha: 0.16)
-                          : VideoPlatformTheme.bgCard),
+                  color:
+                      isFocused
+                          ? VideoPlatformTheme.accent.withValues(alpha: 0.28)
+                          : (state.aggregatedSearch
+                              ? VideoPlatformTheme.accent.withValues(
+                                alpha: 0.16,
+                              )
+                              : VideoPlatformTheme.bgCard),
                   borderRadius: BorderRadius.circular(6),
                   border: Border.all(
-                    color: (state.aggregatedSearch || isFocused)
-                        ? VideoPlatformTheme.accent
-                        : VideoPlatformTheme.borderSubtle,
+                    color:
+                        (state.aggregatedSearch || isFocused)
+                            ? VideoPlatformTheme.accent
+                            : VideoPlatformTheme.borderSubtle,
                     width: isFocused ? 2.0 : 1.0,
                   ),
                 ),
@@ -2200,12 +2273,14 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   state.aggregatedSearch ? '全网搜' : '单站搜',
                   style: TextStyle(
                     fontSize: 11.5,
-                    fontWeight: (state.aggregatedSearch || isFocused)
-                        ? FontWeight.w700
-                        : FontWeight.w400,
-                    color: (state.aggregatedSearch || isFocused)
-                        ? VideoPlatformTheme.accent
-                        : VideoPlatformTheme.textSecondary,
+                    fontWeight:
+                        (state.aggregatedSearch || isFocused)
+                            ? FontWeight.w700
+                            : FontWeight.w400,
+                    color:
+                        (state.aggregatedSearch || isFocused)
+                            ? VideoPlatformTheme.accent
+                            : VideoPlatformTheme.textSecondary,
                   ),
                 ),
               );
@@ -2306,25 +2381,28 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         builder: (ctx) {
           final isFocused = Focus.of(ctx).hasPrimaryFocus;
           return Tooltip(
-            message: isOnProxyTab
-                ? '点击返回$prevName · 长按快速开关代理'
-                : (enabled
-                    ? '代理已开启 (${active?.displayTitle ?? "未选节点"}) · 点击进入代理与分流管理，长按快速开关'
-                    : '代理已关闭 · 点击配置良心云订阅与分场景路由，长按快速开启'),
+            message:
+                isOnProxyTab
+                    ? '点击返回$prevName · 长按快速开关代理'
+                    : (enabled
+                        ? '代理已开启 (${active?.displayTitle ?? "未选节点"}) · 点击进入代理与分流管理，长按快速开关'
+                        : '代理已关闭 · 点击配置良心云订阅与分场景路由，长按快速开启'),
             child: Container(
               height: 34,
               padding: const EdgeInsets.symmetric(horizontal: 10),
               decoration: BoxDecoration(
-                color: isFocused
-                    ? VideoPlatformTheme.accent.withValues(alpha: 0.26)
-                    : (enabled
-                        ? VideoPlatformTheme.accent.withValues(alpha: 0.14)
-                        : VideoPlatformTheme.bgCard),
+                color:
+                    isFocused
+                        ? VideoPlatformTheme.accent.withValues(alpha: 0.26)
+                        : (enabled
+                            ? VideoPlatformTheme.accent.withValues(alpha: 0.14)
+                            : VideoPlatformTheme.bgCard),
                 borderRadius: BorderRadius.circular(6),
                 border: Border.all(
-                  color: (enabled || isFocused)
-                      ? VideoPlatformTheme.accent
-                      : VideoPlatformTheme.borderSubtle,
+                  color:
+                      (enabled || isFocused)
+                          ? VideoPlatformTheme.accent
+                          : VideoPlatformTheme.borderSubtle,
                   width: isFocused ? 2.0 : 1.0,
                 ),
               ),
@@ -2334,9 +2412,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   Icon(
                     enabled ? Icons.vpn_lock_rounded : Icons.public_off_rounded,
                     size: 15,
-                    color: (enabled || isFocused)
-                        ? VideoPlatformTheme.accent
-                        : VideoPlatformTheme.textSecondary,
+                    color:
+                        (enabled || isFocused)
+                            ? VideoPlatformTheme.accent
+                            : VideoPlatformTheme.textSecondary,
                   ),
                   const SizedBox(width: 6),
                   Text(
@@ -2345,12 +2424,14 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                         : '代理关闭',
                     style: TextStyle(
                       fontSize: 12,
-                      fontWeight: (enabled || isFocused)
-                          ? FontWeight.w600
-                          : FontWeight.normal,
-                      color: (enabled || isFocused)
-                          ? VideoPlatformTheme.accent
-                          : VideoPlatformTheme.textSecondary,
+                      fontWeight:
+                          (enabled || isFocused)
+                              ? FontWeight.w600
+                              : FontWeight.normal,
+                      color:
+                          (enabled || isFocused)
+                              ? VideoPlatformTheme.accent
+                              : VideoPlatformTheme.textSecondary,
                     ),
                   ),
                 ],
@@ -2365,9 +2446,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Widget _buildTvModeButton(AppState state) {
     final isTv = state.tvMode;
     return IconButton(
-      tooltip: isTv
-          ? '已开启 TV 遥控器大屏模式（Android TV / Apple TV 焦点放大与方向键优化）'
-          : '切换为 TV 遥控器大屏模式（适配 Android TV / Apple TV 遥控器）',
+      tooltip:
+          isTv
+              ? '已开启 TV 遥控器大屏模式（Android TV / Apple TV 焦点放大与方向键优化）'
+              : '切换为 TV 遥控器大屏模式（适配 Android TV / Apple TV 遥控器）',
       onPressed: () {
         state.setTvMode(!isTv);
         ScaffoldMessenger.of(context).showSnackBar(
@@ -2384,9 +2466,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       icon: Icon(
         Icons.tv_rounded,
         size: 20,
-        color: isTv
-            ? VideoPlatformTheme.accent
-            : VideoPlatformTheme.textSecondary,
+        color:
+            isTv ? VideoPlatformTheme.accent : VideoPlatformTheme.textSecondary,
       ),
     );
   }
@@ -2402,64 +2483,68 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       onSelected: (themeId) {
         state.setThemeId(themeId);
       },
-      itemBuilder: (_) => VideoPlatformTheme.presets.map((p) {
-        final selected = p.id == state.themeId;
-        return PopupMenuItem<String>(
-          value: p.id,
-          child: Row(
-            children: [
-              Container(
-                width: 16,
-                height: 16,
-                decoration: BoxDecoration(
-                  color: p.bgPrimary,
-                  borderRadius: BorderRadius.circular(4),
-                  border: Border.all(color: p.accent, width: 2),
-                ),
-                alignment: Alignment.center,
-                child: Container(
-                  width: 6,
-                  height: 6,
-                  decoration: BoxDecoration(
-                    color: p.accent,
-                    shape: BoxShape.circle,
+      itemBuilder:
+          (_) =>
+              VideoPlatformTheme.presets.map((p) {
+                final selected = p.id == state.themeId;
+                return PopupMenuItem<String>(
+                  value: p.id,
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 16,
+                        height: 16,
+                        decoration: BoxDecoration(
+                          color: p.bgPrimary,
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: p.accent, width: 2),
+                        ),
+                        alignment: Alignment.center,
+                        child: Container(
+                          width: 6,
+                          height: 6,
+                          decoration: BoxDecoration(
+                            color: p.accent,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              p.name,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight:
+                                    selected
+                                        ? FontWeight.w600
+                                        : FontWeight.w400,
+                              ),
+                            ),
+                            Text(
+                              p.subtitle,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: VideoPlatformTheme.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (selected)
+                        Icon(
+                          Icons.check_rounded,
+                          size: 16,
+                          color: VideoPlatformTheme.accent,
+                        ),
+                    ],
                   ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      p.name,
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight:
-                            selected ? FontWeight.w600 : FontWeight.w400,
-                      ),
-                    ),
-                    Text(
-                      p.subtitle,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: VideoPlatformTheme.textMuted,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (selected)
-                Icon(
-                  Icons.check_rounded,
-                  size: 16,
-                  color: VideoPlatformTheme.accent,
-                ),
-            ],
-          ),
-        );
-      }).toList(),
+                );
+              }).toList(),
     );
   }
 
@@ -2513,15 +2598,18 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                             vertical: 4,
                           ),
                           decoration: BoxDecoration(
-                            color: isFocused
-                                ? VideoPlatformTheme.accent
-                                : VideoPlatformTheme.accent
-                                    .withValues(alpha: 0.14),
+                            color:
+                                isFocused
+                                    ? VideoPlatformTheme.accent
+                                    : VideoPlatformTheme.accent.withValues(
+                                      alpha: 0.14,
+                                    ),
                             borderRadius: BorderRadius.circular(5),
                             border: Border.all(
-                              color: isFocused
-                                  ? Colors.white
-                                  : VideoPlatformTheme.accent,
+                              color:
+                                  isFocused
+                                      ? Colors.white
+                                      : VideoPlatformTheme.accent,
                               width: isFocused ? 2.0 : 1.0,
                             ),
                           ),
@@ -2531,18 +2619,20 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                               Icon(
                                 Icons.chevron_left_rounded,
                                 size: 16,
-                                color: isFocused
-                                    ? Colors.white
-                                    : VideoPlatformTheme.accent,
+                                color:
+                                    isFocused
+                                        ? Colors.white
+                                        : VideoPlatformTheme.accent,
                               ),
                               Text(
                                 '收起侧栏',
                                 style: TextStyle(
                                   fontSize: 11.5,
                                   fontWeight: FontWeight.w700,
-                                  color: isFocused
-                                      ? Colors.white
-                                      : VideoPlatformTheme.accent,
+                                  color:
+                                      isFocused
+                                          ? Colors.white
+                                          : VideoPlatformTheme.accent,
                                 ),
                               ),
                             ],
@@ -2598,8 +2688,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     index: 5,
                     icon: Icons.send_rounded,
                     label: 'Telegram 会话',
-                    badgeCount: state
-                        .telegramNotifications.totalUnreadNotificationCount,
+                    badgeCount:
+                        state
+                            .telegramNotifications
+                            .totalUnreadNotificationCount,
                   ),
                   const SizedBox(height: 8),
                   _buildSidebarSectionTitle('网络与系统'),
@@ -2640,14 +2732,18 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       height: 36,
                       padding: const EdgeInsets.symmetric(horizontal: 12),
                       decoration: BoxDecoration(
-                        color: isFocused
-                            ? VideoPlatformTheme.accent.withValues(alpha: 0.32)
-                            : VideoPlatformTheme.bgCard,
+                        color:
+                            isFocused
+                                ? VideoPlatformTheme.accent.withValues(
+                                  alpha: 0.32,
+                                )
+                                : VideoPlatformTheme.bgCard,
                         borderRadius: BorderRadius.circular(6),
                         border: Border.all(
-                          color: isFocused
-                              ? Colors.white
-                              : VideoPlatformTheme.borderSubtle,
+                          color:
+                              isFocused
+                                  ? Colors.white
+                                  : VideoPlatformTheme.borderSubtle,
                           width: isFocused ? 2.2 : 1.0,
                         ),
                       ),
@@ -2656,9 +2752,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                           Icon(
                             Icons.first_page_rounded,
                             size: 18,
-                            color: isFocused
-                                ? Colors.white
-                                : VideoPlatformTheme.accent,
+                            color:
+                                isFocused
+                                    ? Colors.white
+                                    : VideoPlatformTheme.accent,
                           ),
                           const SizedBox(width: 10),
                           Text(
@@ -2666,9 +2763,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                             style: TextStyle(
                               fontSize: 12.5,
                               fontWeight: FontWeight.w600,
-                              color: isFocused
-                                  ? Colors.white
-                                  : VideoPlatformTheme.accent,
+                              color:
+                                  isFocused
+                                      ? Colors.white
+                                      : VideoPlatformTheme.accent,
                             ),
                           ),
                         ],
@@ -2704,9 +2802,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        borderRadius: const BorderRadius.horizontal(
-          right: Radius.circular(8),
-        ),
+        borderRadius: const BorderRadius.horizontal(right: Radius.circular(8)),
         onFocusChange: (_) {
           if (mounted) setState(() {});
         },
@@ -2722,21 +2818,22 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
             return Tooltip(
               message: '展开左侧导航菜单',
               child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 6,
-                  vertical: 8,
-                ),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
                 decoration: BoxDecoration(
-                  color: isFocused
-                      ? VideoPlatformTheme.accent
-                      : VideoPlatformTheme.bgElevated.withValues(alpha: 0.92),
+                  color:
+                      isFocused
+                          ? VideoPlatformTheme.accent
+                          : VideoPlatformTheme.bgElevated.withValues(
+                            alpha: 0.92,
+                          ),
                   borderRadius: const BorderRadius.horizontal(
                     right: Radius.circular(8),
                   ),
                   border: Border.all(
-                    color: isFocused
-                        ? Colors.white
-                        : VideoPlatformTheme.borderStrong,
+                    color:
+                        isFocused
+                            ? Colors.white
+                            : VideoPlatformTheme.borderStrong,
                     width: isFocused ? 2.2 : 1.0,
                   ),
                 ),
@@ -2746,9 +2843,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     Icon(
                       Icons.last_page_rounded,
                       size: 16,
-                      color: isFocused
-                          ? Colors.white
-                          : VideoPlatformTheme.accent,
+                      color:
+                          isFocused ? Colors.white : VideoPlatformTheme.accent,
                     ),
                     if (isFocused) ...[
                       const SizedBox(width: 3),
@@ -2815,16 +2911,18 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               height: 38,
               padding: const EdgeInsets.symmetric(horizontal: 12),
               decoration: BoxDecoration(
-                color: isFocused
-                    ? VideoPlatformTheme.accent.withValues(alpha: 0.26)
-                    : (selected
-                        ? VideoPlatformTheme.accent.withValues(alpha: 0.15)
-                        : Colors.transparent),
+                color:
+                    isFocused
+                        ? VideoPlatformTheme.accent.withValues(alpha: 0.26)
+                        : (selected
+                            ? VideoPlatformTheme.accent.withValues(alpha: 0.15)
+                            : Colors.transparent),
                 borderRadius: BorderRadius.circular(6),
                 border: Border.all(
-                  color: isFocused
-                      ? VideoPlatformTheme.accent
-                      : Colors.transparent,
+                  color:
+                      isFocused
+                          ? VideoPlatformTheme.accent
+                          : Colors.transparent,
                   width: isFocused ? 2.0 : 1.0,
                 ),
               ),
@@ -2833,9 +2931,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   Icon(
                     icon,
                     size: 18,
-                    color: (selected || isFocused)
-                        ? VideoPlatformTheme.accent
-                        : VideoPlatformTheme.textSecondary,
+                    color:
+                        (selected || isFocused)
+                            ? VideoPlatformTheme.accent
+                            : VideoPlatformTheme.textSecondary,
                   ),
                   const SizedBox(width: 12),
                   Expanded(
@@ -2843,12 +2942,14 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       label,
                       style: TextStyle(
                         fontSize: 13,
-                        fontWeight: (selected || isFocused)
-                            ? FontWeight.w600
-                            : FontWeight.w400,
-                        color: (selected || isFocused)
-                            ? VideoPlatformTheme.accent
-                            : VideoPlatformTheme.textPrimary,
+                        fontWeight:
+                            (selected || isFocused)
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                        color:
+                            (selected || isFocused)
+                                ? VideoPlatformTheme.accent
+                                : VideoPlatformTheme.textPrimary,
                       ),
                     ),
                   ),
@@ -2907,16 +3008,18 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
     final isDark = VideoPlatformTheme.isDark;
     final accentColor = VideoPlatformTheme.accent;
-    final capsuleBg = VideoPlatformTheme.bgElevated
-        .withValues(alpha: isDark ? 0.94 : 0.97);
-    final capsuleBorderColor = VideoPlatformTheme.borderSubtle
-        .withValues(alpha: isDark ? 0.85 : 0.75);
-    final inactiveColor = isDark
-        ? VideoPlatformTheme.textSecondary
-        : const Color(0xFF2C2C2E);
-    final activePillBg = isDark
-        ? accentColor.withValues(alpha: 0.16)
-        : accentColor.withValues(alpha: 0.10);
+    final capsuleBg = VideoPlatformTheme.bgElevated.withValues(
+      alpha: isDark ? 0.94 : 0.97,
+    );
+    final capsuleBorderColor = VideoPlatformTheme.borderSubtle.withValues(
+      alpha: isDark ? 0.85 : 0.75,
+    );
+    final inactiveColor =
+        isDark ? VideoPlatformTheme.textSecondary : const Color(0xFF2C2C2E);
+    final activePillBg =
+        isDark
+            ? accentColor.withValues(alpha: 0.16)
+            : accentColor.withValues(alpha: 0.10);
     final shadowList = <BoxShadow>[
       BoxShadow(
         color: Colors.black.withValues(alpha: isDark ? 0.38 : 0.09),
@@ -2929,14 +3032,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         state.telegramNotifications.totalUnreadNotificationCount;
     final activeTasks = state.activeTasksCount;
 
-    final tabs = <({
-      IconData icon,
-      IconData activeIcon,
-      String label,
-      int badgeCount,
-      Color badgeColor,
-      VoidCallback onTap,
-    })>[
+    final tabs = <
+      ({
+        IconData icon,
+        IconData activeIcon,
+        String label,
+        int badgeCount,
+        Color badgeColor,
+        VoidCallback onTap,
+      })
+    >[
       (
         icon: Icons.video_library_rounded,
         activeIcon: Icons.video_library_rounded,
@@ -3014,9 +3119,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                           children: List.generate(tabs.length, (idx) {
                             final item = tabs[idx];
                             final selected = navIdx == idx;
-                            final badgeText = item.badgeCount > 99
-                                ? '99+'
-                                : '${item.badgeCount}';
+                            final badgeText =
+                                item.badgeCount > 99
+                                    ? '99+'
+                                    : '${item.badgeCount}';
 
                             return Expanded(
                               child: GestureDetector(
@@ -3029,9 +3135,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                                   duration: const Duration(milliseconds: 200),
                                   curve: Curves.easeOutCubic,
                                   decoration: BoxDecoration(
-                                    color: selected
-                                        ? activePillBg
-                                        : Colors.transparent,
+                                    color:
+                                        selected
+                                            ? activePillBg
+                                            : Colors.transparent,
                                     borderRadius: BorderRadius.circular(26),
                                   ),
                                   child: Column(
@@ -3052,9 +3159,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                                                   ? item.activeIcon
                                                   : item.icon,
                                               size: 24,
-                                              color: selected
-                                                  ? accentColor
-                                                  : inactiveColor,
+                                              color:
+                                                  selected
+                                                      ? accentColor
+                                                      : inactiveColor,
                                             ),
                                           ),
                                           if (item.badgeCount > 0)
@@ -3064,21 +3172,22 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                                               child: Container(
                                                 constraints:
                                                     const BoxConstraints(
-                                                  minWidth: 17,
-                                                  minHeight: 16,
-                                                ),
+                                                      minWidth: 17,
+                                                      minHeight: 16,
+                                                    ),
                                                 padding:
                                                     const EdgeInsets.symmetric(
-                                                  horizontal: 4.5,
-                                                  vertical: 1,
-                                                ),
+                                                      horizontal: 4.5,
+                                                      vertical: 1,
+                                                    ),
                                                 decoration: BoxDecoration(
                                                   color: item.badgeColor,
                                                   borderRadius:
                                                       BorderRadius.circular(10),
                                                   border: Border.all(
-                                                    color: VideoPlatformTheme
-                                                        .bgElevated,
+                                                    color:
+                                                        VideoPlatformTheme
+                                                            .bgElevated,
                                                     width: 1.5,
                                                   ),
                                                 ),
@@ -3103,12 +3212,14 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
                                           fontSize: 11,
-                                          fontWeight: selected
-                                              ? FontWeight.w700
-                                              : FontWeight.w600,
-                                          color: selected
-                                              ? accentColor
-                                              : inactiveColor,
+                                          fontWeight:
+                                              selected
+                                                  ? FontWeight.w700
+                                                  : FontWeight.w600,
+                                          color:
+                                              selected
+                                                  ? accentColor
+                                                  : inactiveColor,
                                           letterSpacing: 0.1,
                                         ),
                                       ),
@@ -3156,14 +3267,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               decoration: BoxDecoration(
-                color: selected
-                    ? VideoPlatformTheme.accent.withValues(alpha: 0.16)
-                    : VideoPlatformTheme.bgCard,
+                color:
+                    selected
+                        ? VideoPlatformTheme.accent.withValues(alpha: 0.16)
+                        : VideoPlatformTheme.bgCard,
                 borderRadius: BorderRadius.circular(12),
                 border: Border.all(
-                  color: selected
-                      ? VideoPlatformTheme.accent
-                      : VideoPlatformTheme.borderSubtle,
+                  color:
+                      selected
+                          ? VideoPlatformTheme.accent
+                          : VideoPlatformTheme.borderSubtle,
                 ),
               ),
               child: Row(
@@ -3172,17 +3285,23 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     width: 36,
                     height: 36,
                     decoration: BoxDecoration(
-                      color: selected
-                          ? VideoPlatformTheme.accent.withValues(alpha: 0.22)
-                          : VideoPlatformTheme.bgPrimary.withValues(alpha: 0.6),
+                      color:
+                          selected
+                              ? VideoPlatformTheme.accent.withValues(
+                                alpha: 0.22,
+                              )
+                              : VideoPlatformTheme.bgPrimary.withValues(
+                                alpha: 0.6,
+                              ),
                       borderRadius: BorderRadius.circular(10),
                     ),
                     child: Icon(
                       icon,
                       size: 19,
-                      color: selected
-                          ? VideoPlatformTheme.accent
-                          : VideoPlatformTheme.textPrimary,
+                      color:
+                          selected
+                              ? VideoPlatformTheme.accent
+                              : VideoPlatformTheme.textPrimary,
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -3198,9 +3317,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                           style: TextStyle(
                             fontSize: 13,
                             fontWeight: FontWeight.w700,
-                            color: selected
-                                ? VideoPlatformTheme.accent
-                                : VideoPlatformTheme.textPrimary,
+                            color:
+                                selected
+                                    ? VideoPlatformTheme.accent
+                                    : VideoPlatformTheme.textPrimary,
                           ),
                         ),
                         const SizedBox(height: 2),
@@ -3346,26 +3466,30 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                             padding: const EdgeInsets.symmetric(horizontal: 12),
                             alignment: Alignment.center,
                             decoration: BoxDecoration(
-                              color: isCurrent
-                                  ? VideoPlatformTheme.accent
-                                  : VideoPlatformTheme.bgCard,
+                              color:
+                                  isCurrent
+                                      ? VideoPlatformTheme.accent
+                                      : VideoPlatformTheme.bgCard,
                               borderRadius: BorderRadius.circular(16),
                               border: Border.all(
-                                color: isCurrent
-                                    ? VideoPlatformTheme.accent
-                                    : VideoPlatformTheme.borderSubtle,
+                                color:
+                                    isCurrent
+                                        ? VideoPlatformTheme.accent
+                                        : VideoPlatformTheme.borderSubtle,
                               ),
                             ),
                             child: Text(
                               src.name,
                               style: TextStyle(
                                 fontSize: 12,
-                                fontWeight: isCurrent
-                                    ? FontWeight.w800
-                                    : FontWeight.w500,
-                                color: isCurrent
-                                    ? Colors.black
-                                    : VideoPlatformTheme.textPrimary,
+                                fontWeight:
+                                    isCurrent
+                                        ? FontWeight.w800
+                                        : FontWeight.w500,
+                                color:
+                                    isCurrent
+                                        ? Colors.black
+                                        : VideoPlatformTheme.textPrimary,
                               ),
                             ),
                           ),
@@ -3405,9 +3529,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       tabIndex: 2,
                       icon: Icons.downloading_rounded,
                       title: '离线下载中心',
-                      subtitle: state.activeTasksCount > 0
-                          ? '${state.activeTasksCount} 个任务下载中'
-                          : '管理 M3U8 缓存与嗅探',
+                      subtitle:
+                          state.activeTasksCount > 0
+                              ? '${state.activeTasksCount} 个任务下载中'
+                              : '管理 M3U8 缓存与嗅探',
                     ),
                     buildGridTile(
                       tabIndex: 3,
@@ -3419,15 +3544,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       tabIndex: 9,
                       icon: Icons.album_rounded,
                       title: '流光 Hi-Fi 音乐厅',
-                      subtitle: '115/AList/压缩包随机播放',
+                      subtitle: '开源无损音源 · 115/AList/压缩包',
                     ),
                     buildGridTile(
                       tabIndex: 6,
                       icon: Icons.bolt_rounded,
                       title: '代理加速节点',
-                      subtitle: proxyEnabled
-                          ? (activeProxy?.displayTitle ?? '代理已开启')
-                          : '点击管理节点与分流',
+                      subtitle:
+                          proxyEnabled
+                              ? (activeProxy?.displayTitle ?? '代理已开启')
+                              : '点击管理节点与分流',
                     ),
                     buildGridTile(
                       tabIndex: 8,
@@ -3480,63 +3606,73 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                         child: SingleChildScrollView(
                           scrollDirection: Axis.horizontal,
                           child: Row(
-                            children: VideoPlatformTheme.presets.map((p) {
-                              final isSel = p.id == state.themeId;
-                              return Padding(
-                                padding: const EdgeInsets.only(right: 6),
-                                child: InkWell(
-                                  borderRadius: BorderRadius.circular(14),
-                                  onTap: () {
-                                    state.setThemeId(p.id);
-                                    Navigator.of(ctx).pop();
-                                  },
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 4,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: isSel
-                                          ? p.accent.withValues(alpha: 0.18)
-                                          : Colors.transparent,
+                            children:
+                                VideoPlatformTheme.presets.map((p) {
+                                  final isSel = p.id == state.themeId;
+                                  return Padding(
+                                    padding: const EdgeInsets.only(right: 6),
+                                    child: InkWell(
                                       borderRadius: BorderRadius.circular(14),
-                                      border: Border.all(
-                                        color: isSel
-                                            ? p.accent
-                                            : VideoPlatformTheme.borderSubtle,
+                                      onTap: () {
+                                        state.setThemeId(p.id);
+                                        Navigator.of(ctx).pop();
+                                      },
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 4,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color:
+                                              isSel
+                                                  ? p.accent.withValues(
+                                                    alpha: 0.18,
+                                                  )
+                                                  : Colors.transparent,
+                                          borderRadius: BorderRadius.circular(
+                                            14,
+                                          ),
+                                          border: Border.all(
+                                            color:
+                                                isSel
+                                                    ? p.accent
+                                                    : VideoPlatformTheme
+                                                        .borderSubtle,
+                                          ),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Container(
+                                              width: 8,
+                                              height: 8,
+                                              decoration: BoxDecoration(
+                                                color: p.accent,
+                                                shape: BoxShape.circle,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                            Text(
+                                              p.name,
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                fontWeight:
+                                                    isSel
+                                                        ? FontWeight.w600
+                                                        : FontWeight.normal,
+                                                color:
+                                                    isSel
+                                                        ? p.accent
+                                                        : VideoPlatformTheme
+                                                            .textSecondary,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
                                       ),
                                     ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Container(
-                                          width: 8,
-                                          height: 8,
-                                          decoration: BoxDecoration(
-                                            color: p.accent,
-                                            shape: BoxShape.circle,
-                                          ),
-                                        ),
-                                        const SizedBox(width: 4),
-                                        Text(
-                                          p.name,
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            fontWeight: isSel
-                                                ? FontWeight.w600
-                                                : FontWeight.normal,
-                                            color: isSel
-                                                ? p.accent
-                                                : VideoPlatformTheme
-                                                    .textSecondary,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              );
-                            }).toList(),
+                                  );
+                                }).toList(),
                           ),
                         ),
                       ),
@@ -3551,10 +3687,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                           state.logout();
                         },
                         icon: const Icon(Icons.logout_rounded, size: 15),
-                        label: const Text(
-                          '退出',
-                          style: TextStyle(fontSize: 12),
-                        ),
+                        label: const Text('退出', style: TextStyle(fontSize: 12)),
                       ),
                     ],
                   ),
@@ -3568,9 +3701,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   }
 
   Widget _buildTelegramFloatingNotifications(AppState state, bool isDesktop) {
-    final items = state.telegramNotifications.pendingNotifications
-        .take(4)
-        .toList();
+    final items =
+        state.telegramNotifications.pendingNotifications.take(4).toList();
     if (items.isEmpty) {
       return const SizedBox.shrink();
     }
@@ -3643,8 +3775,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 ),
                 child: InkWell(
                   borderRadius: BorderRadius.circular(12),
-                  onTap: () =>
-                      state.telegramNotifications.openNotification(item.key),
+                  onTap:
+                      () => state.telegramNotifications.openNotification(
+                        item.key,
+                      ),
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
                     child: Row(
@@ -3725,8 +3859,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                             minHeight: 26,
                           ),
                           tooltip: '关闭此会话的消息提醒',
-                          onPressed: () =>
-                              state.telegramNotifications.dismiss(item.key),
+                          onPressed:
+                              () =>
+                                  state.telegramNotifications.dismiss(item.key),
                           icon: const Icon(
                             Icons.close_rounded,
                             size: 16,
@@ -3798,100 +3933,102 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: items.map((msg) {
-          return Padding(
-            key: ValueKey('peer_notif_${msg.id}'),
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Material(
-              color: const Color(0xF217212B),
-              elevation: 10,
-              shadowColor: Colors.black87,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
-                side: BorderSide(
-                  color: VideoPlatformTheme.accent.withValues(alpha: 0.65),
-                  width: 1.2,
-                ),
-              ),
-              child: InkWell(
-                borderRadius: BorderRadius.circular(12),
-                onTap: () {
-                  mesh.dismissToastMessage(msg.id);
-                  _selectTab(10);
-                },
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Container(
-                        width: 34,
-                        height: 34,
-                        decoration: BoxDecoration(
-                          color:
-                              VideoPlatformTheme.accent.withValues(alpha: 0.2),
-                          shape: BoxShape.circle,
-                        ),
-                        alignment: Alignment.center,
-                        child: Icon(
-                          msg.type == 'file'
-                              ? Icons.folder_shared_rounded
-                              : Icons.hub_rounded,
-                          size: 17,
-                          color: VideoPlatformTheme.accent,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              '设备互联 · 来自 ${msg.senderName}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                                color: VideoPlatformTheme.accent,
+        children:
+            items.map((msg) {
+              return Padding(
+                key: ValueKey('peer_notif_${msg.id}'),
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Material(
+                  color: const Color(0xF217212B),
+                  elevation: 10,
+                  shadowColor: Colors.black87,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    side: BorderSide(
+                      color: VideoPlatformTheme.accent.withValues(alpha: 0.65),
+                      width: 1.2,
+                    ),
+                  ),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () {
+                      mesh.dismissToastMessage(msg.id);
+                      _selectTab(10);
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            width: 34,
+                            height: 34,
+                            decoration: BoxDecoration(
+                              color: VideoPlatformTheme.accent.withValues(
+                                alpha: 0.2,
                               ),
+                              shape: BoxShape.circle,
                             ),
-                            const SizedBox(height: 3),
-                            Text(
-                              msg.text,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 12.5,
-                                color: Colors.white,
-                                height: 1.35,
-                              ),
+                            alignment: Alignment.center,
+                            child: Icon(
+                              msg.type == 'file'
+                                  ? Icons.folder_shared_rounded
+                                  : Icons.hub_rounded,
+                              size: 17,
+                              color: VideoPlatformTheme.accent,
                             ),
-                          ],
-                        ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  '设备互联 · 来自 ${msg.senderName}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: VideoPlatformTheme.accent,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  msg.text,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    color: Colors.white,
+                                    height: 1.35,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                              minWidth: 26,
+                              minHeight: 26,
+                            ),
+                            onPressed: () => mesh.dismissToastMessage(msg.id),
+                            icon: const Icon(
+                              Icons.close_rounded,
+                              size: 16,
+                              color: Colors.white60,
+                            ),
+                          ),
+                        ],
                       ),
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(
-                          minWidth: 26,
-                          minHeight: 26,
-                        ),
-                        onPressed: () => mesh.dismissToastMessage(msg.id),
-                        icon: const Icon(
-                          Icons.close_rounded,
-                          size: 16,
-                          color: Colors.white60,
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
                 ),
-              ),
-            ),
-          );
-        }).toList(),
+              );
+            }).toList(),
       ),
     );
   }
@@ -3955,9 +4092,10 @@ class _FloatingMiniPlayerOverlayState
     final svc = widget.appState.proxyService;
     final scenario = _playbackScenario;
     final effective = svc.resolveEffectiveRoute(scenario);
-    final nodeId = effective == ScenarioRouteMode.proxyNode
-        ? (svc.resolveNodeForScenario(scenario)?.id ?? '')
-        : '';
+    final nodeId =
+        effective == ScenarioRouteMode.proxyNode
+            ? (svc.resolveNodeForScenario(scenario)?.id ?? '')
+            : '';
     return '${svc.proxyEnabled}|${effective.name}|$nodeId';
   }
 
@@ -3969,11 +4107,12 @@ class _FloatingMiniPlayerOverlayState
     if (_is115Playback) return;
     _recoveryTimer?.cancel();
     _isRecovering = false;
-    final resume = widget.session.isLive
-        ? null
-        : (_player.state.position.inSeconds > 2
-            ? _player.state.position.inSeconds
-            : _lastKnownPosition.inSeconds);
+    final resume =
+        widget.session.isLive
+            ? null
+            : (_player.state.position.inSeconds > 2
+                ? _player.state.position.inSeconds
+                : _lastKnownPosition.inSeconds);
     unawaited(_startPlayback(overrideResumeSeconds: resume));
   }
 
@@ -3986,9 +4125,10 @@ class _FloatingMiniPlayerOverlayState
     }
     _player = Player(
       configuration: PlayerConfiguration(
-        bufferSize: (Platform.isAndroid || Platform.isIOS)
-            ? 64 * 1024 * 1024
-            : 128 * 1024 * 1024,
+        bufferSize:
+            (Platform.isAndroid || Platform.isIOS)
+                ? 64 * 1024 * 1024
+                : 128 * 1024 * 1024,
       ),
     );
     _controller = VideoController(
@@ -4023,9 +4163,10 @@ class _FloatingMiniPlayerOverlayState
       _consecutiveRecoveries = 0;
       _hasAppliedInitialSeek = false;
       _pendingSeekSeconds = widget.session.initialPositionSeconds;
-      _lastKnownPosition = _pendingSeekSeconds > 0
-          ? Duration(seconds: _pendingSeekSeconds)
-          : Duration.zero;
+      _lastKnownPosition =
+          _pendingSeekSeconds > 0
+              ? Duration(seconds: _pendingSeekSeconds)
+              : Duration.zero;
       _lastKnownDuration = Duration.zero;
       _lastPositionAdvanceAt = DateTime.now();
       _startPlayback();
@@ -4092,9 +4233,7 @@ class _FloatingMiniPlayerOverlayState
             'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=3',
         'demuxer-lavf-o':
             'seg_max_retry=10,http_persistent=1,http_multiple=1,allowed_extensions=ALL,protocol_whitelist=file,http,https,httpproxy,tcp,tls,crypto,data,rtp,udp,subfile',
-        if (widget.session.isLive) ...{
-          'loop-playlist': 'inf',
-        },
+        if (widget.session.isLive) ...{'loop-playlist': 'inf'},
       };
       for (final entry in props.entries) {
         await platform.setProperty(entry.key, entry.value);
@@ -4138,10 +4277,12 @@ class _FloatingMiniPlayerOverlayState
       _hasAppliedInitialSeek = false;
     }
     final is115Playback = _is115Playback;
-    final headers = _acceleratedStream?.playbackHeaders ?? widget.session.headers;
-    var streamUrl = is115Playback
-        ? _selectedStreamUrl
-        : _unwrapRelayUrlIfNeeded(_selectedStreamUrl);
+    final headers =
+        _acceleratedStream?.playbackHeaders ?? widget.session.headers;
+    var streamUrl =
+        is115Playback
+            ? _selectedStreamUrl
+            : _unwrapRelayUrlIfNeeded(_selectedStreamUrl);
     final scenario = _playbackScenario;
     if (!is115Playback && scenario != RequestScenario.liveStream) {
       final relayed = await widget.appState.proxyService
@@ -4196,11 +4337,12 @@ class _FloatingMiniPlayerOverlayState
     _lastPositionAdvanceAt = DateTime.now();
     await _player.setVolume(_isMuted ? 0.0 : _volume);
     if (!isCurrent()) return;
-    final startSec = overrideResumeSeconds != null && overrideResumeSeconds > 2
-        ? overrideResumeSeconds
-        : (!_hasAppliedInitialSeek && _pendingSeekSeconds > 2
-              ? _pendingSeekSeconds
-              : 0);
+    final startSec =
+        overrideResumeSeconds != null && overrideResumeSeconds > 2
+            ? overrideResumeSeconds
+            : (!_hasAppliedInitialSeek && _pendingSeekSeconds > 2
+                ? _pendingSeekSeconds
+                : 0);
     unawaited(CloudMusicController.stopAllBackgroundAudioForVideo());
     await _player.open(
       Media(
@@ -4221,9 +4363,10 @@ class _FloatingMiniPlayerOverlayState
 
   void _tryApplyPendingSeek() {
     if (_hasAppliedInitialSeek || _pendingSeekSeconds <= 2) return;
-    final totalSec = _lastKnownDuration.inSeconds > 0
-        ? _lastKnownDuration.inSeconds
-        : _player.state.duration.inSeconds;
+    final totalSec =
+        _lastKnownDuration.inSeconds > 0
+            ? _lastKnownDuration.inSeconds
+            : _player.state.duration.inSeconds;
     if (totalSec <= 0) return;
     _hasAppliedInitialSeek = true;
     final targetSec = _pendingSeekSeconds;
@@ -4262,13 +4405,13 @@ class _FloatingMiniPlayerOverlayState
       _scheduleAutoRecovery(keepPosition: false);
       return;
     }
-    final durSec = _lastKnownDuration.inSeconds > 0
-        ? _lastKnownDuration.inSeconds
-        : _player.state.duration.inSeconds;
+    final durSec =
+        _lastKnownDuration.inSeconds > 0
+            ? _lastKnownDuration.inSeconds
+            : _player.state.duration.inSeconds;
     final posSec = _lastKnownPosition.inSeconds;
     // Detect premature EOF caused by transient network/proxy disconnect mid-video
-    final isPrematureEof =
-        durSec <= 0 || (durSec > 10 && posSec < durSec - 6);
+    final isPrematureEof = durSec <= 0 || (durSec > 10 && posSec < durSec - 6);
     if (isPrematureEof) {
       _scheduleAutoRecovery(keepPosition: true);
       return;
@@ -4325,8 +4468,10 @@ class _FloatingMiniPlayerOverlayState
     final s = widget.session;
     if (s.vodSource != null && s.vodId != null && s.vodId!.isNotEmpty) {
       try {
-        final detail =
-            await widget.appState.api.fetchVodDetail(s.vodSource!, s.vodId!);
+        final detail = await widget.appState.api.fetchVodDetail(
+          s.vodSource!,
+          s.vodId!,
+        );
         if (!mounted) return;
         if (s.groupIndex >= 0 && s.groupIndex < detail.playGroups.length) {
           final grp = detail.playGroups[s.groupIndex];
@@ -4339,23 +4484,25 @@ class _FloatingMiniPlayerOverlayState
               episodeUrl: nextEp.rawUrl,
             );
             if (!mounted) return;
-            var playUrl = resolved.directUrl.isNotEmpty
-                ? resolved.directUrl
-                : widget.appState.api.resolveUrl(resolved.serverProxyUrl);
-            var headers = resolved.directUrl.isNotEmpty
-                ? <String, String>{...resolved.headers}
-                : <String, String>{
-                    ...widget.appState.api.authHeaders,
-                    ...resolved.headers,
-                  };
+            var playUrl =
+                resolved.directUrl.isNotEmpty
+                    ? resolved.directUrl
+                    : widget.appState.api.resolveUrl(resolved.serverProxyUrl);
+            var headers =
+                resolved.directUrl.isNotEmpty
+                    ? <String, String>{...resolved.headers}
+                    : <String, String>{
+                      ...widget.appState.api.authHeaders,
+                      ...resolved.headers,
+                    };
             if (resolved.directUrl.isNotEmpty) {
-              final relayed =
-                  await widget.appState.proxyService.resolveProxiedStreamUrl(
-                RequestScenario.vodStream,
-                playUrl,
-                headers: headers,
-                cleanM3u8Ads: widget.appState.vodFilterM3u8Ads,
-              );
+              final relayed = await widget.appState.proxyService
+                  .resolveProxiedStreamUrl(
+                    RequestScenario.vodStream,
+                    playUrl,
+                    headers: headers,
+                    cleanM3u8Ads: widget.appState.vodFilterM3u8Ads,
+                  );
               if (!mounted) return;
               if (relayed.isNotEmpty) {
                 playUrl = relayed;
@@ -4396,9 +4543,10 @@ class _FloatingMiniPlayerOverlayState
       }
       _lastKnownPosition = pos;
     }
-    final totalSec = _lastKnownDuration.inSeconds > 0
-        ? _lastKnownDuration.inSeconds
-        : _player.state.duration.inSeconds;
+    final totalSec =
+        _lastKnownDuration.inSeconds > 0
+            ? _lastKnownDuration.inSeconds
+            : _player.state.duration.inSeconds;
     if (!_hasAppliedInitialSeek && _pendingSeekSeconds > 2 && totalSec > 0) {
       _tryApplyPendingSeek();
       return;
@@ -4446,17 +4594,22 @@ class _FloatingMiniPlayerOverlayState
   Widget build(BuildContext context) {
     final screenSize = MediaQuery.sizeOf(context);
     final baseNormalWidth = widget.session.isLive ? 410.0 : 360.0;
-    final width = _isLargeSize
-        ? (screenSize.width - 20).clamp(360.0, 520.0)
-        : (screenSize.width - 16).clamp(280.0, baseNormalWidth);
-    final height = _isLargeSize
-        ? 292.0
-        : (widget.session.isLive ? 236.0 : 210.0);
+    final width =
+        _isLargeSize
+            ? (screenSize.width - 20).clamp(360.0, 520.0)
+            : (screenSize.width - 16).clamp(280.0, baseNormalWidth);
+    final height =
+        _isLargeSize ? 292.0 : (widget.session.isLive ? 236.0 : 210.0);
 
     return Positioned(
-      right: _right.clamp(8.0, (screenSize.width - width - 8).clamp(8.0, 4000.0)),
-      bottom:
-          _bottom.clamp(8.0, (screenSize.height - height - 8).clamp(8.0, 4000.0)),
+      right: _right.clamp(
+        8.0,
+        (screenSize.width - width - 8).clamp(8.0, 4000.0),
+      ),
+      bottom: _bottom.clamp(
+        8.0,
+        (screenSize.height - height - 8).clamp(8.0, 4000.0),
+      ),
       child: GestureDetector(
         onPanUpdate: (details) {
           setState(() {
@@ -4560,8 +4713,10 @@ class _FloatingMiniPlayerOverlayState
                                 minHeight: 26,
                               ),
                               tooltip: _isLargeSize ? '缩小悬浮窗' : '放大悬浮窗',
-                              onPressed: () =>
-                                  setState(() => _isLargeSize = !_isLargeSize),
+                              onPressed:
+                                  () => setState(
+                                    () => _isLargeSize = !_isLargeSize,
+                                  ),
                               icon: Icon(
                                 _isLargeSize
                                     ? Icons.photo_size_select_small_rounded
@@ -4578,11 +4733,12 @@ class _FloatingMiniPlayerOverlayState
                                 minHeight: 26,
                               ),
                               tooltip: '恢复大屏播放',
-                              onPressed: () => widget.onRestoreFullScreen(
-                                _player.state.position.inSeconds > 0
-                                    ? _player.state.position.inSeconds
-                                    : _lastKnownPosition.inSeconds,
-                              ),
+                              onPressed:
+                                  () => widget.onRestoreFullScreen(
+                                    _player.state.position.inSeconds > 0
+                                        ? _player.state.position.inSeconds
+                                        : _lastKnownPosition.inSeconds,
+                                  ),
                               icon: const Icon(
                                 Icons.open_in_full_rounded,
                                 size: 15,
@@ -4615,25 +4771,27 @@ class _FloatingMiniPlayerOverlayState
                               if (!widget.session.isLive) ...[
                                 Video115AccelerateButton(
                                   api: widget.appState.api,
-                                  downloadUrlBuilder: () =>
-                                      widget.session.streamUrl,
+                                  downloadUrlBuilder:
+                                      () => widget.session.streamUrl,
                                   videoNameBuilder: () => widget.session.title,
                                   headersBuilder: () => widget.session.headers,
                                   player: _player,
-                                  selected115Url: _is115Playback
-                                      ? _selectedStreamUrl
-                                      : null,
+                                  selected115Url:
+                                      _is115Playback
+                                          ? _selectedStreamUrl
+                                          : null,
                                   compact: true,
                                   overlayStyle: true,
                                   onResolved: (resolved) async {
                                     if (!mounted) return;
                                     final playerSec =
                                         _player.state.position.inSeconds;
-                                    final curSec = playerSec > 2
-                                        ? playerSec
-                                        : (_lastKnownPosition.inSeconds > 2
-                                            ? _lastKnownPosition.inSeconds
-                                            : _pendingSeekSeconds);
+                                    final curSec =
+                                        playerSec > 2
+                                            ? playerSec
+                                            : (_lastKnownPosition.inSeconds > 2
+                                                ? _lastKnownPosition.inSeconds
+                                                : _pendingSeekSeconds);
                                     _recoveryTimer?.cancel();
                                     _isRecovering = false;
                                     _userPaused = false;
@@ -4659,9 +4817,10 @@ class _FloatingMiniPlayerOverlayState
                                   if (_acceleratedStream != null) {
                                     setState(() => _acceleratedStream = null);
                                   }
-                                  final resume = widget.session.isLive
-                                      ? null
-                                      : _lastKnownPosition.inSeconds;
+                                  final resume =
+                                      widget.session.isLive
+                                          ? null
+                                          : _lastKnownPosition.inSeconds;
                                   unawaited(
                                     _startPlayback(
                                       overrideResumeSeconds: resume,
@@ -4709,9 +4868,10 @@ class _FloatingMiniPlayerOverlayState
                                 builder: (_, durSnap) {
                                   final pos = posSnap.data ?? Duration.zero;
                                   final dur = durSnap.data ?? Duration.zero;
-                                  final maxMs = dur.inMilliseconds > 0
-                                      ? dur.inMilliseconds.toDouble()
-                                      : 1.0;
+                                  final maxMs =
+                                      dur.inMilliseconds > 0
+                                          ? dur.inMilliseconds.toDouble()
+                                          : 1.0;
                                   final curMs = pos.inMilliseconds
                                       .toDouble()
                                       .clamp(0.0, maxMs);
@@ -4723,12 +4883,12 @@ class _FloatingMiniPlayerOverlayState
                                           trackHeight: 2.8,
                                           thumbShape:
                                               const RoundSliderThumbShape(
-                                            enabledThumbRadius: 5.5,
-                                          ),
+                                                enabledThumbRadius: 5.5,
+                                              ),
                                           overlayShape:
                                               const RoundSliderOverlayShape(
-                                            overlayRadius: 10.0,
-                                          ),
+                                                overlayRadius: 10.0,
+                                              ),
                                           activeTrackColor:
                                               VideoPlatformTheme.accent,
                                           inactiveTrackColor: Colors.white24,
@@ -4760,157 +4920,165 @@ class _FloatingMiniPlayerOverlayState
                             StreamBuilder<bool>(
                               stream: _player.stream.playing,
                               initialData: _player.state.playing,
-                          builder: (_, snap) {
-                            final playing = snap.data ?? true;
-                            return IconButton(
+                              builder: (_, snap) {
+                                final playing = snap.data ?? true;
+                                return IconButton(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 28,
+                                    minHeight: 28,
+                                  ),
+                                  onPressed: () {
+                                    final currentlyPlaying =
+                                        _player.state.playing;
+                                    _userPaused = currentlyPlaying;
+                                    if (!_userPaused) {
+                                      _lastPositionAdvanceAt = DateTime.now();
+                                      if (_player.state.completed) {
+                                        _scheduleAutoRecovery(
+                                          keepPosition: false,
+                                        );
+                                        return;
+                                      }
+                                    }
+                                    _player.playOrPause();
+                                  },
+                                  icon: Icon(
+                                    playing
+                                        ? Icons.pause_rounded
+                                        : Icons.play_arrow_rounded,
+                                    size: 20,
+                                    color: Colors.white,
+                                  ),
+                                );
+                              },
+                            ),
+                            if (!widget.session.isLive)
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(
+                                  minWidth: 28,
+                                  minHeight: 28,
+                                ),
+                                tooltip: '快进 +15s',
+                                onPressed: () {
+                                  _player.seek(
+                                    _player.state.position +
+                                        const Duration(seconds: 15),
+                                  );
+                                },
+                                icon: const Icon(
+                                  Icons.forward_10_rounded,
+                                  size: 18,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            IconButton(
                               visualDensity: VisualDensity.compact,
                               padding: EdgeInsets.zero,
                               constraints: const BoxConstraints(
                                 minWidth: 28,
                                 minHeight: 28,
                               ),
+                              tooltip: _isMuted || _volume <= 0 ? '取消静音' : '静音',
                               onPressed: () {
-                                final currentlyPlaying = _player.state.playing;
-                                _userPaused = currentlyPlaying;
-                                if (!_userPaused) {
-                                  _lastPositionAdvanceAt = DateTime.now();
-                                  if (_player.state.completed) {
-                                    _scheduleAutoRecovery(keepPosition: false);
-                                    return;
-                                  }
+                                if (_isMuted || _volume <= 0) {
+                                  final restored =
+                                      _preMuteVolume > 5
+                                          ? _preMuteVolume
+                                          : 100.0;
+                                  setState(() {
+                                    _isMuted = false;
+                                    _volume = restored;
+                                  });
+                                  _player.setVolume(restored);
+                                } else {
+                                  _preMuteVolume = _volume;
+                                  setState(() {
+                                    _isMuted = true;
+                                    _volume = 0.0;
+                                  });
+                                  _player.setVolume(0.0);
                                 }
-                                _player.playOrPause();
                               },
                               icon: Icon(
-                                playing
-                                    ? Icons.pause_rounded
-                                    : Icons.play_arrow_rounded,
-                                size: 20,
+                                _isMuted || _volume <= 0
+                                    ? Icons.volume_off_rounded
+                                    : (_volume < 50
+                                        ? Icons.volume_down_rounded
+                                        : Icons.volume_up_rounded),
+                                size: 17,
                                 color: Colors.white,
                               ),
-                            );
-                          },
-                        ),
-                        if (!widget.session.isLive)
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints(
-                              minWidth: 28,
-                              minHeight: 28,
                             ),
-                            tooltip: '快进 +15s',
-                            onPressed: () {
-                              _player.seek(
-                                _player.state.position +
-                                    const Duration(seconds: 15),
-                              );
-                            },
-                            icon: const Icon(
-                              Icons.forward_10_rounded,
-                              size: 18,
-                              color: Colors.white,
-                            ),
-                          ),
-                        IconButton(
-                          visualDensity: VisualDensity.compact,
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(
-                            minWidth: 28,
-                            minHeight: 28,
-                          ),
-                          tooltip: _isMuted || _volume <= 0 ? '取消静音' : '静音',
-                          onPressed: () {
-                            if (_isMuted || _volume <= 0) {
-                              final restored =
-                                  _preMuteVolume > 5 ? _preMuteVolume : 100.0;
-                              setState(() {
-                                _isMuted = false;
-                                _volume = restored;
-                              });
-                              _player.setVolume(restored);
-                            } else {
-                              _preMuteVolume = _volume;
-                              setState(() {
-                                _isMuted = true;
-                                _volume = 0.0;
-                              });
-                              _player.setVolume(0.0);
-                            }
-                          },
-                          icon: Icon(
-                            _isMuted || _volume <= 0
-                                ? Icons.volume_off_rounded
-                                : (_volume < 50
-                                    ? Icons.volume_down_rounded
-                                    : Icons.volume_up_rounded),
-                            size: 17,
-                            color: Colors.white,
-                          ),
-                        ),
-                        SizedBox(
-                          width: _isLargeSize ? 90 : 64,
-                          height: 24,
-                          child: ExcludeFocus(
-                            child: SliderTheme(
-                              data: SliderTheme.of(context).copyWith(
-                                trackHeight: 2.5,
-                                thumbShape: const RoundSliderThumbShape(
-                                  enabledThumbRadius: 5,
+                            SizedBox(
+                              width: _isLargeSize ? 90 : 64,
+                              height: 24,
+                              child: ExcludeFocus(
+                                child: SliderTheme(
+                                  data: SliderTheme.of(context).copyWith(
+                                    trackHeight: 2.5,
+                                    thumbShape: const RoundSliderThumbShape(
+                                      enabledThumbRadius: 5,
+                                    ),
+                                    overlayShape: const RoundSliderOverlayShape(
+                                      overlayRadius: 9,
+                                    ),
+                                    activeTrackColor: VideoPlatformTheme.accent,
+                                    inactiveTrackColor: Colors.white24,
+                                    thumbColor: Colors.white,
+                                  ),
+                                  child: Slider(
+                                    value: (_isMuted ? 0.0 : _volume).clamp(
+                                      0.0,
+                                      100.0,
+                                    ),
+                                    min: 0,
+                                    max: 100,
+                                    onChanged: (val) {
+                                      final clamped = val.clamp(0.0, 100.0);
+                                      if (clamped > 0) _preMuteVolume = clamped;
+                                      setState(() {
+                                        _volume = clamped;
+                                        _isMuted = clamped <= 0;
+                                      });
+                                      _player.setVolume(clamped);
+                                    },
+                                  ),
                                 ),
-                                overlayShape: const RoundSliderOverlayShape(
-                                  overlayRadius: 9,
+                              ),
+                            ),
+                            const Spacer(),
+                            InkWell(
+                              onTap:
+                                  () => widget.onRestoreFullScreen(
+                                    _player.state.position.inSeconds > 0
+                                        ? _player.state.position.inSeconds
+                                        : _lastKnownPosition.inSeconds,
+                                  ),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 3,
                                 ),
-                                activeTrackColor: VideoPlatformTheme.accent,
-                                inactiveTrackColor: Colors.white24,
-                                thumbColor: Colors.white,
-                              ),
-                              child: Slider(
-                                value: (_isMuted ? 0.0 : _volume)
-                                    .clamp(0.0, 100.0),
-                                min: 0,
-                                max: 100,
-                                onChanged: (val) {
-                                  final clamped = val.clamp(0.0, 100.0);
-                                  if (clamped > 0) _preMuteVolume = clamped;
-                                  setState(() {
-                                    _volume = clamped;
-                                    _isMuted = clamped <= 0;
-                                  });
-                                  _player.setVolume(clamped);
-                                },
+                                decoration: BoxDecoration(
+                                  color: VideoPlatformTheme.accent,
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: const Text(
+                                  '恢复大屏',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
                               ),
                             ),
-                          ),
+                          ],
                         ),
-                        const Spacer(),
-                        InkWell(
-                          onTap: () => widget.onRestoreFullScreen(
-                            _player.state.position.inSeconds > 0
-                                ? _player.state.position.inSeconds
-                                : _lastKnownPosition.inSeconds,
-                          ),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: VideoPlatformTheme.accent,
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: const Text(
-                              '恢复大屏',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
                       ],
                     ),
                   ),
@@ -4933,7 +5101,8 @@ class _GlobalCommandPaletteDialog extends StatefulWidget {
     String vodId,
     String title,
     String poster,
-  ) onOpenVodDetail;
+  )
+  onOpenVodDetail;
 
   const _GlobalCommandPaletteDialog({
     required this.appState,
@@ -4958,11 +5127,13 @@ class _GlobalCommandPaletteDialogState
   }
 
   List<({IconData icon, String title, String subtitle, VoidCallback onRun})>
-      _buildEntries() {
+  _buildEntries() {
     final kw = _queryCtrl.text.trim().toLowerCase();
     final state = widget.appState;
     final entries =
-        <({IconData icon, String title, String subtitle, VoidCallback onRun})>[];
+        <
+          ({IconData icon, String title, String subtitle, VoidCallback onRun})
+        >[];
 
     void addIfMatch({
       required IconData icon,
@@ -4986,11 +5157,21 @@ class _GlobalCommandPaletteDialogState
     const navItems = [
       (0, Icons.home_filled, '跳转：影视片库', '浏览点播电影、剧集、综艺、动漫'),
       (1, Icons.live_tv_rounded, '跳转：电视直播', '观看央视、卫视及全球 IPTV 直播'),
-      (2, Icons.download_for_offline_outlined, '跳转：下载工作台', '管理 M3U8 下载任务与网页视频嗅探'),
+      (
+        2,
+        Icons.download_for_offline_outlined,
+        '跳转：下载工作台',
+        '管理 M3U8 下载任务与网页视频嗅探',
+      ),
       (3, Icons.folder_copy_outlined, '跳转：视频资料库', '浏览服务端已下载的媒体文件'),
       (4, Icons.bookmarks_outlined, '跳转：观看历史与收藏', '查看收藏夹与历史播放进度'),
       (5, Icons.send_rounded, '跳转：Telegram 会话', '收发 Telegram 消息、截图、相册与视频'),
-      (6, Icons.swap_horiz_rounded, '跳转：代理服务器', '管理 HTTP / SOCKS5 / SS / Trojan 代理'),
+      (
+        6,
+        Icons.swap_horiz_rounded,
+        '跳转：代理服务器',
+        '管理 HTTP / SOCKS5 / SS / Trojan 代理',
+      ),
       (7, Icons.terminal_rounded, '跳转：终端命令行', '打开交互式系统终端与快捷运维指令'),
       (8, Icons.settings_outlined, '跳转：偏好与服务端设置', '配置 115 网盘、TVBox 源与去广告参数'),
     ];
@@ -5108,9 +5289,8 @@ class _GlobalCommandPaletteDialogState
   @override
   Widget build(BuildContext context) {
     final entries = _buildEntries();
-    final safeIdx = entries.isEmpty
-        ? 0
-        : _selectedIndex.clamp(0, entries.length - 1);
+    final safeIdx =
+        entries.isEmpty ? 0 : _selectedIndex.clamp(0, entries.length - 1);
 
     return CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
@@ -5121,8 +5301,9 @@ class _GlobalCommandPaletteDialogState
         const SingleActivator(LogicalKeyboardKey.arrowUp): () {
           if (entries.isEmpty) return;
           setState(
-            () => _selectedIndex =
-                (safeIdx - 1 + entries.length) % entries.length,
+            () =>
+                _selectedIndex =
+                    (safeIdx - 1 + entries.length) % entries.length,
           );
         },
         const SingleActivator(LogicalKeyboardKey.enter): () {
@@ -5181,67 +5362,72 @@ class _GlobalCommandPaletteDialogState
               ),
               const Divider(height: 1),
               Expanded(
-                child: entries.isEmpty
-                    ? Center(
-                        child: Text(
-                          '无匹配命令，按 Enter 可直接在全网搜索「${_queryCtrl.text.trim()}」',
-                          style: TextStyle(
-                            color: VideoPlatformTheme.textSecondary,
-                            fontSize: 13,
+                child:
+                    entries.isEmpty
+                        ? Center(
+                          child: Text(
+                            '无匹配命令，按 Enter 可直接在全网搜索「${_queryCtrl.text.trim()}」',
+                            style: TextStyle(
+                              color: VideoPlatformTheme.textSecondary,
+                              fontSize: 13,
+                            ),
                           ),
+                        )
+                        : ListView.builder(
+                          itemCount: entries.length,
+                          itemBuilder: (_, idx) {
+                            final item = entries[idx];
+                            final selected = idx == safeIdx;
+                            return ListTile(
+                              dense: true,
+                              selected: selected,
+                              selectedTileColor: VideoPlatformTheme.accent
+                                  .withValues(alpha: 0.16),
+                              leading: Icon(
+                                item.icon,
+                                size: 19,
+                                color:
+                                    selected
+                                        ? VideoPlatformTheme.accent
+                                        : VideoPlatformTheme.textSecondary,
+                              ),
+                              title: Text(
+                                item.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight:
+                                      selected
+                                          ? FontWeight.w600
+                                          : FontWeight.w400,
+                                  color:
+                                      selected
+                                          ? VideoPlatformTheme.accent
+                                          : VideoPlatformTheme.textPrimary,
+                                ),
+                              ),
+                              subtitle: Text(
+                                item.subtitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: VideoPlatformTheme.textMuted,
+                                ),
+                              ),
+                              trailing: Icon(
+                                Icons.keyboard_return_rounded,
+                                size: 15,
+                                color:
+                                    selected
+                                        ? VideoPlatformTheme.accent
+                                        : Colors.transparent,
+                              ),
+                              onTap: item.onRun,
+                            );
+                          },
                         ),
-                      )
-                    : ListView.builder(
-                        itemCount: entries.length,
-                        itemBuilder: (_, idx) {
-                          final item = entries[idx];
-                          final selected = idx == safeIdx;
-                          return ListTile(
-                            dense: true,
-                            selected: selected,
-                            selectedTileColor: VideoPlatformTheme.accent
-                                .withValues(alpha: 0.16),
-                            leading: Icon(
-                              item.icon,
-                              size: 19,
-                              color: selected
-                                  ? VideoPlatformTheme.accent
-                                  : VideoPlatformTheme.textSecondary,
-                            ),
-                            title: Text(
-                              item.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: selected
-                                    ? FontWeight.w600
-                                    : FontWeight.w400,
-                                color: selected
-                                    ? VideoPlatformTheme.accent
-                                    : VideoPlatformTheme.textPrimary,
-                              ),
-                            ),
-                            subtitle: Text(
-                              item.subtitle,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: VideoPlatformTheme.textMuted,
-                              ),
-                            ),
-                            trailing: Icon(
-                              Icons.keyboard_return_rounded,
-                              size: 15,
-                              color: selected
-                                  ? VideoPlatformTheme.accent
-                                  : Colors.transparent,
-                            ),
-                            onTap: item.onRun,
-                          );
-                        },
-                      ),
               ),
             ],
           ),

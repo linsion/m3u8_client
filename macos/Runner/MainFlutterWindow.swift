@@ -59,6 +59,17 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
   private var activeVoiceRecorder: AVAudioRecorder?
   private var activeVoiceRecordURL: URL?
   private var activeVoiceRecordStartedAt: Date?
+  private let desktopCaptureQueue = DispatchQueue(
+    label: "com.linsion.m3u8_client.desktop_capture",
+    qos: .userInteractive
+  )
+  private var cachedCaptureCtx: CGContext?
+  private var cachedCaptureW: Int = 0
+  private var cachedCaptureH: Int = 0
+  private let cachedDeviceRgb = CGColorSpaceCreateDeviceRGB()
+  private var lastMacLeftDownAt: TimeInterval = 0
+  private var lastMacLeftDownPt: CGPoint = .zero
+  private var currentMacClickCount: Int64 = 1
   private lazy var remoteEventSource: CGEventSource? = {
     let src = CGEventSource(stateID: .combinedSessionState)
     src?.localEventsSuppressionInterval = 0.0
@@ -865,20 +876,24 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
   }
 
   private func captureMacDesktopScreenJpeg(maxWidth: Int, quality: Int, result: @escaping FlutterResult) {
-    let screenFrame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-    let mouseLoc = NSEvent.mouseLocation
-    let normX = max(0.0, min(1.0, (mouseLoc.x - screenFrame.origin.x) / max(1.0, screenFrame.width)))
-    // macOS NSEvent.mouseLocation has origin at bottom-left; normalize to top-left (0,0)
-    let normY = max(0.0, min(1.0, 1.0 - ((mouseLoc.y - screenFrame.origin.y) / max(1.0, screenFrame.height))))
-
     var hasAccess = CGPreflightScreenCaptureAccess()
     if !hasAccess && !didAutoPromptScreenCapture {
       didAutoPromptScreenCapture = true
       hasAccess = CGRequestScreenCaptureAccess()
     }
+    let grantedSnapshot = hasAccess
 
-    DispatchQueue.global(qos: .userInteractive).async {
+    desktopCaptureQueue.async { [weak self] in
+      guard let self = self else {
+        DispatchQueue.main.async { result(nil) }
+        return
+      }
       let mainDisplayId = CGMainDisplayID()
+      let displayBounds = CGDisplayBounds(mainDisplayId)
+      let mousePt = CGEvent(source: nil)?.location ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+      let normX = max(0.0, min(1.0, (mousePt.x - displayBounds.origin.x) / max(1.0, displayBounds.width)))
+      let normY = max(0.0, min(1.0, (mousePt.y - displayBounds.origin.y) / max(1.0, displayBounds.height)))
+
       var cgImage = CGDisplayCreateImage(mainDisplayId)
       if cgImage == nil {
         let tmpPath = NSTemporaryDirectory() + "lg_desk_\(ProcessInfo.processInfo.processIdentifier).jpg"
@@ -895,17 +910,13 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
         try? FileManager.default.removeItem(atPath: tmpPath)
       }
       guard let validCgImage = cgImage else {
-        DispatchQueue.main.async {
-          result(nil)
-        }
+        DispatchQueue.main.async { result(nil) }
         return
       }
       let srcW = CGFloat(validCgImage.width)
       let srcH = CGFloat(validCgImage.height)
       guard srcW > 0, srcH > 0 else {
-        DispatchQueue.main.async {
-          result(nil)
-        }
+        DispatchQueue.main.async { result(nil) }
         return
       }
       let targetMaxW = CGFloat(max(360, min(2560, maxWidth)))
@@ -913,46 +924,54 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
       let dstW = max(1, Int(srcW * scale))
       let dstH = max(1, Int(srcH * scale))
 
-      let colorSpace = CGColorSpaceCreateDeviceRGB()
-      guard let ctx = CGContext(
-        data: nil,
-        width: dstW,
-        height: dstH,
-        bitsPerComponent: 8,
-        bytesPerRow: 0,
-        space: colorSpace,
-        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-      ) else {
-        DispatchQueue.main.async {
-          result(nil)
+      let ctx: CGContext
+      if let existing = self.cachedCaptureCtx,
+         self.cachedCaptureW == dstW,
+         self.cachedCaptureH == dstH {
+        ctx = existing
+      } else {
+        guard let created = CGContext(
+          data: nil,
+          width: dstW,
+          height: dstH,
+          bitsPerComponent: 8,
+          bytesPerRow: 0,
+          space: self.cachedDeviceRgb,
+          bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else {
+          DispatchQueue.main.async { result(nil) }
+          return
         }
-        return
+        created.interpolationQuality = .medium
+        self.cachedCaptureCtx = created
+        self.cachedCaptureW = dstW
+        self.cachedCaptureH = dstH
+        ctx = created
       }
-      ctx.interpolationQuality = .low
+
+      // Use high-clarity Lanczos/Bicubic interpolation on HQ keyframes / Ultra-HD preset for razor-sharp text
+      ctx.interpolationQuality = quality >= 84 ? .high : .medium
       ctx.draw(validCgImage, in: CGRect(x: 0, y: 0, width: CGFloat(dstW), height: CGFloat(dstH)))
 
-      // Draw a high-visibility remote cursor indicator at current mouse position
+      // Subtle remote OS cursor position dot
       let cx = CGFloat(normX) * CGFloat(dstW)
       let cy = (1.0 - CGFloat(normY)) * CGFloat(dstH)
       ctx.saveGState()
       ctx.setFillColor(NSColor.systemCyan.withAlphaComponent(0.85).cgColor)
       ctx.setStrokeColor(NSColor.white.cgColor)
-      ctx.setLineWidth(2.0)
-      let cursorRect = CGRect(x: cx - 6, y: cy - 6, width: 12, height: 12)
+      ctx.setLineWidth(1.8)
+      let cursorRect = CGRect(x: cx - 5, y: cy - 5, width: 10, height: 10)
       ctx.fillEllipse(in: cursorRect)
       ctx.strokeEllipse(in: cursorRect)
       ctx.restoreGState()
 
       guard let scaledCg = ctx.makeImage() else {
-        DispatchQueue.main.async {
-          result(nil)
-        }
+        DispatchQueue.main.async { result(nil) }
         return
       }
       let compFactor = max(0.25, min(0.95, Double(quality) / 100.0))
       var jpegData: Data?
-      let mutableData = CFDataCreateMutable(nil, 0)
-      if let mData = mutableData,
+      if let mData = CFDataCreateMutable(nil, 0),
          let dest = CGImageDestinationCreateWithData(mData, "public.jpeg" as CFString, 1, nil) {
         let opts = [kCGImageDestinationLossyCompressionQuality: compFactor] as CFDictionary
         CGImageDestinationAddImage(dest, scaledCg, opts)
@@ -968,9 +987,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
         )
       }
       guard let finalJpeg = jpegData else {
-        DispatchQueue.main.async {
-          result(nil)
-        }
+        DispatchQueue.main.async { result(nil) }
         return
       }
       DispatchQueue.main.async {
@@ -980,10 +997,24 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
           "height": dstH,
           "cursorX": normX,
           "cursorY": normY,
-          "screenCaptureGranted": hasAccess
+          "screenCaptureGranted": grantedSnapshot
         ])
       }
     }
+  }
+
+  private func nextMacClickState(at pt: CGPoint) -> Int64 {
+    let now = ProcessInfo.processInfo.systemUptime
+    let maxInterval = NSEvent.doubleClickInterval
+    let dist = hypot(pt.x - lastMacLeftDownPt.x, pt.y - lastMacLeftDownPt.y)
+    if (now - lastMacLeftDownAt) <= maxInterval && dist <= 8.0 {
+      currentMacClickCount = min(3, currentMacClickCount + 1)
+    } else {
+      currentMacClickCount = 1
+    }
+    lastMacLeftDownAt = now
+    lastMacLeftDownPt = pt
+    return currentMacClickCount
   }
 
   private func injectMacDesktopMouseEvent(args: [String: Any], result: @escaping FlutterResult) {
@@ -1001,38 +1032,51 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
     )
     let src = remoteEventSource
     src?.localEventsSuppressionInterval = 0.0
-    CGAssociateMouseAndMouseCursorPosition(1)
 
+    // Post CGEvents directly to `.cghidEventTap` without calling `CGWarpMouseCursorPosition`
+    // (avoiding macOS WindowServer's 250ms hardware cursor-warp event suppression penalty!)
     switch type {
     case "move":
-      CGWarpMouseCursorPosition(pt)
       if let ev = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
         ev.post(tap: .cghidEventTap)
       }
     case "down":
-      CGWarpMouseCursorPosition(pt)
+      let clickState = nextMacClickState(at: pt)
+      if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+      }
       if let ev = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left) {
+        ev.setIntegerValueField(.mouseEventClickState, value: clickState)
         ev.post(tap: .cghidEventTap)
       }
     case "drag":
-      CGWarpMouseCursorPosition(pt)
       if let ev = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+        ev.setIntegerValueField(.mouseEventClickState, value: max(1, currentMacClickCount))
         ev.post(tap: .cghidEventTap)
       }
     case "up":
-      CGWarpMouseCursorPosition(pt)
       if let ev = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+        ev.setIntegerValueField(.mouseEventClickState, value: max(1, currentMacClickCount))
         ev.post(tap: .cghidEventTap)
       }
     case "tap":
-      CGWarpMouseCursorPosition(pt)
+      let clickState = nextMacClickState(at: pt)
+      if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+      }
       if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
          let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+        down.setIntegerValueField(.mouseEventClickState, value: clickState)
+        up.setIntegerValueField(.mouseEventClickState, value: clickState)
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
       }
     case "double_tap":
-      CGWarpMouseCursorPosition(pt)
+      lastMacLeftDownAt = 0
+      currentMacClickCount = 2
+      if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+      }
       for clickNum: Int64 in 1...2 {
         if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
            let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
@@ -1043,14 +1087,32 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
         }
       }
     case "right_click":
-      CGWarpMouseCursorPosition(pt)
+      if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+      }
       if let down = CGEvent(mouseEventSource: src, mouseType: .rightMouseDown, mouseCursorPosition: pt, mouseButton: .right),
          let up = CGEvent(mouseEventSource: src, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right) {
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
       }
+    case "right_down":
+      if let down = CGEvent(mouseEventSource: src, mouseType: .rightMouseDown, mouseCursorPosition: pt, mouseButton: .right) {
+        down.post(tap: .cghidEventTap)
+      }
+    case "right_up":
+      if let up = CGEvent(mouseEventSource: src, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right) {
+        up.post(tap: .cghidEventTap)
+      }
+    case "middle_click":
+      if let down = CGEvent(mouseEventSource: src, mouseType: .otherMouseDown, mouseCursorPosition: pt, mouseButton: .center),
+         let up = CGEvent(mouseEventSource: src, mouseType: .otherMouseUp, mouseCursorPosition: pt, mouseButton: .center) {
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+      }
     case "scroll":
-      CGWarpMouseCursorPosition(pt)
+      if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+      }
       if let scrollEv = CGEvent(
         scrollWheelEvent2Source: src,
         units: .pixel,

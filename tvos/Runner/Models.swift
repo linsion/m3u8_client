@@ -822,13 +822,126 @@ struct TvFileEntry: Codable, Identifiable, Hashable {
     return "FILE"
   }
 
+  var isOnlineMusicTrack: Bool {
+    mountId.hasPrefix("online_") || rawDownloadUrl.hasPrefix("online://")
+  }
+
+  var isLiveRadioStream: Bool {
+    mountId == "online_radiobrowser" || mountId == "online_somafm" || path.hasPrefix("live::")
+  }
+
   var formattedSize: String {
     if isDir { return "文件夹" }
-    if size <= 0 { return "--" }
+    if size <= 0 {
+      if isLiveRadioStream { return "LIVE 电台" }
+      if isOnlineMusicTrack { return "在线直连" }
+      return "--"
+    }
     if size < 1024 { return "\(size) B" }
     if size < 1024 * 1024 { return String(format: "%.1f KB", Double(size) / 1024.0) }
     if size < 1024 * 1024 * 1024 { return String(format: "%.1f MB", Double(size) / (1024.0 * 1024.0)) }
     return String(format: "%.2f GB", Double(size) / (1024.0 * 1024.0 * 1024.0))
+  }
+}
+
+enum TvOpenMusicSourceProtocol: String, Codable, CaseIterable, Hashable {
+  case gdStudio = "gdstudio"
+  case metingChart = "meting_chart"
+  case radioBrowser = "radio_browser"
+  case somaFm = "somafm"
+  case internetArchive = "internet_archive"
+  case hearThis = "hearthis"
+  case customMeting = "custom_meting"
+  case openSubsonic = "opensubsonic"
+  case customPlaylistUrl = "custom_m3u"
+
+  var label: String {
+    switch self {
+    case .gdStudio: return "GD / Meting 聚合"
+    case .metingChart: return "Meting 开放榜单"
+    case .radioBrowser: return "Radio Browser 开源电台"
+    case .somaFm: return "SomaFM 无广告电台"
+    case .internetArchive: return "Archive.org 开源无损馆"
+    case .hearThis: return "HearThis 独立音乐社区"
+    case .customMeting: return "自建 Meting-API"
+    case .openSubsonic: return "Navidrome / OpenSubsonic"
+    case .customPlaylistUrl: return "开源 M3U / JSON 歌单"
+    }
+  }
+}
+
+struct TvOpenMusicCategory: Codable, Identifiable, Hashable {
+  let id: String
+  let label: String
+}
+
+struct TvOpenMusicSourceConfig: Codable, Identifiable, Hashable {
+  let id: String
+  var name: String
+  var subtitle: String
+  var badge: String
+  var sourceProtocol: TvOpenMusicSourceProtocol
+  var baseUrl: String = ""
+  var serverParam: String = ""
+  var username: String = ""
+  var password: String = ""
+  var isBuiltIn: Bool = true
+  var supportsSearch: Bool = true
+  var isLiveRadio: Bool = false
+  var categories: [TvOpenMusicCategory] = []
+
+  static func fromCustomDict(_ dict: [String: Any]) -> TvOpenMusicSourceConfig {
+    let rawProto = (dict["protocol"] as? String) ?? "custom_meting"
+    let proto = TvOpenMusicSourceProtocol(rawValue: rawProto) ?? .customMeting
+    let rawId = ((dict["id"] as? String) ?? UUID().uuidString).trimmingCharacters(in: .whitespacesAndNewlines)
+    let safeId = rawId.hasPrefix("online_") ? rawId : "online_\(rawId)"
+    let cats: [TvOpenMusicCategory]
+    switch proto {
+    case .openSubsonic:
+      cats = [
+        TvOpenMusicCategory(id: "random", label: "🎲 随机推荐"),
+        TvOpenMusicCategory(id: "newest", label: "✨ 最新入库"),
+        TvOpenMusicCategory(id: "frequent", label: "🔥 常听热门")
+      ]
+    case .customMeting:
+      cats = [
+        TvOpenMusicCategory(id: "周杰伦", label: "周杰伦"),
+        TvOpenMusicCategory(id: "陈奕迅", label: "陈奕迅"),
+        TvOpenMusicCategory(id: "热门华语", label: "热门华语"),
+        TvOpenMusicCategory(id: "纯音乐", label: "纯音乐")
+      ]
+    default:
+      cats = [TvOpenMusicCategory(id: "all", label: "全部曲目")]
+    }
+    return TvOpenMusicSourceConfig(
+      id: safeId,
+      name: ((dict["name"] as? String) ?? proto.label).isEmpty ? proto.label : ((dict["name"] as? String) ?? proto.label),
+      subtitle: (dict["subtitle"] as? String) ?? proto.label,
+      badge: (dict["badge"] as? String) ?? "自定义",
+      sourceProtocol: proto,
+      baseUrl: ((dict["base_url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+      serverParam: ((dict["server_param"] as? String) ?? "netease").trimmingCharacters(in: .whitespacesAndNewlines),
+      username: ((dict["username"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+      password: (dict["password"] as? String) ?? "",
+      isBuiltIn: false,
+      supportsSearch: proto != .customPlaylistUrl,
+      isLiveRadio: false,
+      categories: cats
+    )
+  }
+
+  func toCustomDict() -> [String: Any] {
+    [
+      "id": id,
+      "name": name,
+      "subtitle": subtitle,
+      "badge": badge,
+      "protocol": sourceProtocol.rawValue,
+      "base_url": baseUrl,
+      "server_param": serverParam,
+      "username": username,
+      "password": password
+    ]
   }
 }
 
@@ -1855,6 +1968,7 @@ struct TvPeerDeviceNode: Identifiable, Hashable {
   var platform: String
   var host: String
   var port: Int
+  var scheme: String = "http"
   var version: String
   var activeRoute: String
   var nowPlaying: String
@@ -1863,7 +1977,20 @@ struct TvPeerDeviceNode: Identifiable, Hashable {
   var lastSeenAt: Date
 
   var id: String { deviceId }
-  var baseUrl: String { "http://\(host):\(port)" }
+  var formattedHost: String {
+    let clean = host.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "")
+    return clean.contains(":") ? "[\(clean)]" : clean
+  }
+  var baseUrl: String {
+    let omitPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+    return omitPort ? "\(scheme)://\(formattedHost)" : "\(scheme)://\(formattedHost):\(port)"
+  }
+  var connectionModeLabel: String {
+    if viaRelay { return "跨网云端互通" }
+    if host.contains(":") { return "跨网 IPv6 直连" }
+    if scheme == "https" { return "跨网公网直连" }
+    return "局域网直连"
+  }
   var isOnline: Bool { Date().timeIntervalSince(lastSeenAt) < 60 }
 
   var platformIconName: String {
