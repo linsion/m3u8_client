@@ -37,28 +37,36 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
   bool _isDesktopFullscreen = false;
   bool _isLandscapeLocked = false;
   bool _isMobileHeaderCollapsed = false;
+  bool _isDesktopSidebarCollapsed = false;
+  bool _isBottomDockCollapsed = false;
+  bool _isImmersiveWorkspace = false;
   bool _showFloatingKeyboardBar = false;
   String _captureMode =
       'desktop'; // Default to full system desktop ('desktop', 'auto', 'app')
   String _activeRemoteMode = 'desktop';
+  int _selectedDisplayIndex = -1; // -1: all monitors, 0..N-1: specific monitor
+  int _remoteDisplayCount = 1;
   int _streamFps = 30;
   int _streamMaxWidth = 1920;
   int _streamQuality = 78;
   bool _autoSharpenStill = true;
   bool _autoMinimizeRemoteApp = true;
 
-  // Windows-Remote-Desktop Style Input & Zoom State
-  // 'trackpad' = Windows RDP Virtual Trackpad Pointer (best for mobile phones & TV)
-  // 'direct' = Direct Touch (tap where you touch, pinch to zoom)
+  // Windows-Remote-Desktop & RustDesk Style Input & Zoom State
+  // 'trackpad' = Ballistic Virtual Trackpad Pointer (best for mobile phones & TV)
+  // 'direct' = Direct Touch / Hardware Mouse (1:1 precision)
   String _touchInputMode = 'trackpad';
   final String _pointerTool =
       'tap'; // 'tap', 'double_tap', 'right_click', 'drag'
   bool _isDragLocked =
       false; // Hold left mouse button down for window dragging / text selection
   bool _isDirectDragging = false;
+  bool _isTapHoldDragging = false;
   bool _isHardwareMouseDown = false;
   int _lastTouchTapAtMs = 0;
   Offset _lastTouchTapLocalPos = Offset.zero;
+  double _panZoomBaseScale = 1.0;
+  double _scaleGestureStartZoom = 1.0;
   double _virtualCursorNx = 0.5;
   double _virtualCursorNy = 0.5;
   final ValueNotifier<Offset> _cursorPosNotifier = ValueNotifier<Offset>(
@@ -254,6 +262,10 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     final changed = _selectedPeerId != peer.deviceId;
     setState(() {
       _selectedPeerId = peer.deviceId;
+      if (changed) {
+        _selectedDisplayIndex = -1;
+        _remoteDisplayCount = 1;
+      }
     });
     if (changed) {
       if (_isStreamingDesktop) {
@@ -421,6 +433,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     required String nextMode,
     required int nextW,
     required int nextH,
+    int? nextDisplayCount,
     int? ackSeq,
     WebSocket? ackWs,
   }) {
@@ -443,12 +456,17 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
       _streamStatsNotifier.value = (fps: fps, rttMs: _latestMeasuredRttMs);
     }
 
+    final resolvedDispCount =
+        nextDisplayCount != null && nextDisplayCount > 0
+            ? nextDisplayCount
+            : _remoteDisplayCount;
     final wasNull = _latestFrameBytes == null;
     final metaChanged =
         wasNull ||
         _activeRemoteMode != nextMode ||
         _remoteScreenWidth != nextW ||
         _remoteScreenHeight != nextH ||
+        _remoteDisplayCount != resolvedDispCount ||
         _desktopError != null;
     _latestFrameBytes = bytes;
     _frameBytesNotifier.value = bytes;
@@ -458,6 +476,10 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         _activeRemoteMode = nextMode;
         _remoteScreenWidth = nextW;
         _remoteScreenHeight = nextH;
+        _remoteDisplayCount = resolvedDispCount;
+        if (_selectedDisplayIndex >= resolvedDispCount) {
+          _selectedDisplayIndex = -1;
+        }
         _desktopError = null;
       });
     }
@@ -535,6 +557,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
           'maxWidth': _streamMaxWidth,
           'quality': _streamQuality,
           'fps': _streamFps,
+          'displayIndex': _selectedDisplayIndex,
           'binaryFrames': true,
           'supportsAck': true,
           'autoSharpen': _autoSharpenStill,
@@ -567,6 +590,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                 nextMode: decoded.mode,
                 nextW: decoded.width,
                 nextH: decoded.height,
+                nextDisplayCount: decoded.displayCount,
                 ackSeq: decoded.seq,
                 ackWs: ws,
               );
@@ -600,12 +624,16 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                       int.tryParse((map['width'] ?? 1280).toString()) ?? 1280;
                   final nextH =
                       int.tryParse((map['height'] ?? 720).toString()) ?? 720;
+                  final nextDispCnt = int.tryParse(
+                    (map['displayCount'] ?? '').toString(),
+                  );
                   final seq = int.tryParse((map['seq'] ?? '').toString());
                   _onIncomingEncodedScreenFrame(
                     bytes: bytes,
                     nextMode: nextMode,
                     nextW: nextW,
                     nextH: nextH,
+                    nextDisplayCount: nextDispCnt,
                     ackSeq: seq,
                     ackWs: ws,
                   );
@@ -654,8 +682,20 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
       maxWidth: _streamMaxWidth,
       quality: _streamQuality,
       fps: _streamFps,
+      displayIndex: _selectedDisplayIndex,
       autoSharpen: _autoSharpenStill,
       minimizeApp: _captureMode == 'desktop' && _autoMinimizeRemoteApp,
+      onDisplayMetadata: (displayCount, _) {
+        if (!mounted || !_isStreamingDesktop) return;
+        if (displayCount > 0 && displayCount != _remoteDisplayCount) {
+          setState(() {
+            _remoteDisplayCount = displayCount;
+            if (_selectedDisplayIndex >= displayCount) {
+              _selectedDisplayIndex = -1;
+            }
+          });
+        }
+      },
       onFrame: (frame) {
         if (!mounted || !_isStreamingDesktop) return;
         final routeLabel =
@@ -719,6 +759,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         mode: _captureMode,
         maxWidth: _streamMaxWidth,
         quality: _streamQuality,
+        displayIndex: _selectedDisplayIndex,
       );
       if (!mounted || !_isStreamingDesktop) return;
       if (frame != null) {
@@ -763,6 +804,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     _isStreamingDesktop = false;
     _isDragLocked = false;
     _isDirectDragging = false;
+    _isTapHoldDragging = false;
     _isHardwareMouseDown = false;
     if (notify && mounted) {
       setState(() {});
@@ -779,6 +821,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
           'maxWidth': _streamMaxWidth,
           'quality': _streamQuality,
           'fps': _streamFps,
+          'displayIndex': _selectedDisplayIndex,
           'binaryFrames': true,
           'supportsAck': true,
           'autoSharpen': _autoSharpenStill,
@@ -786,6 +829,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         }),
       );
     } else if (_activeCrossNetStream != null) {
+      _activeCrossNetStream!.updateDisplayIndex?.call(_selectedDisplayIndex);
       _activeCrossNetStream!.updateParams(
         mode: _captureMode,
         maxWidth: _streamMaxWidth,
@@ -1697,24 +1741,29 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
 
     final screenWidth = MediaQuery.sizeOf(context).width;
     final isWide = screenWidth >= 900;
-    final hideMobileTopBars =
-        !isWide && _workspaceTabIndex == 0 && _isMobileHeaderCollapsed;
+    final isImmersiveRdp = _workspaceTabIndex == 0 && _isImmersiveWorkspace;
+    final hideTopBars =
+        isImmersiveRdp ||
+        (!isWide && _workspaceTabIndex == 0 && _isMobileHeaderCollapsed);
+    final showDesktopSidebar =
+        isWide && !_isDesktopSidebarCollapsed && !isImmersiveRdp;
 
     return Scaffold(
       backgroundColor: VideoPlatformTheme.bgPrimary,
       body: Column(
         children: [
-          if (!hideMobileTopBars) _buildTopIdentityBar(isWide: isWide),
-          if (!isWide && !hideMobileTopBars) _buildMobilePeerHorizontalStrip(),
+          if (!hideTopBars) _buildTopIdentityBar(isWide: isWide),
+          if (!isWide && !hideTopBars) _buildMobilePeerHorizontalStrip(),
           Expanded(
             child: Row(
               children: [
-                if (isWide)
+                if (showDesktopSidebar)
                   SizedBox(width: 280, child: _buildDesktopPeersSidebar()),
                 Expanded(
                   child: Column(
                     children: [
-                      _buildWorkspaceTabBar(isWide: isWide),
+                      if (!isImmersiveRdp)
+                        _buildWorkspaceTabBar(isWide: isWide),
                       Expanded(child: _buildActiveWorkspacePane()),
                     ],
                   ),
@@ -2331,6 +2380,24 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
       ),
       child: Row(
         children: [
+          if (isWide)
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip:
+                  _isDesktopSidebarCollapsed ? '展开左侧设备列表' : '收起左侧设备列表以放大画面',
+              onPressed: () {
+                setState(() {
+                  _isDesktopSidebarCollapsed = !_isDesktopSidebarCollapsed;
+                });
+              },
+              icon: Icon(
+                _isDesktopSidebarCollapsed
+                    ? Icons.menu_open_rounded
+                    : Icons.view_sidebar_outlined,
+                size: 18,
+                color: VideoPlatformTheme.accent,
+              ),
+            ),
           if (!isWide && _workspaceTabIndex == 0)
             IconButton(
               visualDensity: VisualDensity.compact,
@@ -2560,6 +2627,29 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                         ),
                       ),
                       const SizedBox(width: 6),
+                      FilterChip(
+                        visualDensity: VisualDensity.compact,
+                        showCheckmark: false,
+                        selected: _isImmersiveWorkspace,
+                        tooltip: '隐藏左侧设备栏、顶栏与底部虚拟按键坞，在窗口内获得 ~93% 纯净大屏体验',
+                        avatar: Icon(
+                          _isImmersiveWorkspace
+                              ? Icons.fullscreen_exit_rounded
+                              : Icons.aspect_ratio_rounded,
+                          size: 14,
+                        ),
+                        label: Text(
+                          _isImmersiveWorkspace ? '退出沉浸' : '沉浸宽屏',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        onSelected: (v) {
+                          setState(() => _isImmersiveWorkspace = v);
+                        },
+                      ),
+                      const SizedBox(width: 6),
 
                       // One-tap Show OS Desktop / Minimize Remote App Window button
                       OutlinedButton.icon(
@@ -2717,6 +2807,52 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                           },
                         ),
                       ),
+                      if (_captureMode == 'desktop') ...[
+                        const SizedBox(width: 8),
+                        DropdownButtonHideUnderline(
+                          child: DropdownButton<int>(
+                            key: const ValueKey('rdp_display_selector'),
+                            value:
+                                _selectedDisplayIndex < _remoteDisplayCount
+                                    ? _selectedDisplayIndex
+                                    : -1,
+                            isDense: true,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: VideoPlatformTheme.accent,
+                            ),
+                            items: [
+                              DropdownMenuItem<int>(
+                                value: -1,
+                                child: Text(
+                                  _remoteDisplayCount > 1
+                                      ? '🖵 全部屏幕 ($_remoteDisplayCount屏全景)'
+                                      : '🖵 全部屏幕桌面',
+                                ),
+                              ),
+                              for (
+                                int di = 0;
+                                di < max(1, _remoteDisplayCount);
+                                di++
+                              )
+                                DropdownMenuItem<int>(
+                                  value: di,
+                                  child: Text(
+                                    di == 0
+                                        ? '🖥️ 屏幕 1 (主屏)'
+                                        : '🖥️ 屏幕 ${di + 1}',
+                                  ),
+                                ),
+                            ],
+                            onChanged: (v) {
+                              if (v == null) return;
+                              setState(() => _selectedDisplayIndex = v);
+                              _updateStreamParams();
+                            },
+                          ),
+                        ),
+                      ],
                       const SizedBox(width: 8),
                       DropdownButtonHideUnderline(
                         child: DropdownButton<int>(
@@ -2727,6 +2863,10 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                             color: VideoPlatformTheme.textPrimary,
                           ),
                           items: const [
+                            DropdownMenuItem(
+                              value: 3840,
+                              child: Text('3840P 4K原画'),
+                            ),
                             DropdownMenuItem(
                               value: 2560,
                               child: Text('2560P 2K超清'),
@@ -2841,6 +2981,24 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                 : null,
                         icon: const Icon(Icons.camera_alt_outlined, size: 17),
                       ),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        tooltip:
+                            _isBottomDockCollapsed
+                                ? '展开底部虚拟鼠标与快捷键坞'
+                                : '收起底部工具坞',
+                        onPressed: () {
+                          setState(() {
+                            _isBottomDockCollapsed = !_isBottomDockCollapsed;
+                          });
+                        },
+                        icon: Icon(
+                          _isBottomDockCollapsed
+                              ? Icons.dock_rounded
+                              : Icons.keyboard_hide_outlined,
+                          size: 17,
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -2858,8 +3016,10 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
           ),
         ),
 
-        // Bottom Windows-RDP Mouse & System Shortcut Dock
-        _buildBottomRdpControlDock(peer),
+        // Bottom Windows-RDP Mouse & System Shortcut Dock (auto-hidden in Immersive Mode unless keyboard bar is active)
+        if ((!_isImmersiveWorkspace && !_isBottomDockCollapsed) ||
+            _showFloatingKeyboardBar)
+          _buildBottomRdpControlDock(peer),
       ],
     );
   }
@@ -3410,10 +3570,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                         return RawImage(
                           image: uiImg,
                           fit: BoxFit.fill,
-                          filterQuality:
-                              _currentZoomScale > 1.15
-                                  ? FilterQuality.high
-                                  : FilterQuality.medium,
+                          filterQuality: FilterQuality.high,
                         );
                       }
                       return ValueListenableBuilder<Uint8List?>(
@@ -3427,6 +3584,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                             activeBytes,
                             gaplessPlayback: true,
                             fit: BoxFit.fill,
+                            filterQuality: FilterQuality.high,
                           );
                         },
                       );
@@ -3452,7 +3610,9 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                 size: const Size(28, 28),
                                 painter: _RdpVirtualCursorPainter(
                                   isDragLocked:
-                                      _isDragLocked || _isDirectDragging,
+                                      _isDragLocked ||
+                                      _isDirectDragging ||
+                                      _isTapHoldDragging,
                                 ),
                               ),
                             ),
@@ -3591,14 +3751,45 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                           );
                         }
                       },
+                      onPointerPanZoomStart: (_) {
+                        _panZoomBaseScale = _currentZoomScale;
+                      },
+                      onPointerPanZoomUpdate: (event) {
+                        // MacBook Trackpad & Windows Precision Touchpad 2-finger gesture support:
+                        // Pinch zooms the local viewport; 2-finger pan scrolls the remote desktop smoothly!
+                        if ((event.scale - 1.0).abs() > 0.035) {
+                          final nextScale = (_panZoomBaseScale * event.scale)
+                              .clamp(1.0, 6.0);
+                          _setDesktopZoom(
+                            nextScale,
+                            focalNormalized:
+                                isTrackpad
+                                    ? Offset(_virtualCursorNx, _virtualCursorNy)
+                                    : sceneToNormalized(event.localPosition),
+                            viewportSize: canvasSize,
+                          );
+                        } else if (event.panDelta != Offset.zero) {
+                          final norm =
+                              isTrackpad
+                                  ? Offset(_virtualCursorNx, _virtualCursorNy)
+                                  : sceneToNormalized(event.localPosition);
+                          _sendRemotePointer(
+                            type: 'scroll',
+                            nx: norm.dx,
+                            ny: norm.dy,
+                            deltaX: event.panDelta.dx,
+                            deltaY: event.panDelta.dy,
+                          );
+                        }
+                      },
                       child: GestureDetector(
                         behavior: HitTestBehavior.opaque,
                         // Exclude hardware mouse from GestureDetector so real mouse clicks/drags have 0ms delay!
+                        // Exclude trackpad from GestureDetector so MacBook/Windows trackpad 2-finger pan goes to onPointerPanZoomUpdate!
                         supportedDevices: const {
                           PointerDeviceKind.touch,
                           PointerDeviceKind.stylus,
                           PointerDeviceKind.invertedStylus,
-                          PointerDeviceKind.trackpad,
                           PointerDeviceKind.unknown,
                         },
                         onTapUp: (details) {
@@ -3667,7 +3858,25 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                         },
                         onScaleStart: (details) {
                           _lastTrackpadPanLocal = details.localFocalPoint;
-                          if (!isTrackpad &&
+                          _scaleGestureStartZoom = _currentZoomScale;
+                          final nowMs = DateTime.now().millisecondsSinceEpoch;
+                          if (isTrackpad &&
+                              details.pointerCount == 1 &&
+                              !_isDragLocked &&
+                              (nowMs - _lastTouchTapAtMs) <= 320 &&
+                              (details.localFocalPoint - _lastTouchTapLocalPos)
+                                      .distance <=
+                                  36.0) {
+                            // One-handed Double-Tap & Hold Drag (MacBook / Microsoft RD Client style)
+                            _isTapHoldDragging = true;
+                            _lastTouchTapAtMs = 0;
+                            HapticFeedback.selectionClick();
+                            _sendRemotePointer(
+                              type: 'down',
+                              nx: _virtualCursorNx,
+                              ny: _virtualCursorNy,
+                            );
+                          } else if (!isTrackpad &&
                               allowDirectRemoteDrag &&
                               details.pointerCount == 1) {
                             _isDirectDragging = true;
@@ -3682,43 +3891,61 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                           }
                         },
                         onScaleUpdate: (details) {
+                          final prev =
+                              _lastTrackpadPanLocal ?? details.localFocalPoint;
+                          final delta = details.localFocalPoint - prev;
+                          _lastTrackpadPanLocal = details.localFocalPoint;
+
                           if (details.pointerCount >= 2) {
-                            // Two-finger pinch zoom in both Trackpad & Direct modes!
-                            if (_isDirectDragging) {
+                            if (_isDirectDragging || _isTapHoldDragging) {
                               _isDirectDragging = false;
+                              _isTapHoldDragging = false;
                               _sendRemotePointer(
                                 type: 'up',
                                 nx: _virtualCursorNx,
                                 ny: _virtualCursorNy,
                               );
                             }
-                            final nextScale = (_currentZoomScale *
-                                    details.scale.clamp(0.92, 1.08))
-                                .clamp(1.0, 6.0);
-                            _setDesktopZoom(
-                              nextScale,
-                              focalNormalized: Offset(
-                                _virtualCursorNx,
-                                _virtualCursorNy,
-                              ),
-                              viewportSize: canvasSize,
-                            );
+                            // Distinguish 2-finger parallel scroll vs 2-finger pinch zoom (RustDesk / noVNC mobile UX)
+                            if ((details.scale - 1.0).abs() < 0.055) {
+                              if (delta != Offset.zero) {
+                                _sendRemotePointer(
+                                  type: 'scroll',
+                                  nx: _virtualCursorNx,
+                                  ny: _virtualCursorNy,
+                                  deltaX: delta.dx * 1.8,
+                                  deltaY: delta.dy * 1.8,
+                                );
+                              }
+                            } else {
+                              final nextScale = (_scaleGestureStartZoom *
+                                      details.scale)
+                                  .clamp(1.0, 6.0);
+                              _setDesktopZoom(
+                                nextScale,
+                                focalNormalized: Offset(
+                                  _virtualCursorNx,
+                                  _virtualCursorNy,
+                                ),
+                                viewportSize: canvasSize,
+                              );
+                            }
                             return;
                           }
-                          final prev =
-                              _lastTrackpadPanLocal ?? details.localFocalPoint;
-                          final delta = details.localFocalPoint - prev;
-                          _lastTrackpadPanLocal = details.localFocalPoint;
 
                           if (isTrackpad) {
-                            // Single-finger trackpad slide: move virtual mouse cursor smoothly!
+                            // Ballistic velocity-accelerated trackpad pointer:
+                            // sub-pixel accuracy when slow, effortless full-screen traversal when fast!
                             final effScale = max(1.0, _currentZoomScale * 0.65);
+                            final ballisticGain =
+                                _trackpadSensitivity *
+                                (0.82 + min(1.95, delta.distance * 0.085));
                             final dnx =
                                 (delta.dx / canvasSize.width) *
-                                (_trackpadSensitivity / effScale);
+                                (ballisticGain / effScale);
                             final dny =
                                 (delta.dy / canvasSize.height) *
-                                (_trackpadSensitivity / effScale);
+                                (ballisticGain / effScale);
                             final nextNx = (_virtualCursorNx + dnx).clamp(
                               0.0,
                               1.0,
@@ -3730,7 +3957,10 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                             _updateLocalVirtualCursor(nextNx, nextNy);
                             _autoPanZoomedViewportToFollowCursor(canvasSize);
                             _sendRemotePointer(
-                              type: _isDragLocked ? 'drag' : 'move',
+                              type:
+                                  (_isDragLocked || _isTapHoldDragging)
+                                      ? 'drag'
+                                      : 'move',
                               nx: nextNx,
                               ny: nextNy,
                               deltaX: delta.dx,
@@ -3750,8 +3980,9 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                           }
                         },
                         onScaleEnd: (details) {
-                          if (_isDirectDragging) {
+                          if (_isDirectDragging || _isTapHoldDragging) {
                             _isDirectDragging = false;
+                            _isTapHoldDragging = false;
                             _sendRemotePointer(
                               type: 'up',
                               nx: _virtualCursorNx,
@@ -3799,8 +4030,16 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                 _activeStreamRouteLabel.isNotEmpty
                                     ? _activeStreamRouteLabel
                                     : peer.connectionModeLabel;
+                            final dispTag =
+                                _activeRemoteMode == 'desktop'
+                                    ? (_selectedDisplayIndex < 0
+                                        ? (_remoteDisplayCount > 1
+                                            ? '全部$_remoteDisplayCount屏全景'
+                                            : '全系统桌面')
+                                        : '屏幕 ${_selectedDisplayIndex + 1}/$_remoteDisplayCount')
+                                    : '应用窗口';
                             return Text(
-                              '${peer.deviceName} [$routeTag] · ${_activeRemoteMode == 'desktop' ? '全系统桌面' : '应用窗口'} (${_remoteScreenWidth}x$_remoteScreenHeight)$fpsPart$rttPart · ${_currentZoomScale.toStringAsFixed(1)}x · ${isTrackpad ? "触控板鼠标" : "直连键鼠"}',
+                              '${peer.deviceName} [$routeTag] · $dispTag (${_remoteScreenWidth}x$_remoteScreenHeight)$fpsPart$rttPart · ${_currentZoomScale.toStringAsFixed(1)}x · ${isTrackpad ? "触控板鼠标" : "直连键鼠"}',
                               style: const TextStyle(
                                 fontSize: 10.5,
                                 color: Colors.white,
@@ -3812,6 +4051,76 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                       ),
                     ),
                   ),
+
+                  // Floating Multi-Monitor Quick Switcher Pill at bottom-left when remote host has 2+ displays (RustDesk style)
+                  if (_activeRemoteMode == 'desktop' && _remoteDisplayCount > 1)
+                    Positioned(
+                      left: 8,
+                      bottom: 8,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.75),
+                          borderRadius: BorderRadius.circular(18),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.22),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            for (
+                              int di = -1;
+                              di < min(_remoteDisplayCount, 6);
+                              di++
+                            )
+                              Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 2,
+                                ),
+                                child: InkWell(
+                                  key: ValueKey('quick_disp_$di'),
+                                  borderRadius: BorderRadius.circular(12),
+                                  onTap: () {
+                                    if (_selectedDisplayIndex == di) return;
+                                    setState(() => _selectedDisplayIndex = di);
+                                    _updateStreamParams();
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color:
+                                          _selectedDisplayIndex == di
+                                              ? VideoPlatformTheme.accent
+                                              : Colors.transparent,
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: Text(
+                                      di < 0
+                                          ? '全部($_remoteDisplayCount)'
+                                          : '屏${di + 1}',
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w800,
+                                        color:
+                                            _selectedDisplayIndex == di
+                                                ? Colors.black
+                                                : Colors.white,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
 
                   // Floating Zoom In / Zoom Out / Reset buttons on the right edge
                   Positioned(

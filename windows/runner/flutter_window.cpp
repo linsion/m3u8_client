@@ -4,6 +4,8 @@
 using std::max;
 using std::min;
 #include <commdlg.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
 #include <flutter/standard_method_codec.h>
 #include <objidl.h>
 #include <gdiplus.h>
@@ -11,9 +13,12 @@ using std::min;
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <wrl/client.h>
 
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
 
 #include <atomic>
 #include <cctype>
@@ -48,6 +53,8 @@ struct DesktopCaptureResultPayload {
   int height = 720;
   double cursor_x = 0.5;
   double cursor_y = 0.5;
+  int display_count = 1;
+  int display_index = -1;
 };
 
 using WinPtyHandle = void*;
@@ -622,94 +629,518 @@ bool GetJpegEncoderClsid(CLSID* out_clsid) {
   return false;
 }
 
+void EnsureThreadPerMonitorDpiAware() {
+  using PFN_SetThreadDpiAwarenessContext = HANDLE(WINAPI*)(HANDLE);
+  static PFN_SetThreadDpiAwarenessContext fn = []() -> PFN_SetThreadDpiAwarenessContext {
+    HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+    if (!user32) {
+      return nullptr;
+    }
+    return reinterpret_cast<PFN_SetThreadDpiAwarenessContext>(
+        ::GetProcAddress(user32, "SetThreadDpiAwarenessContext"));
+  }();
+  if (fn) {
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4, PER_MONITOR_AWARE = -3
+    if (!fn(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)))) {
+      fn(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-3)));
+    }
+  }
+}
+
+struct WinMonitorEntry {
+  RECT rect = {0, 0, 0, 0};
+  bool is_primary = false;
+};
+
+BOOL CALLBACK EnumWinMonitorsProc(HMONITOR hmon,
+                                  HDC /*hdc*/,
+                                  LPRECT /*lprc*/,
+                                  LPARAM lparam) {
+  auto* list = reinterpret_cast<std::vector<WinMonitorEntry>*>(lparam);
+  if (!list) {
+    return FALSE;
+  }
+  MONITORINFO mi = {};
+  mi.cbSize = sizeof(mi);
+  if (::GetMonitorInfoW(hmon, &mi)) {
+    if (mi.rcMonitor.right > mi.rcMonitor.left &&
+        mi.rcMonitor.bottom > mi.rcMonitor.top) {
+      WinMonitorEntry entry;
+      entry.rect = mi.rcMonitor;
+      entry.is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+      list->push_back(entry);
+    }
+  }
+  return TRUE;
+}
+
+std::vector<WinMonitorEntry> EnumerateWinMonitors() {
+  std::vector<WinMonitorEntry> list;
+  ::EnumDisplayMonitors(nullptr, nullptr, EnumWinMonitorsProc,
+                        reinterpret_cast<LPARAM>(&list));
+  std::sort(list.begin(), list.end(),
+            [](const WinMonitorEntry& a, const WinMonitorEntry& b) {
+              if (a.is_primary != b.is_primary) {
+                return a.is_primary > b.is_primary;
+              }
+              if (a.rect.left != b.rect.left) {
+                return a.rect.left < b.rect.left;
+              }
+              return a.rect.top < b.rect.top;
+            });
+  return list;
+}
+
+RECT GetVirtualScreenRectFallback() {
+  int vx = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
+  int vy = ::GetSystemMetrics(SM_YVIRTUALSCREEN);
+  int vw = ::GetSystemMetrics(SM_CXVIRTUALSCREEN);
+  int vh = ::GetSystemMetrics(SM_CYVIRTUALSCREEN);
+  if (vw <= 0 || vh <= 0) {
+    vx = 0;
+    vy = 0;
+    vw = max(1, ::GetSystemMetrics(SM_CXSCREEN));
+    vh = max(1, ::GetSystemMetrics(SM_CYSCREEN));
+  }
+  RECT r = {vx, vy, vx + vw, vy + vh};
+  return r;
+}
+
+std::mutex g_active_capture_rect_mutex;
+RECT g_active_capture_rect = {0, 0, 0, 0};
+
+void SetActiveWinCaptureRect(const RECT& r) {
+  std::lock_guard<std::mutex> lock(g_active_capture_rect_mutex);
+  g_active_capture_rect = r;
+}
+
+RECT GetActiveWinCaptureRect() {
+  std::lock_guard<std::mutex> lock(g_active_capture_rect_mutex);
+  if (g_active_capture_rect.right > g_active_capture_rect.left &&
+      g_active_capture_rect.bottom > g_active_capture_rect.top) {
+    return g_active_capture_rect;
+  }
+  return GetVirtualScreenRectFallback();
+}
+
+// Persistent DXGI Desktop Duplication helper (RustDesk / OBS fast path)
+class WinDxgiDesktopDuplicator {
+ public:
+  bool CaptureMonitorBgra(const RECT& target_rect,
+                          std::vector<uint8_t>* out_bgra,
+                          int* out_w,
+                          int* out_h) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!EnsureInitializedForRect(target_rect)) {
+      return false;
+    }
+    if (!duplication_ || !device_ || !context_) {
+      return false;
+    }
+
+    DXGI_OUTDUPL_FRAME_INFO frame_info = {};
+    Microsoft::WRL::ComPtr<IDXGIResource> desktop_resource;
+    HRESULT hr = duplication_->AcquireNextFrame(
+        has_cached_frame_ ? 4 : 32, &frame_info, &desktop_resource);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+      if (has_cached_frame_ && !cached_bgra_.empty() && cached_w_ > 0 &&
+          cached_h_ > 0) {
+        *out_bgra = cached_bgra_;
+        *out_w = cached_w_;
+        *out_h = cached_h_;
+        return true;
+      }
+      return false;
+    }
+    if (FAILED(hr) || !desktop_resource) {
+      ResetLocked();
+      return false;
+    }
+
+    bool copied_ok = false;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> gpu_tex;
+    if (SUCCEEDED(desktop_resource.As(&gpu_tex)) && gpu_tex) {
+      D3D11_TEXTURE2D_DESC desc = {};
+      gpu_tex->GetDesc(&desc);
+      if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && desc.Width > 0 &&
+          desc.Height > 0) {
+        if (!staging_tex_ || staging_w_ != static_cast<int>(desc.Width) ||
+            staging_h_ != static_cast<int>(desc.Height)) {
+          staging_tex_.Reset();
+          D3D11_TEXTURE2D_DESC st_desc = desc;
+          st_desc.Usage = D3D11_USAGE_STAGING;
+          st_desc.BindFlags = 0;
+          st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+          st_desc.MiscFlags = 0;
+          if (SUCCEEDED(
+                  device_->CreateTexture2D(&st_desc, nullptr, &staging_tex_))) {
+            staging_w_ = static_cast<int>(desc.Width);
+            staging_h_ = static_cast<int>(desc.Height);
+          }
+        }
+        if (staging_tex_) {
+          context_->CopyResource(staging_tex_.Get(), gpu_tex.Get());
+          D3D11_MAPPED_SUBRESOURCE mapped = {};
+          if (SUCCEEDED(context_->Map(staging_tex_.Get(), 0, D3D11_MAP_READ, 0,
+                                      &mapped)) &&
+              mapped.pData) {
+            const size_t row_bytes = static_cast<size_t>(staging_w_) * 4;
+            cached_bgra_.resize(row_bytes * static_cast<size_t>(staging_h_));
+            const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
+            for (int y = 0; y < staging_h_; ++y) {
+              std::memcpy(
+                  cached_bgra_.data() + static_cast<size_t>(y) * row_bytes,
+                  src_base + static_cast<size_t>(y) * mapped.RowPitch,
+                  row_bytes);
+            }
+            context_->Unmap(staging_tex_.Get(), 0);
+            cached_w_ = staging_w_;
+            cached_h_ = staging_h_;
+            has_cached_frame_ = true;
+            copied_ok = true;
+          }
+        }
+      }
+    }
+
+    duplication_->ReleaseFrame();
+    if (!copied_ok) {
+      return false;
+    }
+    *out_bgra = cached_bgra_;
+    *out_w = cached_w_;
+    *out_h = cached_h_;
+    return true;
+  }
+
+ private:
+  bool EnsureInitializedForRect(const RECT& target_rect) {
+    if (duplication_ && bound_rect_.left == target_rect.left &&
+        bound_rect_.top == target_rect.top &&
+        bound_rect_.right == target_rect.right &&
+        bound_rect_.bottom == target_rect.bottom) {
+      return true;
+    }
+    ResetLocked();
+
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) {
+      return false;
+    }
+
+    for (UINT ai = 0;; ++ai) {
+      Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+      if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND ||
+          !adapter) {
+        break;
+      }
+      for (UINT oi = 0;; ++oi) {
+        Microsoft::WRL::ComPtr<IDXGIOutput> output;
+        if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND ||
+            !output) {
+          break;
+        }
+        DXGI_OUTPUT_DESC out_desc = {};
+        if (FAILED(output->GetDesc(&out_desc)) || !out_desc.AttachedToDesktop) {
+          continue;
+        }
+        if (out_desc.Rotation != DXGI_MODE_ROTATION_IDENTITY &&
+            out_desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
+          // Rotated monitor: fall back to 2-stage GDI which handles rotation natively.
+          continue;
+        }
+        const RECT& r = out_desc.DesktopCoordinates;
+        if (r.left != target_rect.left || r.top != target_rect.top ||
+            r.right != target_rect.right || r.bottom != target_rect.bottom) {
+          continue;
+        }
+        Microsoft::WRL::ComPtr<IDXGIOutput1> output1;
+        if (FAILED(output.As(&output1)) || !output1) {
+          continue;
+        }
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        const D3D_FEATURE_LEVEL levels[] = {
+            D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+        HRESULT hr_dev = ::D3D11CreateDevice(
+            adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 4, D3D11_SDK_VERSION,
+            &device_, &fl, &context_);
+        if (FAILED(hr_dev) || !device_ || !context_) {
+          ResetLocked();
+          continue;
+        }
+        if (FAILED(output1->DuplicateOutput(device_.Get(), &duplication_)) ||
+            !duplication_) {
+          ResetLocked();
+          continue;
+        }
+        bound_rect_ = target_rect;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void ResetLocked() {
+    duplication_.Reset();
+    staging_tex_.Reset();
+    context_.Reset();
+    device_.Reset();
+    cached_bgra_.clear();
+    cached_w_ = 0;
+    cached_h_ = 0;
+    staging_w_ = 0;
+    staging_h_ = 0;
+    has_cached_frame_ = false;
+    bound_rect_ = {0, 0, 0, 0};
+  }
+
+  std::mutex mutex_;
+  Microsoft::WRL::ComPtr<ID3D11Device> device_;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+  Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_tex_;
+  RECT bound_rect_ = {0, 0, 0, 0};
+  std::vector<uint8_t> cached_bgra_;
+  int cached_w_ = 0;
+  int cached_h_ = 0;
+  int staging_w_ = 0;
+  int staging_h_ = 0;
+  bool has_cached_frame_ = false;
+};
+
+WinDxgiDesktopDuplicator& GetDxgiDuplicator() {
+  static WinDxgiDesktopDuplicator instance;
+  return instance;
+}
+
 bool CaptureWinDesktopJpegBytes(int max_width,
                                 int quality,
+                                int requested_display_index,
                                 std::vector<uint8_t>* out_bytes,
                                 int* out_w,
                                 int* out_h,
                                 double* out_cx,
-                                double* out_cy) {
+                                double* out_cy,
+                                int* out_display_count,
+                                int* out_effective_display_index) {
+  EnsureThreadPerMonitorDpiAware();
   EnsureGdiPlusInitialized();
-  int src_w = ::GetSystemMetrics(SM_CXSCREEN);
-  int src_h = ::GetSystemMetrics(SM_CYSCREEN);
+
+  std::vector<WinMonitorEntry> monitors = EnumerateWinMonitors();
+  const int display_count = max(1, static_cast<int>(monitors.size()));
+  int effective_index = -1;
+  RECT capture_rect = GetVirtualScreenRectFallback();
+
+  if (!monitors.empty()) {
+    if (requested_display_index >= 0 &&
+        requested_display_index < static_cast<int>(monitors.size())) {
+      effective_index = requested_display_index;
+      capture_rect = monitors[static_cast<size_t>(effective_index)].rect;
+    } else if (monitors.size() == 1) {
+      effective_index = -1;
+      capture_rect = monitors[0].rect;
+    } else {
+      effective_index = -1;
+      RECT u = monitors[0].rect;
+      for (size_t i = 1; i < monitors.size(); ++i) {
+        u.left = min(u.left, monitors[i].rect.left);
+        u.top = min(u.top, monitors[i].rect.top);
+        u.right = max(u.right, monitors[i].rect.right);
+        u.bottom = max(u.bottom, monitors[i].rect.bottom);
+      }
+      capture_rect = u;
+    }
+  }
+
+  const int src_x = capture_rect.left;
+  const int src_y = capture_rect.top;
+  const int src_w = capture_rect.right - capture_rect.left;
+  const int src_h = capture_rect.bottom - capture_rect.top;
   if (src_w <= 0 || src_h <= 0) {
     return false;
   }
-  int clamped_max_w = max(480, min(2560, max_width));
-  double scale = min(1.0, static_cast<double>(clamped_max_w) / src_w);
-  int dst_w = max(1, static_cast<int>(std::round(src_w * scale)));
-  int dst_h = max(1, static_cast<int>(std::round(src_h * scale)));
 
-  HDC screen_dc = ::GetDC(nullptr);
-  if (!screen_dc) {
-    return false;
-  }
-  HDC mem_dc = ::CreateCompatibleDC(screen_dc);
-  if (!mem_dc) {
-    ::ReleaseDC(nullptr, screen_dc);
-    return false;
-  }
-  HBITMAP bmp = ::CreateCompatibleBitmap(screen_dc, dst_w, dst_h);
-  if (!bmp) {
-    ::DeleteDC(mem_dc);
-    ::ReleaseDC(nullptr, screen_dc);
-    return false;
-  }
-  HGDIOBJ old_obj = ::SelectObject(mem_dc, bmp);
-  // COLORONCOLOR is ~10x faster than HALFTONE on 1080p/4K screens (3-4ms vs 40-60ms)
-  if (quality >= 84 && (dst_w < src_w || dst_h < src_h)) {
-    ::SetStretchBltMode(mem_dc, HALFTONE);
-    ::SetBrushOrgEx(mem_dc, 0, 0, nullptr);
-  } else {
-    ::SetStretchBltMode(mem_dc, COLORONCOLOR);
-  }
-  BOOL blt_ok = ::StretchBlt(mem_dc, 0, 0, dst_w, dst_h, screen_dc, 0, 0,
-                             src_w, src_h, SRCCOPY | CAPTUREBLT);
+  SetActiveWinCaptureRect(capture_rect);
 
-  POINT cur_pt = {src_w / 2, src_h / 2};
+  const int clamped_max_w = max(480, min(3840, max_width));
+  const double scale = min(1.0, static_cast<double>(clamped_max_w) / src_w);
+  const int dst_w = max(1, static_cast<int>(std::round(src_w * scale)));
+  const int dst_h = max(1, static_cast<int>(std::round(src_h * scale)));
+
+  // Destination 32-bpp top-down DIBSection so encoding works even when the app
+  // window is minimized and never depends on a device-dependent HBITMAP.
+  BITMAPINFO dst_bmi = {};
+  dst_bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  dst_bmi.bmiHeader.biWidth = dst_w;
+  dst_bmi.bmiHeader.biHeight = -dst_h;  // Top-down
+  dst_bmi.bmiHeader.biPlanes = 1;
+  dst_bmi.bmiHeader.biBitCount = 32;
+  dst_bmi.bmiHeader.biCompression = BI_RGB;
+
+  HDC dst_dc = ::CreateCompatibleDC(nullptr);
+  if (!dst_dc) {
+    return false;
+  }
+  void* dst_bits = nullptr;
+  HBITMAP dst_dib = ::CreateDIBSection(dst_dc, &dst_bmi, DIB_RGB_COLORS,
+                                       &dst_bits, nullptr, 0);
+  if (!dst_dib || !dst_bits) {
+    if (dst_dib) ::DeleteObject(dst_dib);
+    ::DeleteDC(dst_dc);
+    return false;
+  }
+  HGDIOBJ old_dst_obj = ::SelectObject(dst_dc, dst_dib);
+
+  bool captured_pixels = false;
+
+  // Engine A: DXGI Desktop Duplication when capturing a single monitor
+  const bool single_monitor_target =
+      (monitors.size() <= 1) || (effective_index >= 0);
+  if (single_monitor_target) {
+    std::vector<uint8_t> dxgi_bgra;
+    int dxgi_w = 0;
+    int dxgi_h = 0;
+    if (GetDxgiDuplicator().CaptureMonitorBgra(capture_rect, &dxgi_bgra,
+                                               &dxgi_w, &dxgi_h) &&
+        dxgi_w > 0 && dxgi_h > 0 &&
+        dxgi_bgra.size() >=
+            static_cast<size_t>(dxgi_w) * static_cast<size_t>(dxgi_h) * 4) {
+      if (dxgi_w == dst_w && dxgi_h == dst_h) {
+        std::memcpy(dst_bits, dxgi_bgra.data(),
+                    static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) *
+                        4);
+        captured_pixels = true;
+      } else {
+        BITMAPINFO src_bmi = {};
+        src_bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        src_bmi.bmiHeader.biWidth = dxgi_w;
+        src_bmi.bmiHeader.biHeight = -dxgi_h;
+        src_bmi.bmiHeader.biPlanes = 1;
+        src_bmi.bmiHeader.biBitCount = 32;
+        src_bmi.bmiHeader.biCompression = BI_RGB;
+        if (quality >= 86) {
+          ::SetStretchBltMode(dst_dc, HALFTONE);
+          ::SetBrushOrgEx(dst_dc, 0, 0, nullptr);
+        } else {
+          ::SetStretchBltMode(dst_dc, COLORONCOLOR);
+        }
+        int lines = ::StretchDIBits(dst_dc, 0, 0, dst_w, dst_h, 0, 0, dxgi_w,
+                                    dxgi_h, dxgi_bgra.data(), &src_bmi,
+                                    DIB_RGB_COLORS, SRCCOPY);
+        captured_pixels = (lines > 0 && lines != GDI_ERROR);
+      }
+    }
+  }
+
+  // Engine B: 2-Stage Virtual-Screen / Multi-Monitor GDI Engine.
+  // NOTE: Never pass CAPTUREBLT to StretchBlt — Win10/11 WDDM rejects
+  // CAPTUREBLT on StretchBlt when scaling! Always 1:1 BitBlt first, then
+  // StretchBlt with SRCCOPY only.
+  if (!captured_pixels) {
+    HDC screen_dc = ::GetDC(nullptr);
+    if (screen_dc) {
+      if (dst_w == src_w && dst_h == src_h) {
+        BOOL ok = ::BitBlt(dst_dc, 0, 0, src_w, src_h, screen_dc, src_x, src_y,
+                           SRCCOPY | CAPTUREBLT);
+        if (!ok) {
+          ok = ::BitBlt(dst_dc, 0, 0, src_w, src_h, screen_dc, src_x, src_y,
+                        SRCCOPY);
+        }
+        captured_pixels = (ok != FALSE);
+      } else {
+        HDC stage_dc = ::CreateCompatibleDC(screen_dc);
+        if (stage_dc) {
+          BITMAPINFO stage_bmi = {};
+          stage_bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+          stage_bmi.bmiHeader.biWidth = src_w;
+          stage_bmi.bmiHeader.biHeight = -src_h;
+          stage_bmi.bmiHeader.biPlanes = 1;
+          stage_bmi.bmiHeader.biBitCount = 32;
+          stage_bmi.bmiHeader.biCompression = BI_RGB;
+          void* stage_bits = nullptr;
+          HBITMAP stage_dib = ::CreateDIBSection(
+              stage_dc, &stage_bmi, DIB_RGB_COLORS, &stage_bits, nullptr, 0);
+          if (stage_dib && stage_bits) {
+            HGDIOBJ old_stage = ::SelectObject(stage_dc, stage_dib);
+            BOOL bit_ok =
+                ::BitBlt(stage_dc, 0, 0, src_w, src_h, screen_dc, src_x, src_y,
+                         SRCCOPY | CAPTUREBLT);
+            if (!bit_ok) {
+              bit_ok = ::BitBlt(stage_dc, 0, 0, src_w, src_h, screen_dc, src_x,
+                                src_y, SRCCOPY);
+            }
+            if (bit_ok) {
+              if (quality >= 86) {
+                ::SetStretchBltMode(dst_dc, HALFTONE);
+                ::SetBrushOrgEx(dst_dc, 0, 0, nullptr);
+              } else {
+                ::SetStretchBltMode(dst_dc, COLORONCOLOR);
+              }
+              BOOL stretch_ok =
+                  ::StretchBlt(dst_dc, 0, 0, dst_w, dst_h, stage_dc, 0, 0,
+                               src_w, src_h, SRCCOPY);
+              captured_pixels = (stretch_ok != FALSE);
+            }
+            ::SelectObject(stage_dc, old_stage);
+          }
+          if (stage_dib) ::DeleteObject(stage_dib);
+          ::DeleteDC(stage_dc);
+        }
+      }
+      ::ReleaseDC(nullptr, screen_dc);
+    }
+  }
+
+  POINT cur_pt = {src_x + src_w / 2, src_y + src_h / 2};
   ::GetCursorPos(&cur_pt);
-  double norm_x =
-      max(0.0, min(1.0, static_cast<double>(cur_pt.x) / max(1, src_w)));
-  double norm_y =
-      max(0.0, min(1.0, static_cast<double>(cur_pt.y) / max(1, src_h)));
-  int cx = static_cast<int>(std::round(norm_x * dst_w));
-  int cy = static_cast<int>(std::round(norm_y * dst_h));
+  const double norm_x = max(
+      0.0,
+      min(1.0, static_cast<double>(cur_pt.x - src_x) / max(1, src_w)));
+  const double norm_y = max(
+      0.0,
+      min(1.0, static_cast<double>(cur_pt.y - src_y) / max(1, src_h)));
 
-  // Draw actual Windows cursor icon + cyan indicator ring
-  CURSORINFO ci = {};
-  ci.cbSize = sizeof(ci);
-  if (::GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor) {
-    ::DrawIconEx(mem_dc, cx, cy, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+  // Draw native OS cursor accurately at its hotspot (no lagging cyan ring)
+  if (captured_pixels) {
+    CURSORINFO ci = {};
+    ci.cbSize = sizeof(ci);
+    if (::GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor) {
+      int hot_x = 0;
+      int hot_y = 0;
+      ICONINFO ii = {};
+      if (::GetIconInfo(ci.hCursor, &ii)) {
+        hot_x = static_cast<int>(ii.xHotspot);
+        hot_y = static_cast<int>(ii.yHotspot);
+        if (ii.hbmMask) ::DeleteObject(ii.hbmMask);
+        if (ii.hbmColor) ::DeleteObject(ii.hbmColor);
+      }
+      const int draw_x = static_cast<int>(
+          std::round((ci.ptScreenPos.x - hot_x - src_x) * scale));
+      const int draw_y = static_cast<int>(
+          std::round((ci.ptScreenPos.y - hot_y - src_y) * scale));
+      const int cur_w = max(
+          12, static_cast<int>(std::round(::GetSystemMetrics(SM_CXCURSOR) *
+                                          scale)));
+      const int cur_h = max(
+          12, static_cast<int>(std::round(::GetSystemMetrics(SM_CYCURSOR) *
+                                          scale)));
+      ::DrawIconEx(dst_dc, draw_x, draw_y, ci.hCursor, cur_w, cur_h, 0,
+                   nullptr, DI_NORMAL);
+    }
   }
-  HPEN pen = ::CreatePen(PS_SOLID, 2, RGB(56, 189, 248));
-  HGDIOBJ old_pen = ::SelectObject(mem_dc, pen);
-  HGDIOBJ old_brush = ::SelectObject(mem_dc, ::GetStockObject(HOLLOW_BRUSH));
-  ::Ellipse(mem_dc, cx - 7, cy - 7, cx + 7, cy + 7);
-  ::SelectObject(mem_dc, old_brush);
-  ::SelectObject(mem_dc, old_pen);
-  ::DeleteObject(pen);
 
-  ::SelectObject(mem_dc, old_obj);
-  ::DeleteDC(mem_dc);
-  ::ReleaseDC(nullptr, screen_dc);
-
-  if (!blt_ok) {
-    ::DeleteObject(bmp);
-    return false;
-  }
-
-  CLSID jpeg_clsid = {};
-  if (!GetJpegEncoderClsid(&jpeg_clsid)) {
-    ::DeleteObject(bmp);
-    return false;
-  }
+  ::GdiFlush();
 
   bool encoded_ok = false;
-  {
-    Gdiplus::Bitmap gdi_bmp(bmp, nullptr);
+  CLSID jpeg_clsid = {};
+  if (captured_pixels && GetJpegEncoderClsid(&jpeg_clsid)) {
+    Gdiplus::Bitmap gdi_bmp(dst_w, dst_h, dst_w * 4, PixelFormat32bppRGB,
+                            static_cast<BYTE*>(dst_bits));
     IStream* stream = nullptr;
     if (SUCCEEDED(::CreateStreamOnHGlobal(nullptr, TRUE, &stream)) && stream) {
-      ULONG q = static_cast<ULONG>(max(25, min(95, quality)));
+      ULONG q = static_cast<ULONG>(max(25, min(96, quality)));
       Gdiplus::EncoderParameters ep = {};
       ep.Count = 1;
       ep.Parameter[0].Guid = Gdiplus::EncoderQuality;
@@ -723,7 +1154,7 @@ bool CaptureWinDesktopJpegBytes(int max_width,
           STATSTG stat = {};
           if (SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) &&
               stat.cbSize.QuadPart > 0) {
-            size_t len = static_cast<size_t>(stat.cbSize.QuadPart);
+            const size_t len = static_cast<size_t>(stat.cbSize.QuadPart);
             void* ptr = ::GlobalLock(hmem);
             if (ptr) {
               out_bytes->resize(len);
@@ -737,13 +1168,18 @@ bool CaptureWinDesktopJpegBytes(int max_width,
       stream->Release();
     }
   }
-  ::DeleteObject(bmp);
+
+  ::SelectObject(dst_dc, old_dst_obj);
+  ::DeleteObject(dst_dib);
+  ::DeleteDC(dst_dc);
 
   if (encoded_ok) {
     *out_w = dst_w;
     *out_h = dst_h;
     *out_cx = norm_x;
     *out_cy = norm_y;
+    *out_display_count = display_count;
+    *out_effective_display_index = effective_index;
   }
   return encoded_ok;
 }
@@ -753,14 +1189,29 @@ bool InjectWinDesktopMouse(const std::string& type,
                            double ny,
                            int delta_x,
                            int delta_y) {
-  int sw = max(1, ::GetSystemMetrics(SM_CXSCREEN));
-  int sh = max(1, ::GetSystemMetrics(SM_CYSCREEN));
-  double clamped_nx = max(0.0, min(1.0, nx));
-  double clamped_ny = max(0.0, min(1.0, ny));
-  int px = static_cast<int>(std::round(clamped_nx * (sw - 1)));
-  int py = static_cast<int>(std::round(clamped_ny * (sh - 1)));
-  LONG abs_x = static_cast<LONG>(std::round(clamped_nx * 65535.0));
-  LONG abs_y = static_cast<LONG>(std::round(clamped_ny * 65535.0));
+  EnsureThreadPerMonitorDpiAware();
+  const RECT target_rect = GetActiveWinCaptureRect();
+  const int tw = max(1, static_cast<int>(target_rect.right - target_rect.left));
+  const int th = max(1, static_cast<int>(target_rect.bottom - target_rect.top));
+  const double clamped_nx = max(0.0, min(1.0, nx));
+  const double clamped_ny = max(0.0, min(1.0, ny));
+  const int px =
+      target_rect.left + static_cast<int>(std::round(clamped_nx * (tw - 1)));
+  const int py =
+      target_rect.top + static_cast<int>(std::round(clamped_ny * (th - 1)));
+
+  const RECT virt = GetVirtualScreenRectFallback();
+  const int vx = virt.left;
+  const int vy = virt.top;
+  const int vw = max(1, static_cast<int>(virt.right - virt.left));
+  const int vh = max(1, static_cast<int>(virt.bottom - virt.top));
+
+  const LONG abs_x = static_cast<LONG>(std::round(
+      max(0.0, min(1.0, static_cast<double>(px - vx) / max(1, vw - 1))) *
+      65535.0));
+  const LONG abs_y = static_cast<LONG>(std::round(
+      max(0.0, min(1.0, static_cast<double>(py - vy) / max(1, vh - 1))) *
+      65535.0));
 
   ::SetCursorPos(px, py);
 
@@ -770,7 +1221,7 @@ bool InjectWinDesktopMouse(const std::string& type,
     inp.mi.dx = abs_x;
     inp.mi.dy = abs_y;
     inp.mi.mouseData = mouse_data;
-    inp.mi.dwFlags = flags | MOUSEEVENTF_ABSOLUTE;
+    inp.mi.dwFlags = flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     ::SendInput(1, &inp, sizeof(INPUT));
   };
 
@@ -1228,6 +1679,7 @@ bool FlutterWindow::OnCreate() {
         if (call.method_name() == "captureDesktopScreenJpeg") {
           int max_width = 1280;
           int quality = 72;
+          int display_index = -1;
           if (const auto* map =
                   std::get_if<flutter::EncodableMap>(call.arguments())) {
             auto it_w = map->find(flutter::EncodableValue("maxWidth"));
@@ -1248,15 +1700,28 @@ bool FlutterWindow::OnCreate() {
                 quality = static_cast<int>(*v64);
               }
             }
+            auto it_d = map->find(flutter::EncodableValue("displayIndex"));
+            if (it_d != map->end()) {
+              if (const auto* v = std::get_if<int32_t>(&it_d->second)) {
+                display_index = *v;
+              } else if (const auto* v64 =
+                             std::get_if<int64_t>(&it_d->second)) {
+                display_index = static_cast<int>(*v64);
+              }
+            }
           }
           HWND target_hwnd = GetHandle();
           auto alive_flag = window_alive_;
           auto* payload = new DesktopCaptureResultPayload();
           payload->result = std::move(result);
-          std::thread([target_hwnd, alive_flag, max_width, quality, payload]() {
-            payload->ok = CaptureWinDesktopJpegBytes(
-                max_width, quality, &payload->jpeg_bytes, &payload->width,
-                &payload->height, &payload->cursor_x, &payload->cursor_y) &&
+          std::thread([target_hwnd, alive_flag, max_width, quality,
+                       display_index, payload]() {
+            payload->ok =
+                CaptureWinDesktopJpegBytes(
+                    max_width, quality, display_index, &payload->jpeg_bytes,
+                    &payload->width, &payload->height, &payload->cursor_x,
+                    &payload->cursor_y, &payload->display_count,
+                    &payload->display_index) &&
                 !payload->jpeg_bytes.empty();
             if (alive_flag && alive_flag->load() && target_hwnd &&
                 ::IsWindow(target_hwnd)) {
@@ -2002,6 +2467,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
               flutter::EncodableValue(payload->cursor_x);
           resp[flutter::EncodableValue("cursorY")] =
               flutter::EncodableValue(payload->cursor_y);
+          resp[flutter::EncodableValue("displayCount")] =
+              flutter::EncodableValue(payload->display_count);
+          resp[flutter::EncodableValue("displayIndex")] =
+              flutter::EncodableValue(payload->display_index);
           payload->result->Success(flutter::EncodableValue(resp));
         } else {
           payload->result->Success(flutter::EncodableValue());

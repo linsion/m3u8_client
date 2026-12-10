@@ -5902,6 +5902,227 @@ proxies:
       expect(streamClosed, isTrue);
     },
   );
+
+  testWidgets(
+    'Remote Desktop supports multi-monitor LGF1 displayCount metadata, Immersive Wide Canvas, 3840P 4K preset, and Trackpad 2-finger pan-scroll',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      // 1. Verify LGF1 multi-monitor metadata encoding/decoding & legacy backward compatibility
+      final multiMonPacket = PeerMeshService.encodeBinaryScreenFrame(
+        imageBytes: Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xD9]),
+        actualMode: 'desktop',
+        mimeType: 'image/jpeg',
+        width: 3840,
+        height: 1080,
+        seq: 42,
+        displayCount: 3,
+        displayIndex: 1,
+      );
+      final decodedMulti = PeerMeshService.tryDecodeBinaryScreenFrame(
+        multiMonPacket,
+      );
+      expect(decodedMulti, isNotNull);
+      expect(decodedMulti!.width, 3840);
+      expect(decodedMulti.height, 1080);
+      expect(decodedMulti.displayCount, 3);
+      expect(decodedMulti.displayIndex, 1);
+
+      final legacyPacket = Uint8List.fromList(multiMonPacket);
+      legacyPacket[5] = 0; // Legacy v1.4.6 reserved zero byte
+      final decodedLegacy = PeerMeshService.tryDecodeBinaryScreenFrame(
+        legacyPacket,
+      );
+      expect(decodedLegacy!.displayCount, 1);
+      expect(decodedLegacy.displayIndex, -1);
+
+      // 2. Verify captureLocalScreenFrame forwards displayIndex and accepts List<int> bytes + displayCount
+      final mesh = PeerMeshService.instance;
+      int? capturedChannelDisplayIndex;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(NativeUtilsChannelHub.channel, (
+            MethodCall call,
+          ) async {
+            if (call.method == 'captureDesktopScreenJpeg') {
+              final args = call.arguments as Map;
+              capturedChannelDisplayIndex = args['displayIndex'] as int?;
+              return <String, dynamic>{
+                'bytes': <int>[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9],
+                'width': 2560,
+                'height': 1440,
+                'displayCount': 2,
+                'displayIndex': capturedChannelDisplayIndex ?? -1,
+              };
+            }
+            return null;
+          });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(NativeUtilsChannelHub.channel, null);
+      });
+
+      final localCap = await mesh.captureLocalScreenFrame(
+        mode: 'desktop',
+        maxWidth: 2560,
+        quality: 88,
+        displayIndex: 1,
+      );
+      expect(capturedChannelDisplayIndex, 1);
+      expect(localCap, isNotNull);
+      expect(localCap!.actualMode, 'desktop');
+      expect(localCap.displayCount, 2);
+      expect(localCap.width, 2560);
+
+      // 3. Verify Immersive Wide Canvas, 3840P 4K preset, and Trackpad 2-finger remote scroll
+      final tinyPng = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      );
+      int lastRequestedMaxWidth = 1920;
+      final sentControls = <Map<String, dynamic>>[];
+
+      mesh.customCrossNetworkStreamForTesting = ({
+        required peer,
+        required mode,
+        required maxWidth,
+        required quality,
+        required fps,
+        required autoSharpen,
+        required minimizeApp,
+        required onFrame,
+        onRttUpdate,
+      }) {
+        lastRequestedMaxWidth = maxWidth;
+        scheduleMicrotask(() {
+          onFrame((
+            bytes: tinyPng,
+            mode: 'desktop',
+            width: 2560,
+            height: 1440,
+            seq: 1,
+            transport: 'p2p_udp',
+          ));
+        });
+        return PeerCrossNetworkStreamHandle(
+          peerId: peer.deviceId,
+          updateParams: ({
+            required mode,
+            required maxWidth,
+            required quality,
+            required fps,
+            required autoSharpen,
+          }) {
+            lastRequestedMaxWidth = maxWidth;
+          },
+          close: () {},
+        );
+      };
+      mesh.customControlInterceptorForTesting = (_, payload) async {
+        sentControls.add(Map<String, dynamic>.from(payload));
+        return true;
+      };
+      addTearDown(() {
+        mesh.customCrossNetworkStreamForTesting = null;
+        mesh.customControlInterceptorForTesting = null;
+        mesh.removePeerForTesting('peer_win_dual_mon');
+      });
+
+      mesh.upsertPeerForTesting(
+        PeerDeviceNode(
+          deviceId: 'peer_win_dual_mon',
+          deviceName: 'Win11-Workstation',
+          platform: 'windows',
+          host: '198.51.100.42',
+          port: 18190,
+          supportsDesktopCapture: true,
+          lastSeenAt: DateTime.now(),
+          isLanReachable: false,
+          directPathType: 'p2p_udp',
+        ),
+      );
+
+      final appState = AppState();
+      addTearDown(appState.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: Scaffold(body: PeerMeshScreen(appState: appState)),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Connect remote desktop
+      await tester.tap(find.text('连接桌面'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+
+      // Initially sidebar & bottom dock are visible
+      expect(
+        find.byKey(const ValueKey('desktop_peer_peer_win_dual_mon')),
+        findsOneWidget,
+      );
+      expect(find.text('左键单击'), findsOneWidget);
+
+      // Toggle 沉浸宽屏 -> hides left 280px sidebar & bottom virtual mouse dock
+      final enterImmersiveChip = find.widgetWithText(FilterChip, '沉浸宽屏');
+      await tester.ensureVisible(enterImmersiveChip);
+      await tester.pumpAndSettle();
+      await tester.tap(enterImmersiveChip);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('desktop_peer_peer_win_dual_mon')),
+        findsNothing,
+      );
+      expect(find.text('左键单击'), findsNothing);
+      expect(find.widgetWithText(FilterChip, '退出沉浸'), findsOneWidget);
+
+      // Select 3840P 4K原画 resolution preset
+      await tester.ensureVisible(find.text('1920P 原画'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('1920P 原画'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('3840P 4K原画').last);
+      await tester.pumpAndSettle();
+      expect(lastRequestedMaxWidth, 3840);
+
+      // Simulate MacBook/Windows Precision Trackpad 2-finger pan -> dispatches remote 'scroll'
+      final ivCenter = tester.getCenter(find.byType(InteractiveViewer));
+      final trackpad = TestPointer(77, PointerDeviceKind.trackpad);
+      await tester.sendEventToBinding(trackpad.panZoomStart(ivCenter));
+      await tester.sendEventToBinding(
+        trackpad.panZoomUpdate(ivCenter, pan: const Offset(0, -48), scale: 1.0),
+      );
+      await tester.sendEventToBinding(trackpad.panZoomEnd());
+      await tester.pump(const Duration(milliseconds: 30));
+      expect(
+        sentControls.any(
+          (c) =>
+              c['action'] == 'mouse' &&
+              c['type'] == 'scroll' &&
+              (c['deltaY'] as num) < 0,
+        ),
+        isTrue,
+      );
+
+      // Exit immersive mode & stop stream cleanly
+      final exitImmersiveChip = find.widgetWithText(FilterChip, '退出沉浸');
+      await tester.ensureVisible(exitImmersiveChip);
+      await tester.pumpAndSettle();
+      await tester.tap(exitImmersiveChip);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('desktop_peer_peer_win_dual_mon')),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.text('停止远控'));
+      await tester.pump();
+    },
+  );
 }
 
 class _FakePlayerStream implements PlayerStream {

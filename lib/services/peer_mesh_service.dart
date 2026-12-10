@@ -502,6 +502,7 @@ class _RemoteWanStreamSubscriber {
   int maxWidth;
   int quality;
   int fps;
+  int displayIndex;
   bool autoSharpen;
   int frameSeq = 0;
   int inFlightFrames = 0;
@@ -522,6 +523,7 @@ class _RemoteWanStreamSubscriber {
     required this.maxWidth,
     required this.quality,
     required this.fps,
+    this.displayIndex = -1,
     this.autoSharpen = true,
   });
 
@@ -544,11 +546,13 @@ class PeerCrossNetworkStreamHandle {
     required bool autoSharpen,
   })
   updateParams;
+  final void Function(int displayIndex)? updateDisplayIndex;
   final void Function() close;
 
   const PeerCrossNetworkStreamHandle({
     required this.peerId,
     required this.updateParams,
+    this.updateDisplayIndex,
     required this.close,
   });
 }
@@ -657,11 +661,14 @@ class PeerMeshService extends ChangeNotifier {
   _activeViewerWanFrameListeners = {};
   final Map<String, void Function(int rttMs, String transport)>
   _activeViewerWanRttListeners = {};
+  final Map<String, void Function(int displayCount, int displayIndex)>
+  _activeViewerWanDisplayMetaListeners = {};
   String _customReceiveDirPath = '';
   bool _shareLocalMediaLibrary =
       !kIsWeb && (Platform.isIOS || Platform.isAndroid);
 
   HttpServer? _httpServer;
+  HttpServer? _httpServerV6;
   RawDatagramSocket? _udpSocket;
   Timer? _announceTimer;
   Timer? _healthCheckTimer;
@@ -709,7 +716,8 @@ class PeerMeshService extends ChangeNotifier {
   int _cachedLinuxGeomAtMs = 0;
 
   /// Encodes a captured screen frame into a zero-Base64 binary WebSocket packet:
-  /// 16-byte header: `[0..3] = 'LGF1'`, `[4] = flags (bit0: desktop, bit1: png)`, `[5] = 0`,
+  /// 16-byte header: `[0..3] = 'LGF1'`, `[4] = flags (bit0: desktop, bit1: png)`,
+  /// `[5] = low nibble: displayCount (1..15), high nibble: displayIndex+1 (0 => -1 all)`,
   /// `[6..7] = seq (u16 BE)`, `[8..9] = width (u16 BE)`, `[10..11] = height (u16 BE)`,
   /// `[12..13] = sentAtLowMs (u16 BE)`, `[14..15] = 0`, followed by raw image bytes.
   static Uint8List encodeBinaryScreenFrame({
@@ -720,6 +728,8 @@ class PeerMeshService extends ChangeNotifier {
     required int height,
     required int seq,
     int? sentAtMs,
+    int displayCount = 1,
+    int displayIndex = -1,
   }) {
     final out = Uint8List(16 + imageBytes.length);
     out[0] = 0x4C; // 'L'
@@ -730,7 +740,10 @@ class PeerMeshService extends ChangeNotifier {
     if (actualMode == 'desktop') flags |= 0x01;
     if (mimeType.contains('png')) flags |= 0x02;
     out[4] = flags;
-    out[5] = 0;
+    final dispCntNibble = displayCount.clamp(1, 15) & 0x0F;
+    final dispIdxNibble =
+        displayIndex < 0 ? 0 : ((displayIndex + 1).clamp(1, 15) & 0x0F);
+    out[5] = (dispIdxNibble << 4) | dispCntNibble;
     final s = seq & 0xFFFF;
     out[6] = (s >> 8) & 0xFF;
     out[7] = s & 0xFF;
@@ -758,6 +771,8 @@ class PeerMeshService extends ChangeNotifier {
     int height,
     int seq,
     int sentAtLowMs,
+    int displayCount,
+    int displayIndex,
   })?
   tryDecodeBinaryScreenFrame(Uint8List packet) {
     if (packet.length <= 16) return null;
@@ -770,6 +785,11 @@ class PeerMeshService extends ChangeNotifier {
     final flags = packet[4];
     final mode = (flags & 0x01) != 0 ? 'desktop' : 'app';
     final mimeType = (flags & 0x02) != 0 ? 'image/png' : 'image/jpeg';
+    final rawDispMeta = packet[5];
+    final rawDispCnt = rawDispMeta & 0x0F;
+    final rawDispIdx = (rawDispMeta >> 4) & 0x0F;
+    final displayCount = rawDispCnt > 0 ? rawDispCnt : 1;
+    final displayIndex = rawDispIdx > 0 ? (rawDispIdx - 1) : -1;
     final seq = (packet[6] << 8) | packet[7];
     final width = (packet[8] << 8) | packet[9];
     final height = (packet[10] << 8) | packet[11];
@@ -782,6 +802,8 @@ class PeerMeshService extends ChangeNotifier {
       height: height > 0 ? height : 720,
       seq: seq,
       sentAtLowMs: sentAtLowMs,
+      displayCount: displayCount,
+      displayIndex: displayIndex,
     );
   }
 
@@ -1971,6 +1993,10 @@ class PeerMeshService extends ChangeNotifier {
         _p2pUdpSessions[senderId]?.consecutiveUdpFrameDrops = 0;
       }
 
+      final metaListener = _activeViewerWanDisplayMetaListeners[senderId];
+      if (metaListener != null) {
+        metaListener(decodedFrame.displayCount, decodedFrame.displayIndex);
+      }
       final listener = _activeViewerWanFrameListeners[senderId];
       if (listener != null) {
         listener((
@@ -2094,20 +2120,21 @@ class PeerMeshService extends ChangeNotifier {
       final useDirectP2pUdp =
           p2p != null && p2p.isFresh && p2p.consecutiveUdpFrameDrops < 4;
 
-      // Motion-Adaptive Clarity: fast responsive frames during motion, razor-sharp Q90+ HQ keyframe when still!
+      // Motion-Adaptive Clarity: fast responsive frames during motion, razor-sharp Q94 HQ keyframe when still!
       final captureQuality =
           isHqStillPass
-              ? max(sub.quality, 90).clamp(60, 94)
+              ? max(sub.quality, 92).clamp(60, 95)
               : (useDirectP2pUdp
                   ? sub.quality.clamp(45, 92)
-                  : min(sub.quality, 82).clamp(45, 86));
+                  : min(sub.quality, 84).clamp(45, 88));
       final captureMaxWidth =
-          isHqStillPass ? max(sub.maxWidth, 1600) : sub.maxWidth;
+          isHqStillPass ? max(sub.maxWidth, 1920) : sub.maxWidth;
 
       final frame = await captureLocalScreenFrame(
         mode: sub.mode,
         maxWidth: captureMaxWidth,
         quality: captureQuality,
+        displayIndex: sub.displayIndex,
       );
       if (frame != null && sub.active) {
         final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -2131,7 +2158,7 @@ class PeerMeshService extends ChangeNotifier {
             sub.lastMotionAtMs = nowMs;
             sub.needsHqStillRefresh = true;
             sub.hqStillTimer?.cancel();
-            sub.hqStillTimer = Timer(const Duration(milliseconds: 185), () {
+            sub.hqStillTimer = Timer(const Duration(milliseconds: 165), () {
               if (sub.active && sub.needsHqStillRefresh) {
                 sub.needsHqStillRefresh = false;
                 unawaited(
@@ -2156,6 +2183,8 @@ class PeerMeshService extends ChangeNotifier {
             height: frame.height,
             seq: sub.frameSeq,
             sentAtMs: nowMs,
+            displayCount: frame.displayCount,
+            displayIndex: sub.displayIndex,
           );
           final wrapped = _wrapBinaryScreenFrameWithSender(lgf1);
           if (useDirectP2pUdp) {
@@ -2297,6 +2326,8 @@ class PeerMeshService extends ChangeNotifier {
       final maxW = int.tryParse((map['maxWidth'] ?? 1920).toString()) ?? 1920;
       final qual = int.tryParse((map['quality'] ?? 78).toString()) ?? 78;
       final fps = int.tryParse((map['fps'] ?? 30).toString()) ?? 30;
+      final displayIdx =
+          int.tryParse((map['displayIndex'] ?? -1).toString()) ?? -1;
       final autoSharpen = map['autoSharpen'] != false;
       if (kind == 'wan_stream_start' &&
           map['minimizeApp'] == true &&
@@ -2314,6 +2345,7 @@ class PeerMeshService extends ChangeNotifier {
         existingSub.maxWidth = maxW;
         existingSub.quality = qual;
         existingSub.fps = fps;
+        existingSub.displayIndex = displayIdx;
         existingSub.autoSharpen = autoSharpen;
         existingSub.inFlightFrames = 0;
         existingSub.lastSentDigest = -1;
@@ -2333,6 +2365,7 @@ class PeerMeshService extends ChangeNotifier {
           maxWidth: maxW,
           quality: qual,
           fps: fps,
+          displayIndex: displayIdx,
           autoSharpen: autoSharpen,
         );
         _wanStreamSubscribers[senderId] = sub;
@@ -2399,10 +2432,13 @@ class PeerMeshService extends ChangeNotifier {
           final maxWidth =
               int.tryParse((map['maxWidth'] ?? 1920).toString()) ?? 1920;
           final quality = int.tryParse((map['quality'] ?? 78).toString()) ?? 78;
+          final displayIndex =
+              int.tryParse((map['displayIndex'] ?? -1).toString()) ?? -1;
           final frame = await captureLocalScreenFrame(
             mode: mode,
             maxWidth: maxWidth,
             quality: quality,
+            displayIndex: displayIndex,
           );
           if (frame != null) {
             _publishWanJson(replyTopic, {
@@ -2414,6 +2450,7 @@ class PeerMeshService extends ChangeNotifier {
               'mode': frame.actualMode,
               'width': frame.width,
               'height': frame.height,
+              'displayCount': frame.displayCount,
             });
           } else {
             _publishWanJson(replyTopic, {
@@ -2666,7 +2703,8 @@ class PeerMeshService extends ChangeNotifier {
 
   Future<void> _startHttpServer() async {
     if (kIsWeb || _httpServer != null) return;
-    HttpServer? server;
+    HttpServer? v4Server;
+    HttpServer? v6Server;
     for (final candidatePort in [
       defaultHttpPort,
       defaultHttpPort + 1,
@@ -2674,29 +2712,49 @@ class PeerMeshService extends ChangeNotifier {
       0,
     ]) {
       try {
-        // Dual-stack IPv6 + IPv4 listener enables direct cross-network IPv6 WebSocket connections!
-        server = await HttpServer.bind(
-          InternetAddress.anyIPv6,
+        // Bind explicit IPv4 listener first so Windows / LAN IPv4 connections are 100% guaranteed,
+        // then bind explicit IPv6 (`v6Only: true`) on the exact same port for cross-network Global IPv6!
+        v4Server = await HttpServer.bind(
+          InternetAddress.anyIPv4,
           candidatePort,
-          v6Only: false,
           shared: true,
         );
+        try {
+          v6Server = await HttpServer.bind(
+            InternetAddress.anyIPv6,
+            v4Server.port,
+            v6Only: true,
+            shared: true,
+          );
+        } catch (_) {}
         break;
       } catch (_) {
         try {
-          server = await HttpServer.bind(
-            InternetAddress.anyIPv4,
+          v6Server = await HttpServer.bind(
+            InternetAddress.anyIPv6,
             candidatePort,
+            v6Only: false,
             shared: true,
           );
           break;
         } catch (_) {}
       }
     }
-    if (server == null) return;
-    _httpServer = server;
-    _listenPort = server.port;
-    server.listen(_handleHttpRequest, onError: (_) {}, cancelOnError: false);
+    final primaryServer = v4Server ?? v6Server;
+    if (primaryServer == null) return;
+    _httpServer = primaryServer;
+    _httpServerV6 = (v4Server != null) ? v6Server : null;
+    _listenPort = primaryServer.port;
+    primaryServer.listen(
+      _handleHttpRequest,
+      onError: (_) {},
+      cancelOnError: false,
+    );
+    _httpServerV6?.listen(
+      _handleHttpRequest,
+      onError: (_) {},
+      cancelOnError: false,
+    );
   }
 
   Future<void> _startUdpDiscovery() async {
@@ -3487,12 +3545,14 @@ class PeerMeshService extends ChangeNotifier {
       String actualMode,
       int width,
       int height,
+      int displayCount,
     })?
   >
   captureLocalScreenFrame({
     String mode = 'auto',
     int maxWidth = 1280,
     int quality = 72,
+    int displayIndex = -1,
   }) async {
     final wantDesktop =
         (mode == 'desktop' || mode == 'auto') &&
@@ -3507,17 +3567,31 @@ class PeerMeshService extends ChangeNotifier {
             .invokeMapMethod<String, dynamic>('captureDesktopScreenJpeg', {
               'maxWidth': maxWidth,
               'quality': quality,
-            });
+              'displayIndex': displayIndex,
+            })
+            .timeout(const Duration(milliseconds: 2200));
         final rawBytes = res?['bytes'];
-        if (rawBytes is Uint8List && rawBytes.isNotEmpty) {
+        final Uint8List? bytes =
+            rawBytes is Uint8List
+                ? rawBytes
+                : (rawBytes is List
+                    ? Uint8List.fromList(rawBytes.cast<int>())
+                    : null);
+        if (bytes != null && bytes.isNotEmpty) {
           final w = int.tryParse((res?['width'] ?? 1280).toString()) ?? 1280;
           final h = int.tryParse((res?['height'] ?? 720).toString()) ?? 720;
+          final dispCount =
+              (int.tryParse((res?['displayCount'] ?? 1).toString()) ?? 1).clamp(
+                1,
+                15,
+              );
           return (
-            bytes: rawBytes,
+            bytes: bytes,
             mimeType: 'image/jpeg',
             actualMode: 'desktop',
             width: w,
             height: h,
+            displayCount: dispCount,
           );
         }
       } catch (_) {}
@@ -3527,6 +3601,7 @@ class PeerMeshService extends ChangeNotifier {
       final winFrame = await _captureWindowsDesktopScreen(
         maxWidth: maxWidth,
         quality: quality,
+        displayIndex: displayIndex,
       );
       if (winFrame != null) return winFrame;
     }
@@ -3562,49 +3637,6 @@ class PeerMeshService extends ChangeNotifier {
     _winDaemonStarting = completer.future;
 
     try {
-      final proc = await Process.start('powershell', [
-        '-NoProfile',
-        '-NoLogo',
-        '-NonInteractive',
-        '-Command',
-        '-',
-      ]);
-      _winDaemonProc = proc;
-
-      proc.stdout
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .listen(
-            (line) {
-              final trimmed = line.trim();
-              if (trimmed.isEmpty) return;
-              final sep1 = trimmed.indexOf('|');
-              if (sep1 <= 0) return;
-              final prefix = trimmed.substring(0, sep1);
-              final rest = trimmed.substring(sep1 + 1);
-              final sep2 = rest.indexOf('|');
-              final reqId = sep2 >= 0 ? rest.substring(0, sep2) : rest;
-              final payload = sep2 >= 0 ? rest.substring(sep2 + 1) : '';
-              final pending = _winDaemonPending.remove(reqId);
-              if (pending != null && !pending.isCompleted) {
-                pending.complete('$prefix|$payload');
-              }
-            },
-            onDone: () {
-              _winDaemonProc = null;
-              _winDaemonStarting = null;
-              for (final c in _winDaemonPending.values) {
-                if (!c.isCompleted) c.complete('');
-              }
-              _winDaemonPending.clear();
-            },
-            onError: (_) {
-              _winDaemonProc = null;
-              _winDaemonStarting = null;
-            },
-          );
-      proc.stderr.drain<void>();
-
       const bootstrapScript = r'''
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
@@ -3623,8 +3655,8 @@ public class LgWin32Remote {
 "@
 [LgWin32Remote]::SetProcessDPIAware() | Out-Null
 $jpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
-$cyanPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(230, 56, 189, 248), 3)
 $shellApp = $null
+$activeBounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
 
 while (($line = [Console]::In.ReadLine()) -ne $null) {
   if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -3634,39 +3666,43 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     $id = $parts[1]
     $maxW = [int]$parts[2]
     $qual = [long]$parts[3]
+    $dispIdx = if ($parts.Length -ge 5) { [int]$parts[4] } else { -1 }
     try {
-      $sw = [LgWin32Remote]::GetSystemMetrics(0)
-      $sh = [LgWin32Remote]::GetSystemMetrics(1)
-      if ($sw -le 0 -or $sh -le 0) {
-        $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-        $sw = $b.Width; $sh = $b.Height
+      $screens = [System.Windows.Forms.Screen]::AllScreens
+      $dispCnt = [Math]::Max(1, $screens.Length)
+      if ($dispIdx -ge 0 -and $dispIdx -lt $screens.Length) {
+        $b = $screens[$dispIdx].Bounds
+      } else {
+        $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+        if ($b.Width -le 0 -or $b.Height -le 0) {
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        }
       }
+      $activeBounds = $b
+      $sx = $b.X; $sy = $b.Y
+      $sw = [Math]::Max(1, $b.Width); $sh = [Math]::Max(1, $b.Height)
       $scale = [Math]::Min(1.0, [double]$maxW / [double]$sw)
       $dw = [Math]::Max(1, [int]($sw * $scale))
       $dh = [Math]::Max(1, [int]($sh * $scale))
       $outBmp = New-Object System.Drawing.Bitmap($dw, $dh)
       $g = [System.Drawing.Graphics]::FromImage($outBmp)
       $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighSpeed
-      if ($qual -ge 84) {
+      if ($qual -ge 86) {
         $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
       } else {
         $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
       }
       $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::None
       if ($scale -ge 0.999) {
-        $g.CopyFromScreen(0, 0, 0, 0, (New-Object System.Drawing.Size($sw, $sh)))
+        $g.CopyFromScreen($sx, $sy, 0, 0, (New-Object System.Drawing.Size($sw, $sh)))
       } else {
         $bmp = New-Object System.Drawing.Bitmap($sw, $sh)
         $gFull = [System.Drawing.Graphics]::FromImage($bmp)
-        $gFull.CopyFromScreen(0, 0, 0, 0, (New-Object System.Drawing.Size($sw, $sh)))
+        $gFull.CopyFromScreen($sx, $sy, 0, 0, (New-Object System.Drawing.Size($sw, $sh)))
         $gFull.Dispose()
         $g.DrawImage($bmp, 0, 0, $dw, $dh)
         $bmp.Dispose()
       }
-      $cur = [System.Windows.Forms.Cursor]::Position
-      $cx = [int]($cur.X * $scale)
-      $cy = [int]($cur.Y * $scale)
-      $g.DrawEllipse($cyanPen, $cx - 6, $cy - 6, 12, 12)
       $g.Dispose()
       $ms = New-Object System.IO.MemoryStream
       $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
@@ -3676,7 +3712,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
       $ep.Dispose()
       $b64 = [Convert]::ToBase64String($ms.ToArray())
       $ms.Dispose()
-      [Console]::Out.WriteLine("FRAME|$id|$dw|$dh|$b64")
+      [Console]::Out.WriteLine("FRAME|$id|$dw|$dh|$dispCnt|$b64")
       [Console]::Out.Flush()
     } catch {
       [Console]::Out.WriteLine("ERR|$id|cap")
@@ -3690,10 +3726,11 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     $dx = [int]$parts[5]
     $dy = [int]$parts[6]
     try {
-      $sw = [Math]::Max(1, [LgWin32Remote]::GetSystemMetrics(0))
-      $sh = [Math]::Max(1, [LgWin32Remote]::GetSystemMetrics(1))
-      $x = [int]([Math]::Round($nx * ($sw - 1)))
-      $y = [int]([Math]::Round($ny * ($sh - 1)))
+      $b = $activeBounds
+      $sw = [Math]::Max(1, $b.Width)
+      $sh = [Math]::Max(1, $b.Height)
+      $x = $b.X + [int]([Math]::Round($nx * ($sw - 1)))
+      $y = $b.Y + [int]([Math]::Round($ny * ($sh - 1)))
       [LgWin32Remote]::SetCursorPos($x, $y) | Out-Null
       switch ($mtype) {
         'move' { [LgWin32Remote]::mouse_event(0x0001, 0, 0, 0, 0) }
@@ -3750,8 +3787,49 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
   }
 }
 ''';
-      proc.stdin.writeln(bootstrapScript);
-      await proc.stdin.flush();
+      final proc = await Process.start('powershell', [
+        '-NoProfile',
+        '-NoLogo',
+        '-NonInteractive',
+        '-EncodedCommand',
+        _encodePowerShellCommand(bootstrapScript),
+      ]);
+      _winDaemonProc = proc;
+
+      proc.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen(
+            (line) {
+              final trimmed = line.trim();
+              if (trimmed.isEmpty) return;
+              final sep1 = trimmed.indexOf('|');
+              if (sep1 <= 0) return;
+              final prefix = trimmed.substring(0, sep1);
+              final rest = trimmed.substring(sep1 + 1);
+              final sep2 = rest.indexOf('|');
+              final reqId = sep2 >= 0 ? rest.substring(0, sep2) : rest;
+              final payload = sep2 >= 0 ? rest.substring(sep2 + 1) : '';
+              final pending = _winDaemonPending.remove(reqId);
+              if (pending != null && !pending.isCompleted) {
+                pending.complete('$prefix|$payload');
+              }
+            },
+            onDone: () {
+              _winDaemonProc = null;
+              _winDaemonStarting = null;
+              for (final c in _winDaemonPending.values) {
+                if (!c.isCompleted) c.complete('');
+              }
+              _winDaemonPending.clear();
+            },
+            onError: (_) {
+              _winDaemonProc = null;
+              _winDaemonStarting = null;
+            },
+          );
+      proc.stderr.drain<void>();
+
       completer.complete(proc);
       return proc;
     } catch (_) {
@@ -3788,21 +3866,28 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
       String actualMode,
       int width,
       int height,
+      int displayCount,
     })?
   >
-  _captureWindowsDesktopScreen({int maxWidth = 1280, int quality = 72}) async {
+  _captureWindowsDesktopScreen({
+    int maxWidth = 1280,
+    int quality = 72,
+    int displayIndex = -1,
+  }) async {
     // 1. Fast Path: Persistent In-Memory PowerShell C# Worker Daemon (~15-25ms, zero disk I/O)
     try {
       final resp = await _sendWinDaemonCommand('CAP', [
         maxWidth.toString(),
         quality.toString(),
+        displayIndex.toString(),
       ], timeout: const Duration(milliseconds: 1800));
       if (resp != null && resp.startsWith('FRAME|')) {
         final parts = resp.substring(6).split('|');
-        if (parts.length >= 3) {
+        if (parts.length >= 4) {
           final w = int.tryParse(parts[0]) ?? 1280;
           final h = int.tryParse(parts[1]) ?? 720;
-          final b64 = parts[2].trim();
+          final dispCnt = (int.tryParse(parts[2]) ?? 1).clamp(1, 15);
+          final b64 = parts[3].trim();
           if (b64.isNotEmpty) {
             final bytes = base64Decode(b64);
             if (bytes.isNotEmpty) {
@@ -3812,6 +3897,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
                 actualMode: 'desktop',
                 width: w,
                 height: h,
+                displayCount: dispCnt,
               );
             }
           }
@@ -3819,18 +3905,21 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
       }
     } catch (_) {}
 
-    // 2. Fallback: One-shot PowerShell with -EncodedCommand and in-memory MemoryStream
-    // (Eliminates temp file lock collisions and command-line quote escaping issues)
+    // 2. Fallback: One-shot PowerShell with -EncodedCommand and VirtualScreen support
     try {
       final script = '''
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-\$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+\$screens = [System.Windows.Forms.Screen]::AllScreens
+\$dispCnt = [Math]::Max(1, \$screens.Length)
+if ($displayIndex -ge 0 -and $displayIndex -lt \$screens.Length) {
+  \$b = \$screens[$displayIndex].Bounds
+} else {
+  \$b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+  if (\$b.Width -le 0 -or \$b.Height -le 0) { \$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds }
+}
 \$bmp = New-Object System.Drawing.Bitmap(\$b.Width, \$b.Height)
 \$g = [System.Drawing.Graphics]::FromImage(\$bmp)
 \$g.CopyFromScreen(\$b.Location, [System.Drawing.Point]::Empty, \$b.Size)
-\$cur = [System.Windows.Forms.Cursor]::Position
-\$pen = New-Object System.Drawing.Pen([System.Drawing.Color]::Cyan, 3)
-\$g.DrawEllipse(\$pen, \$cur.X - 7, \$cur.Y - 7, 14, 14)
 \$g.Dispose()
 \$scale = [Math]::Min(1.0, $maxWidth.0 / \$b.Width)
 \$dw = [Math]::Max(1, [int](\$b.Width * \$scale))
@@ -3845,7 +3934,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 \$out.Dispose()
 \$b64 = [Convert]::ToBase64String(\$ms.ToArray())
 \$ms.Dispose()
-[Console]::Out.WriteLine("\$dw,\$dh,\$b64")
+[Console]::Out.WriteLine("\$dw,\$dh,\$dispCnt,\$b64")
 ''';
       final res = await Process.run('powershell', [
         '-NoProfile',
@@ -3857,10 +3946,13 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
         final outStr = res.stdout.toString().trim();
         final c1 = outStr.indexOf(',');
         final c2 = c1 > 0 ? outStr.indexOf(',', c1 + 1) : -1;
-        if (c1 > 0 && c2 > c1) {
+        final c3 = c2 > 0 ? outStr.indexOf(',', c2 + 1) : -1;
+        if (c1 > 0 && c2 > c1 && c3 > c2) {
           final w = int.tryParse(outStr.substring(0, c1)) ?? 1280;
           final h = int.tryParse(outStr.substring(c1 + 1, c2)) ?? 720;
-          final b64 = outStr.substring(c2 + 1).trim();
+          final dispCnt = (int.tryParse(outStr.substring(c2 + 1, c3)) ?? 1)
+              .clamp(1, 15);
+          final b64 = outStr.substring(c3 + 1).trim();
           if (b64.isNotEmpty) {
             final bytes = base64Decode(b64);
             if (bytes.isNotEmpty) {
@@ -3870,6 +3962,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
                 actualMode: 'desktop',
                 width: w,
                 height: h,
+                displayCount: dispCnt,
               );
             }
           }
@@ -3886,6 +3979,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
       String actualMode,
       int width,
       int height,
+      int displayCount,
     })?
   >
   _captureLinuxDesktopScreen({int maxWidth = 1280, int quality = 72}) async {
@@ -3922,6 +4016,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
               actualMode: 'desktop',
               width: maxWidth,
               height: (maxWidth * 9) ~/ 16,
+              displayCount: 1,
             );
           }
         }
@@ -3937,6 +4032,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
       String actualMode,
       int width,
       int height,
+      int displayCount,
     })?
   >
   _captureAppRepaintBoundaryFrame({int maxWidth = 1280}) async {
@@ -3950,8 +4046,13 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 
       final targetWidth = maxWidth.clamp(480, 1920).toDouble();
       final pixelRatio = (targetWidth / logicalSize.width).clamp(0.5, 1.5);
-      final image = await renderObj.toImage(pixelRatio: pixelRatio);
-      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      // Strict 600ms timeout prevents minimized Direct3D/Metal windows from ever wedging the stream!
+      final image = await renderObj
+          .toImage(pixelRatio: pixelRatio)
+          .timeout(const Duration(milliseconds: 600));
+      final byteData = await image
+          .toByteData(format: ui.ImageByteFormat.png)
+          .timeout(const Duration(milliseconds: 600));
       final w = image.width;
       final h = image.height;
       image.dispose();
@@ -3962,6 +4063,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
         actualMode: 'app',
         width: w,
         height: h,
+        displayCount: 1,
       );
     } catch (_) {
       return null;
@@ -4009,6 +4111,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
     required int maxWidth,
     required int quality,
     required int fps,
+    int displayIndex = -1,
     bool autoSharpen = true,
     bool minimizeApp = false,
     required void Function(
@@ -4023,6 +4126,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
     )
     onFrame,
     void Function(int rttMs, String transport)? onRttUpdate,
+    void Function(int displayCount, int displayIndex)? onDisplayMetadata,
   }) {
     final testHook = customCrossNetworkStreamForTesting;
     if (testHook != null) {
@@ -4052,6 +4156,9 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
     if (onRttUpdate != null) {
       _activeViewerWanRttListeners[peerId] = onRttUpdate;
     }
+    if (onDisplayMetadata != null) {
+      _activeViewerWanDisplayMetaListeners[peerId] = onDisplayMetadata;
+    }
 
     // Trigger simultaneous STUN P2P UDP hole-punching & IPv6/candidate direct upgrade probe
     initiateP2pUdpHolePunch(peer);
@@ -4069,6 +4176,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
         'maxWidth': maxWidth,
         'quality': quality,
         'fps': fps,
+        'displayIndex': displayIndex,
         'autoSharpen': autoSharpen,
         'minimizeApp': minimizeApp,
         if (_publicUdpEndpoint.isNotEmpty) 'publicUdp': _publicUdpEndpoint,
@@ -4079,6 +4187,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
     int currentMaxW = maxWidth;
     int currentQual = quality;
     int currentFps = fps;
+    int currentDisplayIdx = displayIndex;
     bool currentSharpen = autoSharpen;
     bool closed = false;
 
@@ -4111,6 +4220,20 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
       }
     });
 
+    void pushWanParams() {
+      if (closed || !_isWanConnected) return;
+      _publishWanJson(_wanPeerInboxTopic(peerId), {
+        'wanKind': 'wan_stream_params',
+        'senderId': _deviceId,
+        'mode': currentMode,
+        'maxWidth': currentMaxW,
+        'quality': currentQual,
+        'fps': currentFps,
+        'displayIndex': currentDisplayIdx,
+        'autoSharpen': currentSharpen,
+      });
+    }
+
     return PeerCrossNetworkStreamHandle(
       peerId: peerId,
       updateParams: ({
@@ -4126,17 +4249,12 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
         currentQual = quality;
         currentFps = fps;
         currentSharpen = autoSharpen;
-        if (_isWanConnected) {
-          _publishWanJson(_wanPeerInboxTopic(peerId), {
-            'wanKind': 'wan_stream_params',
-            'senderId': _deviceId,
-            'mode': currentMode,
-            'maxWidth': currentMaxW,
-            'quality': currentQual,
-            'fps': currentFps,
-            'autoSharpen': currentSharpen,
-          });
-        }
+        pushWanParams();
+      },
+      updateDisplayIndex: (int nextDispIdx) {
+        if (closed) return;
+        currentDisplayIdx = nextDispIdx;
+        pushWanParams();
       },
       close: () {
         if (closed) return;
@@ -4144,6 +4262,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
         keepaliveTimer.cancel();
         _activeViewerWanFrameListeners.remove(peerId);
         _activeViewerWanRttListeners.remove(peerId);
+        _activeViewerWanDisplayMetaListeners.remove(peerId);
         if (_isWanConnected) {
           _publishWanJson(_wanPeerInboxTopic(peerId), {
             'wanKind': 'wan_stream_stop',
@@ -4221,6 +4340,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
     String mode = 'auto',
     int maxWidth = 1920,
     int quality = 78,
+    int displayIndex = -1,
   }) async {
     final testScreenHook = customFetchScreenForTesting;
     if (testScreenHook != null) {
@@ -4229,7 +4349,7 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
     if (peer.isLanReachable) {
       try {
         final uri = Uri.parse(
-          '${peer.baseUrl}/api/peer/screen?mode=$mode&maxWidth=$maxWidth&quality=$quality&t=${DateTime.now().millisecondsSinceEpoch}',
+          '${peer.baseUrl}/api/peer/screen?mode=$mode&maxWidth=$maxWidth&quality=$quality&displayIndex=$displayIndex&t=${DateTime.now().millisecondsSinceEpoch}',
         );
         final req = await _httpClient
             .getUrl(uri)
@@ -4262,8 +4382,9 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
       final wanResp = await _sendWanRpcRequest(peer.deviceId, {
         'rpc': 'get_screen',
         'mode': mode,
-        'maxWidth': maxWidth.clamp(640, 2560),
-        'quality': quality.clamp(45, 92),
+        'maxWidth': maxWidth.clamp(640, 3840),
+        'quality': quality.clamp(45, 94),
+        'displayIndex': displayIndex,
       }, timeout: const Duration(seconds: 8));
       if (wanResp != null && wanResp['ok'] == true) {
         final b64 = (wanResp['bytesB64'] ?? '').toString();
@@ -5736,10 +5857,13 @@ switch ('$type') {
             int.tryParse(req.uri.queryParameters['maxWidth'] ?? '') ?? 1280;
         final quality =
             int.tryParse(req.uri.queryParameters['quality'] ?? '') ?? 72;
+        final displayIndex =
+            int.tryParse(req.uri.queryParameters['displayIndex'] ?? '') ?? -1;
         final frame = await captureLocalScreenFrame(
           mode: mode,
           maxWidth: maxWidth,
           quality: quality,
+          displayIndex: displayIndex,
         );
         if (frame == null) {
           req.response.statusCode = HttpStatus.serviceUnavailable;
@@ -5751,6 +5875,10 @@ switch ('$type') {
         req.response.headers.set('X-Capture-Mode', frame.actualMode);
         req.response.headers.set('X-Screen-Width', frame.width.toString());
         req.response.headers.set('X-Screen-Height', frame.height.toString());
+        req.response.headers.set(
+          'X-Display-Count',
+          frame.displayCount.toString(),
+        );
         req.response.headers.set('Cache-Control', 'no-store');
         req.response.contentLength = frame.bytes.length;
         req.response.add(frame.bytes);
@@ -5849,6 +5977,7 @@ switch ('$type') {
     int streamMaxWidth = 1920;
     int streamQuality = 78;
     int streamFps = 30;
+    int streamDisplayIndex = -1;
     int frameSeq = 0;
     int inFlightFrames = 0;
     int lastFrameSentAtMs = 0;
@@ -5888,14 +6017,15 @@ switch ('$type') {
       try {
         final effectiveQuality =
             isHqStillPass
-                ? max(streamQuality, 90).clamp(60, 95)
+                ? max(streamQuality, 93).clamp(60, 96)
                 : streamQuality;
         final effectiveMaxWidth =
-            isHqStillPass ? max(streamMaxWidth, 1600) : streamMaxWidth;
+            isHqStillPass ? max(streamMaxWidth, 1920) : streamMaxWidth;
         final frame = await captureLocalScreenFrame(
           mode: streamMode,
           maxWidth: effectiveMaxWidth,
           quality: effectiveQuality,
+          displayIndex: streamDisplayIndex,
         );
         if (frame != null && isStreaming && ws.readyState == WebSocket.open) {
           final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -5915,11 +6045,11 @@ switch ('$type') {
               inFlightFrames++;
             }
 
-            // Motion-Adaptive HQ Still-Frame Sharpening: 180ms after motion stops, push one Q90+ crisp keyframe!
+            // Motion-Adaptive HQ Still-Frame Sharpening: 160ms after motion stops, push one Q94 crisp keyframe!
             if (changed && !isHqStillPass && autoSharpen) {
               needsHqStillRefresh = true;
               hqStillTimer?.cancel();
-              hqStillTimer = Timer(const Duration(milliseconds: 180), () {
+              hqStillTimer = Timer(const Duration(milliseconds: 160), () {
                 if (isStreaming &&
                     needsHqStillRefresh &&
                     ws.readyState == WebSocket.open) {
@@ -5947,6 +6077,8 @@ switch ('$type') {
                   height: frame.height,
                   seq: frameSeq,
                   sentAtMs: nowMs,
+                  displayCount: frame.displayCount,
+                  displayIndex: streamDisplayIndex,
                 ),
               );
             } else {
@@ -5958,6 +6090,8 @@ switch ('$type') {
                   'mimeType': frame.mimeType,
                   'width': frame.width,
                   'height': frame.height,
+                  'displayCount': frame.displayCount,
+                  'displayIndex': streamDisplayIndex,
                   'data': base64Encode(frame.bytes),
                 }),
               );
@@ -6023,6 +6157,8 @@ switch ('$type') {
             streamQuality =
                 int.tryParse((map['quality'] ?? 78).toString()) ?? 78;
             streamFps = int.tryParse((map['fps'] ?? 30).toString()) ?? 30;
+            streamDisplayIndex =
+                int.tryParse((map['displayIndex'] ?? -1).toString()) ?? -1;
             useBinaryFrames = map['binaryFrames'] == true;
             clientSupportsAck = map['supportsAck'] == true;
             autoSharpen = map['autoSharpen'] != false;

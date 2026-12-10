@@ -8,8 +8,10 @@ import FlutterMacOS
 import GameController
 import ImageIO
 import MediaPlayer
+import ScreenCaptureKit
 import Speech
 import UserNotifications
+import VideoToolbox
 
 /// Transparent AppKit drag-destination overlay view placed over FlutterView.
 /// `hitTest` returns `nil` so normal mouse clicks/scrolls/hovers go straight to FlutterView,
@@ -46,6 +48,192 @@ final class MacFileDropOverlayView: NSView {
   }
 }
 
+@available(macOS 12.3, *)
+final class MacScSingleDisplayUnit: NSObject, SCStreamOutput, SCStreamDelegate {
+  let displayId: CGDirectDisplayID
+  private let lock = NSLock()
+  private var stream: SCStream?
+  private var latestPixelBuffer: CVPixelBuffer?
+  private var configuredMaxWidth: Int = 0
+  private var isStarting = false
+  private(set) var hasFailed = false
+
+  init(displayId: CGDirectDisplayID) {
+    self.displayId = displayId
+    super.init()
+  }
+
+  func ensureRunning(targetMaxWidth: Int, queue: DispatchQueue) {
+    let clampedW = max(1280, min(3840, targetMaxWidth))
+    lock.lock()
+    let needsStart = (stream == nil && !isStarting) || abs(clampedW - configuredMaxWidth) >= 480
+    if !needsStart {
+      lock.unlock()
+      return
+    }
+    isStarting = true
+    configuredMaxWidth = clampedW
+    let oldStream = stream
+    stream = nil
+    lock.unlock()
+
+    if let oldStream = oldStream {
+      oldStream.stopCapture(completionHandler: nil)
+    }
+
+    SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, err in
+      guard let self = self else { return }
+      guard let content = content, err == nil,
+            let scDisp = content.displays.first(where: { $0.displayID == self.displayId }) else {
+        self.lock.lock()
+        self.isStarting = false
+        self.hasFailed = true
+        self.lock.unlock()
+        return
+      }
+
+      let nativePixW = max(scDisp.width, CGDisplayPixelsWide(self.displayId))
+      let nativePixH = max(scDisp.height, CGDisplayPixelsHigh(self.displayId))
+      let scale = min(1.0, Double(clampedW) / Double(max(1, nativePixW)))
+      let outW = max(320, Int(Double(nativePixW) * scale) & ~1)
+      let outH = max(200, Int(Double(nativePixH) * scale) & ~1)
+
+      let filter = SCContentFilter(display: scDisp, excludingWindows: [])
+      let cfg = SCStreamConfiguration()
+      cfg.width = outW
+      cfg.height = outH
+      cfg.pixelFormat = kCVPixelFormatType_32BGRA
+      cfg.showsCursor = true
+      cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+      cfg.queueDepth = 3
+      if #available(macOS 13.0, *) {
+        cfg.capturesAudio = false
+      }
+
+      let newStream = SCStream(filter: filter, configuration: cfg, delegate: self)
+      do {
+        try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        newStream.startCapture { [weak self] startErr in
+          guard let self = self else { return }
+          self.lock.lock()
+          self.isStarting = false
+          if startErr != nil {
+            self.hasFailed = true
+            self.stream = nil
+          } else {
+            self.hasFailed = false
+            self.stream = newStream
+          }
+          self.lock.unlock()
+        }
+      } catch {
+        self.lock.lock()
+        self.isStarting = false
+        self.hasFailed = true
+        self.lock.unlock()
+      }
+    }
+  }
+
+  func copyLatestCGImage() -> CGImage? {
+    lock.lock()
+    let pb = latestPixelBuffer
+    lock.unlock()
+    guard let pixelBuffer = pb else { return nil }
+    var cgImg: CGImage?
+    VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgImg)
+    return cgImg
+  }
+
+  func stop() {
+    lock.lock()
+    let active = stream
+    stream = nil
+    latestPixelBuffer = nil
+    isStarting = false
+    lock.unlock()
+    active?.stopCapture(completionHandler: nil)
+  }
+
+  func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+    guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
+    guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+          let first = attachments.first,
+          let rawStatus = first[.status] as? Int,
+          let status = SCFrameStatus(rawValue: rawStatus),
+          status == .complete,
+          let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+      return
+    }
+    lock.lock()
+    self.latestPixelBuffer = pixelBuffer
+    lock.unlock()
+  }
+
+  func stream(_ stream: SCStream, didStopWithError error: Error) {
+    lock.lock()
+    if self.stream === stream {
+      self.stream = nil
+    }
+    self.isStarting = false
+    lock.unlock()
+  }
+}
+
+@available(macOS 12.3, *)
+final class MacScreenCaptureKitManager {
+  static let shared = MacScreenCaptureKitManager()
+  private let lock = NSLock()
+  private let sampleQueue = DispatchQueue(
+    label: "com.linsion.m3u8_client.sck_sample_queue",
+    qos: .userInteractive
+  )
+  private var units: [CGDirectDisplayID: MacScSingleDisplayUnit] = [:]
+  private var lastRequestUptime: TimeInterval = 0
+  private var idleTimer: DispatchSourceTimer?
+
+  private init() {
+    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+    timer.schedule(deadline: .now() + 5.0, repeating: 4.0)
+    timer.setEventHandler { [weak self] in
+      self?.stopIfIdle()
+    }
+    timer.resume()
+    self.idleTimer = timer
+  }
+
+  func frameForDisplay(_ displayId: CGDirectDisplayID, maxWidth: Int) -> CGImage? {
+    lock.lock()
+    lastRequestUptime = ProcessInfo.processInfo.systemUptime
+    let unit: MacScSingleDisplayUnit
+    if let existing = units[displayId] {
+      unit = existing
+    } else {
+      unit = MacScSingleDisplayUnit(displayId: displayId)
+      units[displayId] = unit
+    }
+    lock.unlock()
+
+    unit.ensureRunning(targetMaxWidth: maxWidth, queue: sampleQueue)
+    return unit.copyLatestCGImage()
+  }
+
+  private func stopIfIdle() {
+    lock.lock()
+    let idleSec = ProcessInfo.processInfo.systemUptime - lastRequestUptime
+    guard !units.isEmpty && idleSec > 10.0 else {
+      lock.unlock()
+      return
+    }
+    let toStop = Array(units.values)
+    units.removeAll()
+    lock.unlock()
+    for u in toStop {
+      u.stop()
+    }
+  }
+}
+
 class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUserNotificationCenterDelegate {
   private let channelName = "com.linsion.m3u8_client/tv_platform"
   private var notificationsChannel: FlutterMethodChannel?
@@ -67,6 +255,9 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
   private var cachedCaptureW: Int = 0
   private var cachedCaptureH: Int = 0
   private let cachedDeviceRgb = CGColorSpaceCreateDeviceRGB()
+  private let activeDesktopBoundsLock = NSLock()
+  private var activeCapturedDesktopBounds: CGRect = .zero
+  private var activeSelectedDisplayIndex: Int = -1
   private var lastMacLeftDownAt: TimeInterval = 0
   private var lastMacLeftDownPt: CGPoint = .zero
   private var currentMacClickCount: Int64 = 1
@@ -132,9 +323,15 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
         self?.captureMacInteractiveScreenshot(result: result)
       case "captureDesktopScreenJpeg":
         let args = call.arguments as? [String: Any]
-        let maxWidth = (args?["maxWidth"] as? Int) ?? 1280
-        let quality = (args?["quality"] as? Int) ?? 72
-        self?.captureMacDesktopScreenJpeg(maxWidth: maxWidth, quality: quality, result: result)
+        let maxWidth = (args?["maxWidth"] as? Int) ?? 1920
+        let quality = (args?["quality"] as? Int) ?? 78
+        let displayIndex = (args?["displayIndex"] as? Int) ?? -1
+        self?.captureMacDesktopScreenJpeg(
+          maxWidth: maxWidth,
+          quality: quality,
+          displayIndex: displayIndex,
+          result: result
+        )
       case "checkDesktopPermissions":
         self?.checkMacDesktopPermissions(prompt: false, result: result)
       case "requestDesktopPermissions":
@@ -875,7 +1072,59 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
     }
   }
 
-  private func captureMacDesktopScreenJpeg(maxWidth: Int, quality: Int, result: @escaping FlutterResult) {
+  private static func enumerateOrderedMacDisplays() -> [(id: CGDirectDisplayID, bounds: CGRect)] {
+    var displayIds = [CGDirectDisplayID](repeating: 0, count: 16)
+    var count: UInt32 = 0
+    let err = CGGetActiveDisplayList(16, &displayIds, &count)
+    if err != .success || count == 0 {
+      let mainId = CGMainDisplayID()
+      return [(id: mainId, bounds: CGDisplayBounds(mainId))]
+    }
+    let active = Array(displayIds.prefix(Int(count))).map { (id: $0, bounds: CGDisplayBounds($0)) }
+    return active.sorted { a, b in
+      if abs(a.bounds.origin.x - b.bounds.origin.x) > 1.0 {
+        return a.bounds.origin.x < b.bounds.origin.x
+      }
+      return a.bounds.origin.y < b.bounds.origin.y
+    }
+  }
+
+  private func captureSingleOrUnionFallbackImage(targetBounds: CGRect, displayNumber1Based: Int?) -> CGImage? {
+    // 1. Composited Quartz WindowServer capture across ALL windows (Menu Bar, Dock, Finder, all apps & monitors!)
+    if let composited = CGWindowListCreateImage(
+      targetBounds,
+      .optionOnScreenOnly,
+      kCGNullWindowID,
+      [.bestResolution]
+    ), composited.width > 16, composited.height > 16 {
+      return composited
+    }
+    // 2. CLI `/usr/sbin/screencapture` fallback
+    let tmpPath = NSTemporaryDirectory() + "lg_desk_\(ProcessInfo.processInfo.processIdentifier).jpg"
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    if let dNum = displayNumber1Based {
+      proc.arguments = ["-x", "-C", "-D", "\(dNum)", "-t", "jpg", tmpPath]
+    } else {
+      proc.arguments = ["-x", "-C", "-t", "jpg", tmpPath]
+    }
+    try? proc.run()
+    proc.waitUntilExit()
+    defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+    if let nsImg = NSImage(contentsOfFile: tmpPath),
+       let tiff = nsImg.tiffRepresentation,
+       let rep = NSBitmapImageRep(data: tiff) {
+      return rep.cgImage
+    }
+    return nil
+  }
+
+  private func captureMacDesktopScreenJpeg(
+    maxWidth: Int,
+    quality: Int,
+    displayIndex: Int,
+    result: @escaping FlutterResult
+  ) {
     var hasAccess = CGPreflightScreenCaptureAccess()
     if !hasAccess && !didAutoPromptScreenCapture {
       didAutoPromptScreenCapture = true
@@ -888,41 +1137,52 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
         DispatchQueue.main.async { result(nil) }
         return
       }
-      let mainDisplayId = CGMainDisplayID()
-      let displayBounds = CGDisplayBounds(mainDisplayId)
-      let mousePt = CGEvent(source: nil)?.location ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
-      let normX = max(0.0, min(1.0, (mousePt.x - displayBounds.origin.x) / max(1.0, displayBounds.width)))
-      let normY = max(0.0, min(1.0, (mousePt.y - displayBounds.origin.y) / max(1.0, displayBounds.height)))
+      let displays = Self.enumerateOrderedMacDisplays()
+      let displayCount = max(1, displays.count)
+      let clampedMaxW = max(480, min(3840, maxWidth))
 
-      var cgImage = CGDisplayCreateImage(mainDisplayId)
-      if cgImage == nil {
-        let tmpPath = NSTemporaryDirectory() + "lg_desk_\(ProcessInfo.processInfo.processIdentifier).jpg"
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        proc.arguments = ["-x", "-C", "-t", "jpg", tmpPath]
-        try? proc.run()
-        proc.waitUntilExit()
-        if let nsImg = NSImage(contentsOfFile: tmpPath),
-           let tiff = nsImg.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff) {
-          cgImage = rep.cgImage
-        }
-        try? FileManager.default.removeItem(atPath: tmpPath)
+      // Resolve target desktop bounds:
+      // displayIndex < 0 (or single monitor) -> ALL displays union panorama (complete macOS desktop!)
+      // displayIndex >= 0 -> specific monitor `displays[displayIndex % displayCount]`
+      let selectedDisplays: [(id: CGDirectDisplayID, bounds: CGRect)]
+      let effectiveIndex: Int
+      if displayIndex >= 0 && displayCount > 1 {
+        let idx = displayIndex % displayCount
+        selectedDisplays = [displays[idx]]
+        effectiveIndex = idx
+      } else {
+        selectedDisplays = displays
+        effectiveIndex = displayCount > 1 ? -1 : 0
       }
-      guard let validCgImage = cgImage else {
-        DispatchQueue.main.async { result(nil) }
-        return
+
+      var unionBounds = selectedDisplays[0].bounds
+      for d in selectedDisplays.dropFirst() {
+        unionBounds = unionBounds.union(d.bounds)
       }
-      let srcW = CGFloat(validCgImage.width)
-      let srcH = CGFloat(validCgImage.height)
-      guard srcW > 0, srcH > 0 else {
-        DispatchQueue.main.async { result(nil) }
-        return
+      if unionBounds.width <= 1 || unionBounds.height <= 1 {
+        unionBounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
       }
-      let targetMaxW = CGFloat(max(360, min(2560, maxWidth)))
-      let scale = min(1.0, targetMaxW / srcW)
-      let dstW = max(1, Int(srcW * scale))
-      let dstH = max(1, Int(srcH * scale))
+
+      self.activeDesktopBoundsLock.lock()
+      self.activeCapturedDesktopBounds = unionBounds
+      self.activeSelectedDisplayIndex = effectiveIndex
+      self.activeDesktopBoundsLock.unlock()
+
+      let mousePt = CGEvent(source: nil)?.location ?? CGPoint(x: unionBounds.midX, y: unionBounds.midY)
+      let normX = max(0.0, min(1.0, (mousePt.x - unionBounds.origin.x) / max(1.0, unionBounds.width)))
+      let normY = max(0.0, min(1.0, (mousePt.y - unionBounds.origin.y) / max(1.0, unionBounds.height)))
+
+      // Compute output pixel dimensions (preserving Retina HiDPI up to clampedMaxW!)
+      var maxBackingRatio: CGFloat = 1.0
+      for d in selectedDisplays {
+        let ratio = CGFloat(CGDisplayPixelsWide(d.id)) / max(1.0, d.bounds.width)
+        if ratio > maxBackingRatio { maxBackingRatio = ratio }
+      }
+      let rawPixelW = unionBounds.width * min(2.0, max(1.0, maxBackingRatio))
+      let rawPixelH = unionBounds.height * min(2.0, max(1.0, maxBackingRatio))
+      let scale = min(1.0, CGFloat(clampedMaxW) / max(1.0, rawPixelW))
+      let dstW = max(2, Int(rawPixelW * scale) & ~1)
+      let dstH = max(2, Int(rawPixelH * scale) & ~1)
 
       let ctx: CGContext
       if let existing = self.cachedCaptureCtx,
@@ -949,27 +1209,57 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
         ctx = created
       }
 
-      // Use high-clarity Lanczos/Bicubic interpolation on HQ keyframes / Ultra-HD preset for razor-sharp text
+      ctx.setFillColor(NSColor.black.cgColor)
+      ctx.fill(CGRect(x: 0, y: 0, width: CGFloat(dstW), height: CGFloat(dstH)))
       ctx.interpolationQuality = quality >= 84 ? .high : .medium
-      ctx.draw(validCgImage, in: CGRect(x: 0, y: 0, width: CGFloat(dstW), height: CGFloat(dstH)))
 
-      // Subtle remote OS cursor position dot
-      let cx = CGFloat(normX) * CGFloat(dstW)
-      let cy = (1.0 - CGFloat(normY)) * CGFloat(dstH)
-      ctx.saveGState()
-      ctx.setFillColor(NSColor.systemCyan.withAlphaComponent(0.85).cgColor)
-      ctx.setStrokeColor(NSColor.white.cgColor)
-      ctx.setLineWidth(1.8)
-      let cursorRect = CGRect(x: cx - 5, y: cy - 5, width: 10, height: 10)
-      ctx.fillEllipse(in: cursorRect)
-      ctx.strokeEllipse(in: cursorRect)
-      ctx.restoreGState()
+      // 1. Primary Fast Path: ScreenCaptureKit Metal GPU 60fps SCStream (captures ALL windows, Menu Bar, Dock, Spaces on macOS 12.3~26+!)
+      var capturedAllViaSck = false
+      if #available(macOS 12.3, *) {
+        var perDisplayImages: [(bounds: CGRect, image: CGImage)] = []
+        for d in selectedDisplays {
+          let perDispTargetW = max(960, Int(CGFloat(dstW) * (d.bounds.width / unionBounds.width)))
+          if let scImg = MacScreenCaptureKitManager.shared.frameForDisplay(d.id, maxWidth: perDispTargetW) {
+            perDisplayImages.append((bounds: d.bounds, image: scImg))
+          }
+        }
+        if perDisplayImages.count == selectedDisplays.count {
+          capturedAllViaSck = true
+          for item in perDisplayImages {
+            let relX = (item.bounds.origin.x - unionBounds.origin.x) / unionBounds.width
+            // Quartz global display coordinates have Y increasing downward; CGContext has Y increasing upward!
+            let relTopY = (item.bounds.origin.y - unionBounds.origin.y) / unionBounds.height
+            let relW = item.bounds.width / unionBounds.width
+            let relH = item.bounds.height / unionBounds.height
+            let drawRect = CGRect(
+              x: relX * CGFloat(dstW),
+              y: (1.0 - relTopY - relH) * CGFloat(dstH),
+              width: relW * CGFloat(dstW),
+              height: relH * CGFloat(dstH)
+            )
+            ctx.draw(item.image, in: drawRect)
+          }
+        }
+      }
+
+      // 2. Instant First-Frame / Fallback Path while SCStream initializes on frame #1
+      if !capturedAllViaSck {
+        let singleDispNum = (effectiveIndex >= 0) ? (effectiveIndex + 1) : nil
+        guard let fallbackCg = self.captureSingleOrUnionFallbackImage(
+          targetBounds: unionBounds,
+          displayNumber1Based: singleDispNum
+        ) else {
+          DispatchQueue.main.async { result(nil) }
+          return
+        }
+        ctx.draw(fallbackCg, in: CGRect(x: 0, y: 0, width: CGFloat(dstW), height: CGFloat(dstH)))
+      }
 
       guard let scaledCg = ctx.makeImage() else {
         DispatchQueue.main.async { result(nil) }
         return
       }
-      let compFactor = max(0.25, min(0.95, Double(quality) / 100.0))
+      let compFactor = max(0.25, min(0.96, Double(quality) / 100.0))
       var jpegData: Data?
       if let mData = CFDataCreateMutable(nil, 0),
          let dest = CGImageDestinationCreateWithData(mData, "public.jpeg" as CFString, 1, nil) {
@@ -997,6 +1287,8 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
           "height": dstH,
           "cursorX": normX,
           "cursorY": normY,
+          "displayCount": displayCount,
+          "displayIndex": effectiveIndex,
           "screenCaptureGranted": grantedSnapshot
         ])
       }
@@ -1024,8 +1316,16 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
     let deltaX = (args["deltaX"] as? NSNumber)?.int32Value ?? 0
     let deltaY = (args["deltaY"] as? NSNumber)?.int32Value ?? 0
 
-    let mainDisplay = CGMainDisplayID()
-    let bounds = CGDisplayBounds(mainDisplay)
+    activeDesktopBoundsLock.lock()
+    var bounds = activeCapturedDesktopBounds
+    activeDesktopBoundsLock.unlock()
+    if bounds.width <= 1.0 || bounds.height <= 1.0 {
+      let displays = Self.enumerateOrderedMacDisplays()
+      bounds = displays[0].bounds
+      for d in displays.dropFirst() {
+        bounds = bounds.union(d.bounds)
+      }
+    }
     let pt = CGPoint(
       x: bounds.origin.x + CGFloat(nx) * bounds.width,
       y: bounds.origin.y + CGFloat(ny) * bounds.height
