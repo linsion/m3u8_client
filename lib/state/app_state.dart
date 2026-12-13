@@ -342,6 +342,7 @@ class AppState extends ChangeNotifier {
     proxyService.addListener(notifyListeners);
     api = customApi ?? ApiClient(_serverConfig, proxyService: proxyService);
     api.allowHistoryWriteGuard = () => _watchHistoryEnabled;
+    AppHttpOverrides.installFor(() => api);
     telegramNotifications = TelegramNotificationService(
       apiProvider: () => api,
       isReadingPeer: (accountId, peer) =>

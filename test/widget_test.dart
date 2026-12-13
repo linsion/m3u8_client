@@ -6123,6 +6123,97 @@ proxies:
       await tester.pump();
     },
   );
+
+  testWidgets(
+    'TelegramScreen renders inline base64 photo thumbnails when network image load fails and ApiClient exposes AppHttpOverrides + imageAuthHeaders',
+    (WidgetTester tester) async {
+      final api = ApiClient(
+        const ServerConfig(
+          baseUrl: 'https://jp2.linsionwinwin.top:8081',
+          authMode: AuthMode.password,
+          secret: 'secret123',
+        ),
+      );
+      expect(api.imageAuthHeaders['Accept'], 'image/*,*/*;q=0.8');
+      expect(api.imageAuthHeaders['Cookie'], 'access_token=auth_secret123');
+      final overrides = AppHttpOverrides(() => api);
+      final client = overrides.createHttpClient(null);
+      client.close(force: true);
+
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      // 1x1 valid transparent PNG data URI
+      const pngDataUri =
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+      SharedPreferences.setMockInitialValues({});
+      final fakeApi = _FakeTelegramApiClient();
+      final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      fakeApi.serverChats = [
+        TelegramChat(
+          peer: 'channel:99001',
+          title: '图片加载测试频道',
+          kind: '频道',
+          preview: '[图片]',
+          date: nowSec,
+          broadcast: true,
+        ),
+      ];
+      fakeApi.serverMessagesByPeer['channel:99001'] = [
+        TelegramMessage(
+          id: 501,
+          text: '测试图片消息',
+          date: nowSec,
+          attachment: const TelegramAttachment(
+            kind: 'photo',
+            fileName: 'sample.jpg',
+            mimeType: 'image/jpeg',
+            size: 65536,
+            hasThumbnail: true,
+            thumbnail: pngDataUri,
+            url: 'https://t.me/c/99001/501',
+          ),
+        ),
+      ];
+
+      TelegramScreen.resetSessionCacheForTest();
+      final appState = AppState(customApi: fakeApi);
+      addTearDown(appState.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: Scaffold(body: TelegramScreen(appState: appState)),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      await tester.tap(find.byIcon(Icons.refresh_rounded).first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      await tester.tap(find.text('图片加载测试频道').first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+
+      expect(find.text('测试图片消息'), findsOneWidget);
+      // Even when Flutter's test HTTP client blocks Image.network with HTTP 400,
+      // _TelegramAttachmentImage renders the inline data:image/... preview via MemoryImage
+      // rather than falling back to the empty Icons.image_outlined placeholder.
+      final memoryImages = tester
+          .widgetList<Image>(find.byType(Image))
+          .where((img) => img.image is MemoryImage)
+          .toList();
+      expect(memoryImages, isNotEmpty);
+      expect(find.byIcon(Icons.image_outlined), findsNothing);
+    },
+  );
 }
 
 class _FakePlayerStream implements PlayerStream {

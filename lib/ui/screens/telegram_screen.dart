@@ -15247,13 +15247,6 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final origAtt = original?.attachment;
     final hasVisualThumb = origAtt != null &&
         (origAtt.isPhoto || origAtt.hasThumbnail || origAtt.thumbnail.isNotEmpty);
-    final thumbUrl = hasVisualThumb && original != null
-        ? widget.appState.api.buildTelegramThumbnailUrl(
-            accountId: _activeAccountId,
-            peer: chat.peer,
-            messageId: original.id,
-          )
-        : '';
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(10, 6, 10, 2),
@@ -15277,16 +15270,19 @@ class _TelegramScreenState extends State<TelegramScreen> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (hasVisualThumb && thumbUrl.isNotEmpty) ...[
+                if (hasVisualThumb && original != null) ...[
                   ClipRRect(
                     borderRadius: BorderRadius.circular(4),
-                    child: Image.network(
-                      thumbUrl,
-                      headers: widget.appState.api.authHeaders,
+                    child: _TelegramAttachmentImage(
+                      appState: widget.appState,
+                      accountId: _activeAccountId,
+                      peer: chat.peer,
+                      messageId: original.id,
+                      attachment: origAtt,
                       width: 34,
                       height: 34,
                       fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => Container(
+                      errorFallbackBuilder: (_) => Container(
                         width: 34,
                         height: 34,
                         color: tg.tgBlueBright.withValues(alpha: 0.16),
@@ -16043,11 +16039,14 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     else if (isPhoto ||
                         att.hasThumbnail ||
                         att.thumbnail.isNotEmpty)
-                      Image.network(
-                        thumbUrl,
-                        headers: widget.appState.api.authHeaders,
+                      _TelegramAttachmentImage(
+                        appState: widget.appState,
+                        accountId: _activeAccountId,
+                        peer: chat.peer,
+                        messageId: msg.id,
+                        attachment: att,
                         fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => isVideo
+                        errorFallbackBuilder: (_) => isVideo
                             ? _TelegramVideoFrameFallback(
                                 streamUrl: widget.appState.api
                                     .buildTelegramVideoStreamUrl(
@@ -21444,19 +21443,65 @@ class _TelegramScreenState extends State<TelegramScreen> {
                           tileColor: isAudioActive
                               ? tg.tgBlueBright.withValues(alpha: 0.14)
                               : tg.searchFill,
-                          leading: Icon(
-                            isVideo
-                                ? Icons.play_circle_fill_rounded
-                                : (isPhoto
-                                    ? Icons.image_rounded
-                                    : (isAudio
-                                        ? (isAudioActive && _isAudioPlaying
-                                            ? Icons.pause_circle_filled_rounded
-                                            : Icons.music_note_rounded)
-                                        : Icons.insert_drive_file_rounded)),
-                            color: tg.tgBlueBright,
-                            size: 26,
-                          ),
+                          leading: (isPhoto ||
+                                  (isVideo &&
+                                      (att.hasThumbnail ||
+                                          att.thumbnail.isNotEmpty)))
+                              ? SizedBox(
+                                  width: 34,
+                                  height: 34,
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(6),
+                                    child: Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        _TelegramAttachmentImage(
+                                          appState: widget.appState,
+                                          accountId: _activeAccountId,
+                                          peer: chat.peer,
+                                          messageId: m.id,
+                                          attachment: att,
+                                          width: 34,
+                                          height: 34,
+                                          fit: BoxFit.cover,
+                                          errorFallbackBuilder: (_) => Center(
+                                            child: Icon(
+                                              isVideo
+                                                  ? Icons
+                                                      .play_circle_fill_rounded
+                                                  : Icons.image_rounded,
+                                              color: tg.tgBlueBright,
+                                              size: 24,
+                                            ),
+                                          ),
+                                        ),
+                                        if (isVideo)
+                                          const ColoredBox(
+                                            color: Color(0x4D000000),
+                                            child: Center(
+                                              child: Icon(
+                                                Icons.play_arrow_rounded,
+                                                color: Colors.white,
+                                                size: 18,
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                )
+                              : Icon(
+                                  isVideo
+                                      ? Icons.play_circle_fill_rounded
+                                      : (isAudio
+                                          ? (isAudioActive && _isAudioPlaying
+                                              ? Icons
+                                                  .pause_circle_filled_rounded
+                                              : Icons.music_note_rounded)
+                                          : Icons.insert_drive_file_rounded),
+                                  color: tg.tgBlueBright,
+                                  size: 26,
+                                ),
                           title: Text(
                             isMusic ? att.musicTitle : att.displayName,
                             maxLines: 1,
@@ -23473,13 +23518,404 @@ class _TelegramPeerAvatarState extends State<_TelegramPeerAvatar> {
                     width: size,
                     height: size,
                     fit: BoxFit.cover,
-                    headers: widget.appState?.api.authHeaders,
+                    headers: widget.appState?.api.imageAuthHeaders,
                     gaplessPlayback: true,
                     filterQuality: FilterQuality.high,
                     errorBuilder: (_, __, ___) => _buildFallbackContent(),
                   )
                 : _buildFallbackContent()),
     );
+  }
+}
+
+/// Resilient Telegram media/photo/thumbnail loader supporting:
+/// 1. 0ms progressive preview & offline fallback from `attachment.thumbnail` (`data:image/...;base64,...`).
+/// 2. Automatic fallback from `/api/telegram/thumbnail` to `/api/telegram/file?local=1` (and direct
+///    primary resolution for uncompressed document images without MTProto thumbnails or full-screen gallery view).
+/// 3. Direct custom `HttpClient` (`badCertificateCallback = true` + `ProxyRoutingService` `findProxy`)
+///    byte-cache fallback whenever Flutter's default `NetworkImage` pool fails (e.g. hot-reload or stale socket).
+class _TelegramAttachmentImage extends StatefulWidget {
+  static final Map<String, Uint8List> _bytesCache = {};
+  static final Map<String, Future<Uint8List?>> _inFlight = {};
+  static final Set<String> _failedUrls = {};
+  static final List<void Function()> _downloadQueue = [];
+  static int _activeDownloads = 0;
+  static const int _maxConcurrentDownloads = 6;
+
+  final AppState appState;
+  final String accountId;
+  final String peer;
+  final int messageId;
+  final TelegramAttachment? attachment;
+  final BoxFit fit;
+  final double? width;
+  final double? height;
+  final bool preferOriginal;
+  final WidgetBuilder errorFallbackBuilder;
+
+  const _TelegramAttachmentImage({
+    required this.appState,
+    required this.accountId,
+    required this.peer,
+    required this.messageId,
+    this.attachment,
+    this.fit = BoxFit.cover,
+    this.width,
+    this.height,
+    this.preferOriginal = false,
+    required this.errorFallbackBuilder,
+  });
+
+  static Future<Uint8List?> _fetchImageBytesDirect(
+    AppState appState,
+    String url,
+  ) {
+    final cached = _bytesCache[url];
+    if (cached != null) return Future.value(cached);
+    if (_failedUrls.contains(url)) return Future.value(null);
+    final inflight = _inFlight[url];
+    if (inflight != null) return inflight;
+
+    final completer = Completer<Uint8List?>();
+    final future = completer.future;
+    _inFlight[url] = future;
+
+    void startDownload() async {
+      _activeDownloads++;
+      HttpClient? client;
+      try {
+        final uri = Uri.tryParse(url);
+        if (uri == null) {
+          completer.complete(null);
+          return;
+        }
+        client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 12)
+          ..findProxy = ((Uri u) => appState.api.buildProxyDirectiveForUri(u))
+          ..badCertificateCallback = (_, __, ___) => true;
+        final req =
+            await client.getUrl(uri).timeout(const Duration(seconds: 12));
+        appState.api.imageAuthHeaders.forEach(req.headers.set);
+        final resp = await req.close().timeout(const Duration(seconds: 15));
+        if (resp.statusCode < 200 || resp.statusCode >= 300) {
+          if (resp.statusCode == 400 || resp.statusCode == 404) {
+            if (_failedUrls.length > 500) {
+              _failedUrls.clear();
+            }
+            _failedUrls.add(url);
+          }
+          completer.complete(null);
+          return;
+        }
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in resp.timeout(const Duration(seconds: 20))) {
+          builder.add(chunk);
+          if (builder.length > 32 * 1024 * 1024) {
+            break;
+          }
+        }
+        final bytes = builder.takeBytes();
+        if (bytes.length >= 32) {
+          if (_bytesCache.length > 240) {
+            _bytesCache.remove(_bytesCache.keys.first);
+          }
+          _bytesCache[url] = bytes;
+          completer.complete(bytes);
+        } else {
+          completer.complete(null);
+        }
+      } catch (_) {
+        completer.complete(null);
+      } finally {
+        try {
+          client?.close(force: true);
+        } catch (_) {}
+        _inFlight.remove(url);
+        _activeDownloads--;
+        if (_downloadQueue.isNotEmpty &&
+            _activeDownloads < _maxConcurrentDownloads) {
+          final next = _downloadQueue.removeAt(0);
+          next();
+        }
+      }
+    }
+
+    if (_activeDownloads < _maxConcurrentDownloads) {
+      startDownload();
+    } else {
+      _downloadQueue.add(startDownload);
+    }
+
+    return future;
+  }
+
+  @override
+  State<_TelegramAttachmentImage> createState() =>
+      _TelegramAttachmentImageState();
+}
+
+class _TelegramAttachmentImageState extends State<_TelegramAttachmentImage> {
+  Uint8List? _directFallbackBytes;
+  bool _directFallbackRunning = false;
+  bool _directFallbackExhausted = false;
+  String _directSignature = '';
+
+  String _computeSignature() =>
+      '${widget.accountId}|${widget.peer}|${widget.messageId}|${widget.preferOriginal}|${widget.attachment?.url ?? ""}';
+
+  @override
+  void initState() {
+    super.initState();
+    _directSignature = _computeSignature();
+  }
+
+  @override
+  void didUpdateWidget(covariant _TelegramAttachmentImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextSig = _computeSignature();
+    if (nextSig != _directSignature) {
+      _directSignature = nextSig;
+      _directFallbackBytes = null;
+      _directFallbackRunning = false;
+      _directFallbackExhausted = false;
+    }
+  }
+
+  List<String> _resolveCandidateUrls({
+    required Uint8List? inlineBytes,
+    required String thumbUrl,
+  }) {
+    final att = widget.attachment;
+    final api = widget.appState.api;
+    String explicitThumbUrl = '';
+    if (att != null && inlineBytes == null) {
+      final rawThumb = att.thumbnail.trim();
+      if (rawThumb.startsWith('http://') ||
+          rawThumb.startsWith('https://') ||
+          rawThumb.startsWith('/')) {
+        explicitThumbUrl = api.resolveUrl(rawThumb);
+      }
+    }
+    final isPhoto = att?.isPhoto ?? false;
+    final withinLimit =
+        att == null || att.size <= 0 || att.size <= 30 * 1024 * 1024;
+    final fileUrl =
+        (isPhoto && withinLimit && widget.messageId > 0 && widget.peer.isNotEmpty)
+            ? api.buildTelegramFileDownloadUrl(
+                accountId: widget.accountId,
+                peer: widget.peer,
+                messageId: widget.messageId,
+                local: true,
+              )
+            : '';
+    final isDocImageWithoutThumb = att != null &&
+        isPhoto &&
+        att.kind.toLowerCase() != 'photo' &&
+        !att.hasThumbnail &&
+        inlineBytes == null &&
+        explicitThumbUrl.isEmpty;
+
+    final rawOrder = widget.preferOriginal
+        ? <String>[fileUrl, explicitThumbUrl, thumbUrl]
+        : (isDocImageWithoutThumb
+            ? <String>[fileUrl, thumbUrl]
+            : <String>[explicitThumbUrl, thumbUrl, fileUrl]);
+
+    final dedup = <String>[];
+    for (final u in rawOrder) {
+      if (u.isNotEmpty && !dedup.contains(u)) {
+        dedup.add(u);
+      }
+    }
+    return dedup;
+  }
+
+  void _triggerDirectFallback(List<String> urls) {
+    if (_directFallbackRunning ||
+        _directFallbackExhausted ||
+        _directFallbackBytes != null ||
+        urls.isEmpty ||
+        Platform.environment.containsKey('FLUTTER_TEST')) {
+      return;
+    }
+    _directFallbackRunning = true;
+    final sig = _directSignature;
+    unawaited(() async {
+      for (final url in urls) {
+        final bytes = await _TelegramAttachmentImage._fetchImageBytesDirect(
+          widget.appState,
+          url,
+        );
+        if (!mounted || _directSignature != sig) return;
+        if (bytes != null && bytes.isNotEmpty) {
+          setState(() {
+            _directFallbackBytes = bytes;
+            _directFallbackRunning = false;
+          });
+          return;
+        }
+      }
+      if (!mounted || _directSignature != sig) return;
+      setState(() {
+        _directFallbackRunning = false;
+        _directFallbackExhausted = true;
+      });
+    }());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final att = widget.attachment;
+    final inlineBytes = att != null && att.thumbnail.isNotEmpty
+        ? _TelegramPeerAvatar._decodeDataUri(att.thumbnail)
+        : null;
+    final thumbUrl = widget.messageId > 0 && widget.peer.isNotEmpty
+        ? widget.appState.api.buildTelegramThumbnailUrl(
+            accountId: widget.accountId,
+            peer: widget.peer,
+            messageId: widget.messageId,
+          )
+        : '';
+    final urls = _resolveCandidateUrls(
+      inlineBytes: inlineBytes,
+      thumbUrl: thumbUrl,
+    );
+
+    // 0ms hit if direct byte fallback cache already holds any candidate URL
+    Uint8List? cachedBytes = _directFallbackBytes;
+    if (cachedBytes == null) {
+      for (final u in urls) {
+        final hit = _TelegramAttachmentImage._bytesCache[u];
+        if (hit != null && hit.isNotEmpty) {
+          cachedBytes = hit;
+          break;
+        }
+      }
+    }
+    if (cachedBytes != null && cachedBytes.isNotEmpty) {
+      return Image.memory(
+        cachedBytes,
+        width: widget.width,
+        height: widget.height,
+        fit: widget.fit,
+        gaplessPlayback: true,
+        errorBuilder: (ctx, _, __) => inlineBytes != null
+            ? Image.memory(
+                inlineBytes,
+                width: widget.width,
+                height: widget.height,
+                fit: widget.fit,
+                gaplessPlayback: true,
+                errorBuilder: (c, _, __) => widget.errorFallbackBuilder(c),
+              )
+            : widget.errorFallbackBuilder(ctx),
+      );
+    }
+
+    Widget buildInlineOrError(BuildContext ctx) {
+      if (inlineBytes != null) {
+        return Image.memory(
+          inlineBytes,
+          width: widget.width,
+          height: widget.height,
+          fit: widget.fit,
+          gaplessPlayback: true,
+          filterQuality: FilterQuality.medium,
+          errorBuilder: (c, _, __) => widget.errorFallbackBuilder(c),
+        );
+      }
+      return widget.errorFallbackBuilder(ctx);
+    }
+
+    if (urls.isEmpty) {
+      return buildInlineOrError(context);
+    }
+
+    final headers = widget.appState.api.imageAuthHeaders;
+
+    Widget? buildLoadingPreview(BuildContext ctx, String loadingUrl) {
+      if (widget.preferOriginal &&
+          thumbUrl.isNotEmpty &&
+          loadingUrl != thumbUrl &&
+          !_TelegramAttachmentImage._failedUrls.contains(thumbUrl)) {
+        final thumbHit = _TelegramAttachmentImage._bytesCache[thumbUrl];
+        if (thumbHit != null && thumbHit.isNotEmpty) {
+          return Image.memory(
+            thumbHit,
+            width: widget.width,
+            height: widget.height,
+            fit: widget.fit,
+            gaplessPlayback: true,
+          );
+        }
+        return Image.network(
+          thumbUrl,
+          headers: headers,
+          width: widget.width,
+          height: widget.height,
+          fit: widget.fit,
+          gaplessPlayback: true,
+          frameBuilder: (c, child, frame, wasSync) {
+            if (wasSync || frame != null) return child;
+            return inlineBytes != null
+                ? Image.memory(
+                    inlineBytes,
+                    width: widget.width,
+                    height: widget.height,
+                    fit: widget.fit,
+                    gaplessPlayback: true,
+                    filterQuality: FilterQuality.medium,
+                  )
+                : child;
+          },
+          errorBuilder: (c, _, __) => inlineBytes != null
+              ? Image.memory(
+                  inlineBytes,
+                  width: widget.width,
+                  height: widget.height,
+                  fit: widget.fit,
+                  gaplessPlayback: true,
+                  filterQuality: FilterQuality.medium,
+                )
+              : const SizedBox.shrink(),
+        );
+      }
+      if (inlineBytes != null) {
+        return Image.memory(
+          inlineBytes,
+          width: widget.width,
+          height: widget.height,
+          fit: widget.fit,
+          gaplessPlayback: true,
+          filterQuality: FilterQuality.medium,
+          errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+        );
+      }
+      return null;
+    }
+
+    Widget buildUrlChain(BuildContext ctx, int index) {
+      if (index >= urls.length) {
+        _triggerDirectFallback(urls);
+        return buildInlineOrError(ctx);
+      }
+      final url = urls[index];
+      return Image.network(
+        url,
+        headers: headers,
+        width: widget.width,
+        height: widget.height,
+        fit: widget.fit,
+        gaplessPlayback: true,
+        frameBuilder: (c, child, frame, wasSync) {
+          if (wasSync || frame != null) return child;
+          return buildLoadingPreview(c, url) ?? child;
+        },
+        errorBuilder: (c, _, __) => buildUrlChain(c, index + 1),
+      );
+    }
+
+    return buildUrlChain(context, 0);
   }
 }
 
@@ -26038,11 +26474,6 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
     super.build(context);
     final att = widget.message.attachment;
     final isVideo = att?.isVideo ?? false;
-    final thumbUrl = widget.appState.api.buildTelegramThumbnailUrl(
-      accountId: widget.accountId,
-      peer: widget.chat.peer,
-      messageId: widget.message.id,
-    );
     final streamUrl = isVideo
         ? widget.appState.api.buildTelegramVideoStreamUrl(
             accountId: widget.accountId,
@@ -26172,11 +26603,14 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
             else if (!isVideo ||
                 (att != null &&
                     (att.hasThumbnail || att.thumbnail.isNotEmpty)))
-              Image.network(
-                thumbUrl,
-                headers: widget.appState.api.authHeaders,
+              _TelegramAttachmentImage(
+                appState: widget.appState,
+                accountId: widget.accountId,
+                peer: widget.chat.peer,
+                messageId: widget.message.id,
+                attachment: att,
                 fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => isVideo
+                errorFallbackBuilder: (_) => isVideo
                     ? _TelegramVideoFrameFallback(
                         streamUrl: streamUrl,
                         headers: widget.appState.api.authHeaders,
@@ -28499,11 +28933,6 @@ class _TelegramPhotoGalleryDialogState
     final msg = list[_currentIndex.clamp(0, list.length - 1)];
     final att = msg.attachment;
     final isVideo = att?.isVideo ?? false;
-    final thumbUrl = widget.appState.api.buildTelegramThumbnailUrl(
-      accountId: widget.accountId,
-      peer: widget.chat.peer,
-      messageId: msg.id,
-    );
     final hasAlbumGroup =
         widget.albumMessages != null && widget.albumMessages!.length > 1;
     final mqSize = MediaQuery.sizeOf(context);
@@ -28799,11 +29228,14 @@ class _TelegramPhotoGalleryDialogState
                           alignment: Alignment.center,
                           children: [
                           // Poster thumbnail while first video frame loads
-                          Image.network(
-                            thumbUrl,
-                            headers: widget.appState.api.authHeaders,
+                          _TelegramAttachmentImage(
+                            appState: widget.appState,
+                            accountId: widget.accountId,
+                            peer: widget.chat.peer,
+                            messageId: msg.id,
+                            attachment: att,
                             fit: BoxFit.contain,
-                            errorBuilder: (_, __, ___) =>
+                            errorFallbackBuilder: (_) =>
                                 const SizedBox.shrink(),
                           ),
                           if (_videoController != null)
@@ -29094,11 +29526,15 @@ class _TelegramPhotoGalleryDialogState
                       key: ValueKey('gallery_photo_${msg.id}'),
                       minScale: 0.5,
                       maxScale: 5.0,
-                      child: Image.network(
-                        thumbUrl,
-                        headers: widget.appState.api.authHeaders,
+                      child: _TelegramAttachmentImage(
+                        appState: widget.appState,
+                        accountId: widget.accountId,
+                        peer: widget.chat.peer,
+                        messageId: msg.id,
+                        attachment: att,
+                        preferOriginal: true,
                         fit: BoxFit.contain,
-                        errorBuilder: (_, __, ___) => const Center(
+                        errorFallbackBuilder: (_) => const Center(
                           child: Icon(
                             Icons.broken_image_outlined,
                             color: Colors.white54,
@@ -30466,12 +30902,6 @@ class _TelegramPhotoGalleryDialogState
                           final itemAtt = item.attachment;
                           final itemIsVideo = itemAtt?.isVideo ?? false;
                           final active = idx == _currentIndex;
-                          final itemThumbUrl =
-                              widget.appState.api.buildTelegramThumbnailUrl(
-                            accountId: widget.accountId,
-                            peer: widget.chat.peer,
-                            messageId: item.id,
-                          );
                           return StatefulBuilder(
                             builder: (thumbCtx, setThumbState) {
                               return Focus(
@@ -30574,12 +31004,14 @@ class _TelegramPhotoGalleryDialogState
                                         child: Stack(
                                           fit: StackFit.expand,
                                           children: [
-                                            Image.network(
-                                              itemThumbUrl,
-                                              headers: widget
-                                                  .appState.api.authHeaders,
+                                            _TelegramAttachmentImage(
+                                              appState: widget.appState,
+                                              accountId: widget.accountId,
+                                              peer: widget.chat.peer,
+                                              messageId: item.id,
+                                              attachment: itemAtt,
                                               fit: BoxFit.cover,
-                                              errorBuilder: (_, __, ___) =>
+                                              errorFallbackBuilder: (_) =>
                                                   Container(
                                                 color: const Color(0xFF141E2B),
                                                 alignment: Alignment.center,
@@ -30806,11 +31238,6 @@ class _TelegramInlineAudioPlayer extends StatelessWidget {
   Widget _buildPlayCircleButton({required bool isMusic}) {
     final hasCover =
         isMusic && (attachment.hasThumbnail || attachment.thumbnail.isNotEmpty);
-    final thumbUrl = appState.api.buildTelegramThumbnailUrl(
-      accountId: accountId,
-      peer: chat.peer,
-      messageId: message.id,
-    );
     final totalMs = duration.inMilliseconds > 0 ? duration.inMilliseconds : 1;
     final progress =
         isActive ? (position.inMilliseconds / totalMs).clamp(0.0, 1.0) : 0.0;
@@ -30835,11 +31262,14 @@ class _TelegramInlineAudioPlayer extends StatelessWidget {
                 fit: StackFit.expand,
                 children: [
                   if (hasCover)
-                    Image.network(
-                      thumbUrl,
-                      headers: appState.api.authHeaders,
+                    _TelegramAttachmentImage(
+                      appState: appState,
+                      accountId: accountId,
+                      peer: chat.peer,
+                      messageId: message.id,
+                      attachment: attachment,
                       fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => ColoredBox(
+                      errorFallbackBuilder: (_) => ColoredBox(
                         color: tg.tgBlueBright,
                       ),
                     ),
@@ -32753,14 +33183,18 @@ class _TelegramAnimatedStickerViewState
                   fit: BoxFit.contain,
                   errorBuilder: (_, __, ___) => const SizedBox.shrink(),
                 )
-              else if (widget.thumbUrl.isNotEmpty)
-                Image.network(
-                  widget.thumbUrl,
-                  headers: widget.appState.api.authHeaders,
+              else if (widget.thumbUrl.isNotEmpty ||
+                  widget.attachment.thumbnail.isNotEmpty)
+                _TelegramAttachmentImage(
+                  appState: widget.appState,
+                  accountId: widget.accountId,
+                  peer: widget.peer,
+                  messageId: widget.messageId,
+                  attachment: widget.attachment,
                   width: widget.size,
                   height: widget.size,
                   fit: BoxFit.contain,
-                  errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                  errorFallbackBuilder: (_) => const SizedBox.shrink(),
                 ),
             ],
           ),

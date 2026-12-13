@@ -21,6 +21,37 @@ class ApiException implements Exception {
   String toString() => message;
 }
 
+/// Global [HttpOverrides] ensuring Flutter's [Image.network] / [NetworkImage]
+/// and default [HttpClient] instances share [ApiClient]'s self-signed/expired
+/// TLS tolerance and [ProxyRoutingService] scenario routing.
+class AppHttpOverrides extends HttpOverrides {
+  final ApiClient Function() _apiProvider;
+
+  AppHttpOverrides(this._apiProvider);
+
+  static void installFor(ApiClient Function() apiProvider) {
+    if (Platform.environment.containsKey('FLUTTER_TEST')) return;
+    HttpOverrides.global = AppHttpOverrides(apiProvider);
+  }
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    return super.createHttpClient(context)
+      ..connectionTimeout = const Duration(seconds: 12)
+      ..idleTimeout = const Duration(seconds: 20)
+      ..maxConnectionsPerHost = 12
+      ..findProxy = ((Uri uri) {
+        try {
+          return _apiProvider().buildProxyDirectiveForUri(uri);
+        } catch (_) {
+          return 'DIRECT';
+        }
+      })
+      ..badCertificateCallback =
+          (X509Certificate cert, String host, int port) => true;
+  }
+}
+
 class ApiClient {
   ServerConfig _config;
   ProxyRoutingService? _proxyService;
@@ -281,6 +312,12 @@ class ApiClient {
       headers['Authorization'] = 'Bearer $secret';
       headers['Cookie'] = 'access_token=$secret';
     }
+    return headers;
+  }
+
+  Map<String, String> get imageAuthHeaders {
+    final headers = Map<String, String>.from(authHeaders);
+    headers['Accept'] = 'image/*,*/*;q=0.8';
     return headers;
   }
 
