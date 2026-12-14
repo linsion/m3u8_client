@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' show max;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../services/proxy_routing_service.dart';
 import '../theme.dart';
@@ -59,10 +61,14 @@ class GlobalSpeedTracker {
 /// Supports free drag-to-move, collapse/hide into a mini speed icon, and close.
 class GlobalFloatingSpeedBadge extends StatefulWidget {
   final bool compact;
+  final Offset? anchorOffset;
+  final Size? viewportSize;
 
   const GlobalFloatingSpeedBadge({
     super.key,
     this.compact = true,
+    this.anchorOffset,
+    this.viewportSize,
   });
 
   @override
@@ -120,16 +126,31 @@ class _GlobalFloatingSpeedBadgeState extends State<GlobalFloatingSpeedBadge> {
       includeArrow: true,
     );
     final compact = widget.compact;
+    var effectiveOffset = _dragOffset;
+    final anchor = widget.anchorOffset;
+    final vp = widget.viewportSize;
+    if (anchor != null && vp != null && vp.width > 160 && vp.height > 80) {
+      final badgeW = _isHidden ? 46.0 : (compact ? 148.0 : 168.0);
+      final badgeH = compact ? 30.0 : 34.0;
+      final minDx = 6.0 - anchor.dx;
+      final maxDx = max(minDx, vp.width - badgeW - 6.0 - anchor.dx);
+      final minDy = 6.0 - anchor.dy;
+      final maxDy = max(minDy, vp.height - badgeH - 6.0 - anchor.dy);
+      effectiveOffset = Offset(
+        _dragOffset.dx.clamp(minDx, maxDx),
+        _dragOffset.dy.clamp(minDy, maxDy),
+      );
+    }
 
     return Transform.translate(
-      offset: _dragOffset,
+      offset: effectiveOffset,
       child: Material(
         type: MaterialType.transparency,
         child: GestureDetector(
           behavior: HitTestBehavior.translucent,
           onPanUpdate: (details) {
             setState(() {
-              _dragOffset += details.delta;
+              _dragOffset = effectiveOffset + details.delta;
             });
           },
           child: _isHidden
@@ -793,6 +814,196 @@ class _VideoDownloadSpeedBadgeState extends State<VideoDownloadSpeedBadge> {
   }
 }
 
+/// Centralized, persistent video volume & mute controller shared across ALL
+/// video players in the app (VOD, Live TV, Floating Mini-Player, Media Library,
+/// Downloads, Telegram Inline Video, and Telegram Media Gallery Video).
+///
+/// Once video volume or mute state is adjusted on any video player, the same
+/// volume immediately applies to all active video players and persists for all
+/// subsequent videos and app restarts.
+class GlobalVideoVolumeController extends ChangeNotifier {
+  GlobalVideoVolumeController._();
+  static final GlobalVideoVolumeController instance =
+      GlobalVideoVolumeController._();
+
+  static const String _prefKeyVolume = 'global_video_volume_v1';
+  static const String _prefKeyMuted = 'global_video_muted_v1';
+  static const String _prefKeyPreMuteVolume = 'global_video_premute_volume_v1';
+
+  double _volume = 100.0;
+  double _preMuteVolume = 100.0;
+  bool _isMuted = false;
+  bool _hasExplicitVolume = false;
+  bool _hasAdjustedInSession = false;
+  bool _loaded = false;
+  Future<void>? _loadFuture;
+
+  final Map<Player, void Function(double effectiveVolume)> _attachedPlayers =
+      <Player, void Function(double effectiveVolume)>{};
+
+  double get volume => _volume;
+  double get preMuteVolume => _preMuteVolume;
+  bool get isMuted => _isMuted || _volume <= 0.0;
+  bool get hasExplicitVolume => _hasExplicitVolume;
+  double get effectiveVolume => _isMuted ? 0.0 : _volume.clamp(0.0, 100.0);
+
+  bool isAttached(Player player) => _attachedPlayers.containsKey(player);
+
+  Future<void> ensureLoaded() {
+    if (_loaded) return Future<void>.value();
+    return _loadFuture ??= _loadFromPrefs();
+  }
+
+  Future<void> _loadFromPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!_hasAdjustedInSession) {
+        final hasSavedVol = prefs.containsKey(_prefKeyVolume);
+        final hasSavedMuted = prefs.containsKey(_prefKeyMuted);
+        final savedVol = prefs.getDouble(_prefKeyVolume);
+        final savedMuted = prefs.getBool(_prefKeyMuted);
+        final savedPreMute = prefs.getDouble(_prefKeyPreMuteVolume);
+        if (savedPreMute != null && savedPreMute.isFinite && savedPreMute > 0) {
+          _preMuteVolume = savedPreMute.clamp(0.0, 100.0);
+        }
+        if (savedVol != null && savedVol.isFinite) {
+          _volume = savedVol.clamp(0.0, 100.0);
+          if (_volume >= 5.0 && savedPreMute == null) {
+            _preMuteVolume = _volume;
+          }
+        }
+        if (savedMuted != null) {
+          _isMuted = savedMuted;
+        }
+        if (hasSavedVol || hasSavedMuted) {
+          _hasExplicitVolume = true;
+          _broadcastToAttachedPlayers();
+          notifyListeners();
+        }
+      }
+    } catch (_) {
+    } finally {
+      _loaded = true;
+    }
+  }
+
+  Future<void> _persistToPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setDouble(_prefKeyVolume, _volume);
+      await prefs.setBool(_prefKeyMuted, _isMuted);
+      await prefs.setDouble(_prefKeyPreMuteVolume, _preMuteVolume);
+    } catch (_) {}
+  }
+
+  void _broadcastToAttachedPlayers() {
+    final target = effectiveVolume;
+    final callbacks = _attachedPlayers.values.toList(growable: false);
+    for (final apply in callbacks) {
+      try {
+        apply(target);
+      } catch (_) {}
+    }
+  }
+
+  void attachVideoPlayer(
+    Player player, {
+    void Function(double effectiveVolume)? customApplier,
+  }) {
+    final applier =
+        customApplier ??
+        (double vol) {
+          unawaited(player.setVolume(vol));
+        };
+    _attachedPlayers[player] = applier;
+    unawaited(ensureLoaded());
+    try {
+      applier(effectiveVolume);
+    } catch (_) {}
+  }
+
+  void detachVideoPlayer(Player player) {
+    _attachedPlayers.remove(player);
+  }
+
+  Future<void> applyToPlayer(Player player) async {
+    final custom = _attachedPlayers[player];
+    if (custom != null) {
+      custom(effectiveVolume);
+      return;
+    }
+    try {
+      await player.setVolume(effectiveVolume);
+    } catch (_) {}
+  }
+
+  void setVolume(double next) {
+    final clamped = (next.isFinite ? next : 100.0).clamp(0.0, 100.0);
+    _hasAdjustedInSession = true;
+    _hasExplicitVolume = true;
+    _volume = clamped;
+    if (clamped > 0.0) {
+      _isMuted = false;
+      if (clamped >= 5.0) {
+        _preMuteVolume = clamped;
+      }
+    } else {
+      _isMuted = true;
+    }
+    _broadcastToAttachedPlayers();
+    unawaited(_persistToPrefs());
+    notifyListeners();
+  }
+
+  void stepVolume(double delta) {
+    setVolume(effectiveVolume + delta);
+  }
+
+  void toggleMute({double? seedCurrentVolumeIfUnset}) {
+    if (!_hasExplicitVolume &&
+        seedCurrentVolumeIfUnset != null &&
+        seedCurrentVolumeIfUnset.isFinite) {
+      final seeded = seedCurrentVolumeIfUnset.clamp(0.0, 100.0);
+      _volume = seeded;
+      if (seeded >= 5.0) {
+        _preMuteVolume = seeded;
+      }
+    }
+    _hasAdjustedInSession = true;
+    _hasExplicitVolume = true;
+    if (_isMuted || _volume <= 0.5) {
+      final restore = _preMuteVolume > 5.0 ? _preMuteVolume : 100.0;
+      _isMuted = false;
+      _volume = restore.clamp(0.0, 100.0);
+    } else {
+      if (_volume >= 5.0) {
+        _preMuteVolume = _volume;
+      }
+      _isMuted = true;
+    }
+    _broadcastToAttachedPlayers();
+    unawaited(_persistToPrefs());
+    notifyListeners();
+  }
+
+  @visibleForTesting
+  void resetForTest({
+    double volume = 100.0,
+    bool isMuted = false,
+    bool explicit = false,
+  }) {
+    _volume = volume.clamp(0.0, 100.0);
+    _preMuteVolume = _volume >= 5.0 ? _volume : 100.0;
+    _isMuted = isMuted;
+    _hasExplicitVolume = explicit;
+    _hasAdjustedInSession = explicit;
+    _loaded = false;
+    _loadFuture = null;
+    _attachedPlayers.clear();
+    notifyListeners();
+  }
+}
+
 /// Visible, responsive Volume & Mute control widget for any [Player] (`media_kit`).
 /// Supports click-to-mute/unmute, drag slider, and mouse wheel volume scrolling.
 class PlayerVolumeControl extends StatefulWidget {
@@ -801,6 +1012,7 @@ class PlayerVolumeControl extends StatefulWidget {
   final bool overlayStyle;
   final double? sliderWidth;
   final bool showPercentage;
+  final bool syncGlobalVideoVolume;
   final ValueChanged<double>? onVolumeChanged;
 
   const PlayerVolumeControl({
@@ -810,6 +1022,7 @@ class PlayerVolumeControl extends StatefulWidget {
     this.overlayStyle = false,
     this.sliderWidth,
     this.showPercentage = true,
+    this.syncGlobalVideoVolume = true,
     this.onVolumeChanged,
   });
 
@@ -825,6 +1038,10 @@ class _PlayerVolumeControlState extends State<PlayerVolumeControl> {
   @override
   void initState() {
     super.initState();
+    if (widget.syncGlobalVideoVolume) {
+      unawaited(GlobalVideoVolumeController.instance.ensureLoaded());
+      GlobalVideoVolumeController.instance.addListener(_onGlobalVolumeChanged);
+    }
     _syncFromPlayer();
     _subscribe();
   }
@@ -832,14 +1049,60 @@ class _PlayerVolumeControlState extends State<PlayerVolumeControl> {
   @override
   void didUpdateWidget(covariant PlayerVolumeControl oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.player != widget.player) {
+    if (oldWidget.syncGlobalVideoVolume != widget.syncGlobalVideoVolume) {
+      if (oldWidget.syncGlobalVideoVolume) {
+        GlobalVideoVolumeController.instance.removeListener(
+          _onGlobalVolumeChanged,
+        );
+      }
+      if (widget.syncGlobalVideoVolume) {
+        unawaited(GlobalVideoVolumeController.instance.ensureLoaded());
+        GlobalVideoVolumeController.instance.addListener(
+          _onGlobalVolumeChanged,
+        );
+      }
+    }
+    if (oldWidget.player != widget.player ||
+        oldWidget.syncGlobalVideoVolume != widget.syncGlobalVideoVolume) {
       _volSub?.cancel();
+      _volSub = null;
       _syncFromPlayer();
       _subscribe();
     }
   }
 
+  void _onGlobalVolumeChanged() {
+    if (!mounted || !widget.syncGlobalVideoVolume) return;
+    final global = GlobalVideoVolumeController.instance;
+    final target = global.effectiveVolume;
+    if (global.preMuteVolume >= 5.0) {
+      _preMuteVolume = global.preMuteVolume;
+    }
+    if (!global.isAttached(widget.player)) {
+      final cur = widget.player.state.volume;
+      if (!cur.isFinite || (cur - target).abs() > 0.5) {
+        unawaited(widget.player.setVolume(target));
+      }
+    }
+    if ((target - _volume).abs() > 0.1) {
+      setState(() => _volume = target);
+    }
+  }
+
   void _syncFromPlayer() {
+    if (widget.syncGlobalVideoVolume &&
+        GlobalVideoVolumeController.instance.hasExplicitVolume) {
+      final global = GlobalVideoVolumeController.instance;
+      _volume = global.effectiveVolume;
+      _preMuteVolume = global.preMuteVolume;
+      if (!global.isAttached(widget.player)) {
+        final cur = widget.player.state.volume;
+        if (!cur.isFinite || (cur - _volume).abs() > 0.5) {
+          unawaited(widget.player.setVolume(_volume));
+        }
+      }
+      return;
+    }
     final v = widget.player.state.volume;
     _volume = (v.isFinite ? v : 100.0).clamp(0.0, 100.0);
     if (_volume > 0) {
@@ -850,6 +1113,10 @@ class _PlayerVolumeControlState extends State<PlayerVolumeControl> {
   void _subscribe() {
     _volSub = widget.player.stream.volume.listen((v) {
       if (!mounted) return;
+      if (widget.syncGlobalVideoVolume &&
+          GlobalVideoVolumeController.instance.hasExplicitVolume) {
+        return;
+      }
       final clamped = (v.isFinite ? v : 100.0).clamp(0.0, 100.0);
       if (clamped > 0) {
         _preMuteVolume = clamped;
@@ -862,14 +1129,28 @@ class _PlayerVolumeControlState extends State<PlayerVolumeControl> {
 
   @override
   void dispose() {
+    if (widget.syncGlobalVideoVolume) {
+      GlobalVideoVolumeController.instance.removeListener(
+        _onGlobalVolumeChanged,
+      );
+    }
     _volSub?.cancel();
     super.dispose();
   }
 
   void _applyVolume(double next) {
     final clamped = next.clamp(0.0, 100.0);
-    if (clamped > 0) {
+    if (clamped >= 5.0) {
       _preMuteVolume = clamped;
+    }
+    if (widget.syncGlobalVideoVolume) {
+      setState(() => _volume = clamped);
+      GlobalVideoVolumeController.instance.setVolume(clamped);
+      if (!GlobalVideoVolumeController.instance.isAttached(widget.player)) {
+        widget.player.setVolume(clamped);
+      }
+      widget.onVolumeChanged?.call(clamped);
+      return;
     }
     setState(() => _volume = clamped);
     widget.player.setVolume(clamped);
@@ -877,6 +1158,20 @@ class _PlayerVolumeControlState extends State<PlayerVolumeControl> {
   }
 
   void _toggleMute() {
+    if (widget.syncGlobalVideoVolume) {
+      final global = GlobalVideoVolumeController.instance;
+      global.toggleMute(seedCurrentVolumeIfUnset: _volume);
+      final target = global.effectiveVolume;
+      if (global.preMuteVolume >= 5.0) {
+        _preMuteVolume = global.preMuteVolume;
+      }
+      setState(() => _volume = target);
+      if (!global.isAttached(widget.player)) {
+        widget.player.setVolume(target);
+      }
+      widget.onVolumeChanged?.call(target);
+      return;
+    }
     if (_volume <= 0.5) {
       final restore = _preMuteVolume > 5.0 ? _preMuteVolume : 100.0;
       _applyVolume(restore);

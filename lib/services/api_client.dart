@@ -66,6 +66,11 @@ class ApiClient {
       _vodListCache = {};
   static final Map<String, ({VodDetail data, DateTime expiresAt})>
       _vodDetailCache = {};
+  static final Map<String, Future<VodDetail>> _inFlightVodDetails = {};
+  static final Map<String, ({ResolvedPlayback data, DateTime expiresAt})>
+      _resolvedPlaybackCache = {};
+  static final Map<String, Future<ResolvedPlayback>>
+      _inFlightPlaybackResolutions = {};
   static final Map<String, ({String url, DateTime expiresAt})>
       _redirectUrlCache = {};
   static final Map<String, ({String ip, int recordType, DateTime expiresAt})>
@@ -805,6 +810,7 @@ class ApiClient {
         } catch (_) {}
       }
       if (detailJson != null && detailJson['list'] is List) {
+        _seedVodDetailCacheFromListJson(source, detailJson);
         final merged = <String, dynamic>{
           ...detailJson,
           if (listJson != null && listJson['class'] is List)
@@ -818,6 +824,7 @@ class ApiClient {
     } else {
       final detailJson = await _fetchDirectCmsJson(source.api, detailParams);
       if (detailJson != null && detailJson['list'] is List) {
+        _seedVodDetailCacheFromListJson(source, detailJson);
         final parsed = VodListResponse.fromJson(detailJson, source: source);
         if (parsed.items.isNotEmpty) {
           return parsed;
@@ -844,6 +851,7 @@ class ApiClient {
       timeout: timeout ?? Duration(seconds: source.isTvBox ? 16 : 14),
     );
     if (data is! Map<String, dynamic>) return null;
+    _seedVodDetailCacheFromListJson(source, data);
     var parsed = VodListResponse.fromJson(data, source: source);
 
     // Many TVBox spider sources (e.g. `csp_*`) return `list: []` on home (`t=""`)
@@ -866,6 +874,7 @@ class ApiClient {
             timeout: Duration(seconds: source.isTvBox ? 16 : 14),
           );
           if (catData is Map<String, dynamic>) {
+            _seedVodDetailCacheFromListJson(source, catData);
             final catParsed = VodListResponse.fromJson(
               catData,
               source: source,
@@ -1013,6 +1022,7 @@ class ApiClient {
           timeout: const Duration(seconds: 6),
         );
         if (json != null && json['list'] is List) {
+          _seedVodDetailCacheFromListJson(source, json);
           return VodListResponse.fromJson(json, source: source).items;
         }
       } catch (_) {}
@@ -1033,6 +1043,7 @@ class ApiClient {
               timeout: const Duration(seconds: 6),
             ).then((json) {
               if (json != null && json['list'] is List) {
+                _seedVodDetailCacheFromListJson(source, json);
                 return VodListResponse.fromJson(json, source: source).items;
               }
               return null;
@@ -1043,6 +1054,7 @@ class ApiClient {
               timeout: const Duration(seconds: 14),
             ).then((data) {
               if (data is Map<String, dynamic>) {
+                _seedVodDetailCacheFromListJson(source, data);
                 return VodListResponse.fromJson(data, source: source).items;
               }
               return null;
@@ -1063,6 +1075,7 @@ class ApiClient {
         timeout: Duration(seconds: source.isTvBox ? 15 : 12),
       );
       if (data is Map<String, dynamic>) {
+        _seedVodDetailCacheFromListJson(source, data);
         final resp = VodListResponse.fromJson(data, source: source);
         if (resp.items.isNotEmpty) {
           return resp.items;
@@ -1082,11 +1095,74 @@ class ApiClient {
           timeout: const Duration(seconds: 6),
         );
         if (json != null && json['list'] is List) {
+          _seedVodDetailCacheFromListJson(source, json);
           return VodListResponse.fromJson(json, source: source).items;
         }
       } catch (_) {}
     }
     return const [];
+  }
+
+  static void _putVodDetailCache(String cacheKey, VodDetail detail) {
+    _vodDetailCache.remove(cacheKey);
+    while (_vodDetailCache.length >= 400) {
+      _vodDetailCache.remove(_vodDetailCache.keys.first);
+    }
+    _vodDetailCache[cacheKey] = (
+      data: detail,
+      expiresAt: DateTime.now().add(const Duration(minutes: 5)),
+    );
+  }
+
+  /// Pre-populates [_vodDetailCache] whenever a MacCMS / AppleCMS / TVBox JSON
+  /// `ac=detail` list or search response already embeds `vod_play_url` / `play_groups`,
+  /// allowing [fetchVodDetail] and [VodDetailPlayerScreen] to open in 0ms!
+  void _seedVodDetailCacheFromListJson(
+    VodSource source,
+    Map<String, dynamic> json,
+  ) {
+    final rawList = json['list'];
+    if (rawList is! List || rawList.isEmpty) return;
+    for (final item in rawList) {
+      if (item is! Map<String, dynamic>) continue;
+      final rawPlayUrl = item['vod_play_url'];
+      final rawPlayGroups = item['play_groups'];
+      final hasEmbeddedEpisodes =
+          (rawPlayUrl is String && rawPlayUrl.trim().isNotEmpty) ||
+          (rawPlayGroups is List && rawPlayGroups.isNotEmpty);
+      if (!hasEmbeddedEpisodes) continue;
+      try {
+        final detail = VodDetail.fromJson(item);
+        if (detail.vodId.isNotEmpty &&
+            detail.playGroups.any((g) => g.episodes.isNotEmpty)) {
+          _putVodDetailCache('${source.id}|${detail.vodId}', detail);
+        }
+      } catch (_) {}
+    }
+  }
+
+  /// Synchronously returns a cached [VodDetail] if already in memory and valid.
+  VodDetail? peekCachedVodDetail(VodSource source, String vodId) {
+    final cached = _vodDetailCache['${source.id}|$vodId'];
+    if (cached != null && cached.expiresAt.isAfter(DateTime.now())) {
+      return cached.data;
+    }
+    return null;
+  }
+
+  /// Pre-fetches [VodDetail] in the background (e.g. on poster tap-down or hover),
+  /// deduplicating with any concurrent [fetchVodDetail] call.
+  Future<VodDetail?> prefetchVodDetail(VodSource source, String vodId) async {
+    if (vodId.isEmpty ||
+        vodId.startsWith('alistdir:') ||
+        vodId.startsWith('msearch:')) {
+      return null;
+    }
+    try {
+      return await fetchVodDetail(source, vodId);
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Fetch VOD detail for `vodId`
@@ -1100,44 +1176,49 @@ class ApiClient {
     if (cached != null && cached.expiresAt.isAfter(now)) {
       return cached.data;
     }
-
-    final canDirectDetail =
-        _canDirectQueryCms(source) || _canRaceDirectCmsForTvbox(source);
-
-    if (canDirectDetail) {
-      try {
-        final json = await _fetchDirectCmsJson(
-          source.api,
-          {'ac': 'detail', 'ids': vodId},
-          timeout: const Duration(milliseconds: 3800),
-        );
-        if (json != null) {
-          final list = json['list'];
-          if (list is List &&
-              list.isNotEmpty &&
-              list.first is Map<String, dynamic>) {
-            final detail =
-                VodDetail.fromJson(list.first as Map<String, dynamic>);
-            final hasValidEpisodes = detail.playGroups.isNotEmpty &&
-                detail.playGroups.any((g) => g.episodes.isNotEmpty);
-            if (hasValidEpisodes) {
-              _vodDetailCache[cacheKey] = (
-                data: detail,
-                expiresAt: now.add(const Duration(minutes: 5)),
-              );
-              return detail;
-            }
-          }
-        }
-      } catch (_) {}
+    final existing = _inFlightVodDetails[cacheKey];
+    if (existing != null) {
+      return existing;
     }
+    final future = _fetchVodDetailUncached(source, vodId, cacheKey);
+    _inFlightVodDetails[cacheKey] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightVodDetails[cacheKey], future)) {
+        _inFlightVodDetails.remove(cacheKey);
+      }
+    }
+  }
 
+  Future<VodDetail> _fetchVodDetailUncached(
+    VodSource source,
+    String vodId,
+    String cacheKey,
+  ) async {
     final query = <String, String>{
       ...source.toQueryParameters(),
       'ids': vodId,
     };
-    Object? backendErr;
-    try {
+
+    Future<VodDetail?> requestDirectDetail({Duration? timeout}) async {
+      final json = await _fetchDirectCmsJson(
+        source.api,
+        {'ac': 'detail', 'ids': vodId},
+        timeout: timeout ?? const Duration(milliseconds: 3500),
+      );
+      if (json != null) {
+        final list = json['list'];
+        if (list is List &&
+            list.isNotEmpty &&
+            list.first is Map<String, dynamic>) {
+          return VodDetail.fromJson(list.first as Map<String, dynamic>);
+        }
+      }
+      return null;
+    }
+
+    Future<VodDetail?> requestBackendDetail() async {
       final data = await _getJson(
         '/api/vod/detail',
         query: query,
@@ -1148,13 +1229,61 @@ class ApiClient {
         if (list is List &&
             list.isNotEmpty &&
             list.first is Map<String, dynamic>) {
-          final detail = VodDetail.fromJson(list.first as Map<String, dynamic>);
-          _vodDetailCache[cacheKey] = (
-            data: detail,
-            expiresAt: now.add(const Duration(minutes: 5)),
-          );
-          return detail;
+          return VodDetail.fromJson(list.first as Map<String, dynamic>);
         }
+      }
+      return null;
+    }
+
+    bool hasEpisodes(VodDetail d) =>
+        d.playGroups.isNotEmpty &&
+        d.playGroups.any((g) => g.episodes.isNotEmpty);
+
+    if (_canRaceDirectCmsForTvbox(source)) {
+      try {
+        final raced = await _raceFirstValid<VodDetail>(
+          [
+            requestDirectDetail(timeout: const Duration(milliseconds: 3800)),
+            requestBackendDetail(),
+          ],
+          hasEpisodes,
+        );
+        if (raced != null) {
+          _putVodDetailCache(cacheKey, raced);
+          return raced;
+        }
+      } catch (_) {}
+    } else if (_canDirectQueryCms(source)) {
+      // Start direct CMS query immediately, and hedge backend `/api/vod/detail` after 950ms
+      // only if direct CMS hasn't resolved yet — fast direct CMS finishes with 1 request in ~150ms,
+      // while slow/blocked direct CMS never stalls for 3.8s before falling back!
+      var directFinished = false;
+      final directFuture = requestDirectDetail().whenComplete(() {
+        directFinished = true;
+      });
+      final hedgedBackendFuture =
+          Future<void>.delayed(const Duration(milliseconds: 950)).then((_) {
+        if (directFinished) return Future<VodDetail?>.value(null);
+        return requestBackendDetail();
+      });
+      try {
+        final raced = await _raceFirstValid<VodDetail>(
+          [directFuture, hedgedBackendFuture],
+          hasEpisodes,
+        );
+        if (raced != null) {
+          _putVodDetailCache(cacheKey, raced);
+          return raced;
+        }
+      } catch (_) {}
+    }
+
+    Object? backendErr;
+    try {
+      final detail = await requestBackendDetail();
+      if (detail != null) {
+        _putVodDetailCache(cacheKey, detail);
+        return detail;
       }
     } catch (e) {
       backendErr = e;
@@ -1164,24 +1293,12 @@ class ApiClient {
         source.tvboxType == 1 &&
         _isStandardHttpCmsApi(source.api)) {
       try {
-        final json = await _fetchDirectCmsJson(
-          source.api,
-          {'ac': 'detail', 'ids': vodId},
+        final detail = await requestDirectDetail(
           timeout: const Duration(seconds: 6),
         );
-        if (json != null) {
-          final list = json['list'];
-          if (list is List &&
-              list.isNotEmpty &&
-              list.first is Map<String, dynamic>) {
-            final detail =
-                VodDetail.fromJson(list.first as Map<String, dynamic>);
-            _vodDetailCache[cacheKey] = (
-              data: detail,
-              expiresAt: now.add(const Duration(minutes: 5)),
-            );
-            return detail;
-          }
+        if (detail != null) {
+          _putVodDetailCache(cacheKey, detail);
+          return detail;
         }
       } catch (_) {}
     }
@@ -1763,6 +1880,59 @@ class ApiClient {
   /// `.m3u8`/`.mp4` stream URL (including TVBox sources whose detail already
   /// yields direct stream URLs), resolves locally in 0ms so playback starts immediately.
   Future<ResolvedPlayback> resolveVodPlayback(
+    VodSource source, {
+    required String playGroup,
+    required String episodeUrl,
+    bool forceServerResolve = false,
+  }) async {
+    final unwrappedProbe = _unwrapEmbeddedDirectStreamUrl(episodeUrl, const {});
+    final routeProbe = _proxyService?.resolveEffectiveRoute(
+      RequestScenario.vodStream,
+      targetUri: Uri.tryParse(unwrappedProbe.url.trim()),
+    );
+    final playCacheKey =
+        '${source.id}|$playGroup|$episodeUrl|$forceServerResolve|${routeProbe?.name ?? ""}|${_config.preferDirectPlayback}';
+    if (!forceServerResolve) {
+      final cached = _resolvedPlaybackCache[playCacheKey];
+      if (cached != null && cached.expiresAt.isAfter(DateTime.now())) {
+        return cached.data;
+      }
+      final inflight = _inFlightPlaybackResolutions[playCacheKey];
+      if (inflight != null) {
+        return inflight;
+      }
+    }
+    final future = _resolveVodPlaybackUncached(
+      source,
+      playGroup: playGroup,
+      episodeUrl: episodeUrl,
+      forceServerResolve: forceServerResolve,
+    );
+    if (!forceServerResolve) {
+      _inFlightPlaybackResolutions[playCacheKey] = future;
+    }
+    try {
+      final resolved = await future;
+      if (!forceServerResolve &&
+          (resolved.directUrl.isNotEmpty || resolved.serverProxyUrl.isNotEmpty)) {
+        _resolvedPlaybackCache.remove(playCacheKey);
+        while (_resolvedPlaybackCache.length >= 200) {
+          _resolvedPlaybackCache.remove(_resolvedPlaybackCache.keys.first);
+        }
+        _resolvedPlaybackCache[playCacheKey] = (
+          data: resolved,
+          expiresAt: DateTime.now().add(const Duration(minutes: 2)),
+        );
+      }
+      return resolved;
+    } finally {
+      if (identical(_inFlightPlaybackResolutions[playCacheKey], future)) {
+        _inFlightPlaybackResolutions.remove(playCacheKey);
+      }
+    }
+  }
+
+  Future<ResolvedPlayback> _resolveVodPlaybackUncached(
     VodSource source, {
     required String playGroup,
     required String episodeUrl,

@@ -13134,6 +13134,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     compact: true,
                     sliderWidth: isMobile ? 44 : 64,
                     showPercentage: !isMobile,
+                    syncGlobalVideoVolume: false,
                   ),
                   const SizedBox(width: 2),
                 ],
@@ -26151,9 +26152,8 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
   bool _isInlineMode = false;
   bool _isPlaying = false;
   bool _userPaused = false;
-  bool _isMuted = false;
-  double _volume = 100.0;
-  double _preMuteVolume = 100.0;
+  bool _isMuted = GlobalVideoVolumeController.instance.isMuted;
+  double _volume = GlobalVideoVolumeController.instance.effectiveVolume;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
   int _pendingResumeSeconds = 0;
@@ -26196,6 +26196,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
     if (resumeSec > 2) {
       _pendingResumeSeconds = resumeSec;
     }
+    await GlobalVideoVolumeController.instance.applyToPlayer(p);
     await p.open(
       Media(
         streamUrl,
@@ -26205,6 +26206,22 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
       ),
       play: !_userPaused,
     );
+    if (mounted && _inlinePlayer == p) {
+      unawaited(GlobalVideoVolumeController.instance.applyToPlayer(p));
+    }
+  }
+
+  void _onInlineGlobalVideoVolumeChanged() {
+    if (!mounted) return;
+    final global = GlobalVideoVolumeController.instance;
+    final nextMuted = global.isMuted;
+    final nextVol = global.effectiveVolume;
+    if (_isMuted != nextMuted || (_volume - nextVol).abs() > 0.1) {
+      setState(() {
+        _isMuted = nextMuted;
+        _volume = nextVol;
+      });
+    }
   }
 
   @override
@@ -26216,10 +26233,17 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
     _lastInlineRouteSignature = _computeInlineRouteSignature();
     widget.appState.proxyService.addListener(_onInlineProxyServiceChanged);
     widget.inlinePlaybackOwner.addListener(_onInlinePlaybackOwnerChanged);
+    GlobalVideoVolumeController.instance.addListener(
+      _onInlineGlobalVideoVolumeChanged,
+    );
+    _onInlineGlobalVideoVolumeChanged();
   }
 
   @override
   void dispose() {
+    GlobalVideoVolumeController.instance.removeListener(
+      _onInlineGlobalVideoVolumeChanged,
+    );
     widget.appState.proxyService.removeListener(_onInlineProxyServiceChanged);
     widget.inlinePlaybackOwner.removeListener(_onInlinePlaybackOwnerChanged);
     _disposeInlinePlayer();
@@ -26241,6 +26265,9 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
   }
 
   void _disposeInlinePlayer() {
+    if (_inlinePlayer != null) {
+      GlobalVideoVolumeController.instance.detachVideoPlayer(_inlinePlayer!);
+    }
     _playingSub?.cancel();
     _posSub?.cancel();
     _durSub?.cancel();
@@ -26259,6 +26286,10 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
       final dynamic platform = p.platform;
       final isMobileOrTv = Platform.isAndroid || Platform.isIOS;
       final props = <String, String>{
+        'mute': 'no',
+        'volume': GlobalVideoVolumeController.instance.effectiveVolume
+            .round()
+            .toString(),
         'hwdec': Platform.isAndroid ? 'mediacodec-copy' : 'auto-safe',
         'hwdec-codecs': 'h264,hevc,vp8,vp9,av1',
         'vd-lavc-check-hw-profile': 'yes',
@@ -26326,6 +26357,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
       );
       _inlinePlayer = p;
       _inlineController = c;
+      GlobalVideoVolumeController.instance.attachVideoPlayer(p);
       _userPaused = false;
       if (att.duration > 0) {
         _duration = Duration(seconds: att.duration);
@@ -26388,14 +26420,18 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
           retriedPrematureEnd = true;
           _pendingResumeSeconds = posSec;
           unawaited(
-            p.open(
-              Media(
-                streamUrl,
-                httpHeaders:
-                    usingLocalRelay ? const {} : widget.appState.api.authHeaders,
-              ),
-              play: true,
-            ),
+            Future<void>(() async {
+              await GlobalVideoVolumeController.instance.applyToPlayer(p);
+              await p.open(
+                Media(
+                  streamUrl,
+                  httpHeaders:
+                      usingLocalRelay ? const {} : widget.appState.api.authHeaders,
+                ),
+                play: true,
+              );
+              await GlobalVideoVolumeController.instance.applyToPlayer(p);
+            }),
           );
         } else {
           if (!isPrematureEof) _position = Duration.zero;
@@ -26409,7 +26445,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
       updateKeepAlive();
       await _configureTelegramPlayer(p);
       if (!mounted || _inlinePlayer != p) return;
-      await p.setVolume(_isMuted ? 0 : _volume);
+      await GlobalVideoVolumeController.instance.applyToPlayer(p);
       if (!mounted || _inlinePlayer != p) return;
       unawaited(CloudMusicController.stopAllBackgroundAudioForVideo());
       await p.open(
@@ -26420,6 +26456,9 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
         ),
         play: true,
       );
+      if (mounted && _inlinePlayer == p) {
+        unawaited(GlobalVideoVolumeController.instance.applyToPlayer(p));
+      }
       return;
     }
 
@@ -26428,32 +26467,13 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
   }
 
   Future<void> _toggleMute() async {
-    if (_inlinePlayer == null) return;
-    if (_isMuted || _volume <= 0) {
-      final restored = _preMuteVolume > 5 ? _preMuteVolume : 100.0;
-      setState(() {
-        _isMuted = false;
-        _volume = restored;
-      });
-      await _inlinePlayer!.setVolume(restored);
-    } else {
-      _preMuteVolume = _volume;
-      setState(() {
-        _isMuted = true;
-        _volume = 0;
-      });
-      await _inlinePlayer!.setVolume(0);
-    }
+    GlobalVideoVolumeController.instance.toggleMute(
+      seedCurrentVolumeIfUnset: _volume,
+    );
   }
 
   Future<void> _setInlineVolume(double val) async {
-    final clamped = val.clamp(0.0, 100.0);
-    if (clamped > 0) _preMuteVolume = clamped;
-    setState(() {
-      _volume = clamped;
-      _isMuted = clamped <= 0;
-    });
-    await _inlinePlayer?.setVolume(clamped);
+    GlobalVideoVolumeController.instance.setVolume(val);
   }
 
   bool _isInlineHorizontalSeeking = false;
@@ -27383,9 +27403,8 @@ class _TelegramPhotoGalleryDialogState
   Duration _videoDuration = Duration.zero;
   Duration _videoBuffer = Duration.zero;
   double _playbackSpeed = 1.0;
-  bool _isMuted = false;
-  double _volume = 100.0;
-  double _preMuteVolume = 100.0;
+  bool _isMuted = GlobalVideoVolumeController.instance.isMuted;
+  double _volume = GlobalVideoVolumeController.instance.effectiveVolume;
   bool _isGalleryHorizontalSeeking = false;
   bool _isGalleryVerticalDragging = false;
   bool _isGalleryBrightness = false;
@@ -27743,13 +27762,33 @@ class _TelegramPhotoGalleryDialogState
     _lastGalleryRouteSignature = _computeGalleryRouteSignature();
     widget.appState.proxyService.addListener(_onGalleryExternalProxyChanged);
     FocusManager.instance.addListener(_onGalleryFocusManagerChanged);
+    GlobalVideoVolumeController.instance.addListener(
+      _onGalleryGlobalVideoVolumeChanged,
+    );
+    _onGalleryGlobalVideoVolumeChanged();
     _syncVideoPlayerForCurrentItem();
     _scrollActiveThumbnailIntoView(animated: false);
     _scheduleGalleryAutoHide();
   }
 
+  void _onGalleryGlobalVideoVolumeChanged() {
+    if (!mounted) return;
+    final global = GlobalVideoVolumeController.instance;
+    final nextMuted = global.isMuted;
+    final nextVol = global.effectiveVolume;
+    if (_isMuted != nextMuted || (_volume - nextVol).abs() > 0.1) {
+      setState(() {
+        _isMuted = nextMuted;
+        _volume = nextVol;
+      });
+    }
+  }
+
   @override
   void dispose() {
+    GlobalVideoVolumeController.instance.removeListener(
+      _onGalleryGlobalVideoVolumeChanged,
+    );
     if (_galleryDidChangeOrientation &&
         (Platform.isAndroid || Platform.isIOS)) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -27817,6 +27856,9 @@ class _TelegramPhotoGalleryDialogState
     _bufferSub = null;
     _bufferingSub = null;
     _completedSub = null;
+    if (_videoPlayer != null) {
+      GlobalVideoVolumeController.instance.detachVideoPlayer(_videoPlayer!);
+    }
     _videoPlayer?.dispose();
     _videoPlayer = null;
     _videoController = null;
@@ -27832,7 +27874,9 @@ class _TelegramPhotoGalleryDialogState
         'aid': 'auto',
         'sid': 'auto',
         'mute': 'no',
-        'volume': '100',
+        'volume': GlobalVideoVolumeController.instance.effectiveVolume
+            .round()
+            .toString(),
         'hwdec': Platform.isAndroid ? 'mediacodec-copy' : 'auto-safe',
         'hwdec-codecs': 'h264,hevc,vp8,vp9,av1',
         'vd-lavc-check-hw-profile': 'yes',
@@ -27931,6 +27975,7 @@ class _TelegramPhotoGalleryDialogState
       _videoPlayer = p;
       _videoController = c;
       newController = c;
+      GlobalVideoVolumeController.instance.attachVideoPlayer(p);
       _galleryPlayerSetup = _configureGalleryVideoPlayer(p);
 
       _playingSub = p.stream.playing.listen((playing) {
@@ -28007,16 +28052,20 @@ class _TelegramPhotoGalleryDialogState
           _galleryRetriedPrematureEnd = true;
           _pendingGalleryResumeSeconds = posSec;
           unawaited(
-            p.open(
-              Media(
-                _activeGalleryStreamUrl,
-                httpHeaders:
-                    _activeGalleryUsingLocalRelay
-                        ? const {}
-                        : widget.appState.api.authHeaders,
-              ),
-              play: true,
-            ),
+            Future<void>(() async {
+              await GlobalVideoVolumeController.instance.applyToPlayer(p);
+              await p.open(
+                Media(
+                  _activeGalleryStreamUrl,
+                  httpHeaders:
+                      _activeGalleryUsingLocalRelay
+                          ? const {}
+                          : widget.appState.api.authHeaders,
+                ),
+                play: true,
+              );
+              await GlobalVideoVolumeController.instance.applyToPlayer(p);
+            }),
           );
         }
       });
@@ -28084,7 +28133,7 @@ class _TelegramPhotoGalleryDialogState
       if (!isCurrent()) return;
       _activeGalleryStreamUrl = resolvedUrl;
       _activeGalleryUsingLocalRelay = resolvedUrl.contains('/__m3u8_proxy__/');
-      await p.setVolume(_isMuted ? 0 : _volume);
+      await GlobalVideoVolumeController.instance.applyToPlayer(p);
       if (!isCurrent()) return;
       final playOnOpen = _galleryWantsPlayback;
       if (timingClock != null && playOnOpen) {
@@ -28122,6 +28171,7 @@ class _TelegramPhotoGalleryDialogState
         play: playOnOpen,
       );
       if (!isCurrent()) return;
+      unawaited(GlobalVideoVolumeController.instance.applyToPlayer(p));
       if (playOnOpen != _galleryWantsPlayback) {
         if (_galleryWantsPlayback) {
           await p.play();
@@ -28205,7 +28255,7 @@ class _TelegramPhotoGalleryDialogState
     if (curSec > 2) {
       _pendingGalleryResumeSeconds = curSec;
     }
-    await p.setVolume(_isMuted ? 0 : _volume);
+    await GlobalVideoVolumeController.instance.applyToPlayer(p);
     if (!mounted || _galleryVideoOpenSeq != openSeq) return;
     await p.open(
       Media(
@@ -28216,6 +28266,7 @@ class _TelegramPhotoGalleryDialogState
       play: true,
     );
     if (!mounted || _galleryVideoOpenSeq != openSeq) return;
+    unawaited(GlobalVideoVolumeController.instance.applyToPlayer(p));
     if (_playbackSpeed != 1.0) {
       await p.setRate(_playbackSpeed);
     }
@@ -28269,38 +28320,17 @@ class _TelegramPhotoGalleryDialogState
   }
 
   void _toggleMute() {
-    if (_isMuted || _volume <= 0) {
-      final restored = _preMuteVolume > 5 ? _preMuteVolume : 100.0;
-      setState(() {
-        _isMuted = false;
-        _volume = restored;
-      });
-      _videoPlayer?.setVolume(restored);
-    } else {
-      _preMuteVolume = _volume;
-      setState(() {
-        _isMuted = true;
-        _volume = 0;
-      });
-      _videoPlayer?.setVolume(0);
-    }
+    GlobalVideoVolumeController.instance.toggleMute(
+      seedCurrentVolumeIfUnset: _volume,
+    );
   }
 
   void _setVolume(double val) {
-    final clamped = val.clamp(0.0, 100.0);
-    if (clamped > 0) {
-      _preMuteVolume = clamped;
-    }
-    setState(() {
-      _volume = clamped;
-      _isMuted = clamped <= 0;
-    });
-    _videoPlayer?.setVolume(clamped);
+    GlobalVideoVolumeController.instance.setVolume(val);
   }
 
   void _stepVolume(double delta) {
-    final current = _isMuted ? 0.0 : _volume;
-    _setVolume(current + delta);
+    GlobalVideoVolumeController.instance.stepVolume(delta);
   }
 
   void _seekRelative(int deltaSeconds) {
@@ -29150,13 +29180,14 @@ class _TelegramPhotoGalleryDialogState
                                       .clamp(15.0, 100.0);
                             });
                           } else {
+                            final baseVol = GlobalVideoVolumeController
+                                .instance
+                                .effectiveVolume;
                             final nextVol =
-                                (_volume + delta).clamp(0.0, 100.0);
-                            setState(() {
-                              _volume = nextVol;
-                              _isMuted = nextVol <= 0.5;
-                            });
-                            _videoPlayer?.setVolume(nextVol);
+                                (baseVol + delta).clamp(0.0, 100.0);
+                            GlobalVideoVolumeController.instance.setVolume(
+                              nextVol,
+                            );
                           }
                         },
                         onVerticalDragEnd: (_) {

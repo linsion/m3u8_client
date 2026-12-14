@@ -230,6 +230,7 @@ void main() {
   String? exchangeToken;
   bool showAccelerationFiles = false;
   bool acceleratedCopyExists = false;
+  bool staleTsCopyExistsOn115 = false;
 
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({
@@ -446,6 +447,14 @@ void main() {
                             'pid': '10',
                             'fn': 'Acceleration episode 10.mp4',
                             'pc': 'other-episode',
+                          },
+                        if (staleTsCopyExistsOn115 && cid == '10')
+                          {
+                            'fc': '1',
+                            'fid': '32',
+                            'pid': '10',
+                            'fn': 'Acceleration episode 1.ts',
+                            'pc': 'stale-ts-episode',
                           },
                         if (acceleratedCopyExists && cid == '10')
                           {
@@ -873,4 +882,171 @@ void main() {
       );
     },
   );
+
+  test(
+    '115 acceleration waits continuously across multi-tick async TS-to-MP4 conversion, uploads MP4 path directly when task.outputFile stays .ts, and ignores non-MP4 files on 115',
+    () async {
+      showAccelerationFiles = true;
+      acceleratedCopyExists = false;
+      staleTsCopyExistsOn115 = true;
+      addTearDown(() => staleTsCopyExistsOn115 = false);
+
+      final api = _AsyncLongMp4ConvertAndUploadApi(
+        onMp4UploadedTo115: () => acceleratedCopyExists = true,
+      );
+      final errors = <String>[];
+      final stream = await service.run115CloudAccelerationPipeline(
+        api: api,
+        downloadUrl: 'https://example.test/live_vod/ep1.m3u8',
+        videoName: 'Acceleration episode 1',
+        onError: errors.add,
+      );
+
+      expect(errors, isEmpty);
+      expect(stream, isNotNull);
+      expect(stream!.fileName, 'Acceleration episode 1.mp4');
+      // Must NOT have uploaded before async 4-tick MP4 conversion completed!
+      expect(api.uploadedMp4WhenReady, isTrue);
+      expect(
+        api.uploadedFilePaths,
+        ['downloads/Acceleration episode 1.mp4'],
+      );
+      expect(api.convertTicksObserved, greaterThanOrEqualTo(3));
+      expect(service.isAccelerating, isFalse);
+    },
+  );
+}
+
+class _AsyncLongMp4ConvertAndUploadApi extends ApiClient {
+  _AsyncLongMp4ConvertAndUploadApi({required this.onMp4UploadedTo115})
+    : super(const ServerConfig());
+
+  final void Function() onMp4UploadedTo115;
+  Map<String, dynamic> savedSettings = {'eleven_dir_id': '10'};
+  int convertTicksObserved = 0;
+  bool convertStarted = false;
+  bool mp4ReadyOnDisk = false;
+  bool uploadStarted = false;
+  int uploadPollTicks = 0;
+  bool uploadedMp4WhenReady = false;
+  final List<String> uploadedFilePaths = <String>[];
+
+  @override
+  Future<Map<String, dynamic>> fetch115Status() async => {'Id': 'test'};
+
+  @override
+  Future<ServerSettings> fetchServerSettings() async =>
+      ServerSettings(savedSettings);
+
+  @override
+  Future<void> saveServerSettings(Map<String, dynamic> settings) async {
+    savedSettings = Map<String, dynamic>.from(settings);
+  }
+
+  @override
+  Future<String?> createDownloadTask({
+    required String url,
+    required String name,
+    Map<String, String>? headers,
+    Map<String, dynamic>? videoContext,
+    String? telegramAccountId,
+    bool forceDuplicate = false,
+  }) async {
+    return 'async-ts-task';
+  }
+
+  @override
+  Future<List<DownloadTask>> fetchDownloadTasks() async => const [
+    // Notice: server keeps `outputFile` as `.ts` even after `/api/files/convert` finishes!
+    DownloadTask(
+      id: 'async-ts-task',
+      url: 'https://example.test/live_vod/ep1.m3u8',
+      name: 'Acceleration episode 1',
+      status: 'Completed',
+      urlType: 'm3u8',
+      outputFile: 'downloads/Acceleration episode 1.ts',
+    ),
+  ];
+
+  @override
+  Future<void> convertFileToMp4(String filePath) async {
+    convertStarted = true;
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>> fetchServerFileOps() async {
+    if (convertStarted && !mp4ReadyOnDisk) {
+      convertTicksObserved++;
+      if (convertTicksObserved >= 4) {
+        mp4ReadyOnDisk = true;
+        return const [
+          {
+            'type': 'convert',
+            'file_name': 'Acceleration episode 1.ts',
+            'status': 'completed',
+            'progress': 100,
+          },
+        ];
+      }
+      return [
+        {
+          'type': 'convert',
+          'file_name': 'Acceleration episode 1.ts',
+          'status': 'processing',
+          'progress': convertTicksObserved * 25,
+        },
+      ];
+    }
+    if (uploadStarted) {
+      uploadPollTicks++;
+      if (uploadPollTicks >= 2) {
+        onMp4UploadedTo115();
+        return const [
+          {
+            'type': 'upload',
+            'file_name': 'Acceleration episode 1.mp4',
+            'status': 'completed',
+            'progress': 100,
+          },
+        ];
+      }
+      return const [
+        {
+          'type': 'upload',
+          'file_name': 'Acceleration episode 1.mp4',
+          'status': 'processing',
+          'progress': 60,
+        },
+      ];
+    }
+    return const [];
+  }
+
+  @override
+  Future<FileDirectoryListing> fetchFiles({String path = ''}) async {
+    return FileDirectoryListing(
+      path: path,
+      parent: '',
+      root: '/',
+      entries: [
+        if (mp4ReadyOnDisk)
+          const FileEntry(
+            name: 'Acceleration episode 1.mp4',
+            path: 'downloads/Acceleration episode 1.mp4',
+            size: 204800,
+            modTime: '2026-12-15 02:30:00',
+            isDir: false,
+            isMp4: true,
+            ext: '.mp4',
+          ),
+      ],
+    );
+  }
+
+  @override
+  Future<void> uploadFileTo115(String filePath) async {
+    uploadedMp4WhenReady = mp4ReadyOnDisk;
+    uploadedFilePaths.add(filePath);
+    uploadStarted = true;
+  }
 }

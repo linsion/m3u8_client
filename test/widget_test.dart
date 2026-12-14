@@ -30,6 +30,7 @@ import 'package:m3u8_client/ui/widgets/source_picker_sheet.dart';
 import 'package:m3u8_client/ui/widgets/video_115_accelerate_button.dart';
 import 'package:m3u8_client/ui/widgets/video_download_speed_badge.dart';
 import 'package:m3u8_client/ui/widgets/video_proxy_node_selector.dart';
+import 'package:m3u8_client/ui/widgets/video_proxy_stats_overlay.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xterm/xterm.dart';
 
@@ -2730,6 +2731,9 @@ proxies:
   testWidgets(
     'PlayerVolumeControl and VideoDownloadSpeedBadge render visibly and adjust volume / mute state interactively',
     (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      GlobalVideoVolumeController.instance.resetForTest();
+      addTearDown(GlobalVideoVolumeController.instance.resetForTest);
       final fakePlayer = _FakeMediaKitPlayer(initialVolume: 80.0);
       addTearDown(fakePlayer.dispose);
 
@@ -6214,6 +6218,668 @@ proxies:
       expect(find.byIcon(Icons.image_outlined), findsNothing);
     },
   );
+
+  testWidgets(
+    'VodDetailPlayerScreen paused playback does not reload or re-seek when minimized and restored to foreground',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final fakeApi = _FakeVodM3u8ResumeApiClient();
+      final appState = AppState(customApi: fakeApi);
+      addTearDown(appState.dispose);
+
+      // Ensure real loopback relay socket starts cleanly so `.m3u8` routes via `127.0.0.1:<port>/__m3u8_proxy__/`
+      await tester.runAsync(() async {
+        await appState.proxyService.ensureLocalBridgesHealthy();
+      });
+
+      const src = VodSource(
+        id: 'custom_0',
+        name: '量子资源',
+        api: 'https://example.test/api.php/provide/vod/',
+      );
+
+      final recordingPlatform = _RecordingVodLifecyclePlayer();
+      final player = Player(platformPlayer: recordingPlatform);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: VodDetailPlayerScreen(
+            appState: appState,
+            source: src,
+            vodId: 'vod_pause_minimize_resume',
+            initialTitle: '星际穿越',
+            initialPoster: '',
+            testPlayer: player,
+          ),
+        ),
+      );
+
+      for (int i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 60));
+      }
+      expect(tester.takeException(), isNull);
+      expect(recordingPlatform.openCalls.length, 1);
+      expect(
+        recordingPlatform.openCalls.single.uri,
+        contains('127.0.0.1:'),
+      );
+      expect(
+        recordingPlatform.openCalls.single.uri,
+        contains('/__m3u8_proxy__/'),
+      );
+      expect(
+        appState.proxyService.isLocalRelayUrlAlive(
+          recordingPlatform.openCalls.single.uri,
+        ),
+        isTrue,
+      );
+
+      // Simulate VOD playing at 12:34 of 01:00:00 and user pausing playback
+      recordingPlatform.simulatePlaybackProgress(
+        position: const Duration(minutes: 12, seconds: 34),
+        duration: const Duration(hours: 1),
+        playing: true,
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+
+      await player.pause();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(player.state.playing, isFalse);
+
+      final opensBeforeMinimize = recordingPlatform.openCalls.length;
+      final seeksBeforeMinimize = recordingPlatform.seekCalls.length;
+      final epochBeforeMinimize = appState.networkResumeEpoch;
+
+      // Simulate app minimize -> 45s background -> restore to foreground
+      await appState.handleAppLifecycleStateChanged(false);
+      await tester.runAsync(() async {
+        await appState.handleAppLifecycleStateChanged(
+          true,
+          simulatedBackgroundDuration: const Duration(seconds: 45),
+        );
+      });
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(appState.networkResumeEpoch, epochBeforeMinimize + 1);
+      // Verify paused VOD stream did NOT reload and did NOT re-seek!
+      expect(recordingPlatform.openCalls.length, opensBeforeMinimize);
+      expect(recordingPlatform.seekCalls.length, seeksBeforeMinimize);
+      expect(player.state.playing, isFalse);
+      expect(
+        player.state.position,
+        const Duration(minutes: 12, seconds: 34),
+      );
+
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 100));
+    },
+  );
+
+  test(
+    'VOD fast startup: list response seeds 0ms detail cache, and LocalProxyTunnelBridge caches VOD playlist, prefetches enc.key at 0ms, and honors X-Prewarm-Start-Sec',
+    () async {
+      final prevHttpOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+
+      var detailIdsQueryCount = 0;
+      var playlistFetchCount = 0;
+      var keyFetchCount = 0;
+      final fetchedSegments = <String>[];
+
+      final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => origin.close(force: true));
+      final port = origin.port;
+
+      origin.listen((HttpRequest req) async {
+        final path = req.uri.path;
+        if (path == '/api.php/provide/vod/' || path == '/api/vod/list') {
+          final ac = req.uri.queryParameters['ac'] ?? '';
+          final ids = req.uri.queryParameters['ids'] ?? '';
+          if (ids.isNotEmpty) {
+            detailIdsQueryCount++;
+          }
+          if (ac == 'list') {
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'code': 1,
+                'class': [
+                  {'type_id': 1, 'type_name': '电影'},
+                ],
+                'list': [],
+              }),
+            );
+          } else {
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'code': 1,
+                'page': 1,
+                'pagecount': 1,
+                'total': 1,
+                'list': [
+                  {
+                    'vod_id': '9901',
+                    'vod_name': '瞬时秒开测试片',
+                    'vod_pic': '',
+                    'type_id': 1,
+                    'type_name': '电影',
+                    'vod_play_from': 'lz_m3u8',
+                    'vod_play_url':
+                        '正片\$http://127.0.0.1:$port/hls/index.m3u8',
+                  },
+                ],
+              }),
+            );
+          }
+          await req.response.close();
+          return;
+        }
+        if (path == '/hls/index.m3u8') {
+          playlistFetchCount++;
+          req.response.headers.contentType = ContentType(
+            'application',
+            'vnd.apple.mpegurl',
+          );
+          req.response.write(
+            '#EXTM3U\n'
+            '#EXT-X-VERSION:3\n'
+            '#EXT-X-TARGETDURATION:10\n'
+            '#EXT-X-KEY:METHOD=AES-128,URI="secret.key"\n'
+            '#EXTINF:10.0,\nseg_0.ts\n'
+            '#EXTINF:10.0,\nseg_1.ts\n'
+            '#EXTINF:10.0,\nseg_2.ts\n'
+            '#EXTINF:10.0,\nseg_3.ts\n'
+            '#EXTINF:10.0,\nseg_4.ts\n'
+            '#EXT-X-ENDLIST\n',
+          );
+          await req.response.close();
+          return;
+        }
+        if (path == '/hls/secret.key') {
+          keyFetchCount++;
+          req.response.headers.contentType = ContentType.binary;
+          req.response.add(List<int>.generate(16, (i) => i + 1));
+          await req.response.close();
+          return;
+        }
+        if (path.startsWith('/hls/seg_')) {
+          fetchedSegments.add(path);
+          final payload = Uint8List(376);
+          payload[0] = 0x47;
+          payload[188] = 0x47;
+          req.response.headers.contentType = ContentType('video', 'mp2t');
+          req.response.contentLength = payload.length;
+          req.response.add(payload);
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = HttpStatus.notFound;
+        await req.response.close();
+      });
+
+      final api = ApiClient(
+        ServerConfig(
+          baseUrl: 'http://127.0.0.1:$port',
+          preferDirectPlayback: true,
+        ),
+      );
+      final cmsSource = VodSource(
+        id: 'fast_cms_1',
+        name: '极速资源',
+        api: 'http://127.0.0.1:$port/api.php/provide/vod/',
+      );
+
+      // 1. Fetching catalog list pre-seeds `_vodDetailCache` from `ac=detail` list items:
+      final listResp = await api.fetchVodList(cmsSource, page: 1);
+      expect(listResp.items.length, 1);
+      final cachedDetail = api.peekCachedVodDetail(cmsSource, '9901');
+      expect(cachedDetail, isNotNull);
+      expect(cachedDetail!.playGroups.first.episodes.first.title, '正片');
+      final fetchedDetail = await api.fetchVodDetail(cmsSource, '9901');
+      expect(fetchedDetail.vodName, '瞬时秒开测试片');
+      expect(detailIdsQueryCount, 0); // 0 extra detail HTTP requests!
+
+      // 2. Pre-warming relayed M3U8 at `startSec = 25s` caches playlist, prefetches `enc.key` at 0ms,
+      // and starts segment prefetch from `seg_2.ts` (20s..30s) rather than `seg_0.ts`!
+      final bridge = LocalProxyTunnelBridge(resolveDefaultNode: () => null);
+      addTearDown(bridge.stop);
+      await bridge.ensureStarted();
+
+      final relayedM3u8 = bridge.buildStreamRelayUrl(
+        targetUrl: 'http://127.0.0.1:$port/hls/index.m3u8',
+        forceDirect: true,
+      );
+      final hc = HttpClient();
+      addTearDown(() => hc.close(force: true));
+
+      final prewarmReq = await hc.getUrl(Uri.parse(relayedM3u8));
+      prewarmReq.headers.set('X-Prewarm-Playlist', '1');
+      prewarmReq.headers.set('X-Prewarm-Start-Sec', '25.0');
+      final prewarmResp = await prewarmReq.close();
+      expect(prewarmResp.statusCode, 200);
+      final m3u8Text = await utf8.decoder.bind(prewarmResp).join();
+
+      // Wait briefly for `enc.key` + lookahead from `seg_2.ts` to prefetch
+      for (var i = 0; i < 25; i++) {
+        if (keyFetchCount >= 1 && fetchedSegments.length >= 2) break;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(keyFetchCount, 1);
+      expect(fetchedSegments, contains('/hls/seg_2.ts'));
+      expect(fetchedSegments, isNot(contains('/hls/seg_0.ts')));
+
+      // Second request (simulating `libmpv` opening `playlist.m3u8` + `enc.key`) hits RAM cache in 0ms!
+      final mpvPlReq = await hc.getUrl(Uri.parse(relayedM3u8));
+      mpvPlReq.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+      final mpvPlResp = await mpvPlReq.close();
+      expect(mpvPlResp.statusCode, 200);
+      expect(mpvPlResp.headers.value('x-multithread-cache'), 'PLAYLIST-HIT');
+      await mpvPlResp.drain<void>();
+      expect(playlistFetchCount, 1);
+
+      final keyLine = m3u8Text
+          .split('\n')
+          .firstWhere((l) => l.startsWith('#EXT-X-KEY:'));
+      final keyUrlMatch = RegExp(r'URI="([^"]+)"').firstMatch(keyLine);
+      expect(keyUrlMatch, isNotNull);
+      final mpvKeyReq = await hc.getUrl(Uri.parse(keyUrlMatch!.group(1)!));
+      mpvKeyReq.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+      final mpvKeyResp = await mpvKeyReq.close();
+      expect(mpvKeyResp.statusCode, 200);
+      expect(mpvKeyResp.headers.value('x-multithread-cache'), 'HIT');
+      final keyBytes = await mpvKeyResp.fold<List<int>>(
+        <int>[],
+        (a, b) => a..addAll(b),
+      );
+      expect(keyBytes.length, 16);
+      expect(keyFetchCount, 1);
+    },
+  );
+
+  testWidgets(
+    'Video115AccelerateButton maintains high text-to-background contrast across all dark and light themes',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final fakeApi = _FakeTelegramApiClient();
+      final testPlayer = Player(platformPlayer: _PlaybackIndicatorPlayer());
+      addTearDown(testPlayer.dispose);
+
+      double wcagContrast(Color a, Color b) {
+        final l1 = a.computeLuminance();
+        final l2 = b.computeLuminance();
+        final lighter = l1 > l2 ? l1 : l2;
+        final darker = l1 > l2 ? l2 : l1;
+        return (lighter + 0.05) / (darker + 0.05);
+      }
+
+      for (final preset in VideoPlatformTheme.presets) {
+        for (final overlayStyle in const [false, true]) {
+          final themeData = VideoPlatformTheme.buildTheme(preset.id);
+          final surfaceBackdrop =
+              overlayStyle ? Colors.black : VideoPlatformTheme.bgPrimary;
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: themeData,
+              home: Scaffold(
+                backgroundColor: surfaceBackdrop,
+                body: Center(
+                  child: Video115AccelerateButton(
+                    api: fakeApi,
+                    downloadUrlBuilder: () => 'https://example.test/v.m3u8',
+                    videoNameBuilder: () => '测试视频',
+                    player: testPlayer,
+                    overlayStyle: overlayStyle,
+                    onResolved: (_) {},
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+
+          final animContainer = tester.widget<AnimatedContainer>(
+            find.descendant(
+              of: find.byType(Video115AccelerateButton),
+              matching: find.byType(AnimatedContainer),
+            ),
+          );
+          final boxDeco = animContainer.decoration as BoxDecoration;
+          final rawBg = boxDeco.color ?? surfaceBackdrop;
+          final effectiveBg = Color.alphaBlend(rawBg, surfaceBackdrop);
+
+          final textWidget = tester.widget<Text>(
+            find.descendant(
+              of: find.byType(Video115AccelerateButton),
+              matching: find.byType(Text),
+            ),
+          );
+          final fgColor = textWidget.style!.color!;
+          final ratio = wcagContrast(fgColor, effectiveBg);
+          expect(
+            ratio,
+            greaterThan(4.5),
+            reason:
+                'Theme ${preset.id} (overlayStyle=$overlayStyle) had insufficient contrast ($ratio) between fg=$fgColor and bg=$effectiveBg',
+          );
+        }
+      }
+      VideoPlatformTheme.setTheme('ocean_dark');
+    },
+  );
+
+  testWidgets(
+    'Notification window is freely movable and traffic windows auto-place in unoccupied blank areas without overlapping controls',
+    (WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 820));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      SharedPreferences.setMockInitialValues({});
+
+      final fakeApi = _FakeTelegramApiClient();
+      final appState = AppState(customApi: fakeApi);
+      await appState.proxyService.initialize();
+      await appState.updateServerConfig(
+        const ServerConfig(
+          baseUrl: 'https://127.0.0.1:59999',
+          authMode: AuthMode.none,
+        ),
+      );
+      await appState.telegramNotifications.setSystemNotificationsEnabled(false);
+      await appState.telegramNotifications.setSoundEnabled(false);
+      await appState.telegramNotifications.setInAppNotificationsEnabled(true);
+      addTearDown(appState.dispose);
+
+      await tester.pumpWidget(M3u8VideoClientApp(appState: appState));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Inject an incoming Telegram notification while on VOD Home (Tab 0)
+      appState.updateTelegramReadingContext(
+        isTelegramViewActive: false,
+        isAppForeground: true,
+      );
+      appState.telegramNotifications.notifyFromPolledMessage(
+        accountId: 'default',
+        peer: 'user:9009',
+        chatTitle: '测试好友',
+        message: TelegramMessage(
+          id: 8801,
+          date: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+          sender: '测试好友',
+          text: '可拖动悬浮消息通知测试',
+          outgoing: false,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 260));
+
+      expect(find.text('可拖动悬浮消息通知测试'), findsOneWidget);
+      final notifDragHandle = find.text('消息通知 (可拖动)');
+      expect(notifDragHandle, findsOneWidget);
+
+      // 1. Verify GlobalFloatingSpeedBadge auto-placed in an unoccupied blank area:
+      // neither covering the 56px top header, nor the 56..114px sub-header toolbar, nor the notification card!
+      final speedBadgeFinder = find.byType(GlobalFloatingSpeedBadge);
+      expect(speedBadgeFinder, findsOneWidget);
+      final speedRect = tester.getRect(speedBadgeFinder);
+      final notifCardRect = tester.getRect(find.text('可拖动悬浮消息通知测试'));
+      expect(speedRect.overlaps(notifCardRect), isFalse);
+      final subHeaderToolbarRect = const Rect.fromLTWH(196, 56, 1280 - 196, 58);
+      expect(speedRect.overlaps(subHeaderToolbarRect), isFalse);
+
+      // 2. Drag the notification window across the screen and verify its coordinates move!
+      final initialHandleTopLeft = tester.getTopLeft(notifDragHandle);
+      await tester.drag(notifDragHandle, const Offset(-260, 150));
+      await tester.pump(const Duration(milliseconds: 50));
+      final movedHandleTopLeft = tester.getTopLeft(notifDragHandle);
+      expect(
+        movedHandleTopLeft.dx,
+        closeTo(initialHandleTopLeft.dx - 260, 25.0),
+      );
+      expect(
+        movedHandleTopLeft.dy,
+        closeTo(initialHandleTopLeft.dy + 150, 25.0),
+      );
+
+      // 3. Verify VideoProxyStatsDetailPanel ("代理实时 IP 与流量监控" traffic window) auto-places in
+      // upper-right blank video area (clear of top 64px bar, left 320px channel drawer, and bottom 114px controls)
+      // and can be dragged freely across the full 1280px stage width!
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: Scaffold(
+            body: Stack(
+              children: [
+                const SizedBox.expand(),
+                VideoProxyStatsDetailPanel(
+                  proxyService: appState.proxyService,
+                  scenario: RequestScenario.vodStream,
+                  onClose: () {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final statsTitleFinder = find.text('代理实时 IP 与流量监控');
+      expect(statsTitleFinder, findsOneWidget);
+      final statsTopLeft = tester.getTopLeft(statsTitleFinder);
+      expect(statsTopLeft.dx, greaterThan(800.0)); // Upper-right unoccupied area
+      expect(statsTopLeft.dy, greaterThanOrEqualTo(68.0)); // Below top bar
+
+      await tester.drag(statsTitleFinder, const Offset(-500, 120));
+      await tester.pump(const Duration(milliseconds: 50));
+      final draggedStatsTopLeft = tester.getTopLeft(statsTitleFinder);
+      expect(draggedStatsTopLeft.dx, closeTo(statsTopLeft.dx - 500, 25.0));
+      expect(draggedStatsTopLeft.dy, closeTo(statsTopLeft.dy + 120, 25.0));
+    },
+  );
+
+  testWidgets(
+    'Adjusting video volume on any video player immediately syncs to all active and future videos and persists across sessions',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      GlobalVideoVolumeController.instance.resetForTest();
+      addTearDown(GlobalVideoVolumeController.instance.resetForTest);
+
+      final videoPlayerA = _FakeMediaKitPlayer(initialVolume: 100.0);
+      final videoPlayerB = _FakeMediaKitPlayer(initialVolume: 100.0);
+      final videoPlayerC = _FakeMediaKitPlayer(initialVolume: 100.0);
+      final musicPlayer = _FakeMediaKitPlayer(initialVolume: 90.0);
+      addTearDown(() async {
+        GlobalVideoVolumeController.instance.detachVideoPlayer(videoPlayerA);
+        GlobalVideoVolumeController.instance.detachVideoPlayer(videoPlayerB);
+        GlobalVideoVolumeController.instance.detachVideoPlayer(videoPlayerC);
+        await videoPlayerA.dispose();
+        await videoPlayerB.dispose();
+        await videoPlayerC.dispose();
+        await musicPlayer.dispose();
+      });
+
+      GlobalVideoVolumeController.instance.attachVideoPlayer(videoPlayerA);
+      GlobalVideoVolumeController.instance.attachVideoPlayer(videoPlayerB);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                PlayerVolumeControl(
+                  key: const ValueKey('vol_a'),
+                  player: videoPlayerA,
+                  showPercentage: true,
+                ),
+                PlayerVolumeControl(
+                  key: const ValueKey('vol_b'),
+                  player: videoPlayerB,
+                  showPercentage: true,
+                ),
+                PlayerVolumeControl(
+                  key: const ValueKey('vol_music'),
+                  player: musicPlayer,
+                  showPercentage: true,
+                  syncGlobalVideoVolume: false,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // 1. Adjust volume on Video A's slider to 35% -> Video B immediately becomes 35%, while music stays 90%!
+      final sliderA = tester.widget<Slider>(
+        find.descendant(
+          of: find.byKey(const ValueKey('vol_a')),
+          matching: find.byType(Slider),
+        ),
+      );
+      sliderA.onChanged!(35.0);
+      await tester.pump();
+
+      expect(videoPlayerA.currentVolume, closeTo(35.0, 0.1));
+      expect(videoPlayerB.currentVolume, closeTo(35.0, 0.1));
+      expect(musicPlayer.currentVolume, closeTo(90.0, 0.1));
+      expect(find.text('35%'), findsNWidgets(2));
+      expect(find.text('90%'), findsOneWidget);
+
+      // 2. Open a brand-new Video C (whose native Player starts at 100%) -> immediately inherits 35%!
+      GlobalVideoVolumeController.instance.attachVideoPlayer(videoPlayerC);
+      expect(videoPlayerC.currentVolume, closeTo(35.0, 0.1));
+
+      // 3. Mute on Video B -> Video A, B, and C all mute to 0%; unmuting on a newly mounted Video C control restores 35%!
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('vol_b')),
+          matching: find.byIcon(Icons.volume_down_rounded),
+        ),
+      );
+      await tester.pump();
+      expect(videoPlayerA.currentVolume, 0.0);
+      expect(videoPlayerB.currentVolume, 0.0);
+      expect(videoPlayerC.currentVolume, 0.0);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: PlayerVolumeControl(
+              key: const ValueKey('vol_c'),
+              player: videoPlayerC,
+              showPercentage: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('0%'), findsOneWidget);
+
+      // Unmute on Video C -> restores 35% across all attached video players!
+      await tester.tap(find.byIcon(Icons.volume_off_rounded));
+      await tester.pump();
+      expect(videoPlayerA.currentVolume, closeTo(35.0, 0.1));
+      expect(videoPlayerB.currentVolume, closeTo(35.0, 0.1));
+      expect(videoPlayerC.currentVolume, closeTo(35.0, 0.1));
+      expect(find.text('35%'), findsOneWidget);
+
+      // 4. Simulate app restart: reset in-memory controller and reload from SharedPreferences -> restores 35%!
+      GlobalVideoVolumeController.instance.resetForTest();
+      await GlobalVideoVolumeController.instance.ensureLoaded();
+      expect(GlobalVideoVolumeController.instance.hasExplicitVolume, isTrue);
+      expect(
+        GlobalVideoVolumeController.instance.effectiveVolume,
+        closeTo(35.0, 0.1),
+      );
+    },
+  );
+}
+
+class _FakeVodM3u8ResumeApiClient extends _FakeTelegramApiClient {
+  @override
+  Future<VodDetail> fetchVodDetail(VodSource source, String vodId) async {
+    return VodDetail(
+      vodId: vodId,
+      vodName: '星际穿越',
+      vodPic: '',
+      typeName: '科幻',
+      vodRemarks: '正片',
+      playGroups: const [
+        PlayGroup(
+          name: '超清M3U8',
+          episodes: [
+            Episode(
+              title: '正片',
+              rawUrl: 'https://example.test/vod/interstellar/index.m3u8',
+              groupName: '超清M3U8',
+              index: 0,
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _RecordingVodLifecyclePlayer extends _PlaybackIndicatorPlayer {
+  final List<Media> openCalls = <Media>[];
+  final List<Duration> seekCalls = <Duration>[];
+
+  @override
+  Future<void> open(Playable playable, {bool play = true}) async {
+    if (playable is Media) {
+      openCalls.add(playable);
+      state = state.copyWith(
+        playlist: Playlist([playable]),
+        playing: play,
+        completed: false,
+      );
+      playingController.add(play);
+    }
+  }
+
+  void simulatePlaybackProgress({
+    required Duration position,
+    required Duration duration,
+    required bool playing,
+  }) {
+    state = state.copyWith(
+      position: position,
+      duration: duration,
+      playing: playing,
+      completed: false,
+      width: 1920,
+      height: 1080,
+    );
+    widthController.add(1920);
+    heightController.add(1080);
+    durationController.add(duration);
+    positionController.add(position);
+    playingController.add(playing);
+  }
+
+  @override
+  Future<void> play({bool synchronized = true}) async {
+    state = state.copyWith(playing: true);
+    playingController.add(true);
+  }
+
+  @override
+  Future<void> pause({bool synchronized = true}) async {
+    state = state.copyWith(playing: false);
+    playingController.add(false);
+  }
+
+  @override
+  Future<void> seek(Duration duration, {bool synchronized = true}) async {
+    seekCalls.add(duration);
+    state = state.copyWith(position: duration);
+    positionController.add(duration);
+  }
 }
 
 class _FakePlayerStream implements PlayerStream {

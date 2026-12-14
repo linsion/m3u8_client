@@ -3676,13 +3676,16 @@ class Local115DirectService extends ChangeNotifier {
           );
           var forced = false;
           var retried = false;
+          var downloadRetryCount = 0;
           var duplicateRetryPolls = 0;
           var convertRequested = false;
           var convertReady = false;
           var convertPolls = 0;
+          var convertRetryCount = 0;
           var uploadRequested = false;
           var missingPolls = 0;
           var uploadedPolls = 0;
+          var idlePostUploadPolls = 0;
           var candidateCompletedUpload = false;
 
           // Pre-clean any stale Failed tasks with the same name or URL so the server creates a clean download task
@@ -3723,7 +3726,7 @@ class Local115DirectService extends ChangeNotifier {
           }
 
           pollTask:
-          for (var poll = 0; poll < 600 && !cancelled(); poll++) {
+          for (var poll = 0; !cancelled(); poll++) {
             DownloadTask? task;
             var listedTasks = false;
             try {
@@ -3754,9 +3757,15 @@ class Local115DirectService extends ChangeNotifier {
             }
             if (cancelled()) return null;
 
+            if (!listedTasks) {
+              // Transient network error fetching tasks: keep waiting patiently until user cancels.
+              await Future<void>.delayed(const Duration(milliseconds: 1500));
+              continue;
+            }
+
             if (task == null) {
               if (++missingPolls >= 4) {
-                if (listedTasks && !forced) {
+                if (!forced) {
                   forced = true;
                   update('阶段 1/3 · 下载任务已不存在，正在重新提交', taskTitle, 0.10);
                   try {
@@ -3769,10 +3778,9 @@ class Local115DirectService extends ChangeNotifier {
                     }
                   } catch (error) {
                     failure = '重新提交下载任务失败：$error';
-                    break;
                   }
                 }
-                if (listedTasks) failure = '服务器未找到已提交的下载任务';
+                failure = '服务器未找到已提交的下载任务';
                 break;
               }
             } else {
@@ -3797,11 +3805,13 @@ class Local115DirectService extends ChangeNotifier {
               };
               final progress = task.progress.clamp(0.0, 100.0) / 100;
 
+              final outputIsAlreadyMp4 =
+                  outputName.isNotEmpty && !_isNonMp4OutputFile(outputName);
               if ((task.status == 'Duplicate' || task.status == 'Completed') &&
-                  (!convertRequested || convertReady || uploadRequested)) {
+                  (outputIsAlreadyMp4 || convertReady || uploadRequested)) {
                 final stream = await findAndResolveDirectPlayUrl(
                   keywords: taskNames.toList(),
-                  searchAccount: !uploadRequested || uploadedPolls % 5 == 4,
+                  searchAccount: !uploadRequested || uploadedPolls % 4 == 3,
                   preferMp4Only: true,
                 );
                 if (cancelled()) return null;
@@ -3813,7 +3823,7 @@ class Local115DirectService extends ChangeNotifier {
                   case 'Duplicate':
                     if (!forced) {
                       forced = true;
-                      update('阶段 1/3 · 115 未找到重复任务的文件，正在重新下载', taskTitle, 0.10);
+                      update('阶段 1/3 · 115 未找到重复任务的 MP4 文件，正在重新下载', taskTitle, 0.10);
                       final freshId = await submit(force: true);
                       if (cancelled()) return null;
                       if (freshId != null && freshId != taskId) {
@@ -3844,7 +3854,7 @@ class Local115DirectService extends ChangeNotifier {
                           rethrow;
                         }
                       }
-                    } else if (++duplicateRetryPolls >= 4) {
+                    } else if (++duplicateRetryPolls >= 5) {
                       failure = '重复任务的文件已不可用，服务器未能重新下载';
                       break pollTask;
                     }
@@ -3855,7 +3865,7 @@ class Local115DirectService extends ChangeNotifier {
                         !uploadRequested &&
                         (_isNonMp4OutputFile(outputName) ||
                             errLower.contains('mp4 conversion failed') ||
-                            (outputName.isEmpty && task.urlType == 'm3u8'));
+                            outputName.isEmpty);
 
                     if (needsServerMp4Convert) {
                       final tsSourcePath = task.outputFile.trim().isNotEmpty
@@ -3881,72 +3891,112 @@ class Local115DirectService extends ChangeNotifier {
                         }
                       } else {
                         convertPolls++;
-                        final ready = await _pollServerMp4ConversionStatus(
+                        final check = await _inspectServerMp4ConversionProgress(
                           api: api,
                           task: task,
                           tsSourcePath: tsSourcePath,
                           mp4OutputPath: mp4OutputPath,
-                          pollTick: convertPolls,
                           onUpdate: update,
                         );
                         if (cancelled()) return null;
-                        if (ready) {
+                        if (check.ready) {
                           convertReady = true;
-                        } else if (convertPolls < 90) {
-                          break;
+                        } else if (check.failed) {
+                          if (++convertRetryCount <= 3) {
+                            convertRequested = false;
+                            update(
+                              '阶段 1/3 · MP4 转码异常，正在自动重试 ($convertRetryCount/3)...',
+                              task.name,
+                              0.70,
+                            );
+                            break;
+                          }
+                          failure = '服务端将视频转换为 MP4 失败';
+                          break pollTask;
                         } else {
-                          convertReady = true;
+                          if (!check.activelyConverting &&
+                              convertPolls % 15 == 0) {
+                            try {
+                              await api.convertFileToMp4(tsSourcePath);
+                            } catch (_) {}
+                          }
+                          break;
                         }
                       }
                     }
 
-                    update('阶段 3/3 · 正在核对 115 中的当前视频', task.name, 0.92);
                     if (!uploadRequested) {
                       uploadRequested = true;
+                      idlePostUploadPolls = 0;
                       update(
                         '阶段 2/3 · 正在将转码后的 MP4 上传至 115',
                         mp4OutputName.isNotEmpty ? mp4OutputName : task.name,
                         0.76,
                       );
-                      try {
-                        await api.uploadTaskTo115(task.id);
-                      } on ApiException catch (error) {
-                        if (!const {
-                          HttpStatus.notFound,
-                          HttpStatus.methodNotAllowed,
-                          HttpStatus.badRequest,
-                        }.contains(error.statusCode)) {
-                          rethrow;
-                        }
-                        final uploadPath = mp4OutputPath.isNotEmpty
-                            ? mp4OutputPath
-                            : task.outputFile;
-                        if (uploadPath.isEmpty) rethrow;
-                        await api.uploadFileTo115(uploadPath);
-                      }
+                      await _triggerServerMp4UploadTo115(
+                        api: api,
+                        task: task,
+                        mp4OutputPath: mp4OutputPath,
+                        wasConvertedFromNonMp4: convertRequested || convertReady,
+                      );
                       candidateCompletedUpload = true;
-                    } else if (++uploadedPolls >= 25) {
-                      // Final fallback check allowing non-MP4 in case the source was non-remuxable
-                      final anyStream = await findAndResolveDirectPlayUrl(
-                        keywords: taskNames.toList(),
-                        searchAccount: true,
+                    } else {
+                      uploadedPolls++;
+                      final activeUpload = await _pollActiveServer115UploadOp(
+                        api: api,
+                        taskName: task.name,
+                        mp4OutputName: mp4OutputName,
                       );
                       if (cancelled()) return null;
-                      if (anyStream != null) return anyStream;
-
-                      final reason = task.error.trim();
-                      failure = reason.isEmpty
-                          ? '上传后未在 115 网盘找到当前视频'
-                          : '115 上传失败：$reason';
-                      break pollTask;
+                      if (activeUpload != null &&
+                          activeUpload.status == 'processing') {
+                        idlePostUploadPolls = 0;
+                        update(
+                          '阶段 2/3 · 正在将 MP4 上传至 115',
+                          '上传进度 ${activeUpload.progress.toStringAsFixed(1)}% · ${mp4OutputName.isNotEmpty ? mp4OutputName : task.name}',
+                          0.74 +
+                              (activeUpload.progress.clamp(0.0, 100.0) / 100.0) *
+                                  0.18,
+                        );
+                      } else {
+                        idlePostUploadPolls++;
+                        update(
+                          '阶段 3/3 · 正在等待 115 网盘索引转码后的 MP4...',
+                          mp4OutputName.isNotEmpty ? mp4OutputName : task.name,
+                          0.93,
+                        );
+                        // If upload finished/dropped and 115 still hasn't indexed the MP4 after ~36s,
+                        // re-sync 115 folder settings & re-trigger MP4 upload automatically so the process
+                        // never stalls as long as the user hasn't cancelled!
+                        if (idlePostUploadPolls >= 30) {
+                          idlePostUploadPolls = 0;
+                          if (hasLocalCookie) {
+                            try {
+                              final folder = await ensureAccelerationFolderCid(
+                                forceVerify: false,
+                              );
+                              if (folder != '0') {
+                                await _syncFolderCidToServer(
+                                  api,
+                                  folder,
+                                  throwOnFailure: false,
+                                  ensureConvertToMp4: true,
+                                );
+                              }
+                            } catch (_) {}
+                          }
+                          uploadRequested = false;
+                        }
+                      }
                     }
                     break;
                   case 'Uploading':
                     candidateCompletedUpload = true;
+                    idlePostUploadPolls = 0;
                     final pct = task.progress.toStringAsFixed(1);
                     update(
                       '阶段 2/3 · 正在上传 MP4 至 115',
-                      '上传进度 $pct% · ${task.name}',
+                      '上传进度 $pct% · ${mp4OutputName.isNotEmpty ? mp4OutputName : task.name}',
                       0.72 + progress * 0.18,
                     );
                     break;
@@ -3962,8 +4012,7 @@ class Local115DirectService extends ChangeNotifier {
                     );
                     break;
                   case 'Converting':
-                    convertReady = true;
-                    update('阶段 1/3 · 服务器正在转成 MP4', task.name, 0.70);
+                    update('阶段 1/3 · 服务器正在转成 MP4...', task.name, 0.70);
                     break;
                   case 'Failed':
                     final reason = task.error.trim();
@@ -3971,49 +4020,105 @@ class Local115DirectService extends ChangeNotifier {
                         ? (uploadRequested ? '115 上传失败' : '服务器下载失败')
                         : reason;
                     // If the task actually finished downloading (or only failed during 115 auto-upload),
-                    // convert to MP4 and trigger 115 upload instead of discarding the downloaded file!
+                    // convert to MP4 first and trigger 115 upload instead of discarding the downloaded file!
                     final hasDownloadedOutput = outputName.isNotEmpty ||
                         reason.toLowerCase().contains('download success') ||
                         reason.toLowerCase().contains('115');
-                    if (hasDownloadedOutput && !uploadRequested) {
+                    if (hasDownloadedOutput) {
                       final tsSourcePath = task.outputFile.trim().isNotEmpty
                           ? task.outputFile.trim()
                           : 'downloads/${task.name.isNotEmpty ? task.name : taskTitle}.ts';
                       if (!convertReady && _isNonMp4OutputFile(tsSourcePath)) {
-                        update('阶段 1/3 · 下载完成，正在服务端转成 MP4...', task.name, 0.70);
-                        await _ensureServerConvertedToMp4(
-                          api: api,
-                          task: task,
-                          tsSourcePath: tsSourcePath,
-                          mp4OutputPath: mp4OutputPath,
-                          onUpdate: update,
-                          isCancelled: cancelled,
-                        );
-                        if (cancelled()) return null;
-                        convertReady = true;
-                      }
-                      uploadRequested = true;
-                      update(
-                        '阶段 2/3 · 正在将转码后的 MP4 上传至 115',
-                        mp4OutputName.isNotEmpty ? mp4OutputName : task.name,
-                        0.76,
-                      );
-                      try {
-                        await api.uploadTaskTo115(task.id);
-                      } catch (_) {
-                        final uploadPath = mp4OutputPath.isNotEmpty
-                            ? mp4OutputPath
-                            : task.outputFile;
-                        if (uploadPath.isNotEmpty) {
-                          await api.uploadFileTo115(uploadPath);
+                        if (!convertRequested) {
+                          convertRequested = true;
+                          update(
+                            '阶段 1/3 · 下载完成，正在服务端转成 MP4...',
+                            task.name,
+                            0.70,
+                          );
+                          final ready = await _ensureServerConvertedToMp4(
+                            api: api,
+                            task: task,
+                            tsSourcePath: tsSourcePath,
+                            mp4OutputPath: mp4OutputPath,
+                            onUpdate: update,
+                            isCancelled: cancelled,
+                          );
+                          if (cancelled()) return null;
+                          if (!ready) {
+                            convertPolls = 1;
+                            break;
+                          }
+                          convertReady = true;
+                        } else {
+                          convertPolls++;
+                          final check =
+                              await _inspectServerMp4ConversionProgress(
+                            api: api,
+                            task: task,
+                            tsSourcePath: tsSourcePath,
+                            mp4OutputPath: mp4OutputPath,
+                            onUpdate: update,
+                          );
+                          if (cancelled()) return null;
+                          if (!check.ready) {
+                            if (check.failed && ++convertRetryCount <= 3) {
+                              convertRequested = false;
+                            }
+                            break;
+                          }
+                          convertReady = true;
                         }
                       }
-                      candidateCompletedUpload = true;
+                      if (!uploadRequested) {
+                        uploadRequested = true;
+                        idlePostUploadPolls = 0;
+                        update(
+                          '阶段 2/3 · 正在将转码后的 MP4 上传至 115',
+                          mp4OutputName.isNotEmpty ? mp4OutputName : task.name,
+                          0.76,
+                        );
+                        await _triggerServerMp4UploadTo115(
+                          api: api,
+                          task: task,
+                          mp4OutputPath: mp4OutputPath,
+                          wasConvertedFromNonMp4: true,
+                        );
+                        candidateCompletedUpload = true;
+                      } else {
+                        final stream = await findAndResolveDirectPlayUrl(
+                          keywords: taskNames.toList(),
+                          searchAccount: true,
+                          preferMp4Only: true,
+                        );
+                        if (cancelled()) return null;
+                        if (stream != null) return stream;
+                        if (++idlePostUploadPolls >= 25) {
+                          idlePostUploadPolls = 0;
+                          uploadRequested = false;
+                        }
+                      }
                       break;
                     }
-                    if (!uploadRequested && !retried && outputName.isEmpty) {
+                    final lowerReason = reason.toLowerCase();
+                    final isPermanentHttpFailure = lowerReason.contains('403') ||
+                        lowerReason.contains('404') ||
+                        lowerReason.contains('410') ||
+                        lowerReason.contains('451') ||
+                        lowerReason.contains('invalid url');
+                    final maxRetriesForLine = isPermanentHttpFailure
+                        ? 0
+                        : (cIdx == candidateList.length - 1 ? 5 : 2);
+                    if (!uploadRequested &&
+                        downloadRetryCount < maxRetriesForLine &&
+                        outputName.isEmpty) {
+                      downloadRetryCount++;
                       retried = true;
-                      update('阶段 1/3 · 服务器下载出错，正在自动重试...', reason, 0.12);
+                      update(
+                        '阶段 1/3 · 服务器下载波动，正在自动重试 ($downloadRetryCount/$maxRetriesForLine)...',
+                        reason,
+                        0.12,
+                      );
                       try {
                         await api.retryDownloadTask(task.id);
                         break;
@@ -4042,9 +4147,11 @@ class Local115DirectService extends ChangeNotifier {
                 }
               } catch (error) {
                 failure = uploadRequested
-                    ? '115 上传请求失败：$error'
-                    : '重新下载失败：$error';
-                break;
+                    ? '115 上传请求波动，正在自动重试：$error'
+                    : '任务状态同步波动，正在自动重试：$error';
+                if (uploadRequested) {
+                  uploadRequested = false;
+                }
               }
             }
 
@@ -4082,9 +4189,7 @@ class Local115DirectService extends ChangeNotifier {
   static bool _isNonMp4OutputFile(String pathOrName) {
     final clean = pathOrName.trim().toLowerCase();
     if (clean.isEmpty) return false;
-    if (clean.endsWith('.mp4')) return false;
-    final dot = clean.lastIndexOf('.');
-    return dot > 0 && dot < clean.length - 1;
+    return !clean.endsWith('.mp4');
   }
 
   static String _ensureMp4OutputPath(
@@ -4112,8 +4217,93 @@ class Local115DirectService extends ChangeNotifier {
     return '$dirPrefix$baseName.mp4';
   }
 
-  /// Ensures a downloaded non-MP4 file (e.g. `.ts`) on the server is converted to `.mp4`
-  /// before uploading to 115 Cloud Drive.
+  Future<void> _triggerServerMp4UploadTo115({
+    required ApiClient api,
+    required DownloadTask task,
+    required String mp4OutputPath,
+    required bool wasConvertedFromNonMp4,
+  }) async {
+    var taskPointsToMp4 = task.outputFile.trim().toLowerCase().endsWith('.mp4');
+    if (wasConvertedFromNonMp4 && !taskPointsToMp4) {
+      try {
+        final refreshed = await api.fetchDownloadTasks();
+        final latest = refreshed.where((t) => t.id == task.id).firstOrNull;
+        if (latest != null &&
+            latest.outputFile.trim().toLowerCase().endsWith('.mp4')) {
+          taskPointsToMp4 = true;
+        }
+      } catch (_) {}
+    }
+
+    // If the task record still points to a non-MP4 file (e.g. `.ts` or `.mkv`)
+    // after `/api/files/convert` produced `mp4OutputPath`, upload `mp4OutputPath`
+    // directly so the raw non-MP4 file is never uploaded by mistake!
+    if (wasConvertedFromNonMp4 && !taskPointsToMp4 && mp4OutputPath.isNotEmpty) {
+      try {
+        await api.uploadFileTo115(mp4OutputPath);
+        return;
+      } on ApiException catch (error) {
+        if (!const {
+          HttpStatus.notFound,
+          HttpStatus.methodNotAllowed,
+          HttpStatus.badRequest,
+        }.contains(error.statusCode)) {
+          rethrow;
+        }
+      }
+    }
+
+    try {
+      await api.uploadTaskTo115(task.id);
+    } on ApiException catch (error) {
+      if (!const {
+        HttpStatus.notFound,
+        HttpStatus.methodNotAllowed,
+        HttpStatus.badRequest,
+      }.contains(error.statusCode)) {
+        rethrow;
+      }
+      final uploadPath = mp4OutputPath.isNotEmpty
+          ? mp4OutputPath
+          : task.outputFile;
+      if (uploadPath.isEmpty) rethrow;
+      await api.uploadFileTo115(uploadPath);
+    }
+  }
+
+  Future<({String status, double progress})?> _pollActiveServer115UploadOp({
+    required ApiClient api,
+    required String taskName,
+    required String mp4OutputName,
+  }) async {
+    try {
+      final ops = await api.fetchServerFileOps();
+      final targetLower1 = taskName.trim().toLowerCase();
+      final targetLower2 = mp4OutputName.trim().toLowerCase();
+      for (final op in ops) {
+        final type = (op['type'] ?? '').toString().toLowerCase();
+        if (!type.contains('upload') && !type.contains('115')) continue;
+        final fn = (op['file_name'] ?? '')
+            .toString()
+            .replaceAll('\\', '/')
+            .split('/')
+            .last
+            .trim()
+            .toLowerCase();
+        if ((targetLower2.isNotEmpty && fn == targetLower2) ||
+            (targetLower1.isNotEmpty && fn.contains(targetLower1))) {
+          final status = (op['status'] ?? '').toString().toLowerCase();
+          final pct =
+              double.tryParse((op['progress'] ?? 0).toString()) ?? 0.0;
+          return (status: status, progress: pct);
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Ensures a downloaded non-MP4 file (e.g. `.ts`, `.mkv`, `.flv`) on the server is converted
+  /// to `.mp4` before uploading to 115 Cloud Drive. Never skips conversion on timeout!
   Future<bool> _ensureServerConvertedToMp4({
     required ApiClient api,
     required DownloadTask task,
@@ -4123,61 +4313,63 @@ class Local115DirectService extends ChangeNotifier {
     onUpdate,
     required bool Function() isCancelled,
   }) async {
-    final mp4Name = mp4OutputPath.replaceAll('\\', '/').split('/').last;
-    try {
-      final dirPath = mp4OutputPath.contains('/')
-          ? mp4OutputPath
-                .replaceAll('\\', '/')
-                .substring(0, mp4OutputPath.replaceAll('\\', '/').lastIndexOf('/'))
-          : '';
-      for (final checkDir in <String>{if (dirPath.isNotEmpty) dirPath, ''}) {
-        try {
-          final listing = await api.fetchFiles(path: checkDir);
-          final hasMp4 = listing.entries.any(
-            (e) =>
-                !e.isDir &&
-                (e.name.toLowerCase() == mp4Name.toLowerCase() ||
-                    e.path.toLowerCase().endsWith(mp4Name.toLowerCase())) &&
-                e.size > 0,
-          );
-          if (hasMp4) return true;
-        } catch (_) {}
-      }
-    } catch (_) {}
-
-    if (isCancelled()) return false;
-    try {
-      await api.convertFileToMp4(tsSourcePath);
-    } on ApiException catch (e) {
-      // 409 Conflict means conversion is already running; 400/404 means either already converted or endpoint unavailable
-      if (e.statusCode != HttpStatus.conflict) {
-        return true;
-      }
-    } catch (_) {
-      return true;
-    }
-
-    return _pollServerMp4ConversionStatus(
+    final initialCheck = await _inspectServerMp4ConversionProgress(
       api: api,
       task: task,
       tsSourcePath: tsSourcePath,
       mp4OutputPath: mp4OutputPath,
-      pollTick: 0,
       onUpdate: onUpdate,
     );
+    if (initialCheck.ready) return true;
+    if (initialCheck.activelyConverting || isCancelled()) return false;
+
+    try {
+      await api.convertFileToMp4(tsSourcePath);
+    } on ApiException catch (e) {
+      // 409 Conflict means conversion is already running -> continue polling until finished.
+      if (e.statusCode != HttpStatus.conflict &&
+          (e.statusCode == HttpStatus.notFound ||
+              e.statusCode == HttpStatus.methodNotAllowed ||
+              e.statusCode == HttpStatus.notImplemented)) {
+        // Endpoint unsupported or file already moved/renamed to `.mp4`: verify state once more.
+        final recheck = await _inspectServerMp4ConversionProgress(
+          api: api,
+          task: task,
+          tsSourcePath: tsSourcePath,
+          mp4OutputPath: mp4OutputPath,
+          onUpdate: onUpdate,
+        );
+        return recheck.ready;
+      }
+    } catch (_) {
+      // Synchronous `/convert` call may time out on HTTP client while `ffmpeg` continues running
+      // on the server — return false so we keep polling `_inspectServerMp4ConversionProgress`!
+      return false;
+    }
+
+    if (isCancelled()) return false;
+    final afterTrigger = await _inspectServerMp4ConversionProgress(
+      api: api,
+      task: task,
+      tsSourcePath: tsSourcePath,
+      mp4OutputPath: mp4OutputPath,
+      onUpdate: onUpdate,
+    );
+    return afterTrigger.ready;
   }
 
-  Future<bool> _pollServerMp4ConversionStatus({
+  Future<({bool ready, bool activelyConverting, bool failed})>
+      _inspectServerMp4ConversionProgress({
     required ApiClient api,
     required DownloadTask task,
     required String tsSourcePath,
     required String mp4OutputPath,
-    required int pollTick,
     required void Function(String title, String detail, double progress)
     onUpdate,
   }) async {
     final tsName = tsSourcePath.replaceAll('\\', '/').split('/').last;
     final mp4Name = mp4OutputPath.replaceAll('\\', '/').split('/').last;
+    var sawCompletedOp = false;
 
     try {
       final ops = await api.fetchServerFileOps();
@@ -4197,22 +4389,41 @@ class Local115DirectService extends ChangeNotifier {
         final status = (convertOp['status'] ?? '').toString().toLowerCase();
         final pct =
             double.tryParse((convertOp['progress'] ?? 0).toString()) ?? 0.0;
-        if (status == 'processing') {
+        if (status == 'processing' || status == 'pending' || status == 'running') {
           onUpdate(
             '阶段 1/3 · 服务器正在转成 MP4',
             '转码进度 ${pct.toStringAsFixed(1)}% · ${task.name}',
             0.69 + (pct.clamp(0.0, 100.0) / 100.0) * 0.05,
           );
-          return false;
+          return (ready: false, activelyConverting: true, failed: false);
         }
-        if (status == 'completed') {
-          return true;
+        if (status == 'failed' || status == 'error') {
+          return (ready: false, activelyConverting: false, failed: true);
         }
-        if (status == 'failed') {
-          return true;
+        if (status == 'completed' || status == 'done') {
+          sawCompletedOp = true;
         }
       }
     } catch (_) {}
+
+    // Check if the download task itself is currently in `Converting` state or updated its outputFile to `.mp4`
+    try {
+      final tasks = await api.fetchDownloadTasks();
+      final cur = tasks.where((t) => t.id == task.id).firstOrNull;
+      if (cur != null) {
+        if (cur.status == 'Converting') {
+          onUpdate('阶段 1/3 · 服务器正在转成 MP4...', task.name, 0.70);
+          return (ready: false, activelyConverting: true, failed: false);
+        }
+        if (cur.outputFile.trim().toLowerCase().endsWith('.mp4')) {
+          return (ready: true, activelyConverting: false, failed: false);
+        }
+      }
+    } catch (_) {}
+
+    if (sawCompletedOp) {
+      return (ready: true, activelyConverting: false, failed: false);
+    }
 
     final dirPath = mp4OutputPath.contains('/')
         ? mp4OutputPath
@@ -4229,26 +4440,13 @@ class Local115DirectService extends ChangeNotifier {
                   e.path.toLowerCase().endsWith(mp4Name.toLowerCase())) &&
               e.size > 0,
         );
-        if (hasMp4) return true;
+        if (hasMp4) {
+          return (ready: true, activelyConverting: false, failed: false);
+        }
       } catch (_) {}
     }
 
-    // Check if the task status itself transitioned to Converting -> Completed
-    try {
-      final tasks = await api.fetchDownloadTasks();
-      final cur = tasks.where((t) => t.id == task.id).firstOrNull;
-      if (cur != null) {
-        if (cur.status == 'Converting') {
-          onUpdate('阶段 1/3 · 服务器正在转成 MP4', task.name, 0.70);
-          return false;
-        }
-        if (cur.outputFile.toLowerCase().endsWith('.mp4')) {
-          return true;
-        }
-      }
-    } catch (_) {}
-
-    return pollTick >= 2;
+    return (ready: false, activelyConverting: false, failed: false);
   }
 
   Future<dynamic> _getJson(

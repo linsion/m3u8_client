@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show max, min;
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -54,6 +55,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   String? _lastSniffedClipboardUrl;
   DateTime? _lastBackHandledAt;
   bool _isExitDialogShowing = false;
+  Offset? _tgNotifManualPosition;
+  Offset? _peerNotifManualPosition;
   final GlobalKey _sidebarContainerKey = GlobalKey();
   final Map<int, FocusNode> _sidebarTabFocusNodes = {
     for (int i = 0; i <= 10; i++) i: FocusNode(debugLabel: 'SidebarTab_$i'),
@@ -937,16 +940,25 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                             },
                           ),
                         if (!isImmersive)
-                          _buildTelegramFloatingNotifications(state, isDesktop),
+                          _buildTelegramFloatingNotifications(
+                            state,
+                            isDesktop,
+                            MediaQuery.sizeOf(context),
+                          ),
                         if (!isImmersive)
-                          _buildPeerFloatingNotifications(state, isDesktop),
+                          _buildPeerFloatingNotifications(
+                            state,
+                            isDesktop,
+                            MediaQuery.sizeOf(context),
+                          ),
                         if (!isImmersive && _selectedIndex != 1)
-                          Positioned(
-                            top: isDesktop ? 64 : 52,
-                            right: 12,
-                            child: const GlobalFloatingSpeedBadge(
-                              compact: true,
-                            ),
+                          _buildSmartAutoPlacedSpeedBadge(
+                            state: state,
+                            isDesktop: isDesktop,
+                            useOverlaySidebar: useOverlaySidebar,
+                            isSidebarOpen: isSidebarOpen,
+                            hasMiniPlayer: miniSession != null,
+                            viewportSize: MediaQuery.sizeOf(context),
                           ),
                       ],
                     ),
@@ -3700,62 +3712,378 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildTelegramFloatingNotifications(AppState state, bool isDesktop) {
+  ({double left, double top, double width, double estHeight})
+      _resolveTelegramNotifGeometry({
+    required bool isDesktop,
+    required Size viewportSize,
+    required int itemCount,
+  }) {
+    final panelWidth = min(
+      isDesktop ? 340.0 : 292.0,
+      max(220.0, viewportSize.width - 16.0),
+    );
+    final estHeight = 34.0 + itemCount * 86.0;
+    final defaultLeft = max(8.0, viewportSize.width - panelWidth - 14.0);
+    const defaultTop = 64.0;
+    final pos = _tgNotifManualPosition ?? Offset(defaultLeft, defaultTop);
+    final left = pos.dx
+        .clamp(8.0, max(8.0, viewportSize.width - panelWidth - 8.0))
+        .toDouble();
+    final top = pos.dy
+        .clamp(8.0, max(8.0, viewportSize.height - 96.0))
+        .toDouble();
+    return (left: left, top: top, width: panelWidth, estHeight: estHeight);
+  }
+
+  ({double left, double top, double width, double estHeight})
+      _resolvePeerNotifGeometry({
+    required bool isDesktop,
+    required Size viewportSize,
+    required int itemCount,
+  }) {
+    final panelWidth = min(
+      isDesktop ? 340.0 : 292.0,
+      max(220.0, viewportSize.width - 16.0),
+    );
+    final estHeight = 32.0 + itemCount * 80.0;
+    final defaultLeft = max(8.0, viewportSize.width - panelWidth - 16.0);
+    final defaultTop =
+        max(64.0, viewportSize.height - estHeight - (isDesktop ? 72.0 : 96.0));
+    final pos = _peerNotifManualPosition ?? Offset(defaultLeft, defaultTop);
+    final left = pos.dx
+        .clamp(8.0, max(8.0, viewportSize.width - panelWidth - 8.0))
+        .toDouble();
+    final top = pos.dy
+        .clamp(8.0, max(8.0, viewportSize.height - 96.0))
+        .toDouble();
+    return (left: left, top: top, width: panelWidth, estHeight: estHeight);
+  }
+
+  /// Automatically locates an unoccupied blank area for [GlobalFloatingSpeedBadge]
+  /// so it never blocks top-right tab toolbars, sidebar buttons, chat input bars,
+  /// mini-player, music dock, or movable notification windows.
+  Widget _buildSmartAutoPlacedSpeedBadge({
+    required AppState state,
+    required bool isDesktop,
+    required bool useOverlaySidebar,
+    required bool isSidebarOpen,
+    required bool hasMiniPlayer,
+    required Size viewportSize,
+  }) {
+    const badgeW = 148.0;
+    const badgeH = 30.0;
+    final w = viewportSize.width;
+    final h = viewportSize.height;
+    final headerH = state.tvMode ? 68.0 : (isDesktop ? 56.0 : 52.0);
+    final permanentSidebarOpen =
+        isDesktop && !state.tvMode && !useOverlaySidebar && isSidebarOpen;
+    final contentLeft = permanentSidebarOpen ? 196.0 : 0.0;
+
+    final musicCtrl = CloudMusicController(appState: state);
+    final musicDockActive = _selectedIndex != 3 &&
+        _selectedIndex != 9 &&
+        ((musicCtrl.hasActiveSession && musicCtrl.currentTrack != null) ||
+            musicCtrl.isScanningFolders);
+    final musicDockH = musicDockActive ? 74.0 : 0.0;
+
+    final occupied = <Rect>[
+      // 1. Main top header bar
+      Rect.fromLTWH(0, 0, w, headerH),
+      // 2. Active tab's top sub-header / category filter / action buttons toolbar
+      Rect.fromLTWH(
+        contentLeft,
+        headerH,
+        max(0.0, w - contentLeft),
+        isDesktop ? 58.0 : 54.0,
+      ),
+    ];
+
+    if (permanentSidebarOpen) {
+      // Top navigation menu items & bottom collapse/settings items in left sidebar
+      // (leaving the middle-lower `Spacer()` blank region unoccupied!)
+      occupied.add(Rect.fromLTWH(0, headerH, 196, 442));
+      occupied.add(
+        Rect.fromLTWH(0, max(headerH, h - musicDockH - 122), 196, 122),
+      );
+    } else if (!state.tvMode && !useOverlaySidebar) {
+      // Collapsed sidebar expand handle at top-left
+      occupied.add(Rect.fromLTWH(0, headerH + 6, 46, 50));
+    }
+
+    if (musicDockActive) {
+      occupied.add(Rect.fromLTWH(0, max(0.0, h - musicDockH), w, musicDockH));
+    }
+
+    // Tab-specific bottom or pane control zones
+    if (_selectedIndex == 5) {
+      // Telegram left chat list + bottom message composer/send bar
+      if (w - contentLeft >= 700) {
+        occupied.add(Rect.fromLTWH(contentLeft, headerH, 320, h - headerH));
+      }
+      occupied.add(
+        Rect.fromLTWH(
+          contentLeft,
+          max(0.0, h - musicDockH - 84),
+          max(0.0, w - contentLeft),
+          84,
+        ),
+      );
+    } else if (_selectedIndex == 7 || _selectedIndex == 10) {
+      // Terminal command prompt / PeerMesh bottom control dock
+      occupied.add(
+        Rect.fromLTWH(
+          contentLeft,
+          max(0.0, h - musicDockH - 86),
+          max(0.0, w - contentLeft),
+          86,
+        ),
+      );
+    } else if (_selectedIndex == 9) {
+      // Music standalone bottom playback deck
+      occupied.add(
+        Rect.fromLTWH(contentLeft, max(0.0, h - 104), max(0.0, w - contentLeft), 104),
+      );
+    }
+
+    // Dynamic floating overlays
+    if (hasMiniPlayer) {
+      occupied.add(
+        Rect.fromLTWH(max(0.0, w - 372), max(0.0, h - musicDockH - 252), 364, 244),
+      );
+    }
+    final tgItems = state.telegramNotifications.pendingNotifications;
+    if (tgItems.isNotEmpty) {
+      final g = _resolveTelegramNotifGeometry(
+        isDesktop: isDesktop,
+        viewportSize: viewportSize,
+        itemCount: min(4, tgItems.length),
+      );
+      occupied.add(Rect.fromLTWH(g.left, g.top, g.width, g.estHeight));
+    }
+    final peerItems = PeerMeshService.instance.pendingToastMessages;
+    if (peerItems.isNotEmpty) {
+      final g = _resolvePeerNotifGeometry(
+        isDesktop: isDesktop,
+        viewportSize: viewportSize,
+        itemCount: min(3, peerItems.length),
+      );
+      occupied.add(Rect.fromLTWH(g.left, g.top, g.width, g.estHeight));
+    }
+
+    final bottomSafeY = max(headerH + 64.0, h - musicDockH - badgeH - 14.0);
+    final belowSubHeaderY = headerH + (isDesktop ? 64.0 : 58.0);
+
+    final candidates = <({Offset pos, bool insideHeaderGap})>[
+      // Priority 1: Empty blank Spacer() slot inside open desktop left sidebar (0 overlap with content!)
+      if (permanentSidebarOpen && (h - musicDockH - headerH) >= 595)
+        (
+          pos: Offset(22.0, h - musicDockH - 156.0),
+          insideHeaderGap: false,
+        ),
+      // Priority 2: Wide desktop top header blank middle gap between search box and right buttons
+      if (isDesktop && !state.tvMode && w >= 1360)
+        (
+          pos: Offset((w * 0.50).clamp(660.0, w - 545.0), 13.0),
+          insideHeaderGap: true,
+        ),
+      // Priority 3: Bottom-right unoccupied margin (above music dock, clear of toolbars)
+      (
+        pos: Offset(max(contentLeft + 12.0, w - badgeW - 18.0), bottomSafeY),
+        insideHeaderGap: false,
+      ),
+      // Priority 4: Bottom-left unoccupied content margin
+      (
+        pos: Offset(contentLeft + 16.0, bottomSafeY),
+        insideHeaderGap: false,
+      ),
+      // Priority 5: Right margin below sub-header toolbar (stepping down if notifications occupy top-right)
+      (
+        pos: Offset(max(contentLeft + 12.0, w - badgeW - 18.0), belowSubHeaderY),
+        insideHeaderGap: false,
+      ),
+      (
+        pos: Offset(
+          max(contentLeft + 12.0, w - badgeW - 18.0),
+          min(bottomSafeY, belowSubHeaderY + 120.0),
+        ),
+        insideHeaderGap: false,
+      ),
+      // Priority 6: Left content margin below sub-header toolbar
+      (
+        pos: Offset(contentLeft + 16.0, belowSubHeaderY),
+        insideHeaderGap: false,
+      ),
+    ];
+
+    double overlapArea(Offset pos, {required bool ignoreHeader}) {
+      final r = Rect.fromLTWH(pos.dx, pos.dy, badgeW, badgeH).inflate(4);
+      var area = 0.0;
+      for (var i = 0; i < occupied.length; i++) {
+        if (ignoreHeader && i == 0) continue;
+        final inter = r.intersect(occupied[i]);
+        if (inter.width > 0 && inter.height > 0) {
+          area += inter.width * inter.height;
+        }
+      }
+      return area;
+    }
+
+    Offset chosen = candidates.first.pos;
+    var bestOverlap = double.infinity;
+    for (final c in candidates) {
+      final clamped = Offset(
+        c.pos.dx.clamp(8.0, max(8.0, w - badgeW - 8.0)),
+        c.pos.dy.clamp(8.0, max(8.0, h - badgeH - 8.0)),
+      );
+      final ov = overlapArea(clamped, ignoreHeader: c.insideHeaderGap);
+      if (ov <= 0.0) {
+        chosen = clamped;
+        break;
+      }
+      if (ov < bestOverlap) {
+        bestOverlap = ov;
+        chosen = clamped;
+      }
+    }
+
+    return AnimatedPositioned(
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      left: chosen.dx,
+      top: chosen.dy,
+      child: GlobalFloatingSpeedBadge(
+        compact: true,
+        anchorOffset: chosen,
+        viewportSize: viewportSize,
+      ),
+    );
+  }
+
+  Widget _buildTelegramFloatingNotifications(
+    AppState state,
+    bool isDesktop,
+    Size viewportSize,
+  ) {
     final items =
         state.telegramNotifications.pendingNotifications.take(4).toList();
     if (items.isEmpty) {
       return const SizedBox.shrink();
     }
 
+    final geom = _resolveTelegramNotifGeometry(
+      isDesktop: isDesktop,
+      viewportSize: viewportSize,
+      itemCount: items.length,
+    );
+
     return Positioned(
-      top: 64,
-      right: 14,
-      width: isDesktop ? 340 : 292,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (items.length > 1)
-            Align(
-              alignment: Alignment.centerRight,
-              child: Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(14),
-                  onTap: state.telegramNotifications.dismissAll,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xE617212B),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: const Color(0xFF3E99EE).withValues(alpha: 0.45),
-                      ),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.clear_all_rounded,
-                          size: 14,
-                          color: Color(0xFF5EB5F7),
-                        ),
-                        SizedBox(width: 4),
-                        Text(
-                          '清除全部提醒',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: Color(0xFF5EB5F7),
+      top: geom.top,
+      left: geom.left,
+      width: geom.width,
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onPanUpdate: (details) {
+          setState(() {
+            final cur =
+                _tgNotifManualPosition ?? Offset(geom.left, geom.top);
+            _tgNotifManualPosition = cur + details.delta;
+          });
+        },
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  MouseRegion(
+                    cursor: SystemMouseCursors.move,
+                    child: Tooltip(
+                      message: '按住拖动通知窗口 · 双击恢复默认位置',
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onDoubleTap: () {
+                          setState(() {
+                            _tgNotifManualPosition = null;
+                          });
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xE617212B),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: const Color(0xFF3E99EE)
+                                  .withValues(alpha: 0.45),
+                            ),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.drag_indicator_rounded,
+                                size: 13,
+                                color: Color(0xFF5EB5F7),
+                              ),
+                              SizedBox(width: 3),
+                              Text(
+                                '消息通知 (可拖动)',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xFFB8D4EC),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                      ],
+                      ),
                     ),
                   ),
-                ),
+                  if (items.length > 1)
+                    InkWell(
+                      borderRadius: BorderRadius.circular(14),
+                      onTap: state.telegramNotifications.dismissAll,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xE617212B),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: const Color(0xFF3E99EE)
+                                .withValues(alpha: 0.45),
+                          ),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.clear_all_rounded,
+                              size: 14,
+                              color: Color(0xFF5EB5F7),
+                            ),
+                            SizedBox(width: 4),
+                            Text(
+                              '清除全部提醒',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: Color(0xFF5EB5F7),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
               ),
             ),
           ...items.map((item) {
@@ -3876,6 +4204,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
             );
           }),
         ],
+        ),
       ),
     );
   }
@@ -3919,22 +4248,94 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     }
   }
 
-  Widget _buildPeerFloatingNotifications(AppState state, bool isDesktop) {
+  Widget _buildPeerFloatingNotifications(
+    AppState state,
+    bool isDesktop,
+    Size viewportSize,
+  ) {
     final mesh = PeerMeshService.instance;
     final items = mesh.pendingToastMessages.take(3).toList();
     if (items.isEmpty) {
       return const SizedBox.shrink();
     }
 
+    final geom = _resolvePeerNotifGeometry(
+      isDesktop: isDesktop,
+      viewportSize: viewportSize,
+      itemCount: items.length,
+    );
+
     return Positioned(
-      bottom: 72,
-      right: 16,
-      width: isDesktop ? 340 : 292,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children:
-            items.map((msg) {
+      top: geom.top,
+      left: geom.left,
+      width: geom.width,
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onPanUpdate: (details) {
+          setState(() {
+            final cur =
+                _peerNotifManualPosition ?? Offset(geom.left, geom.top);
+            _peerNotifManualPosition = cur + details.delta;
+          });
+        },
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.move,
+                  child: Tooltip(
+                    message: '按住拖动互联通知 · 双击恢复默认位置',
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onDoubleTap: () {
+                        setState(() {
+                          _peerNotifManualPosition = null;
+                        });
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xE617212B),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: VideoPlatformTheme.accent
+                                .withValues(alpha: 0.55),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.drag_indicator_rounded,
+                              size: 13,
+                              color: VideoPlatformTheme.accent,
+                            ),
+                            const SizedBox(width: 3),
+                            const Text(
+                              '互联通知 (可拖动)',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.white70,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            ...items.map((msg) {
               return Padding(
                 key: ValueKey('peer_notif_${msg.id}'),
                 padding: const EdgeInsets.only(bottom: 8),
@@ -4028,7 +4429,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   ),
                 ),
               );
-            }).toList(),
+            }),
+          ],
+        ),
       ),
     );
   }
@@ -4068,9 +4471,8 @@ class _FloatingMiniPlayerOverlayState
   double _right = 20;
   double _bottom = 20;
   bool _isLargeSize = false;
-  bool _isMuted = false;
-  double _volume = 100.0;
-  double _preMuteVolume = 100.0;
+  bool _isMuted = GlobalVideoVolumeController.instance.isMuted;
+  double _volume = GlobalVideoVolumeController.instance.effectiveVolume;
   bool _hasAppliedInitialSeek = false;
   int _pendingSeekSeconds = 0;
   bool _userPaused = false;
@@ -4087,6 +4489,7 @@ class _FloatingMiniPlayerOverlayState
   DateTime _lastPositionAdvanceAt = DateTime.now();
   DateTime _lastProgressSave = DateTime.fromMillisecondsSinceEpoch(0);
   String _lastMiniRouteSignature = '';
+  bool _pendingMiniRouteReloadOnPlay = false;
 
   String _computeMiniRouteSignature() {
     final svc = widget.appState.proxyService;
@@ -4107,6 +4510,10 @@ class _FloatingMiniPlayerOverlayState
     if (_is115Playback) return;
     _recoveryTimer?.cancel();
     _isRecovering = false;
+    if (_userPaused && !widget.session.isLive) {
+      _pendingMiniRouteReloadOnPlay = true;
+      return;
+    }
     final resume =
         widget.session.isLive
             ? null
@@ -4149,7 +4556,25 @@ class _FloatingMiniPlayerOverlayState
     );
     _lastMiniRouteSignature = _computeMiniRouteSignature();
     widget.appState.proxyService.addListener(_onExternalProxyServiceChanged);
+    GlobalVideoVolumeController.instance.attachVideoPlayer(_player);
+    GlobalVideoVolumeController.instance.addListener(
+      _onGlobalVideoVolumeChanged,
+    );
+    _onGlobalVideoVolumeChanged();
     _startPlayback();
+  }
+
+  void _onGlobalVideoVolumeChanged() {
+    if (!mounted) return;
+    final global = GlobalVideoVolumeController.instance;
+    final nextMuted = global.isMuted;
+    final nextVol = global.effectiveVolume;
+    if (_isMuted != nextMuted || (_volume - nextVol).abs() > 0.1) {
+      setState(() {
+        _isMuted = nextMuted;
+        _volume = nextVol;
+      });
+    }
   }
 
   @override
@@ -4210,19 +4635,23 @@ class _FloatingMiniPlayerOverlayState
         'cache-secs': widget.session.isLive ? '45' : '120',
         'cache-pause': 'yes',
         'cache-pause-initial': 'no',
-        'cache-pause-wait': widget.session.isLive ? '1.8' : '2.2',
+        'cache-pause-wait': widget.session.isLive ? '0.8' : '0.5',
         'demuxer-thread': 'yes',
         'demuxer-max-bytes': isMobileOrTv ? '100663296' : '167772160',
         'demuxer-max-back-bytes': isMobileOrTv ? '25165824' : '33554432',
         'demuxer-readahead-secs': widget.session.isLive ? '30' : '60',
-        'stream-buffer-size': '262144',
-        'demuxer-lavf-probesize': '1572864',
-        'demuxer-lavf-analyzeduration': '1.5',
+        'stream-buffer-size': '131072',
+        'demuxer-lavf-probesize': '524288',
+        'demuxer-lavf-analyzeduration': '0.5',
         'demuxer-mkv-probe-start-time': 'no',
         'demuxer-mkv-probe-video-duration': 'no',
         'framedrop': 'vo',
         'vd-lavc-threads': '0',
         'ad-lavc-threads': '0',
+        'mute': 'no',
+        'volume': GlobalVideoVolumeController.instance.effectiveVolume
+            .round()
+            .toString(),
         'ad-lavc-downmix': 'yes',
         'audio-channels': 'stereo',
         'network-timeout': '15',
@@ -4232,12 +4661,18 @@ class _FloatingMiniPlayerOverlayState
         'stream-lavf-o':
             'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=3',
         'demuxer-lavf-o':
-            'seg_max_retry=10,http_persistent=1,http_multiple=1,allowed_extensions=ALL,protocol_whitelist=file,http,https,httpproxy,tcp,tls,crypto,data,rtp,udp,subfile',
+            'fpsprobesize=5,seg_max_retry=10,http_persistent=1,http_multiple=1,allowed_extensions=ALL,protocol_whitelist=file,http,https,httpproxy,tcp,tls,crypto,data,rtp,udp,subfile',
         if (widget.session.isLive) ...{'loop-playlist': 'inf'},
       };
-      for (final entry in props.entries) {
-        await platform.setProperty(entry.key, entry.value);
-      }
+      await Future.wait(
+        props.entries.map(
+          (entry) => Future<void>(() async {
+            try {
+              await platform.setProperty(entry.key, entry.value);
+            } catch (_) {}
+          }),
+        ),
+      );
     } catch (_) {}
   }
 
@@ -4269,6 +4704,7 @@ class _FloatingMiniPlayerOverlayState
   }
 
   Future<void> _startPlayback({int? overrideResumeSeconds}) async {
+    _pendingMiniRouteReloadOnPlay = false;
     _lastMiniRouteSignature = _computeMiniRouteSignature();
     final openSequence = ++_playbackOpenSequence;
     bool isCurrent() => mounted && openSequence == _playbackOpenSequence;
@@ -4335,7 +4771,7 @@ class _FloatingMiniPlayerOverlayState
 
     if (!isCurrent()) return;
     _lastPositionAdvanceAt = DateTime.now();
-    await _player.setVolume(_isMuted ? 0.0 : _volume);
+    await GlobalVideoVolumeController.instance.applyToPlayer(_player);
     if (!isCurrent()) return;
     final startSec =
         overrideResumeSeconds != null && overrideResumeSeconds > 2
@@ -4352,6 +4788,8 @@ class _FloatingMiniPlayerOverlayState
       ),
       play: !_userPaused,
     );
+    if (!isCurrent()) return;
+    unawaited(GlobalVideoVolumeController.instance.applyToPlayer(_player));
   }
 
   void _onDuration(Duration dur) {
@@ -4381,6 +4819,14 @@ class _FloatingMiniPlayerOverlayState
     if (playing) {
       unawaited(CloudMusicController.stopAllBackgroundAudioForVideo());
       _lastPositionAdvanceAt = DateTime.now();
+      if (_pendingMiniRouteReloadOnPlay && !widget.session.isLive && !_is115Playback) {
+        _pendingMiniRouteReloadOnPlay = false;
+        final resume =
+            _player.state.position.inSeconds > 2
+                ? _player.state.position.inSeconds
+                : _lastKnownPosition.inSeconds;
+        unawaited(_startPlayback(overrideResumeSeconds: resume));
+      }
       return;
     }
     if (_userPaused || _isRecovering || _player.state.completed) {
@@ -4577,6 +5023,10 @@ class _FloatingMiniPlayerOverlayState
 
   @override
   void dispose() {
+    GlobalVideoVolumeController.instance.removeListener(
+      _onGlobalVideoVolumeChanged,
+    );
+    GlobalVideoVolumeController.instance.detachVideoPlayer(_player);
     widget.appState.proxyService.removeListener(_onExternalProxyServiceChanged);
     _autoPlayGuardTimer?.cancel();
     _recoveryTimer?.cancel();
@@ -4984,24 +5434,10 @@ class _FloatingMiniPlayerOverlayState
                               ),
                               tooltip: _isMuted || _volume <= 0 ? '取消静音' : '静音',
                               onPressed: () {
-                                if (_isMuted || _volume <= 0) {
-                                  final restored =
-                                      _preMuteVolume > 5
-                                          ? _preMuteVolume
-                                          : 100.0;
-                                  setState(() {
-                                    _isMuted = false;
-                                    _volume = restored;
-                                  });
-                                  _player.setVolume(restored);
-                                } else {
-                                  _preMuteVolume = _volume;
-                                  setState(() {
-                                    _isMuted = true;
-                                    _volume = 0.0;
-                                  });
-                                  _player.setVolume(0.0);
-                                }
+                                GlobalVideoVolumeController.instance
+                                    .toggleMute(
+                                      seedCurrentVolumeIfUnset: _volume,
+                                    );
                               },
                               icon: Icon(
                                 _isMuted || _volume <= 0
@@ -5038,13 +5474,8 @@ class _FloatingMiniPlayerOverlayState
                                     min: 0,
                                     max: 100,
                                     onChanged: (val) {
-                                      final clamped = val.clamp(0.0, 100.0);
-                                      if (clamped > 0) _preMuteVolume = clamped;
-                                      setState(() {
-                                        _volume = clamped;
-                                        _isMuted = clamped <= 0;
-                                      });
-                                      _player.setVolume(clamped);
+                                      GlobalVideoVolumeController.instance
+                                          .setVolume(val);
                                     },
                                   ),
                                 ),

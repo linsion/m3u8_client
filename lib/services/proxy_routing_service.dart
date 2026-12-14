@@ -2925,6 +2925,7 @@ class LocalProxyTunnelBridge {
   final _clientDisconnectHandlers = <Socket, void Function()>{};
 
   Future<int>? _bridgeStart;
+  int _preferredPort = 0;
   int _listenerGeneration = 0;
   int _prefetchGeneration = 0;
   final _cancelPrefetches = <void Function()>{};
@@ -2938,6 +2939,11 @@ class LocalProxyTunnelBridge {
   final Map<String, Future<({Uint8List bytes, String contentType})?>>
       _inFlightSegmentFetches =
       <String, Future<({Uint8List bytes, String contentType})?>>{};
+  final LinkedHashMap<String, ({Uint8List bytes, int expiresAtMs})>
+      _recentVodPlaylistCache =
+      LinkedHashMap<String, ({Uint8List bytes, int expiresAtMs})>();
+  final Map<String, Completer<Uint8List?>> _inFlightVodPlaylistFetches =
+      <String, Completer<Uint8List?>>{};
   final Queue<
       ({
         String url,
@@ -3167,6 +3173,11 @@ class LocalProxyTunnelBridge {
     _inFlightSegmentFetches.clear();
     _prefetchedSegmentCache.clear();
     _prefetchedCacheTotalBytes = 0;
+    _recentVodPlaylistCache.clear();
+    for (final c in _inFlightVodPlaylistFetches.values) {
+      if (!c.isCompleted) c.complete(null);
+    }
+    _inFlightVodPlaylistFetches.clear();
   }
 
   void resetSessionState({bool force = false}) {
@@ -3322,12 +3333,24 @@ class LocalProxyTunnelBridge {
 
   Future<int> _startListener(int generation) async {
     try {
-      final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      ServerSocket? socket;
+      if (_preferredPort > 0) {
+        try {
+          socket = await ServerSocket.bind(
+            InternetAddress.loopbackIPv4,
+            _preferredPort,
+          );
+        } catch (_) {
+          socket = null;
+        }
+      }
+      socket ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       if (generation != _listenerGeneration) {
         await socket.close();
         return 0;
       }
       _serverSocket = socket;
+      _preferredPort = socket.port;
       socket.listen(
         _handleClientSocket,
         onError: (_) {
@@ -3357,16 +3380,32 @@ class LocalProxyTunnelBridge {
     ModernProxyProtocols.clearPooledSessions();
   }
 
+  /// Gracefully closes idle keep-alive sockets in upstream `HttpClient` pools
+  /// and evicts idle stitch sessions without destroying active local player sockets
+  /// or discarding prefetched `.ts` segments in memory.
+  void recycleIdleUpstreamClients() {
+    for (final session in _tgStitchSessions.values.toList()) {
+      if (session.readers.isEmpty) session.close();
+    }
+    _tgStitchSessions.removeWhere((_, session) => session.closed);
+    for (final hc in _streamRelayClients.values) {
+      try {
+        hc.close(force: false);
+      } catch (_) {}
+    }
+    _streamRelayClients.clear();
+    try {
+      _directRelayHttpClient?.close(force: false);
+    } catch (_) {}
+    _directRelayHttpClient = null;
+  }
+
   /// Verifies that the local loopback listener (`127.0.0.1:<port>`) is alive and accepting
-  /// connections, restarting it and optionally resetting pooled upstream `HttpClient`s
+  /// connections, restarting it and optionally recycling idle pooled upstream `HttpClient`s
   /// when returning from prolonged backgrounding or OS sleep.
   Future<int> ensureAliveAndHealthy({bool resetHttpClients = false}) async {
     if (resetHttpClients) {
-      resetSessionState(force: true);
-      try {
-        _directRelayHttpClient?.close(force: true);
-      } catch (_) {}
-      _directRelayHttpClient = null;
+      recycleIdleUpstreamClients();
     }
     final currentSocket = _serverSocket;
     final currentPort = currentSocket?.port ?? 0;
@@ -3628,6 +3667,7 @@ class LocalProxyTunnelBridge {
     required List<String> rawHttpHeaderLines,
     required void Function() cleanup,
   }) async {
+    void Function(Uint8List?)? completePlaylistFetchHook;
     try {
       final reqUri = Uri.tryParse(
         targetStr.startsWith('http')
@@ -3732,10 +3772,14 @@ class LocalProxyTunnelBridge {
       }
 
       String? rangeHeader;
+      double prewarmStartSec = 0.0;
       for (final line in rawHttpHeaderLines.skip(1)) {
-        if (line.toLowerCase().startsWith('range:')) {
+        final lowerLine = line.toLowerCase();
+        if (lowerLine.startsWith('range:')) {
           rangeHeader = line.substring(6).trim();
-          break;
+        } else if (lowerLine.startsWith('x-prewarm-start-sec:')) {
+          prewarmStartSec =
+              double.tryParse(line.substring(20).trim()) ?? 0.0;
         }
       }
 
@@ -3830,18 +3874,21 @@ class LocalProxyTunnelBridge {
         }
       }
 
-      // 2. Check if this segment was already prefetched into memory by our
-      // concurrent background worker threads, or is currently in-flight!
-      if (!isHead && segIndex != null && rangeHeader == null) {
+      // 2. Check if this segment or AES-128 key (`enc.key`) was already prefetched into
+      // memory by our concurrent background worker threads, or is currently in-flight!
+      final isKeyAssetRequest = reqPathLower.endsWith('/enc.key');
+      if (!isHead && (segIndex != null || isKeyAssetRequest) && rangeHeader == null) {
         final cached = _prefetchedSegmentCache[targetUrl];
         if (cached != null) {
-          _scheduleLookaheadPrefetch(
-            fromIndex: segIndex + 1,
-            count: forceDirect ? prefetchLookaheadCount : 6,
-            customHeaders: customHeaders,
-            forceDirect: forceDirect,
-            candidateNodes: candidateNodes,
-          );
+          if (segIndex != null) {
+            _scheduleLookaheadPrefetch(
+              fromIndex: segIndex + 1,
+              count: forceDirect ? prefetchLookaheadCount : 6,
+              customHeaders: customHeaders,
+              forceDirect: forceDirect,
+              candidateNodes: candidateNodes,
+            );
+          }
           final respHeader = StringBuffer()
             ..write('HTTP/1.1 200 OK\r\n')
             ..write('Content-Type: ${cached.contentType}\r\n')
@@ -3863,13 +3910,15 @@ class LocalProxyTunnelBridge {
             onTimeout: () => null,
           );
           if (awaited != null && prefetchGeneration == _prefetchGeneration) {
-            _scheduleLookaheadPrefetch(
-              fromIndex: segIndex + 1,
-              count: forceDirect ? 6 : 4,
-              customHeaders: customHeaders,
-              forceDirect: forceDirect,
-              candidateNodes: candidateNodes,
-            );
+            if (segIndex != null) {
+              _scheduleLookaheadPrefetch(
+                fromIndex: segIndex + 1,
+                count: forceDirect ? 6 : 4,
+                customHeaders: customHeaders,
+                forceDirect: forceDirect,
+                candidateNodes: candidateNodes,
+              );
+            }
             final respHeader = StringBuffer()
               ..write('HTTP/1.1 200 OK\r\n')
               ..write('Content-Type: ${awaited.contentType}\r\n')
@@ -3883,6 +3932,83 @@ class LocalProxyTunnelBridge {
             return;
           }
         }
+      }
+
+      // 2b. Check short-TTL static VOD `#EXT-X-ENDLIST` playlist cache and deduplicate
+      // simultaneous playlist pre-warm + libmpv open fetches for 0ms startup!
+      final isPlaylistRelayReq =
+          !isHead && rangeHeader == null && reqPathLower.endsWith('/playlist.m3u8');
+      final playlistCacheKey =
+          isPlaylistRelayReq ? '$playlistScope|$cleanAds|$targetUrl' : '';
+      if (isPlaylistRelayReq) {
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        final cachedPl = _recentVodPlaylistCache[playlistCacheKey];
+        if (cachedPl != null) {
+          if (nowMs < cachedPl.expiresAtMs) {
+            final respHeader = StringBuffer()
+              ..write('HTTP/1.1 200 OK\r\n')
+              ..write(
+                  'Content-Type: application/vnd.apple.mpegurl; charset=utf-8\r\n')
+              ..write('Content-Length: ${cachedPl.bytes.length}\r\n')
+              ..write('X-MultiThread-Cache: PLAYLIST-HIT\r\n')
+              ..write('Access-Control-Allow-Origin: *\r\n')
+              ..write('Cache-Control: no-cache\r\n')
+              ..write('Connection: close\r\n\r\n');
+            client.add(latin1.encode(respHeader.toString()));
+            client.add(cachedPl.bytes);
+            await finishClientResponse();
+            return;
+          } else {
+            _recentVodPlaylistCache.remove(playlistCacheKey);
+          }
+        }
+        final existingPlFetch = _inFlightVodPlaylistFetches[playlistCacheKey];
+        if (existingPlFetch != null) {
+          final sharedBytes = await existingPlFetch.future.timeout(
+            const Duration(milliseconds: 3800),
+            onTimeout: () => null,
+          );
+          if (sharedBytes != null && _clientCleanups.containsKey(client)) {
+            final respHeader = StringBuffer()
+              ..write('HTTP/1.1 200 OK\r\n')
+              ..write(
+                  'Content-Type: application/vnd.apple.mpegurl; charset=utf-8\r\n')
+              ..write('Content-Length: ${sharedBytes.length}\r\n')
+              ..write('X-MultiThread-Cache: PLAYLIST-INFLIGHT-HIT\r\n')
+              ..write('Access-Control-Allow-Origin: *\r\n')
+              ..write('Cache-Control: no-cache\r\n')
+              ..write('Connection: close\r\n\r\n');
+            client.add(latin1.encode(respHeader.toString()));
+            client.add(sharedBytes);
+            await finishClientResponse();
+            return;
+          }
+        }
+      }
+      Completer<Uint8List?>? ownedPlaylistCompleter;
+      if (isPlaylistRelayReq &&
+          !_inFlightVodPlaylistFetches.containsKey(playlistCacheKey)) {
+        ownedPlaylistCompleter = Completer<Uint8List?>();
+        _inFlightVodPlaylistFetches[playlistCacheKey] = ownedPlaylistCompleter;
+      }
+      void completeOwnedPlaylistFetch(Uint8List? bytes) {
+        final c = ownedPlaylistCompleter;
+        if (c == null) return;
+        ownedPlaylistCompleter = null;
+        if (identical(_inFlightVodPlaylistFetches[playlistCacheKey], c)) {
+          _inFlightVodPlaylistFetches.remove(playlistCacheKey);
+        }
+        if (!c.isCompleted) {
+          c.complete(bytes);
+        }
+      }
+      completePlaylistFetchHook = completeOwnedPlaylistFetch;
+      final prevCleanup = _clientCleanups[client];
+      if (prevCleanup != null && ownedPlaylistCompleter != null) {
+        _clientCleanups[client] = () {
+          completeOwnedPlaylistFetch(null);
+          prevCleanup();
+        };
       }
 
       final pendingRequests = <void Function()>{};
@@ -4613,8 +4739,22 @@ class LocalProxyTunnelBridge {
               candidateNodes: candidateNodes,
               playlistScope: playlistScope,
               enablePrefetch: prefetchGeneration == _prefetchGeneration,
+              initialStartSeconds: prewarmStartSec,
             );
-            final outBytes = utf8.encode(rewrittenM3u8);
+            final outBytes = Uint8List.fromList(utf8.encode(rewrittenM3u8));
+            if (isPlaylistRelayReq && text.contains('#EXT-X-ENDLIST')) {
+              _recentVodPlaylistCache.remove(playlistCacheKey);
+              while (_recentVodPlaylistCache.length >= 12) {
+                _recentVodPlaylistCache.remove(
+                  _recentVodPlaylistCache.keys.first,
+                );
+              }
+              _recentVodPlaylistCache[playlistCacheKey] = (
+                bytes: outBytes,
+                expiresAtMs: DateTime.now().millisecondsSinceEpoch + 15000,
+              );
+            }
+            completeOwnedPlaylistFetch(outBytes);
             final respHeader = StringBuffer()
               ..write('HTTP/1.1 200 OK\r\n')
               ..write(
@@ -4918,6 +5058,8 @@ class LocalProxyTunnelBridge {
       await finishClientResponse();
     } catch (_) {
       cleanup();
+    } finally {
+      completePlaylistFetchHook?.call(null);
     }
   }
 
@@ -5591,12 +5733,43 @@ class LocalProxyTunnelBridge {
     }
   }
 
+  void _prefetchKeyAssetImmediately({
+    required String url,
+    required Map<String, String> customHeaders,
+    required bool forceDirect,
+    required List<ProxyNode> candidateNodes,
+  }) {
+    if (_serverSocket == null ||
+        _prefetchedSegmentCache.containsKey(url) ||
+        _inFlightSegmentFetches.containsKey(url)) {
+      return;
+    }
+    final generation = _prefetchGeneration;
+    final future = _prefetchSingleSegment(
+      url: url,
+      customHeaders: Map<String, String>.from(customHeaders),
+      forceDirect: forceDirect,
+      candidateNodes: List<ProxyNode>.from(candidateNodes),
+      generation: generation,
+      isRawAsset: true,
+    );
+    _inFlightSegmentFetches[url] = future;
+    unawaited(
+      future.whenComplete(() {
+        if (identical(_inFlightSegmentFetches[url], future)) {
+          _inFlightSegmentFetches.remove(url);
+        }
+      }),
+    );
+  }
+
   Future<({Uint8List bytes, String contentType})?> _prefetchSingleSegment({
     required String url,
     required Map<String, String> customHeaders,
     required bool forceDirect,
     required List<ProxyNode> candidateNodes,
     required int generation,
+    bool isRawAsset = false,
   }) async {
     final uri = Uri.tryParse(url);
     if (uri == null || uri.host.isEmpty) return null;
@@ -5672,6 +5845,13 @@ class LocalProxyTunnelBridge {
         }
         if (node == null) {
           _clearHostDirectFailed(uri);
+        }
+        if (isRawAsset) {
+          final keyContentType =
+              response.headers.value(HttpHeaders.contentTypeHeader) ??
+              'application/octet-stream';
+          _storePrefetchedSegment(url, rawBytes, keyContentType);
+          return (bytes: rawBytes, contentType: keyContentType);
         }
         final stripped = stripDisguisedTsImageHeader(rawBytes);
         final cleanBytes = stripped.bytes;
@@ -5785,14 +5965,20 @@ class LocalProxyTunnelBridge {
     required bool enablePrefetch,
     bool forceDirect = false,
     List<ProxyNode> candidateNodes = const <ProxyNode>[],
+    double initialStartSeconds = 0.0,
   }) {
     final uriAttrRegex = RegExp(
       r'''URI=(?:"([^"]+)"|'([^']+)')''',
       caseSensitive: false,
     );
+    final extinfDurRegex = RegExp(r'^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)');
     final lines = const LineSplitter().convert(content);
     final sb = StringBuffer();
     final discoveredSegments = <String>[];
+    final discoveredSegmentStartSec = <double>[];
+    final discoveredKeyUrls = <String>[];
+    var cumulativeSec = 0.0;
+    var pendingExtinfDur = 0.0;
     final isMediaPlaylist =
         content.contains('#EXT-X-ENDLIST') || content.contains('#EXTINF');
 
@@ -5810,6 +5996,9 @@ class LocalProxyTunnelBridge {
         } else if (line.startsWith('#EXTINF')) {
           expectMediaSegment = true;
           expectVariantPlaylist = false;
+          final durMatch = extinfDurRegex.firstMatch(line);
+          pendingExtinfDur =
+              durMatch != null ? (double.tryParse(durMatch.group(1)!) ?? 0.0) : 0.0;
         }
         if (uriAttrRegex.hasMatch(line)) {
           final upperLine = line.toUpperCase();
@@ -5820,6 +6009,11 @@ class LocalProxyTunnelBridge {
             final rawUri = (m.group(1) ?? m.group(2) ?? '').trim();
             if (rawUri.isEmpty) return m.group(0)!;
             final abs = baseUri.resolve(rawUri).toString();
+            if (isKeyTag &&
+                discoveredKeyUrls.length < 3 &&
+                !discoveredKeyUrls.contains(abs)) {
+              discoveredKeyUrls.add(abs);
+            }
             final relayed = buildStreamRelayUrl(
               targetUrl: abs,
               headers: headers,
@@ -5845,6 +6039,9 @@ class LocalProxyTunnelBridge {
           forcedSuffix = 'playlist.m3u8';
         } else if (expectMediaSegment || isMediaPlaylist) {
           discoveredSegments.add(abs);
+          discoveredSegmentStartSec.add(cumulativeSec);
+          cumulativeSec += pendingExtinfDur;
+          pendingExtinfDur = 0.0;
           forcedSuffix = (lowerAbs.endsWith('.m4s') || lowerAbs.endsWith('.mp4'))
               ? 'video.mp4'
               : 'segment.ts';
@@ -5870,6 +6067,27 @@ class LocalProxyTunnelBridge {
       }
       _playlistScope = playlistScope;
       _registerPlaylistSegments(discoveredSegments);
+      // Immediately prefetch `#EXT-X-KEY` (16-byte AES-128 key) at 0ms so `libmpv`
+      // hits `_prefetchedSegmentCache` instantaneously without an extra upstream RTT!
+      for (final keyUrl in discoveredKeyUrls) {
+        _prefetchKeyAssetImmediately(
+          url: keyUrl,
+          customHeaders: headers,
+          forceDirect: forceDirect,
+          candidateNodes: candidateNodes,
+        );
+      }
+      var initialFromIndex = 0;
+      if (initialStartSeconds > 3.0 &&
+          discoveredSegmentStartSec.length == discoveredSegments.length) {
+        for (var i = 0; i < discoveredSegmentStartSec.length; i++) {
+          if (discoveredSegmentStartSec[i] <= initialStartSeconds) {
+            initialFromIndex = i;
+          } else {
+            break;
+          }
+        }
+      }
       _initialPrefetchTimer?.cancel();
       // Defer initial segment prefetch by 50ms (direct) or 80ms (proxy):
       // - In real playback, `libmpv` requests `seg[0]` (or `seg[seek]`) within 2-5ms,
@@ -5877,13 +6095,13 @@ class LocalProxyTunnelBridge {
       //   with 100% exclusive bandwidth (rendering the first keyframe after ~128KB instead
       //   of waiting for the entire `.ts` file to buffer in `_inFlightSegmentFetches`).
       // - When pre-warming a playlist without an immediate segment request, this timer
-      //   fires and prefetches `seg[0..N]` in parallel.
+      //   fires and prefetches `seg[initialFromIndex..N]` in parallel.
       _initialPrefetchTimer = Timer(
         Duration(milliseconds: forceDirect ? 50 : 80),
         () {
           _initialPrefetchTimer = null;
           _scheduleLookaheadPrefetch(
-            fromIndex: 0,
+            fromIndex: initialFromIndex,
             count: forceDirect ? prefetchLookaheadCount : 4,
             customHeaders: headers,
             forceDirect: forceDirect,
@@ -8179,6 +8397,68 @@ class ProxyRoutingService extends ChangeNotifier {
     for (final b in _nodeBridges.values.toList()) {
       await b.ensureAliveAndHealthy(resetHttpClients: resetHttpClients);
     }
+  }
+
+  final Set<String> _recentPrewarmedUrls = <String>{};
+
+  /// Pre-warms a local [LocalProxyTunnelBridge] M3U8 playlist URL (`/__m3u8_proxy__/playlist.m3u8`)
+  /// ahead of `libmpv` initialization (e.g., on poster tap-down/hover or while applying player headers).
+  /// Warms the upstream CDN keep-alive TLS socket, resolves Master -> Media playlist + ad-stripping
+  /// into `_recentVodPlaylistCache`, prefetches `#EXT-X-KEY` (`enc.key`) in 0ms, and starts prefetching
+  /// initial segments from [startSeconds].
+  Future<void> prewarmRelayedStream(
+    String streamUrl, {
+    double startSeconds = 0,
+  }) async {
+    if (_disposed || Platform.environment.containsKey('FLUTTER_TEST')) return;
+    final trimmed = streamUrl.trim();
+    if (!trimmed.contains('/__m3u8_proxy__/playlist.m3u8')) return;
+    final dedupKey = '$trimmed|${startSeconds.round()}';
+    if (!_recentPrewarmedUrls.add(dedupKey)) return;
+    Timer(const Duration(seconds: 12), () {
+      _recentPrewarmedUrls.remove(dedupKey);
+    });
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null) return;
+    final hc = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 4)
+      ..idleTimeout = const Duration(seconds: 2)
+      ..findProxy = ((_) => 'DIRECT');
+    try {
+      final req = await hc.getUrl(uri).timeout(const Duration(seconds: 4));
+      req.headers.set('X-Prewarm-Playlist', '1');
+      if (startSeconds > 3) {
+        req.headers.set(
+          'X-Prewarm-Start-Sec',
+          startSeconds.toStringAsFixed(1),
+        );
+      }
+      final resp = await req.close().timeout(const Duration(seconds: 6));
+      await resp.drain<void>().timeout(const Duration(seconds: 6));
+    } catch (_) {
+    } finally {
+      hc.close(force: false);
+    }
+  }
+
+  /// Returns true if [streamUrl] is either not a local [LocalProxyTunnelBridge] URL,
+  /// or its loopback port matches an active healthy bridge listener.
+  bool isLocalRelayUrlAlive(String streamUrl) {
+    final trimmed = streamUrl.trim();
+    if (trimmed.isEmpty) return true;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null) return true;
+    final isLoopback = uri.host == '127.0.0.1' || uri.host == 'localhost';
+    if (!isLoopback || !uri.path.contains('/__m3u8_proxy__/')) {
+      return true;
+    }
+    final targetPort = uri.hasPort ? uri.port : 0;
+    if (targetPort <= 0) return false;
+    if (_localBridge.port == targetPort) return true;
+    for (final b in _nodeBridges.values) {
+      if (b.port == targetPort) return true;
+    }
+    return false;
   }
 
   /// Recovers local proxy tunnel bridges, pooled HTTP relay sockets, and proxy node

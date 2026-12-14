@@ -365,6 +365,10 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
       ),
     );
     _configureLiveNativePlayer();
+    GlobalVideoVolumeController.instance.attachVideoPlayer(
+      _player,
+      customApplier: (_) => _applyLiveGlobalVolume(),
+    );
 
     _widthSub = _player.stream.width.listen((w) {
       _updateLiveVideoDimensions(w: w);
@@ -749,13 +753,27 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
 
   Future<void> _configureLiveNativePlayer([Player? targetPlayer]) async {
     try {
-      final dynamic platform = (targetPlayer ?? _player).platform;
+      final effectivePlayer = targetPlayer ?? _player;
+      final dynamic platform = effectivePlayer.platform;
       final isMobileOrTv = Platform.isAndroid || Platform.isIOS;
+      final globalVol = GlobalVideoVolumeController.instance.effectiveVolume;
+      double initialVol = globalVol;
+      if (_isMultiViewMode) {
+        if (identical(effectivePlayer, _player)) {
+          initialVol = _activeMultiViewSlot == 0 ? globalVol : 0.0;
+        } else {
+          final slotKey = _subPlayers.entries
+              .where((e) => identical(e.value, effectivePlayer))
+              .map((e) => e.key)
+              .firstOrNull;
+          initialVol = slotKey == _activeMultiViewSlot ? globalVol : 0.0;
+        }
+      }
       final props = <String, String>{
         'aid': 'auto',
         'sid': 'auto',
         'mute': 'no',
-        'volume': '100',
+        'volume': initialVol.round().toString(),
         'hwdec': Platform.isAndroid ? 'mediacodec-copy' : 'auto-safe',
         'hwdec-codecs': 'h264,hevc,vp8,vp9,av1',
         'vd-lavc-check-hw-profile': 'yes',
@@ -772,17 +790,17 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
         'cache-secs': isMobileOrTv ? '45' : '60',
         'cache-pause': 'yes',
         'cache-pause-initial': 'no',
-        'cache-pause-wait': '2.0',
+        'cache-pause-wait': '0.8',
         'demuxer-thread': 'yes',
         'demuxer-max-bytes': isMobileOrTv ? '67108864' : '134217728',
         'demuxer-max-back-bytes': '8388608',
         'demuxer-readahead-secs': isMobileOrTv ? '25' : '40',
-        'stream-buffer-size': isMobileOrTv ? '1048576' : '2097152',
+        'stream-buffer-size': '262144',
         'framedrop': 'vo',
         'vd-lavc-threads': '0',
         'ad-lavc-threads': '0',
         'demuxer-lavf-probesize': '524288',
-        'demuxer-lavf-analyzeduration': '2.0',
+        'demuxer-lavf-analyzeduration': '0.6',
         'network-timeout': '14',
         'tls-verify': 'no',
         // Never set force-seekable=yes or loop-file=inf on live streams:
@@ -794,11 +812,17 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
         'stream-lavf-o':
             'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=3',
         'demuxer-lavf-o':
-            'seg_max_retry=10,http_persistent=1,http_multiple=1,allowed_extensions=ALL,protocol_whitelist=file,http,https,httpproxy,tcp,tls,crypto,data,rtp,udp,subfile',
+            'fpsprobesize=5,seg_max_retry=10,http_persistent=1,http_multiple=1,allowed_extensions=ALL,protocol_whitelist=file,http,https,httpproxy,tcp,tls,crypto,data,rtp,udp,subfile',
       };
-      for (final entry in props.entries) {
-        await platform.setProperty(entry.key.trim(), entry.value);
-      }
+      await Future.wait(
+        props.entries.map(
+          (entry) => Future<void>(() async {
+            try {
+              await platform.setProperty(entry.key.trim(), entry.value);
+            } catch (_) {}
+          }),
+        ),
+      );
     } catch (_) {}
   }
 
@@ -905,6 +929,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
     _liveBottomBarFocusNode.dispose();
     widget.appState.proxyService.removeListener(_onExternalProxyServiceChanged);
     widget.appState.removeListener(_onAppStateNetworkResumeChanged);
+    GlobalVideoVolumeController.instance.detachVideoPlayer(_player);
     for (final p in _subPlayers.values) {
       p.dispose();
     }
@@ -958,16 +983,14 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
       _isMultiViewMode = !_isMultiViewMode;
       if (!_isMultiViewMode) {
         _activeMultiViewSlot = 0;
-        _player.setVolume(100.0);
         for (final p in _subPlayers.values) {
           p.dispose();
         }
         _subPlayers.clear();
         _subControllers.clear();
         _subChannels.clear();
-      } else {
-        _syncMultiViewAudioFocus();
       }
+      _applyLiveGlobalVolume();
     });
   }
 
@@ -976,11 +999,22 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
     _syncMultiViewAudioFocus();
   }
 
-  void _syncMultiViewAudioFocus() {
-    _player.setVolume(_activeMultiViewSlot == 0 ? 100.0 : 0.0);
-    for (final entry in _subPlayers.entries) {
-      entry.value.setVolume(entry.key == _activeMultiViewSlot ? 100.0 : 0.0);
+  void _applyLiveGlobalVolume() {
+    final vol = GlobalVideoVolumeController.instance.effectiveVolume;
+    if (!_isMultiViewMode) {
+      unawaited(_player.setVolume(vol));
+      return;
     }
+    unawaited(_player.setVolume(_activeMultiViewSlot == 0 ? vol : 0.0));
+    for (final entry in _subPlayers.entries) {
+      unawaited(
+        entry.value.setVolume(entry.key == _activeMultiViewSlot ? vol : 0.0),
+      );
+    }
+  }
+
+  void _syncMultiViewAudioFocus() {
+    _applyLiveGlobalVolume();
   }
 
   Future<void> _playSubSlotChannel(int slot, LiveChannel channel) async {
@@ -1297,6 +1331,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
 
       await _applyPlayerStreamHeaders(headers, streamUrl: finalPlayUrl);
       unawaited(CloudMusicController.stopAllBackgroundAudioForVideo());
+      _applyLiveGlobalVolume();
       await _player.open(
         Media(
           finalPlayUrl,
@@ -1304,6 +1339,9 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
         ),
         play: true,
       );
+      if (mounted && sessionId == _playSessionId) {
+        _applyLiveGlobalVolume();
+      }
 
       // Concurrently probe the active signal and up to 3 backup signals right at startup
       // when in direct mode (not competing with LocalProxyTunnelBridge relay).

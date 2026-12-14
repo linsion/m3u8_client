@@ -8539,6 +8539,7 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                                       compact: true,
                                       sliderWidth: screenW > 1320 ? 72 : 52,
                                       showPercentage: screenW > 1360,
+                                      syncGlobalVideoVolume: false,
                                       onVolumeChanged:
                                           (v) => controller.setVolume(v),
                                     ),
@@ -9427,12 +9428,12 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   if (!isWide && track != null && !queueKeyboardVisible)
                     _buildRightEdgeVolumeGestureZone(),
                   if (_showGestureVolumeHud) _buildGestureVolumeHudOverlay(),
-                  // Floating movable / hideable / closable real-time speed tag on Music Hall modal
+                  // Floating movable / hideable / closable real-time speed tag placed in unoccupied margin
                   if (!widget.isStandalonePage)
                     Positioned(
-                      top: isWide ? 56 : null,
-                      bottom: isWide ? null : 96,
-                      right: 14,
+                      bottom: track != null && !queueKeyboardVisible ? 104 : 16,
+                      left: isWide ? 18 : null,
+                      right: isWide ? null : 14,
                       child: const GlobalFloatingSpeedBadge(compact: true),
                     ),
                 ],
@@ -12513,6 +12514,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                           compact: true,
                           sliderWidth: 82,
                           showPercentage: true,
+                          syncGlobalVideoVolume: false,
                           onVolumeChanged: (v) => _ctrl.setVolume(v),
                         ),
                       const SizedBox(width: 8),

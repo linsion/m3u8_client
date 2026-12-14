@@ -5310,7 +5310,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
   bool _isHorizontalSeeking = false;
   bool _isVerticalAdjusting = false;
   bool _isVerticalBrightness = false;
-  double _volumePercent = 100.0;
+  double _volumePercent = GlobalVideoVolumeController.instance.effectiveVolume;
   double _brightnessPercent = 100.0;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
@@ -5351,6 +5351,11 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
         enableHardwareAcceleration: true,
       ),
     );
+    GlobalVideoVolumeController.instance.attachVideoPlayer(_player);
+    GlobalVideoVolumeController.instance.addListener(
+      _onGlobalVideoVolumeChanged,
+    );
+    _volumePercent = GlobalVideoVolumeController.instance.effectiveVolume;
     _playbackErrors = _player.stream.error.listen((message) {
       final clean = message.trim();
       if (clean.isEmpty || _isResolvingInitial) return;
@@ -5620,7 +5625,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
         }
       } catch (_) {}
     } catch (_) {}
-    await _player.setVolume(_volumePercent);
+    await GlobalVideoVolumeController.instance.applyToPlayer(_player);
     await _player.open(
       Media(
         targetUrl,
@@ -5629,6 +5634,9 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
       ),
       play: true,
     );
+    if (mounted) {
+      unawaited(GlobalVideoVolumeController.instance.applyToPlayer(_player));
+    }
     if (mounted && _rate != 1.0) await _player.setRate(_rate);
   }
 
@@ -5786,7 +5794,9 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
         'aid': 'auto',
         'sid': 'auto',
         'mute': 'no',
-        'volume': '100',
+        'volume': GlobalVideoVolumeController.instance.effectiveVolume
+            .round()
+            .toString(),
         'ad-lavc-downmix': 'yes',
         'audio-channels': 'stereo',
         'audio-normalize-downmix': 'yes',
@@ -5885,8 +5895,20 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
     _wakeControls();
   }
 
+  void _onGlobalVideoVolumeChanged() {
+    if (!mounted) return;
+    final nextVol = GlobalVideoVolumeController.instance.effectiveVolume;
+    if ((_volumePercent - nextVol).abs() > 0.1) {
+      setState(() => _volumePercent = nextVol);
+    }
+  }
+
   @override
   void dispose() {
+    GlobalVideoVolumeController.instance.removeListener(
+      _onGlobalVideoVolumeChanged,
+    );
+    GlobalVideoVolumeController.instance.detachVideoPlayer(_player);
     _osdHideTimer?.cancel();
     _playbackErrors?.cancel();
     _posSub?.cancel();
@@ -6791,9 +6813,10 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
                     (_brightnessPercent + delta).clamp(10.0, 100.0);
               });
             } else {
-              final nextVol = (_volumePercent + delta).clamp(0.0, 100.0);
+              final baseVol = GlobalVideoVolumeController.instance.effectiveVolume;
+              final nextVol = (baseVol + delta).clamp(0.0, 100.0);
               setState(() => _volumePercent = nextVol);
-              _player.setVolume(nextVol);
+              GlobalVideoVolumeController.instance.setVolume(nextVol);
             }
           },
           onVerticalDragEnd: (_) {

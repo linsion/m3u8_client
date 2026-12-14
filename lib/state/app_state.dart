@@ -16,6 +16,7 @@ import '../services/telegram_notification_service.dart';
 import '../services/tv_platform_service.dart';
 import '../ui/theme.dart';
 import '../ui/widgets/cloud_music_player.dart';
+import '../ui/widgets/video_download_speed_badge.dart';
 
 class DirectoryBreadcrumb {
   final String typeId;
@@ -501,7 +502,10 @@ class AppState extends ChangeNotifier {
   /// verifies or restarts local proxy/relay listeners (`127.0.0.1:<port>`),
   /// refreshes SMB/115 local gateways, increments [networkResumeEpoch] so active
   /// VOD/Live players can recover stalled streams, and auto-reloads failed VOD/Live catalogs.
-  Future<void> handleAppLifecycleStateChanged(bool isForeground) async {
+  Future<void> handleAppLifecycleStateChanged(
+    bool isForeground, {
+    Duration? simulatedBackgroundDuration,
+  }) async {
     if (!isForeground) {
       _lastBackgroundedAt ??= DateTime.now();
       updateTelegramReadingContext(isAppForeground: false);
@@ -517,13 +521,15 @@ class AppState extends ChangeNotifier {
     // (`bgAt == null`). Do NOT tear down active HTTP connections or rebuild the entire app tree
     // on mere window-focus clicks!
     if (bgAt == null &&
+        simulatedBackgroundDuration == null &&
         (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
       return;
     }
 
-    final bgDuration =
-        bgAt != null ? DateTime.now().difference(bgAt) : Duration.zero;
-    final isLongBackground = bgAt == null || bgDuration.inSeconds >= 10;
+    final bgDuration = simulatedBackgroundDuration ??
+        (bgAt != null ? DateTime.now().difference(bgAt) : Duration.zero);
+    final isLongBackground = bgAt == null && simulatedBackgroundDuration == null ||
+        bgDuration.inSeconds >= 10;
 
     if (isLongBackground) {
       api.resetHttpClientPool(forceClose: false, clearTransientCaches: true);
@@ -741,6 +747,7 @@ class AppState extends ChangeNotifier {
   Future<void> initialize() async {
     if (_initialized) return;
     await DesktopConfigBackupService.ensureRestoredBeforeInit();
+    await GlobalVideoVolumeController.instance.ensureLoaded();
     try {
       _packageInfo = await PackageInfo.fromPlatform();
     } catch (error) {
@@ -1618,6 +1625,116 @@ class AppState extends ChangeNotifier {
       _isTestingSources = false;
       notifyListeners();
     }
+  }
+
+  /// Pre-warms VOD detail, episode playback URL resolution, and local M3U8 relay
+  /// playlist + encryption key + target timestamp segment when the user touches down
+  /// or hovers/focuses on a VOD poster card.
+  Future<void> prewarmVodItemPlayback(VodItem item) async {
+    if (_disposed || item.isAlistDirectory || item.isSearchJumpItem) return;
+    final src = item.source ?? _selectedSource;
+    if (src == null || item.vodId.isEmpty) return;
+    try {
+      final detail = await api.prefetchVodDetail(src, item.vodId);
+      if (_disposed || detail == null || detail.playGroups.isEmpty) return;
+
+      final exactProgress =
+          _watchHistoryEnabled ? getVodProgress(src.id, item.vodId) : null;
+      final savedHist =
+          _watchHistoryEnabled ? findHistoryItem(src, item.vodId) : null;
+      final targetLine = savedHist?.line;
+      final targetEpTitle = exactProgress?.episodeName ?? savedHist?.episode;
+      final resumeSec =
+          (exactProgress != null && exactProgress.positionSeconds > 0)
+              ? exactProgress.positionSeconds.toDouble()
+              : (savedHist?.position ?? 0.0);
+      final effectiveStartSec = resumeSec > 3
+          ? resumeSec
+          : (_vodSkipIntroSeconds > 3 ? _vodSkipIntroSeconds.toDouble() : 0.0);
+
+      var groupIdx = 0;
+      if (targetLine != null && targetLine.isNotEmpty) {
+        final foundIdx = detail.playGroups.indexWhere(
+          (g) => g.name == targetLine,
+        );
+        if (foundIdx >= 0) groupIdx = foundIdx;
+      } else if (exactProgress != null &&
+          exactProgress.groupIndex >= 0 &&
+          exactProgress.groupIndex < detail.playGroups.length) {
+        groupIdx = exactProgress.groupIndex;
+      }
+      if (detail.playGroups.length > 1) {
+        final chosenGrp = detail.playGroups[groupIdx];
+        final chosenFirstUrl = chosenGrp.episodes.isNotEmpty
+            ? chosenGrp.episodes.first.rawUrl.toLowerCase()
+            : '';
+        final chosenIsDirect = chosenFirstUrl.contains('.m3u8') ||
+            chosenFirstUrl.contains('.mp4') ||
+            chosenFirstUrl.contains('.flv');
+        if (!chosenIsDirect) {
+          final directIdx = detail.playGroups.indexWhere((g) {
+            if (g.episodes.isEmpty) return false;
+            final u = g.episodes.first.rawUrl.toLowerCase();
+            return u.contains('.m3u8') || u.contains('.mp4') || u.contains('.flv');
+          });
+          if (directIdx >= 0) groupIdx = directIdx;
+        }
+      }
+
+      final grp = detail.playGroups[groupIdx];
+      if (grp.episodes.isEmpty) return;
+      Episode ep = grp.episodes.first;
+      final targetEpIdx = exactProgress?.episodeIndex;
+      if (targetEpIdx != null &&
+          targetEpIdx >= 0 &&
+          targetEpIdx < grp.episodes.length) {
+        ep = grp.episodes[targetEpIdx];
+      } else if (targetEpTitle != null && targetEpTitle.isNotEmpty) {
+        ep = grp.episodes.firstWhere(
+          (e) => e.title == targetEpTitle,
+          orElse: () => grp.episodes.first,
+        );
+      }
+
+      final resolved = await api.resolveVodPlayback(
+        src,
+        playGroup: ep.groupName,
+        episodeUrl: ep.rawUrl,
+      );
+      if (_disposed) return;
+
+      final useProxy = !_serverConfig.preferDirectPlayback ||
+          (resolved.backendProxyPlayback && resolved.directUrl.isEmpty);
+      String playUrl = resolved.directUrl;
+      Map<String, String> headers = {...resolved.headers};
+      if (useProxy && resolved.serverProxyUrl.isNotEmpty) {
+        playUrl = api.resolveUrl(resolved.serverProxyUrl);
+        headers = {...api.authHeaders};
+      } else if (playUrl.isEmpty && resolved.serverProxyUrl.isNotEmpty) {
+        playUrl = api.resolveUrl(resolved.serverProxyUrl);
+        headers = {...api.authHeaders};
+      } else if (playUrl.startsWith('/')) {
+        playUrl = api.resolveUrl(playUrl);
+        headers = {...api.authHeaders, ...headers};
+      }
+      if (playUrl.isEmpty) return;
+
+      final relayed = await proxyService.resolveProxiedStreamUrl(
+        RequestScenario.vodStream,
+        playUrl,
+        headers: headers,
+        cleanM3u8Ads: _vodFilterM3u8Ads,
+      );
+      if (_disposed) return;
+      if (relayed.contains('/__m3u8_proxy__/playlist.m3u8')) {
+        unawaited(
+          proxyService.prewarmRelayedStream(
+            relayed,
+            startSeconds: effectiveStartSec,
+          ),
+        );
+      }
+    } catch (_) {}
   }
 
   void sortSourcesByLatency() {

@@ -152,6 +152,18 @@ class _Video115AccelerateButtonState extends State<Video115AccelerateButton> {
     final videoName = widget.videoNameBuilder().trim();
     final headers = widget.headersBuilder?.call() ?? const <String, String>{};
 
+    Future<void> applyStreamWhenReady(Resolved115Stream stream) async {
+      if (!mounted) return;
+      try {
+        await widget.onResolved(stream);
+      } catch (error) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('切换到 115 播放失败：$error')),
+        );
+      }
+    }
+
     final resolved = await show115AccelerationProgressDialog(
       context: context,
       api: widget.api,
@@ -160,17 +172,11 @@ class _Video115AccelerateButtonState extends State<Video115AccelerateButton> {
       videoName: videoName.isEmpty ? '视频资源' : videoName,
       headers: headers,
       telegramAccountId: widget.telegramAccountId,
+      onBackgroundResolved: applyStreamWhenReady,
     );
 
     if (resolved != null && mounted) {
-      try {
-        await widget.onResolved(resolved);
-      } catch (error) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('切换到 115 播放失败：$error')),
-        );
-      }
+      await applyStreamWhenReady(resolved);
     }
   }
 
@@ -182,29 +188,66 @@ class _Video115AccelerateButtonState extends State<Video115AccelerateButton> {
       builder: (context, _) {
         final active = _confirmed115Playback;
         final running = svc.isAccelerating;
+        final pct = (svc.progress.clamp(0.02, 1.0) * 100).round();
         final label = active
             ? '115 播放中'
             : (running
-                ? '⚡ 115加速中...'
+                ? (widget.compact ? '⚡加速$pct%' : '⚡ 115加速中 $pct%')
                 : (widget.compact ? '⚡115加速' : '⚡ 115加速播放'));
 
-        final bgColor = active
-            ? const Color(0xFF10B981).withValues(alpha: _isFocused ? 0.42 : 0.28)
-            : (_isFocused
-                ? VideoPlatformTheme.accent
-                : (widget.overlayStyle
-                    ? const Color(0xAA000000)
-                    : VideoPlatformTheme.bgElevated));
+        final isDarkTheme = VideoPlatformTheme.isDark;
+        final useDarkSurface = widget.overlayStyle || isDarkTheme;
 
-        final borderColor = _isFocused
-            ? Colors.white
-            : (active
-                ? const Color(0xFF34D399)
-                : (widget.overlayStyle
-                    ? Colors.white.withValues(alpha: 0.22)
-                    : VideoPlatformTheme.borderSubtle));
+        final Color bgColor;
+        final Color borderColor;
+        final Color fgColor;
+        final Color iconColor;
 
-        final fgColor = active ? const Color(0xFF6EE7B7) : Colors.white;
+        if (active) {
+          bgColor = const Color(0xFF10B981).withValues(
+            alpha: useDarkSurface ? (_isFocused ? 0.36 : 0.28) : (_isFocused ? 0.22 : 0.14),
+          );
+          borderColor = _isFocused
+              ? (useDarkSurface ? Colors.white : const Color(0xFF047857))
+              : (useDarkSurface
+                  ? const Color(0xFF34D399)
+                  : const Color(0xFF059669));
+          fgColor = useDarkSurface
+              ? const Color(0xFF6EE7B7)
+              : const Color(0xFF047857);
+          iconColor = fgColor;
+        } else if (_isFocused) {
+          bgColor = VideoPlatformTheme.accent;
+          borderColor = isDarkTheme ? Colors.white : VideoPlatformTheme.textPrimary;
+          fgColor = Colors.white;
+          iconColor = Colors.white;
+        } else if (running) {
+          bgColor = widget.overlayStyle
+              ? const Color(0xCC0F172A)
+              : VideoPlatformTheme.accent.withValues(
+                  alpha: isDarkTheme ? 0.20 : 0.12,
+                );
+          borderColor = VideoPlatformTheme.accent;
+          fgColor = widget.overlayStyle
+              ? Colors.white
+              : (isDarkTheme ? Colors.white : VideoPlatformTheme.textPrimary);
+          iconColor = VideoPlatformTheme.accent;
+        } else {
+          bgColor = widget.overlayStyle
+              ? const Color(0xAA000000)
+              : (isDarkTheme
+                  ? VideoPlatformTheme.bgElevated
+                  : VideoPlatformTheme.bgInput);
+          borderColor = widget.overlayStyle
+              ? Colors.white.withValues(alpha: 0.24)
+              : VideoPlatformTheme.borderStrong;
+          fgColor = widget.overlayStyle
+              ? Colors.white
+              : VideoPlatformTheme.textPrimary;
+          iconColor = widget.overlayStyle
+              ? const Color(0xFFFBBF24)
+              : VideoPlatformTheme.accent;
+        }
 
         return Focus(
           focusNode: widget.focusNode,
@@ -247,8 +290,10 @@ class _Video115AccelerateButtonState extends State<Video115AccelerateButton> {
           },
           child: Tooltip(
             message: active
-                ? '当前视频来自 115 网盘'
-                : '先由服务器下载并上传至 115 网盘，再从 115 直连播放',
+                ? '当前视频来自 115 网盘 (MP4 直连)'
+                : (running
+                    ? '正在下载并转码 MP4 上传至 115（点击可取消加速）'
+                    : '先由服务器下载并转为 MP4 上传至 115 网盘，再从 115 直连播放'),
             child: Material(
               color: Colors.transparent,
               child: InkWell(
@@ -276,7 +321,7 @@ class _Video115AccelerateButtonState extends State<Video115AccelerateButton> {
                             ? Icons.cloud_done_rounded
                             : Icons.bolt_rounded,
                         size: widget.compact ? 13 : 14,
-                        color: fgColor,
+                        color: iconColor,
                       ),
                       const SizedBox(width: 4),
                       Flexible(
@@ -436,6 +481,7 @@ class _QuickLogin115DialogState extends State<_QuickLogin115Dialog> {
               style: TextStyle(
                 fontSize: isMobile ? 14 : 15,
                 fontWeight: FontWeight.w600,
+                color: VideoPlatformTheme.textPrimary,
               ),
             ),
           ),
@@ -513,9 +559,15 @@ class _QuickLogin115DialogState extends State<_QuickLogin115Dialog> {
                   Expanded(
                     child: TextField(
                       controller: _cookieCtrl,
-                      style: const TextStyle(fontSize: 12.5),
-                      decoration: const InputDecoration(
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: VideoPlatformTheme.textPrimary,
+                      ),
+                      decoration: InputDecoration(
                         hintText: 'UID=...; CID=...; SEID=...',
+                        hintStyle: TextStyle(
+                          color: VideoPlatformTheme.textMuted,
+                        ),
                         isDense: true,
                       ),
                     ),
@@ -550,8 +602,9 @@ class _QuickLogin115DialogState extends State<_QuickLogin115Dialog> {
   }
 }
 
-/// Runs the 3-stage "Server Download -> Upload to 115 -> Local 115 Direct CDN Play" pipeline
-/// while displaying a live progress dialog with a Cancel button.
+/// Runs the "Server Download -> Convert to MP4 -> Upload to 115 -> Local 115 Direct MP4 Play" pipeline
+/// while displaying a live progress dialog. Continues uninterrupted until completion unless the user
+/// explicitly clicks "取消加速" (even if the user hides the dialog to run in the background).
 Future<Resolved115Stream?> show115AccelerationProgressDialog({
   required BuildContext context,
   required ApiClient api,
@@ -560,10 +613,13 @@ Future<Resolved115Stream?> show115AccelerationProgressDialog({
   required String videoName,
   Map<String, String> headers = const {},
   String? telegramAccountId,
+  FutureOr<void> Function(Resolved115Stream)? onBackgroundResolved,
 }) async {
   final svc = Local115DirectService.instance;
   String? pipelineError;
   bool dialogActive = true;
+  bool backgroundedByUser = false;
+  bool cancelledByUser = false;
   bool started = false;
   bool finished = false;
 
@@ -574,7 +630,7 @@ Future<Resolved115Stream?> show115AccelerationProgressDialog({
       if (!started) {
         started = true;
         WidgetsBinding.instance.addPostFrameCallback((_) async {
-          if (!dialogActive || !dialogCtx.mounted) return;
+          if (cancelledByUser) return;
           Resolved115Stream? resolved;
           try {
             resolved = await svc.run115CloudAccelerationPipeline(
@@ -592,130 +648,163 @@ Future<Resolved115Stream?> show115AccelerationProgressDialog({
           finished = true;
           if (dialogActive && dialogCtx.mounted) {
             Navigator.of(dialogCtx).pop(resolved);
+          } else if (backgroundedByUser && !cancelledByUser) {
+            if (resolved != null && onBackgroundResolved != null) {
+              await onBackgroundResolved(resolved);
+            } else if (pipelineError != null && context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(pipelineError!)),
+              );
+            }
           }
         });
       }
-      return ListenableBuilder(
-        listenable: svc,
-        builder: (ctx, _) {
-          final mqSize = MediaQuery.sizeOf(ctx);
-          final isMobile = mqSize.width < 600 || mqSize.height < 500;
-          final pct = (svc.progress.clamp(0.02, 1.0) * 100).toStringAsFixed(0);
-          return AlertDialog(
-            scrollable: true,
-            backgroundColor: VideoPlatformTheme.bgElevated,
-            insetPadding: EdgeInsets.symmetric(
-              horizontal: isMobile ? 14 : 40,
-              vertical: isMobile ? 10 : 24,
-            ),
-            title: Row(
-              children: [
-                SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2.2,
-                    color: VideoPlatformTheme.accent,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    svc.stageTitle.isEmpty
-                        ? '⚡ 正在准备 115 云端加速播放...'
-                        : svc.stageTitle,
-                    style: const TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-                Text(
-                  '$pct%',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.bold,
-                    color: VideoPlatformTheme.accent,
-                  ),
-                ),
-              ],
-            ),
-            content: SizedBox(
-              width: isMobile ? mqSize.width : 440,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
+      return PopScope(
+        canPop: false,
+        child: ListenableBuilder(
+          listenable: svc,
+          builder: (ctx, _) {
+            final mqSize = MediaQuery.sizeOf(ctx);
+            final isMobile = mqSize.width < 600 || mqSize.height < 500;
+            final isDark = VideoPlatformTheme.isDark;
+            final pct =
+                (svc.progress.clamp(0.02, 1.0) * 100).toStringAsFixed(0);
+            return AlertDialog(
+              scrollable: true,
+              backgroundColor: VideoPlatformTheme.bgElevated,
+              insetPadding: EdgeInsets.symmetric(
+                horizontal: isMobile ? 14 : 40,
+                vertical: isMobile ? 10 : 24,
+              ),
+              title: Row(
                 children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(6),
-                    child: LinearProgressIndicator(
-                      value: svc.progress.clamp(0.03, 1.0),
-                      minHeight: 8,
-                      backgroundColor: Colors.white12,
-                      valueColor: AlwaysStoppedAnimation<Color>(
-                        VideoPlatformTheme.accent,
+                  SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2.2,
+                      color: VideoPlatformTheme.accent,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      svc.stageTitle.isEmpty
+                          ? '⚡ 正在准备 115 云端加速播放...'
+                          : svc.stageTitle,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: VideoPlatformTheme.textPrimary,
                       ),
                     ),
                   ),
-                  const SizedBox(height: 12),
                   Text(
-                    svc.detailText.isEmpty ? videoName : svc.detailText,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
+                    '$pct%',
                     style: TextStyle(
-                      fontSize: 12.5,
-                      color: VideoPlatformTheme.textSecondary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.bold,
+                      color: VideoPlatformTheme.accent,
                     ),
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.folder_special_rounded,
-                        size: 14,
-                        color: VideoPlatformTheme.accent,
-                      ),
-                      const SizedBox(width: 5),
-                      Expanded(
-                        child: Text(
-                          '115 存放目录：/${svc.targetFolderName}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: VideoPlatformTheme.textMuted,
-                          ),
-                        ),
-                      ),
-                    ],
                   ),
                 ],
               ),
-            ),
-            actions: [
-              TextButton.icon(
-                onPressed: () {
-                  dialogActive = false;
-                  if (!finished && svc.isAccelerating) {
-                    svc.cancelAcceleration();
-                  }
-                  Navigator.of(dialogCtx).pop(null);
-                },
-                icon: const Icon(Icons.close_rounded, size: 16),
-                label: const Text('取消加速'),
+              content: SizedBox(
+                width: isMobile ? mqSize.width : 440,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(6),
+                      child: LinearProgressIndicator(
+                        value: svc.progress.clamp(0.03, 1.0),
+                        minHeight: 8,
+                        backgroundColor: isDark
+                            ? Colors.white12
+                            : VideoPlatformTheme.borderStrong
+                                .withValues(alpha: 0.45),
+                        valueColor: AlwaysStoppedAnimation<Color>(
+                          VideoPlatformTheme.accent,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      svc.detailText.isEmpty ? videoName : svc.detailText,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: VideoPlatformTheme.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.folder_special_rounded,
+                          size: 14,
+                          color: VideoPlatformTheme.accent,
+                        ),
+                        const SizedBox(width: 5),
+                        Expanded(
+                          child: Text(
+                            '115 存放目录：/${svc.targetFolderName}（自动转为 MP4 后播放）',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: VideoPlatformTheme.textMuted,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
-            ],
-          );
-        },
+              actions: [
+                if (onBackgroundResolved != null)
+                  TextButton(
+                    onPressed: () {
+                      backgroundedByUser = true;
+                      dialogActive = false;
+                      Navigator.of(dialogCtx).pop(null);
+                    },
+                    child: Text(
+                      '后台继续',
+                      style: TextStyle(color: VideoPlatformTheme.textSecondary),
+                    ),
+                  ),
+                TextButton.icon(
+                  onPressed: () {
+                    cancelledByUser = true;
+                    dialogActive = false;
+                    if (!finished && svc.isAccelerating) {
+                      svc.cancelAcceleration();
+                    }
+                    Navigator.of(dialogCtx).pop(null);
+                  },
+                  style: TextButton.styleFrom(
+                    foregroundColor: VideoPlatformTheme.danger,
+                  ),
+                  icon: const Icon(Icons.close_rounded, size: 16),
+                  label: const Text('取消加速'),
+                ),
+              ],
+            );
+          },
+        ),
       );
     },
   );
 
   dialogActive = false;
-  if (!finished && svc.isAccelerating) {
+  if (cancelledByUser && !finished && svc.isAccelerating) {
     svc.cancelAcceleration();
   }
-  if (pipelineError != null && context.mounted) {
+  if (!backgroundedByUser && pipelineError != null && context.mounted) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(pipelineError!)),
     );

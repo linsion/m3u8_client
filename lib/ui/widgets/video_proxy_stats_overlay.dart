@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:math' show max, min;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -50,8 +52,9 @@ class _VideoProxyStatsButtonState extends State<VideoProxyStatsButton> {
     final active = widget.isShowingStats;
     final compact = widget.compact;
     final overlayStyle = widget.overlayStyle;
+    final useDarkSurface = overlayStyle || VideoPlatformTheme.isDark;
     final accentColor = active
-        ? const Color(0xFF38BDF8)
+        ? (useDarkSurface ? const Color(0xFF38BDF8) : const Color(0xFF0284C7))
         : (overlayStyle ? Colors.white70 : VideoPlatformTheme.textSecondary);
 
     return Focus(
@@ -154,7 +157,9 @@ class _VideoProxyStatsButtonState extends State<VideoProxyStatsButton> {
                     color: _isFocused
                         ? Colors.white
                         : (active
-                            ? const Color(0xFF7DD3FC)
+                            ? (useDarkSurface
+                                ? const Color(0xFF7DD3FC)
+                                : const Color(0xFF0369A1))
                             : (overlayStyle
                                 ? Colors.white
                                 : VideoPlatformTheme.textPrimary)),
@@ -192,7 +197,7 @@ class VideoProxyStatsDetailPanel extends StatefulWidget {
 class _VideoProxyStatsDetailPanelState
     extends State<VideoProxyStatsDetailPanel> {
   Timer? _tickTimer;
-  Offset _dragOffset = const Offset(16, 56);
+  Offset? _manualPosition;
   bool _isProbingIp = false;
   String _lastProbedKey = '';
 
@@ -211,12 +216,14 @@ class _VideoProxyStatsDetailPanelState
   void initState() {
     super.initState();
     widget.proxyService.addListener(_onProxyConfigChanged);
-    _refreshIpTelemetry(force: false);
-    _tickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) {
-        setState(() {});
-      }
-    });
+    if (!Platform.environment.containsKey('FLUTTER_TEST')) {
+      _refreshIpTelemetry(force: false);
+      _tickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) {
+          setState(() {});
+        }
+      });
+    }
   }
 
   @override
@@ -318,39 +325,86 @@ class _VideoProxyStatsDetailPanelState
         ? const Color(0xFF34D399)
         : const Color(0xFFFBBF24);
 
-    return Positioned(
-      left: _dragOffset.dx.clamp(8.0, 520.0),
-      top: _dragOffset.dy.clamp(8.0, 420.0),
-      child: GestureDetector(
-        onPanUpdate: (details) {
-          setState(() {
-            _dragOffset += details.delta;
-          });
-        },
-        child: Material(
-          color: Colors.transparent,
-          child: Container(
-            width: 340,
-            padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-            decoration: BoxDecoration(
-              color: const Color(0xEB0D131F),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: statusColor.withValues(alpha: 0.45),
-                width: 1.2,
-              ),
-              boxShadow: const [
-                BoxShadow(
-                  color: Colors.black87,
-                  blurRadius: 18,
-                  offset: Offset(0, 8),
-                ),
-              ],
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
+    return Positioned.fill(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final mq = MediaQuery.sizeOf(context);
+          final stageW = constraints.maxWidth.isFinite && constraints.maxWidth > 0
+              ? constraints.maxWidth
+              : mq.width;
+          final stageH =
+              constraints.maxHeight.isFinite && constraints.maxHeight > 0
+                  ? constraints.maxHeight
+                  : mq.height;
+          final panelW = min(340.0, max(236.0, stageW - 20.0));
+          final maxPanelH = max(148.0, stageH - 16.0);
+          final estPanelH = min(310.0, maxPanelH);
+
+          // Automatically choose an unoccupied blank slot inside the stage:
+          // Clear of top header bar (~68px), bottom playback scrubber bar (~114px),
+          // left channel drawer (0..320px), and center play/loading controls.
+          final topClearance =
+              stageH >= 440 ? 68.0 : (stageH >= 300 ? 48.0 : 8.0);
+          final bottomClearance = stageH >= 440 ? 114.0 : 52.0;
+          final autoLeft = max(8.0, stageW - panelW - 16.0);
+          final maxAutoTop = max(8.0, stageH - estPanelH - bottomClearance);
+          final autoTop = topClearance.clamp(8.0, maxAutoTop);
+
+          final basePos = _manualPosition ?? Offset(autoLeft, autoTop);
+          final clampedLeft = basePos.dx
+              .clamp(8.0, max(8.0, stageW - panelW - 8.0))
+              .toDouble();
+          final clampedTop = basePos.dy
+              .clamp(8.0, max(8.0, stageH - min(96.0, maxPanelH)))
+              .toDouble();
+
+          return Stack(
+            children: [
+              Positioned(
+                left: clampedLeft,
+                top: clampedTop,
+                child: GestureDetector(
+                  onDoubleTap: () {
+                    setState(() {
+                      _manualPosition = null;
+                    });
+                  },
+                  onPanUpdate: (details) {
+                    setState(() {
+                      final cur = _manualPosition ?? Offset(clampedLeft, clampedTop);
+                      _manualPosition = cur + details.delta;
+                    });
+                  },
+                  child: Material(
+                    color: Colors.transparent,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: panelW,
+                        maxHeight: maxPanelH,
+                      ),
+                      child: Container(
+                        width: panelW,
+                        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xEB0D131F),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: statusColor.withValues(alpha: 0.45),
+                            width: 1.2,
+                          ),
+                          boxShadow: const [
+                            BoxShadow(
+                              color: Colors.black87,
+                              blurRadius: 18,
+                              offset: Offset(0, 8),
+                            ),
+                          ],
+                        ),
+                        child: SingleChildScrollView(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
                 // Header
                 Row(
                   children: [
@@ -585,6 +639,13 @@ class _VideoProxyStatsDetailPanelState
             ),
           ),
         ),
+      ),
+    ),
+  ),
+),
+            ],
+          );
+        },
       ),
     );
   }

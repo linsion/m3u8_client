@@ -363,6 +363,7 @@ class VodPosterCard extends StatefulWidget {
   final ApiClient api;
   final VoidCallback onTap;
   final VoidCallback? onFocused;
+  final VoidCallback? onPrewarm;
   final bool showSourceBadge;
   final bool autofocus;
 
@@ -372,6 +373,7 @@ class VodPosterCard extends StatefulWidget {
     required this.api,
     required this.onTap,
     this.onFocused,
+    this.onPrewarm,
     this.showSourceBadge = false,
     this.autofocus = false,
   });
@@ -383,10 +385,54 @@ class VodPosterCard extends StatefulWidget {
 class _VodPosterCardState extends State<VodPosterCard> {
   bool _hovered = false;
   bool _focused = false;
+  Timer? _prewarmTimer;
+  bool _didTriggerPrewarm = false;
+
+  @override
+  void didUpdateWidget(covariant VodPosterCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.vodId != widget.item.vodId ||
+        oldWidget.item.source?.id != widget.item.source?.id) {
+      _prewarmTimer?.cancel();
+      _didTriggerPrewarm = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _prewarmTimer?.cancel();
+    super.dispose();
+  }
+
+  void _triggerPrewarmNow() {
+    _prewarmTimer?.cancel();
+    if (_didTriggerPrewarm || !mounted) return;
+    _didTriggerPrewarm = true;
+    if (widget.onPrewarm != null) {
+      widget.onPrewarm!();
+    } else if (widget.item.source != null &&
+        !widget.item.isAlistDirectory &&
+        !widget.item.isSearchJumpItem) {
+      unawaited(
+        widget.api.prefetchVodDetail(widget.item.source!, widget.item.vodId),
+      );
+    }
+  }
+
+  void _scheduleSettledPrewarm(bool active) {
+    _prewarmTimer?.cancel();
+    if (!active ||
+        _didTriggerPrewarm ||
+        Platform.environment.containsKey('FLUTTER_TEST')) {
+      return;
+    }
+    _prewarmTimer = Timer(const Duration(milliseconds: 180), _triggerPrewarmNow);
+  }
 
   void _handleFocusChanged(bool focused) {
     if (_focused == focused) return;
     setState(() => _focused = focused);
+    _scheduleSettledPrewarm(focused || _hovered);
     if (focused && mounted) {
       widget.onFocused?.call();
       Scrollable.ensureVisible(
@@ -413,24 +459,30 @@ class _VodPosterCardState extends State<VodPosterCard> {
     return FocusableActionDetector(
       autofocus: widget.autofocus,
       mouseCursor: SystemMouseCursors.click,
-      onShowHoverHighlight: (v) => setState(() => _hovered = v),
+      onShowHoverHighlight: (v) {
+        setState(() => _hovered = v);
+        _scheduleSettledPrewarm(v || _focused);
+      },
       onShowFocusHighlight: _handleFocusChanged,
       onFocusChange: _handleFocusChanged,
       actions: <Type, Action<Intent>>{
         ActivateIntent: CallbackAction<ActivateIntent>(
           onInvoke: (_) {
+            _triggerPrewarmNow();
             widget.onTap();
             return null;
           },
         ),
         ButtonActivateIntent: CallbackAction<ButtonActivateIntent>(
           onInvoke: (_) {
+            _triggerPrewarmNow();
             widget.onTap();
             return null;
           },
         ),
       },
       child: GestureDetector(
+        onTapDown: (_) => _triggerPrewarmNow(),
         onTap: widget.onTap,
         child: AnimatedScale(
           scale: _focused ? 1.06 : (_hovered ? 1.02 : 1.0),

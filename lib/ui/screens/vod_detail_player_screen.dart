@@ -130,6 +130,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
   double? _abPointBSeconds;
 
   StreamSubscription<Duration>? _positionSub;
+  StreamSubscription<bool>? _playingSub;
   StreamSubscription<bool>? _completedSub;
   StreamSubscription<String>? _errorSub;
   StreamSubscription<bool>? _bufferingSub;
@@ -145,6 +146,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
   double? _initialPinchDistance;
   Timer? _startupWatchdogTimer;
   Timer? _bufferingLagTimer;
+  Future<void>? _nativePlayerConfigFuture;
   bool _hasRenderedFirstFrame = false;
   bool _usingClientProxy = false;
   bool _showProxyStatsOverlay = false;
@@ -168,12 +170,16 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
   DateTime? _lastBackHandledAt;
   bool _isVerticalVolumeDragging = false;
   bool _isVerticalBrightness = false;
-  double _volumePercent = 100.0;
+  double _volumePercent = GlobalVideoVolumeController.instance.effectiveVolume;
   double _brightnessPercent = 100.0;
   bool _showRemainingTime = true;
   bool _isFullscreenLocked = false;
   String _lastVodRouteSignature = '';
+  String _lastVodRouteModeSignature = '';
   int _lastObservedNetworkResumeEpoch = 0;
+  bool _pendingRelayReopenOnPlay = false;
+  bool _pendingExternalRouteReloadOnPlay = false;
+  String _pendingExternalRouteReloadMessage = '';
 
   void _onAppStateNetworkResumeChanged() {
     if (!mounted) return;
@@ -192,9 +198,27 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         : (_lastValidPosition.inSeconds > 2
               ? _lastValidPosition.inSeconds.toDouble()
               : _pendingSeekSeconds);
-    if (_playError != null ||
-        _player.state.completed ||
-        (_activeStreamUrl.contains('127.0.0.1') && !_player.state.playing)) {
+    final durSec = _player.state.duration.inSeconds > 0
+        ? _player.state.duration.inSeconds
+        : _lastValidDuration.inSeconds;
+    final isPrematureCompleted = _player.state.completed &&
+        durSec > 15 &&
+        curSec > 3 &&
+        curSec < durSec - 8;
+    final relayPortDied = _activeStreamUrl.isNotEmpty &&
+        !widget.appState.proxyService.isLocalRelayUrlAlive(_activeStreamUrl);
+
+    if (relayPortDied &&
+        !_player.state.playing &&
+        _playError == null &&
+        !isPrematureCompleted) {
+      // Keep the paused video frame and buffer untouched when restoring from minimize/background;
+      // only reopen on the new local relay port if/when playback actually resumes.
+      _pendingRelayReopenOnPlay = true;
+      return;
+    }
+
+    if (_playError != null || isPrematureCompleted || relayPortDied) {
       if (curSec > 2) {
         _pendingSeekSeconds = curSec;
         _hasAppliedInitialSeek = false;
@@ -205,7 +229,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
             resolved,
             forceProxy: _useServerProxy,
             attemptId: _playAttemptSessionId,
-            autoplay: _player.state.playing,
+            autoplay: _player.state.playing || isPrematureCompleted,
           ),
         );
       } else {
@@ -216,6 +240,12 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         );
       }
     }
+  }
+
+  String _computeVodRouteModeSignature() {
+    final svc = widget.appState.proxyService;
+    final effective = svc.resolveEffectiveRoute(RequestScenario.vodStream);
+    return '${svc.proxyEnabled}|${effective.name}';
   }
 
   String _computeVodRouteSignature() {
@@ -230,9 +260,32 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
   void _onExternalProxyServiceChanged() {
     if (!mounted) return;
     final nextSig = _computeVodRouteSignature();
+    final nextModeSig = _computeVodRouteModeSignature();
     if (nextSig == _lastVodRouteSignature) return;
+    final prevModeSig = _lastVodRouteModeSignature;
     _lastVodRouteSignature = nextSig;
+    _lastVodRouteModeSignature = nextModeSig;
     if (_using115Direct || _isResolvingPlay || _resolvedPlayback == null) {
+      return;
+    }
+    final isPausedWithLoadedMedia = !_player.state.playing &&
+        (_hasRenderedFirstFrame ||
+            _player.state.duration > Duration.zero ||
+            _player.state.position > Duration.zero) &&
+        _playError == null;
+    if (isPausedWithLoadedMedia) {
+      final usingDynamicProxyBridge =
+          _activeStreamUrl.contains('/__m3u8_proxy__/') &&
+          !_activeStreamUrl.contains('direct=1') &&
+          widget.appState.proxyService.isLocalRelayUrlAlive(_activeStreamUrl);
+      if (prevModeSig == nextModeSig && usingDynamicProxyBridge) {
+        // LocalProxyTunnelBridge already resolves the updated activeNode dynamically per request;
+        // do not reload or re-seek a paused VOD stream when background latency probes finish on resume.
+        return;
+      }
+      _pendingExternalRouteReloadOnPlay = true;
+      _pendingExternalRouteReloadMessage =
+          widget.appState.proxyService.lastStatusMessage;
       return;
     }
     _onProxyNodeSwitched(widget.appState.proxyService.lastStatusMessage);
@@ -422,10 +475,60 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
           enableHardwareAcceleration: true,
         ),
       );
-      _configureVodNativePlayer();
+      _nativePlayerConfigFuture = _configureVodNativePlayer();
     }
+    GlobalVideoVolumeController.instance.attachVideoPlayer(_player);
+    GlobalVideoVolumeController.instance.addListener(
+      _onGlobalVideoVolumeChanged,
+    );
+    _volumePercent = GlobalVideoVolumeController.instance.effectiveVolume;
 
     _positionSub = _player.stream.position.listen(_onPositionUpdate);
+    _playingSub = _player.stream.playing.listen((isPlaying) {
+      if (!isPlaying) {
+        _bufferingLagTimer?.cancel();
+        return;
+      }
+      if (!mounted || _isResolvingPlay || _using115Direct) return;
+      if (_pendingExternalRouteReloadOnPlay) {
+        final msg = _pendingExternalRouteReloadMessage;
+        _pendingExternalRouteReloadOnPlay = false;
+        _pendingExternalRouteReloadMessage = '';
+        _pendingRelayReopenOnPlay = false;
+        _onProxyNodeSwitched(msg);
+        return;
+      }
+      if (_pendingRelayReopenOnPlay) {
+        _pendingRelayReopenOnPlay = false;
+        final resolved = _resolvedPlayback;
+        final ep = _currentEpisode;
+        final curSec = _player.state.position.inSeconds > 2
+            ? _player.state.position.inSeconds.toDouble()
+            : (_lastValidPosition.inSeconds > 2
+                  ? _lastValidPosition.inSeconds.toDouble()
+                  : _pendingSeekSeconds);
+        if (curSec > 2) {
+          _pendingSeekSeconds = curSec;
+          _hasAppliedInitialSeek = false;
+        }
+        if (resolved != null) {
+          unawaited(
+            _openResolvedStream(
+              resolved,
+              forceProxy: _useServerProxy,
+              attemptId: _playAttemptSessionId,
+              autoplay: true,
+            ),
+          );
+        } else if (ep != null) {
+          _selectAndPlayEpisode(
+            ep,
+            resumeSeconds: curSec,
+            resetTriedLines: false,
+          );
+        }
+      }
+    });
     _completedSub = _player.stream.completed.listen((completed) {
       if (completed && mounted) {
         final durSec = _player.state.duration.inSeconds > 0
@@ -443,13 +546,17 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
           final usingLocalRelay = _activeStreamUrl.contains('/__m3u8_proxy__/') ||
               _activeStreamUrl.contains('://127.0.0.1:');
           unawaited(
-            _player.open(
-              Media(
-                _activeStreamUrl,
-                httpHeaders: usingLocalRelay ? const {} : _activeStreamHeaders,
-              ),
-              play: true,
-            ),
+            Future<void>(() async {
+              await GlobalVideoVolumeController.instance.applyToPlayer(_player);
+              await _player.open(
+                Media(
+                  _activeStreamUrl,
+                  httpHeaders: usingLocalRelay ? const {} : _activeStreamHeaders,
+                ),
+                play: true,
+              );
+              await GlobalVideoVolumeController.instance.applyToPlayer(_player);
+            }),
           );
           return;
         }
@@ -476,12 +583,15 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         setState(() {});
       }
       _bufferingLagTimer?.cancel();
-      if (isBuffering && !_using115Direct) {
+      if (isBuffering && !_using115Direct && _player.state.playing) {
         final hasStarted = _player.state.duration > Duration.zero ||
             _player.state.position > Duration.zero;
         if (hasStarted) {
           _bufferingLagTimer = Timer(const Duration(seconds: 7), () async {
-            if (!mounted || !_player.state.buffering || _using115Direct) {
+            if (!mounted ||
+                !_player.state.playing ||
+                !_player.state.buffering ||
+                _using115Direct) {
               return;
             }
             // If bytes are actively flowing at > 256 KB/s, let the buffer fill naturally
@@ -569,6 +679,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     });
 
     _lastVodRouteSignature = _computeVodRouteSignature();
+    _lastVodRouteModeSignature = _computeVodRouteModeSignature();
     _lastObservedNetworkResumeEpoch = widget.appState.networkResumeEpoch;
     widget.appState.proxyService.addListener(_onExternalProxyServiceChanged);
     widget.appState.addListener(_onAppStateNetworkResumeChanged);
@@ -592,14 +703,14 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         'cache-secs': isMobileOrTv ? '90' : '180',
         'cache-pause': 'yes',
         'cache-pause-initial': 'no',
-        'cache-pause-wait': '2.0',
+        'cache-pause-wait': '0.5',
         'demuxer-thread': 'yes',
         'demuxer-max-bytes': isMobileOrTv ? '100663296' : '201326592',
         'demuxer-max-back-bytes': isMobileOrTv ? '25165824' : '33554432',
         'demuxer-readahead-secs': isMobileOrTv ? '60' : '90',
-        'stream-buffer-size': '262144',
-        'demuxer-lavf-probesize': '1572864',
-        'demuxer-lavf-analyzeduration': '1.5',
+        'stream-buffer-size': '131072',
+        'demuxer-lavf-probesize': '524288',
+        'demuxer-lavf-analyzeduration': '0.5',
         'demuxer-mkv-probe-start-time': 'no',
         'demuxer-mkv-probe-video-duration': 'no',
         'framedrop': 'vo',
@@ -608,7 +719,9 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         'aid': 'auto',
         'sid': 'auto',
         'mute': 'no',
-        'volume': '100',
+        'volume': GlobalVideoVolumeController.instance.effectiveVolume
+            .round()
+            .toString(),
         'ad-lavc-downmix': 'yes',
         'audio-channels': 'stereo',
         'audio-normalize-downmix': 'yes',
@@ -619,11 +732,17 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         'stream-lavf-o':
             'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=3',
         'demuxer-lavf-o':
-            'seg_max_retry=10,http_persistent=1,http_multiple=1,allowed_extensions=ALL,protocol_whitelist=file,http,https,httpproxy,tcp,tls,crypto,data,rtp,udp,subfile',
+            'fpsprobesize=5,seg_max_retry=10,http_persistent=1,http_multiple=1,allowed_extensions=ALL,protocol_whitelist=file,http,https,httpproxy,tcp,tls,crypto,data,rtp,udp,subfile',
       };
-      for (final entry in props.entries) {
-        await platform.setProperty(entry.key, entry.value);
-      }
+      await Future.wait(
+        props.entries.map(
+          (entry) => Future<void>(() async {
+            try {
+              await platform.setProperty(entry.key, entry.value);
+            } catch (_) {}
+          }),
+        ),
+      );
     } catch (_) {}
   }
 
@@ -637,18 +756,25 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       final ua = headers['User-Agent'] ??
           headers['user-agent'] ??
           'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 115Browser/27.0.5.7';
-      await platform.setProperty('user-agent', ua);
       final referer =
           headers['Referer'] ?? headers['referer'] ?? headers['Referrer'] ?? '';
-      await platform.setProperty('referrer', referer);
-      final proxyUrl = bypassClientProxy
-          ? ''
-          : await widget.appState.proxyService.resolvePlayerHttpProxyUrl(
+      final proxyUrlFuture = bypassClientProxy
+          ? Future<String>.value('')
+          : widget.appState.proxyService.resolvePlayerHttpProxyUrl(
               RequestScenario.vodStream,
               streamUri: streamUrl != null ? Uri.tryParse(streamUrl) : null,
             );
+      final proxyUrl = await proxyUrlFuture;
       _usingClientProxy = proxyUrl.isNotEmpty;
-      await platform.setProperty('http-proxy', proxyUrl);
+      await Future.wait([
+        Future<void>(() async => await platform.setProperty('user-agent', ua)),
+        Future<void>(
+          () async => await platform.setProperty('referrer', referer),
+        ),
+        Future<void>(
+          () async => await platform.setProperty('http-proxy', proxyUrl),
+        ),
+      ]);
     } catch (_) {}
   }
 
@@ -1524,8 +1650,20 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     }
   }
 
+  void _onGlobalVideoVolumeChanged() {
+    if (!mounted) return;
+    final nextVol = GlobalVideoVolumeController.instance.effectiveVolume;
+    if ((_volumePercent - nextVol).abs() > 0.1) {
+      setState(() => _volumePercent = nextVol);
+    }
+  }
+
   @override
   void dispose() {
+    GlobalVideoVolumeController.instance.removeListener(
+      _onGlobalVideoVolumeChanged,
+    );
+    GlobalVideoVolumeController.instance.detachVideoPlayer(_player);
     FocusManager.instance.removeListener(_onVodFocusManagerChanged);
     if (_isFullscreenMode && (Platform.isAndroid || Platform.isIOS)) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -1548,6 +1686,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     widget.appState.proxyService.removeListener(_onExternalProxyServiceChanged);
     widget.appState.removeListener(_onAppStateNetworkResumeChanged);
     _positionSub?.cancel();
+    _playingSub?.cancel();
     _completedSub?.cancel();
     _errorSub?.cancel();
     _bufferingSub?.cancel();
@@ -1710,17 +1849,27 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     int? overrideEpisodeIndex,
     double? overrideResumeSeconds,
   }) async {
-    setState(() {
-      _isLoadingDetail = true;
+    final cachedDetail = widget.appState.api.peekCachedVodDetail(
+      _activeSource,
+      _activeVodId,
+    );
+    if (cachedDetail == null) {
+      setState(() {
+        _isLoadingDetail = true;
+        _hasRenderedFirstFrame = false;
+        _detailError = null;
+      });
+    } else {
       _hasRenderedFirstFrame = false;
       _detailError = null;
-    });
+    }
 
     try {
-      final detail = await widget.appState.api.fetchVodDetail(
-        _activeSource,
-        _activeVodId,
-      );
+      final detail = cachedDetail ??
+          await widget.appState.api.fetchVodDetail(
+            _activeSource,
+            _activeVodId,
+          );
       if (!mounted) return;
 
       // Match saved exact progress or history or preferred line/episode (when watch history is enabled)
@@ -1846,6 +1995,9 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     final useIntroSkip = resumeSeconds <= 3 && introSkip > 3;
     final effectiveSeek = useIntroSkip ? introSkip : resumeSeconds;
     final attemptId = ++_playAttemptSessionId;
+    _pendingRelayReopenOnPlay = false;
+    _pendingExternalRouteReloadOnPlay = false;
+    _pendingExternalRouteReloadMessage = '';
 
     setState(() {
       _currentEpisode = episode;
@@ -2048,11 +2200,28 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       }
     }
 
-    await _applyVodStreamHeaders(
-      headers,
-      streamUrl: finalMediaTarget,
-      bypassClientProxy: bypassClientProxy || usingLocalStreamRelay,
-    );
+    final startOffset = (!_hasAppliedInitialSeek && _pendingSeekSeconds > 3)
+        ? Duration(seconds: _pendingSeekSeconds.round())
+        : null;
+    if (usingLocalStreamRelay) {
+      // Pre-warm upstream CDN TLS handshake, Master/Media M3U8 + ad-stripping, and AES-128 `enc.key`
+      // in parallel while native `libmpv` properties & headers finish applying!
+      unawaited(
+        widget.appState.proxyService.prewarmRelayedStream(
+          finalMediaTarget,
+          startSeconds: startOffset != null ? _pendingSeekSeconds : 0,
+        ),
+      );
+    }
+
+    await Future.wait([
+      if (_nativePlayerConfigFuture != null) _nativePlayerConfigFuture!,
+      _applyVodStreamHeaders(
+        headers,
+        streamUrl: finalMediaTarget,
+        bypassClientProxy: bypassClientProxy || usingLocalStreamRelay,
+      ),
+    ]);
     if (!mounted || activeAttemptId != _playAttemptSessionId) return;
     if (usingLocalStreamRelay) {
       _usingClientProxy = !finalMediaTarget.contains('direct=1');
@@ -2069,11 +2238,12 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
 
     _activeStreamUrl = finalMediaTarget;
     _activeStreamHeaders = headers;
+    _pendingRelayReopenOnPlay = false;
+    _pendingExternalRouteReloadOnPlay = false;
+    _pendingExternalRouteReloadMessage = '';
     _lastStreamOpenInitiatedAt = DateTime.now();
     unawaited(CloudMusicController.stopAllBackgroundAudioForVideo());
-    final startOffset = (!_hasAppliedInitialSeek && _pendingSeekSeconds > 3)
-        ? Duration(seconds: _pendingSeekSeconds.round())
-        : null;
+    await GlobalVideoVolumeController.instance.applyToPlayer(_player);
     await _player.open(
       Media(
         finalMediaTarget,
@@ -2083,6 +2253,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       play: autoplay,
     );
     if (!mounted || activeAttemptId != _playAttemptSessionId) return;
+    unawaited(GlobalVideoVolumeController.instance.applyToPlayer(_player));
     if (_playbackSpeed != 1.0) {
       await _player.setRate(_playbackSpeed);
     }
@@ -2213,6 +2384,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     );
     if (!mounted || attempt != _playAttemptSessionId) return;
     unawaited(CloudMusicController.stopAllBackgroundAudioForVideo());
+    await GlobalVideoVolumeController.instance.applyToPlayer(_player);
     await _player.open(
       Media(
         resolved.proxyStreamUrl,
@@ -2222,6 +2394,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       play: true,
     );
     if (!mounted || attempt != _playAttemptSessionId) return;
+    unawaited(GlobalVideoVolumeController.instance.applyToPlayer(_player));
     if (_playbackSpeed != 1.0) {
       await _player.setRate(_playbackSpeed);
     }
@@ -2676,7 +2849,11 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
 
   void _onProxyNodeSwitched(String statusMessage) {
     if (!mounted) return;
+    _pendingRelayReopenOnPlay = false;
+    _pendingExternalRouteReloadOnPlay = false;
+    _pendingExternalRouteReloadMessage = '';
     _lastVodRouteSignature = _computeVodRouteSignature();
+    _lastVodRouteModeSignature = _computeVodRouteModeSignature();
     final attemptId = ++_playAttemptSessionId;
     final wasPlaying = _player.state.playing || !_hasRenderedFirstFrame;
     if (statusMessage.isNotEmpty) {
@@ -5690,9 +5867,10 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
             final nextB = (_brightnessPercent + delta).clamp(15.0, 100.0);
             setState(() => _brightnessPercent = nextB);
           } else {
-            final nextVol = (_volumePercent + delta).clamp(0.0, 100.0);
+            final baseVol = GlobalVideoVolumeController.instance.effectiveVolume;
+            final nextVol = (baseVol + delta).clamp(0.0, 100.0);
             setState(() => _volumePercent = nextVol);
-            _player.setVolume(nextVol);
+            GlobalVideoVolumeController.instance.setVolume(nextVol);
           }
         },
         onVerticalDragEnd: (_) {
