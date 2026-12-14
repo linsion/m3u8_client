@@ -31,6 +31,8 @@ jobs:
         with:
           channel: 'stable'
       - name: Configure Gradle Maven Central Mirror & Build Android Artifacts
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.internal.http.connectionTimeout=120000 -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.repository.max.tentatives=6 -Dorg.gradle.internal.repository.initial.backoff=2000"
         run: |
           BUILD_NAME="${VERSION_TAG#v}"
           BUILD_NUM=$((100 + GITHUB_RUN_NUMBER))
@@ -39,52 +41,73 @@ jobs:
           beforeSettings {
               pluginManagement {
                   repositories {
+                      gradlePluginPortal()
                       google()
                       mavenCentral()
-                      gradlePluginPortal()
-                  }
-              }
-          }
-          settingsEvaluated {
-              pluginManagement {
-                  repositories {
-                      google()
-                      mavenCentral()
-                      gradlePluginPortal()
+                      maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+                      maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
                   }
               }
           }
           allprojects {
               buildscript {
                   repositories {
+                      gradlePluginPortal()
                       google()
                       mavenCentral()
-                      gradlePluginPortal()
+                      maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+                      maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
                   }
               }
           }
           EOF
           FLUTTER_GRADLE_SETTINGS="$(dirname $(dirname $(which flutter)))/packages/flutter_tools/gradle/settings.gradle.kts"
-          if [ -f "$FLUTTER_GRADLE_SETTINGS" ] && ! grep -q "pluginManagement" "$FLUTTER_GRADLE_SETTINGS"; then
-            TMP_SETTINGS="$(mktemp)"
-            cat << 'EOF' > "$TMP_SETTINGS"
+          if [ -f "$FLUTTER_GRADLE_SETTINGS" ]; then
+            cat << 'EOF' > "$FLUTTER_GRADLE_SETTINGS"
           pluginManagement {
+              repositories {
+                  gradlePluginPortal()
+                  google()
+                  mavenCentral()
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+                  maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
               repositories {
                   google()
                   mavenCentral()
                   gradlePluginPortal()
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+                  maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
               }
           }
           EOF
-            cat "$FLUTTER_GRADLE_SETTINGS" >> "$TMP_SETTINGS"
-            cp "$TMP_SETTINGS" "$FLUTTER_GRADLE_SETTINGS"
           fi
+          run_with_gradle_retry() {
+            local attempt=1
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge 3 ]; then
+                echo "Command failed after $attempt attempts: $*"
+                return 1
+              fi
+              echo "Attempt $attempt failed; refreshing Gradle plugin/dependency cache and retrying in 5s..."
+              (cd android && ./gradlew --stop || true)
+              (cd android && ./gradlew --refresh-dependencies help || true)
+              sleep 5
+              attempt=$((attempt + 1))
+            done
+          }
           flutter pub get
-          flutter build apk --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
+          run_with_gradle_retry flutter build apk --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
           (cd android && ./gradlew --stop || true)
-          flutter build apk --split-per-abi --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
+          run_with_gradle_retry flutter build apk --split-per-abi --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
           (cd android && ./gradlew --stop || true)
-          flutter build appbundle --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
+          run_with_gradle_retry flutter build appbundle --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
           mkdir -p dist
           cp build/app/outputs/flutter-apk/app-release.apk "dist/LiuguangVideo-Android-Universal-${VERSION_TAG}.apk"
           cp build/app/outputs/flutter-apk/app-release.apk "dist/LiuguangVideo-AndroidTV-Universal-${VERSION_TAG}.apk"
