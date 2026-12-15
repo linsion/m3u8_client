@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -16,8 +17,98 @@ import 'state/app_state.dart';
 import 'ui/main_shell.dart';
 import 'ui/theme.dart';
 
+/// Global TV Input Method (IME) gate.
+/// Ensures that in TV mode (`tvModeActive == true`), focusing a `TextField` / `EditableText`
+/// via D-Pad navigation or `autofocus: true` NEVER pops up the soft keyboard automatically.
+/// The soft keyboard is allowed to open ONLY after the user explicitly presses Confirm (OK / Enter / Select).
+class TvImeGate {
+  static bool tvModeActive = false;
+  static FocusNode? unlockedEditableNode;
+  static int blockedAutoShowCount = 0;
+
+  static bool isUnlocked(FocusNode? node) =>
+      node != null && identical(node, unlockedEditableNode);
+
+  static void unlockForNode(FocusNode node) {
+    unlockedEditableNode = node;
+  }
+
+  static void lock() {
+    unlockedEditableNode = null;
+  }
+
+  static bool shouldBlockImeShow() {
+    if (!tvModeActive) return false;
+    final primary = FocusManager.instance.primaryFocus;
+    if (primary == null) return true;
+    final ctx = primary.context;
+    final editable = ctx?.findAncestorStateOfType<EditableTextState>();
+    if (editable == null) {
+      // Custom non-EditableText TextInputClients (e.g. TerminalView) are not blocked.
+      return false;
+    }
+    return !identical(primary, unlockedEditableNode);
+  }
+}
+
+class _TvImeGatedBinaryMessenger extends BinaryMessenger {
+  final BinaryMessenger _delegate;
+
+  const _TvImeGatedBinaryMessenger(this._delegate);
+
+  @override
+  Future<void> handlePlatformMessage(
+    String channel,
+    ByteData? data,
+    ui.PlatformMessageResponseCallback? callback,
+  ) {
+    // ignore: deprecated_member_use
+    return _delegate.handlePlatformMessage(channel, data, callback);
+  }
+
+  @override
+  Future<ByteData?>? send(String channel, ByteData? message) {
+    if (channel == 'flutter/textinput' && message != null) {
+      try {
+        final call = const JSONMethodCodec().decodeMethodCall(message);
+        if (call.method == 'TextInput.show' && TvImeGate.shouldBlockImeShow()) {
+          TvImeGate.blockedAutoShowCount++;
+          return Future<ByteData?>.value(
+            const JSONMethodCodec().encodeSuccessEnvelope(null),
+          );
+        }
+      } catch (_) {}
+    }
+    return _delegate.send(channel, message);
+  }
+
+  @override
+  void setMessageHandler(String channel, MessageHandler? handler) {
+    _delegate.setMessageHandler(channel, handler);
+  }
+}
+
+class TvAwareWidgetsFlutterBinding extends WidgetsFlutterBinding {
+  static bool isInstalled = false;
+
+  static WidgetsBinding ensureInitialized() {
+    try {
+      return WidgetsBinding.instance;
+    } catch (_) {
+      TvAwareWidgetsFlutterBinding();
+      isInstalled = true;
+      return WidgetsBinding.instance;
+    }
+  }
+
+  @override
+  BinaryMessenger createBinaryMessenger() {
+    return _TvImeGatedBinaryMessenger(super.createBinaryMessenger());
+  }
+}
+
 Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
+  TvAwareWidgetsFlutterBinding.ensureInitialized();
   await DesktopConfigBackupService.ensureRestoredBeforeInit();
   MediaKit.ensureInitialized();
   try {
@@ -27,6 +118,7 @@ Future<void> main() async {
   final appState = AppState();
   AppHttpOverrides.installFor(() => appState.api);
   await appState.initialize();
+  TvImeGate.tvModeActive = appState.tvMode;
   FocusManager.instance.highlightStrategy = appState.tvMode
       ? FocusHighlightStrategy.alwaysTraditional
       : FocusHighlightStrategy.automatic;
@@ -60,11 +152,19 @@ class M3u8VideoClientApp extends StatelessWidget {
     return ListenableBuilder(
       listenable: appState,
       builder: (context, _) {
+        TvImeGate.tvModeActive = appState.tvMode;
+        if (appState.tvMode) {
+          FocusManager.instance.highlightStrategy =
+              FocusHighlightStrategy.alwaysTraditional;
+        }
         return MaterialApp(
           title: '流光视频',
           debugShowCheckedModeBanner: false,
           scrollBehavior: const AppDesktopScrollBehavior(),
-          theme: VideoPlatformTheme.buildTheme(appState.themeId),
+          theme: VideoPlatformTheme.buildTheme(
+            appState.themeId,
+            appState.tvMode,
+          ),
           // Bind Android TV D-Pad Center (Select), Enter, and Apple TV Siri Remote / Gamepad A to ActivateIntent
           shortcuts: <ShortcutActivator, Intent>{
             ...WidgetsApp.defaultShortcuts,
@@ -131,44 +231,122 @@ class _TvRemoteKeyInterceptor extends StatefulWidget {
       _TvRemoteKeyInterceptorState();
 }
 
-class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor> {
-  FocusNode? _explicitlyActivatedEditableNode;
+class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor>
+    with WidgetsBindingObserver {
   bool _focusedIsUnactivatedInput = false;
   bool _hasActiveEditableFocus = false;
-  Timer? _imeHideGuardTimer1;
-  Timer? _imeHideGuardTimer2;
+  bool _nativeImeWasVisible = false;
+  FocusNode? _hookedEditableNode;
+  FocusOnKeyEventCallback? _previousEditableOnKeyEvent;
+  late final FocusOnKeyEventCallback _editableLeafKeyHook =
+      _handleEditableLeafKeyEvent;
 
   @override
   void initState() {
     super.initState();
+    TvImeGate.tvModeActive = widget.appState.tvMode;
+    WidgetsBinding.instance.addObserver(this);
     FocusManager.instance.addListener(_onGlobalFocusChanged);
   }
 
   @override
   void dispose() {
+    _detachEditableLeafKeyHook();
     FocusManager.instance.removeListener(_onGlobalFocusChanged);
-    _imeHideGuardTimer1?.cancel();
-    _imeHideGuardTimer2?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  void _attachEditableLeafKeyHook(FocusNode node) {
+    if (identical(_hookedEditableNode, node)) return;
+    _detachEditableLeafKeyHook();
+    _hookedEditableNode = node;
+    final existing = node.onKeyEvent;
+    _previousEditableOnKeyEvent =
+        identical(existing, _editableLeafKeyHook) ? null : existing;
+    node.onKeyEvent = _editableLeafKeyHook;
+  }
+
+  void _detachEditableLeafKeyHook() {
+    final prevNode = _hookedEditableNode;
+    if (prevNode != null) {
+      if (identical(prevNode.onKeyEvent, _editableLeafKeyHook)) {
+        prevNode.onKeyEvent = _previousEditableOnKeyEvent;
+      }
+      _hookedEditableNode = null;
+      _previousEditableOnKeyEvent = null;
+    }
+  }
+
+  @override
+  void didChangeMetrics() {
+    if (!mounted || !widget.appState.tvMode) return;
+    final bottomInset = View.maybeOf(context)?.viewInsets.bottom ?? 0.0;
+    if (bottomInset > 40.0) {
+      _nativeImeWasVisible = true;
+    } else if (_nativeImeWasVisible && bottomInset <= 1.0) {
+      // User dismissed the Android TV soft keyboard with the remote's Back key:
+      // relock the gate so D-Pad navigation moves freely and OK can re-open it.
+      _nativeImeWasVisible = false;
+      if (TvImeGate.unlockedEditableNode != null) {
+        TvImeGate.lock();
+        if (_hasActiveEditableFocus && !_focusedIsUnactivatedInput) {
+          setState(() => _focusedIsUnactivatedInput = true);
+        }
+      }
+    }
   }
 
   void _suppressImeIfNeeded() {
     if (!widget.appState.tvMode) return;
     final primary = FocusManager.instance.primaryFocus;
-    if (primary == null || primary == _explicitlyActivatedEditableNode) return;
+    if (primary == null || TvImeGate.isUnlocked(primary)) return;
     final ctx = primary.context;
     if (ctx == null) return;
     final editable = ctx.findAncestorStateOfType<EditableTextState>();
-    if (editable != null) {
+    if (editable != null && !TvAwareWidgetsFlutterBinding.isInstalled) {
       SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
     }
   }
 
+  void _bindLanInputForEditable(FocusNode node, EditableTextState editable) {
+    final ctx = node.context;
+    String fieldHint = '';
+    ctx?.visitAncestorElements((el) {
+      final w = el.widget;
+      if (w is TextField) {
+        fieldHint = w.decoration?.labelText ?? w.decoration?.hintText ?? '';
+        return false;
+      }
+      return true;
+    });
+    TvLanInputService.instance.bindActiveInput(
+      label: fieldHint,
+      currentValue: editable.textEditingValue.text,
+      onReceive: (text, submit) {
+        if (!editable.mounted) return;
+        editable.userUpdateTextEditingValue(
+          TextEditingValue(
+            text: text,
+            selection: TextSelection.collapsed(offset: text.length),
+          ),
+          SelectionChangedCause.keyboard,
+        );
+        if (submit) {
+          try {
+            editable.widget.onSubmitted?.call(text);
+          } catch (_) {}
+        }
+      },
+    );
+  }
+
   void _onGlobalFocusChanged() {
     if (!mounted) return;
+    TvImeGate.tvModeActive = widget.appState.tvMode;
     final primary = FocusManager.instance.primaryFocus;
-    if (primary != _explicitlyActivatedEditableNode) {
-      _explicitlyActivatedEditableNode = null;
+    if (!TvImeGate.isUnlocked(primary)) {
+      TvImeGate.lock();
     }
 
     bool nextIsUnactivatedInput = false;
@@ -177,67 +355,37 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor> {
       final ctx = primary.context;
       final editable = ctx?.findAncestorStateOfType<EditableTextState>();
       if (editable != null) {
+        _attachEditableLeafKeyHook(primary);
         nextHasEditableFocus = true;
-        String fieldHint = '';
-        ctx?.visitAncestorElements((el) {
-          final w = el.widget;
-          if (w is TextField) {
-            fieldHint = w.decoration?.labelText ??
-                w.decoration?.hintText ??
-                '';
-            return false;
-          }
-          return true;
-        });
-        TvLanInputService.instance.bindActiveInput(
-          label: fieldHint,
-          currentValue: editable.textEditingValue.text,
-          onReceive: (text, submit) {
-            if (!editable.mounted) return;
-            editable.userUpdateTextEditingValue(
-              TextEditingValue(
-                text: text,
-                selection: TextSelection.collapsed(offset: text.length),
-              ),
-              SelectionChangedCause.keyboard,
-            );
-            if (submit) {
-              try {
-                editable.widget.onSubmitted?.call(text);
-              } catch (_) {}
-            }
-          },
-        );
+        if (TvImeGate.isUnlocked(primary)) {
+          _bindLanInputForEditable(primary, editable);
+        } else {
+          TvLanInputService.instance.unbindActiveInput();
+        }
       } else {
+        _detachEditableLeafKeyHook();
         TvLanInputService.instance.unbindActiveInput();
       }
-      if (editable != null && primary != _explicitlyActivatedEditableNode) {
+      if (editable != null && !TvImeGate.isUnlocked(primary)) {
         nextIsUnactivatedInput = true;
-        // Prevent TextField from immediately popping up the soft keyboard when focus lands on it
-        SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+        // Fallback hide for test bindings where TvAwareWidgetsFlutterBinding is not installed
+        _suppressImeIfNeeded();
         WidgetsBinding.instance.addPostFrameCallback((_) {
           _suppressImeIfNeeded();
         });
-        _imeHideGuardTimer1?.cancel();
-        _imeHideGuardTimer2?.cancel();
-        _imeHideGuardTimer1 = Timer(
-          const Duration(milliseconds: 55),
-          _suppressImeIfNeeded,
-        );
-        _imeHideGuardTimer2 = Timer(
-          const Duration(milliseconds: 160),
-          _suppressImeIfNeeded,
-        );
       }
 
       // Ensure focused widget is scrolled into view on TV in BOTH directions (Up/Left & Down/Right)
       if (ctx != null && ctx.mounted) {
+        _ensureFocusedWidgetVisible(ctx);
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted || !ctx.mounted) return;
           _ensureFocusedWidgetVisible(ctx);
         });
+        WidgetsBinding.instance.ensureVisualUpdate();
       }
     } else {
+      _detachEditableLeafKeyHook();
       TvLanInputService.instance.unbindActiveInput();
     }
 
@@ -702,6 +850,99 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor> {
         key == LogicalKeyboardKey.gameButtonSelect;
   }
 
+  /// Leaf-level key event handler attached directly to the focused `EditableText`'s `FocusNode`
+  /// in TV mode. Runs at the leaf BEFORE `EditableText`'s own `Shortcuts` or `MainShell`'s
+  /// `Focus(onKeyEvent: _handleRootPop)` can swallow directional arrows, Confirm/OK, or Back/Escape!
+  KeyEventResult _handleEditableLeafKeyEvent(FocusNode node, KeyEvent event) {
+    final prev = _previousEditableOnKeyEvent;
+    if (!mounted || !widget.appState.tvMode) {
+      return prev != null ? prev(node, event) : KeyEventResult.ignored;
+    }
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return prev != null ? prev(node, event) : KeyEventResult.ignored;
+    }
+
+    final key = event.logicalKey;
+    final editableState =
+        node.context?.findAncestorStateOfType<EditableTextState>();
+    if (editableState == null) {
+      return prev != null ? prev(node, event) : KeyEventResult.ignored;
+    }
+
+    TvImeGate.tvModeActive = true;
+    final isUnlocked = TvImeGate.isUnlocked(node);
+
+    // 1. When IME is NOT yet unlocked on this focused TextField:
+    if (!isUnlocked) {
+      final dir = _directionForKey(key);
+      if (dir != null) {
+        final moved = _moveTvFocusSpatially(node, dir);
+        if (!moved) {
+          if (dir == TraversalDirection.down ||
+              dir == TraversalDirection.right) {
+            node.enclosingScope?.nextFocus();
+          } else {
+            node.enclosingScope?.previousFocus();
+          }
+        }
+        return KeyEventResult.handled;
+      }
+
+      if (event is KeyDownEvent && _isActivateKey(key)) {
+        TvImeGate.unlockForNode(node);
+        _bindLanInputForEditable(node, editableState);
+        editableState.requestKeyboard();
+        SystemChannels.textInput.invokeMethod<void>('TextInput.show');
+        if (_focusedIsUnactivatedInput) {
+          setState(() => _focusedIsUnactivatedInput = false);
+        }
+        return KeyEventResult.handled;
+      }
+      return prev != null ? prev(node, event) : KeyEventResult.ignored;
+    }
+
+    // 2. When IME IS unlocked/open on this focused TextField:
+    if (event is KeyDownEvent &&
+        (key == LogicalKeyboardKey.escape ||
+            key == LogicalKeyboardKey.goBack)) {
+      TvImeGate.lock();
+      TvLanInputService.instance.unbindActiveInput();
+      SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+      if (!_focusedIsUnactivatedInput) {
+        setState(() => _focusedIsUnactivatedInput = true);
+      }
+      return KeyEventResult.handled;
+    }
+
+    final dir = _directionForKey(key);
+    if (dir != null) {
+      final value = editableState.textEditingValue;
+      final textLen = value.text.length;
+      final cursorOffset = value.selection.baseOffset;
+      final shouldEscape = dir == TraversalDirection.up ||
+          dir == TraversalDirection.down ||
+          textLen == 0 ||
+          (dir == TraversalDirection.left && cursorOffset <= 0) ||
+          (dir == TraversalDirection.right && cursorOffset >= textLen);
+      if (shouldEscape) {
+        TvImeGate.lock();
+        SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+        final moved = _moveTvFocusSpatially(node, dir);
+        if (!moved) {
+          if (dir == TraversalDirection.down ||
+              dir == TraversalDirection.right) {
+            node.enclosingScope?.nextFocus();
+          } else {
+            node.enclosingScope?.previousFocus();
+          }
+        }
+        return KeyEventResult.handled;
+      }
+    }
+
+    return prev != null ? prev(node, event) : KeyEventResult.ignored;
+  }
+
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
@@ -716,7 +957,6 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor> {
 
     if (Platform.isAndroid &&
         !widget.appState.tvMode &&
-        editableState == null &&
         _isDpadOrTvKey(key)) {
       final mqSize = MediaQuery.maybeSizeOf(context);
       final isExplicitTvRemoteKey = key == LogicalKeyboardKey.select ||
@@ -730,43 +970,14 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor> {
       if (widget.appState.isHardwareTv || isLandscapeTvScreen) {
         FocusManager.instance.highlightStrategy =
             FocusHighlightStrategy.alwaysTraditional;
+        TvImeGate.tvModeActive = true;
         widget.appState.setTvMode(true);
       }
     }
 
     final dir = _directionForKey(key);
     if (dir != null) {
-      // 1. If focused on a TextField (EditableText):
-      //    - If IME has NOT been explicitly opened yet on TV, allow ALL 4 directional arrows to move focus freely!
-      //    - Even if IME is open, allow Up/Down (or Left/Right at text edges) to move focus out!
       if (editableState != null && primary != null) {
-        final imeNotOpenOnTv = widget.appState.tvMode &&
-            _explicitlyActivatedEditableNode != primary;
-        final value = editableState.textEditingValue;
-        final textLen = value.text.length;
-        final cursorOffset = value.selection.baseOffset;
-        final shouldEscape = imeNotOpenOnTv ||
-            dir == TraversalDirection.up ||
-            dir == TraversalDirection.down ||
-            textLen == 0 ||
-            (dir == TraversalDirection.left && cursorOffset <= 0) ||
-            (dir == TraversalDirection.right && cursorOffset >= textLen);
-        if (shouldEscape) {
-          _explicitlyActivatedEditableNode = null;
-          SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
-          final moved = widget.appState.tvMode
-              ? _moveTvFocusSpatially(primary, dir)
-              : primary.focusInDirection(dir);
-          if (!moved) {
-            if (dir == TraversalDirection.down ||
-                dir == TraversalDirection.right) {
-              primary.enclosingScope?.nextFocus();
-            } else {
-              primary.enclosingScope?.previousFocus();
-            }
-          }
-          return KeyEventResult.handled;
-        }
         return KeyEventResult.ignored;
       }
 
@@ -801,23 +1012,6 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor> {
         return KeyEventResult.handled;
       }
       return KeyEventResult.ignored;
-    }
-
-    // 3. On TV mode, if focused on an EditableText where the soft keyboard was suppressed,
-    //    pressing OK / Enter explicitly opens the soft keyboard!
-    if (event is KeyDownEvent &&
-        widget.appState.tvMode &&
-        _isActivateKey(key) &&
-        editableState != null &&
-        primary != null &&
-        _explicitlyActivatedEditableNode != primary) {
-      _explicitlyActivatedEditableNode = primary;
-      editableState.requestKeyboard();
-      SystemChannels.textInput.invokeMethod<void>('TextInput.show');
-      if (_focusedIsUnactivatedInput) {
-        setState(() => _focusedIsUnactivatedInput = false);
-      }
-      return KeyEventResult.handled;
     }
 
     // 4. Handle OK / Center / Enter activation fallback for widgets that only use GestureDetector, PopupMenuButton, or ButtonActivateIntent
@@ -893,6 +1087,26 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor> {
           final mqSize = MediaQuery.maybeSizeOf(context);
           if (mqSize != null && mqSize.shortestSide < 600) {
             widget.appState.setTvMode(false);
+            return;
+          }
+        }
+        // If using an air-mouse / touch on TV and clicking directly on an already-focused input box, unlock IME:
+        if (widget.appState.tvMode &&
+            (event.kind == PointerDeviceKind.mouse ||
+                event.kind == PointerDeviceKind.touch)) {
+          final primary = FocusManager.instance.primaryFocus;
+          final editable =
+              primary?.context?.findAncestorStateOfType<EditableTextState>();
+          if (primary != null && editable != null) {
+            final rect = _globalRectForFocusNode(primary);
+            if (rect != null && rect.inflate(8).contains(event.position)) {
+              TvImeGate.unlockForNode(primary);
+              editable.requestKeyboard();
+              SystemChannels.textInput.invokeMethod<void>('TextInput.show');
+              if (_focusedIsUnactivatedInput) {
+                setState(() => _focusedIsUnactivatedInput = false);
+              }
+            }
           }
         }
       },
@@ -903,7 +1117,66 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor> {
         child: Stack(
           children: [
             widget.child,
-            if (widget.appState.tvMode && _hasActiveEditableFocus)
+            // Compact non-blocking hint pill while input box is focused on TV BEFORE pressing Confirm/OK
+            if (widget.appState.tvMode &&
+                _hasActiveEditableFocus &&
+                _focusedIsUnactivatedInput)
+              Positioned(
+                right: 20,
+                bottom: 16,
+                child: ExcludeFocus(
+                  child: IgnorePointer(
+                    child: Material(
+                      color: Colors.transparent,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: VideoPlatformTheme.bgElevated
+                              .withValues(alpha: 0.94),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: const Color(0xFFFFE066),
+                            width: 1.5,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.5),
+                              blurRadius: 12,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.keyboard_alt_outlined,
+                              size: 15,
+                              color: Color(0xFFFFE066),
+                            ),
+                            SizedBox(width: 6),
+                            Text(
+                              '按【确定/OK】键弹出输入法',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            // Show QR helper ONLY after the user explicitly confirms/opens input mode on the focused TextField!
+            if (widget.appState.tvMode &&
+                _hasActiveEditableFocus &&
+                !_focusedIsUnactivatedInput)
               Positioned(
                 right: 20,
                 bottom: 20,

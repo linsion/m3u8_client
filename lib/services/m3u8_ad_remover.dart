@@ -30,6 +30,7 @@ class _M3u8Segment {
   final String absoluteUri;
   final double duration;
   final String? keyLine;
+  final int originalMediaSeq;
 
   const _M3u8Segment({
     required this.metadataLines,
@@ -37,6 +38,7 @@ class _M3u8Segment {
     required this.absoluteUri,
     required this.duration,
     required this.keyLine,
+    required this.originalMediaSeq,
   });
 }
 
@@ -100,6 +102,18 @@ class _DiscontinuityBlock {
 /// Intelligent HLS (`.m3u8`) ad segment detector and stripper for VOD streams.
 class M3u8AdRemover {
   static final RegExp _extInfRegex = RegExp(r'^#EXTINF:([0-9.]+)');
+  static final RegExp _mediaSeqRegex = RegExp(
+    r'^#EXT-X-MEDIA-SEQUENCE:\s*(\d+)',
+    caseSensitive: false,
+  );
+  static final RegExp _aes128MethodRegex = RegExp(
+    r'(?:^|:|,)\s*METHOD\s*=\s*AES-128(?:\s*,|\s*$)',
+    caseSensitive: false,
+  );
+  static final RegExp _explicitIvRegex = RegExp(
+    r'(?:^|:|,)\s*IV\s*=',
+    caseSensitive: false,
+  );
   static final RegExp _uriAttrRegex = RegExp(
     r'''URI=(?:"([^"]+)"|'([^']+)')''',
     caseSensitive: false,
@@ -256,6 +270,8 @@ class M3u8AdRemover {
     double pendingDuration = 0.0;
     String? currentKeyLine;
     bool seenFirstSegmentOrDiscontinuity = false;
+    int baseMediaSeq = 0;
+    int originalSegCounter = 0;
 
     void flushBlock() {
       if (currentBlockSegments.isNotEmpty) {
@@ -310,6 +326,12 @@ class M3u8AdRemover {
             line.startsWith('#EXT-X-PLAYLIST-TYPE') ||
             line.startsWith('#EXT-X-ALLOW-CACHE') ||
             line.startsWith('#EXT-X-INDEPENDENT-SEGMENTS')) {
+          if (line.startsWith('#EXT-X-MEDIA-SEQUENCE')) {
+            final seqMatch = _mediaSeqRegex.firstMatch(line);
+            if (seqMatch != null) {
+              baseMediaSeq = int.tryParse(seqMatch.group(1)!) ?? 0;
+            }
+          }
           if (!headerLines.contains(line)) {
             headerLines.add(line);
           }
@@ -333,8 +355,10 @@ class M3u8AdRemover {
           absoluteUri: absUri,
           duration: pendingDuration,
           keyLine: currentKeyLine,
+          originalMediaSeq: baseMediaSeq + originalSegCounter,
         ),
       );
+      originalSegCounter++;
       pendingMeta = <String>[];
       pendingDuration = 0.0;
     }
@@ -461,29 +485,32 @@ class M3u8AdRemover {
     }
 
     String? lastEmittedKey;
+    int emittedSegCounter = 0;
     for (var bIdx = 0; bIdx < keptBlocks.length; bIdx++) {
       final block = keptBlocks[bIdx];
-      // Preserve `#EXT-X-DISCONTINUITY` between adjacent non-ad blocks (genuine PTS reset),
-      // or when encryption key / directory changed after stripping an intermediate ad block.
+      // Every boundary between `keptBlocks` originated from one or more `#EXT-X-DISCONTINUITY`
+      // tags in the source playlist (including when an intermediate mid-roll ad block was
+      // stripped between two main-content chunks whose MPEG-TS PTS resets back to 0.000s).
+      // Always emit `#EXT-X-DISCONTINUITY` so libmpv/FFmpeg rebases PTS cleanly after seeking!
       if (bIdx > 0) {
-        final prevBlock = keptBlocks[bIdx - 1];
-        final wasAdjacentInOriginal =
-            block.blockIndex == prevBlock.blockIndex + 1;
-        if (wasAdjacentInOriginal ||
-            prevBlock.dirSignature != block.dirSignature ||
-            prevBlock.keySignature != block.keySignature) {
-          out.writeln('#EXT-X-DISCONTINUITY');
-        }
+        out.writeln('#EXT-X-DISCONTINUITY');
       }
       for (final seg in block.segments) {
-        if (seg.keyLine != null && seg.keyLine != lastEmittedKey) {
-          out.writeln(seg.keyLine!);
-          lastEmittedKey = seg.keyLine;
+        final emittedMediaSeq = baseMediaSeq + emittedSegCounter;
+        final effectiveKeyLine = _resolveEffectiveKeyLine(
+          seg.keyLine,
+          originalMediaSeq: seg.originalMediaSeq,
+          emittedMediaSeq: emittedMediaSeq,
+        );
+        if (effectiveKeyLine != null && effectiveKeyLine != lastEmittedKey) {
+          out.writeln(effectiveKeyLine);
+          lastEmittedKey = effectiveKeyLine;
         }
         for (final meta in seg.metadataLines) {
           out.writeln(meta);
         }
         out.writeln(seg.absoluteUri);
+        emittedSegCounter++;
       }
     }
     if (content.contains('#EXT-X-ENDLIST')) {
@@ -495,6 +522,23 @@ class M3u8AdRemover {
       removedSegments: removedSegments,
       removedSeconds: removedSeconds,
     );
+  }
+
+  /// Preserves the exact RFC 8216 implicit sequence IV (`0x<32-hex-seq>`) on AES-128
+  /// encrypted segments whose playlist sequence index shifted after stripping ad segments.
+  static String? _resolveEffectiveKeyLine(
+    String? keyLine, {
+    required int originalMediaSeq,
+    required int emittedMediaSeq,
+  }) {
+    if (keyLine == null) return null;
+    if (originalMediaSeq == emittedMediaSeq) return keyLine;
+    if (!_aes128MethodRegex.hasMatch(keyLine) ||
+        _explicitIvRegex.hasMatch(keyLine)) {
+      return keyLine;
+    }
+    final hexIv = originalMediaSeq.toRadixString(16).padLeft(32, '0');
+    return '$keyLine,IV=0x$hexIv';
   }
 
   static String _rewriteTagUriAttribute(String tagLine, Uri baseUri) {

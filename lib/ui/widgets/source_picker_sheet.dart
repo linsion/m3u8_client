@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../../models/models.dart';
 import '../../state/app_state.dart';
 import '../theme.dart';
+import 'tv_ink_well.dart';
 
 class SourcePickerDialog extends StatefulWidget {
   final List<VodSource> sources;
@@ -729,7 +730,7 @@ class _SourcePickerDialogState extends State<SourcePickerDialog> {
     final disabled = onPressed == null;
     return Material(
       color: Colors.transparent,
-      child: InkWell(
+      child: TvInkWell(
         key: key,
         borderRadius: BorderRadius.circular(18),
         onFocusChange: (_) {
@@ -803,7 +804,7 @@ class _SourcePickerDialogState extends State<SourcePickerDialog> {
       return Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          InkWell(
+          TvInkWell(
             borderRadius: BorderRadius.circular(8),
             onFocusChange: (_) {
               if (mounted) setState(() {});
@@ -1030,7 +1031,7 @@ class _SourcePickerDialogState extends State<SourcePickerDialog> {
                       }
                       return KeyEventResult.ignored;
                     },
-                    child: InkWell(
+                    child: TvInkWell(
                       focusNode: tileFocusNode,
                       autofocus: autofocus,
                       borderRadius: BorderRadius.circular(8),
@@ -1231,7 +1232,7 @@ class _SourcePickerDialogState extends State<SourcePickerDialog> {
                           }
                           return KeyEventResult.ignored;
                         },
-                        child: InkWell(
+                        child: TvInkWell(
                           key: ValueKey('source_picker_test_btn_${src.id}'),
                           focusNode: testFocusNode,
                           borderRadius: BorderRadius.circular(8),
@@ -1324,7 +1325,7 @@ class _SourcePickerDialogState extends State<SourcePickerDialog> {
                           }
                           return KeyEventResult.ignored;
                         },
-                        child: InkWell(
+                        child: TvInkWell(
                           key: ValueKey('source_picker_pin_btn_${src.id}'),
                           focusNode: pinFocusNode,
                           borderRadius: BorderRadius.circular(8),
@@ -1407,7 +1408,7 @@ class _SourcePickerDialogState extends State<SourcePickerDialog> {
 
   Widget _buildFilterTab(int index, String label, IconData icon) {
     final active = _tabIndex == index;
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(8),
       onFocusChange: (_) {
         if (mounted) setState(() {});

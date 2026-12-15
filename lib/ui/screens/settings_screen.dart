@@ -5,21 +5,26 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../models/models.dart';
+import '../../services/app_update_service.dart';
 import '../../services/local_115_direct_service.dart';
 import '../../state/app_state.dart';
 import '../theme.dart';
+import '../widgets/app_update_dialog.dart';
 import '../widgets/video_115_accelerate_button.dart';
+import '../widgets/tv_ink_well.dart';
 
 class SettingsScreen extends StatefulWidget {
   final AppState appState;
   final VoidCallback? onBackToPrevious;
   final String? previousTabLabel;
+  final AppUpdateService? updateService;
 
   const SettingsScreen({
     super.key,
     required this.appState,
     this.onBackToPrevious,
     this.previousTabLabel,
+    this.updateService,
   });
 
   @override
@@ -80,6 +85,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _aiBaseUrlCtrl = TextEditingController(text: widget.appState.aiBaseUrl);
     _aiModelCtrl = TextEditingController(text: widget.appState.aiModel);
     widget.appState.activeChildDownFromHeaderHandler = _focusActiveThemeCard;
+    final updater = widget.updateService ?? AppUpdateService.instance;
+    updater.proxyService = widget.appState.proxyService;
+    updater.isTvMode = widget.appState.tvMode;
+    unawaited(updater.ensureInitialized());
     _loadBackendSettingsAnd115();
   }
 
@@ -511,7 +520,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     ),
                                     backgroundColor: VideoPlatformTheme.accent
                                         .withValues(alpha: 0.10),
-                                  ),
+                                  ).withTvFocusBorder(),
                                   onPressed: widget.onBackToPrevious,
                                   icon: const Icon(
                                     Icons.arrow_back_rounded,
@@ -594,11 +603,69 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 ],
                               ),
                             ),
+                            const SizedBox(width: 10),
+                            ListenableBuilder(
+                              listenable: widget.updateService ??
+                                  AppUpdateService.instance,
+                              builder: (ctx, _) {
+                                final updater = widget.updateService ??
+                                    AppUpdateService.instance;
+                                final checking = updater.status ==
+                                    AppUpdateStatus.checking;
+                                final hasNew = updater.hasUpdate;
+                                return OutlinedButton.icon(
+                                  key: const ValueKey(
+                                    'settings_banner_check_update_btn',
+                                  ),
+                                  style: OutlinedButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 6,
+                                    ),
+                                    foregroundColor: hasNew
+                                        ? Colors.white
+                                        : VideoPlatformTheme.accent,
+                                    backgroundColor: hasNew
+                                        ? VideoPlatformTheme.accent
+                                        : VideoPlatformTheme.accent
+                                            .withValues(alpha: 0.10),
+                                    side: BorderSide(
+                                      color: VideoPlatformTheme.accent,
+                                    ),
+                                  ).withTvFocusBorder(),
+                                  onPressed: checking
+                                      ? null
+                                      : () => _handleManualUpdateCheck(updater),
+                                  icon: Icon(
+                                    hasNew
+                                        ? Icons.rocket_launch_rounded
+                                        : Icons.system_update_alt_rounded,
+                                    size: 15,
+                                  ),
+                                  label: Text(
+                                    checking
+                                        ? '检查中...'
+                                        : (hasNew
+                                            ? '升级 ${updater.latestRelease!.displayVersion}'
+                                            : '检查更新'),
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
                           ],
                         ),
                       );
                     },
                   ),
+
+                  // 0-A. Cross-Platform Auto-Update & Self-Upgrade Card
+                  _buildAutoUpdateCard(state),
+                  const SizedBox(height: 16),
 
                   // 0. UI Theme Appearance Settings
                   _buildSectionCard(
@@ -1357,7 +1424,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               child: Row(
                                 children: [
                                   Expanded(
-                                    child: InkWell(
+                                    child: TvInkWell(
                                       borderRadius: BorderRadius.circular(6),
                                       onTap: () => state.selectVodSource(src),
                                       child: Padding(
@@ -1391,7 +1458,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   const SizedBox(width: 6),
                                   Tooltip(
                                     message: '单独测速「${src.displayName}」',
-                                    child: InkWell(
+                                    child: TvInkWell(
                                       borderRadius: BorderRadius.circular(4),
                                       onTap: isTestingSingle
                                           ? null
@@ -1493,6 +1560,293 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       ),
     );
+      },
+    );
+  }
+
+  Future<void> _handleManualUpdateCheck(AppUpdateService updater) async {
+    updater.proxyService = widget.appState.proxyService;
+    updater.isTvMode = widget.appState.tvMode;
+    if (updater.hasUpdate &&
+        (updater.status == AppUpdateStatus.updateAvailable ||
+            updater.status == AppUpdateStatus.readyToInstall ||
+            updater.status == AppUpdateStatus.downloading ||
+            updater.status == AppUpdateStatus.permissionRequired)) {
+      if (!mounted) return;
+      await showAppUpdateDialog(context, service: updater);
+      return;
+    }
+
+    final found = await updater.checkForUpdates(manual: true);
+    if (!mounted) return;
+    if (found != null) {
+      await showAppUpdateDialog(context, service: updater);
+    } else if (updater.status == AppUpdateStatus.upToDate) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(updater.statusMessage),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } else if (updater.status == AppUpdateStatus.error) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(updater.statusMessage),
+          backgroundColor: Colors.redAccent,
+        ),
+      );
+    }
+  }
+
+  Widget _buildAutoUpdateCard(AppState state) {
+    final updater = widget.updateService ?? AppUpdateService.instance;
+    return ListenableBuilder(
+      listenable: updater,
+      builder: (context, _) {
+        final platform = updater.resolveTargetPlatform();
+        final checking = updater.status == AppUpdateStatus.checking;
+        final downloading = updater.status == AppUpdateStatus.downloading ||
+            updater.status == AppUpdateStatus.verifying;
+        final hasNew = updater.hasUpdate;
+        final rel = updater.latestRelease;
+
+        final screenWidth = MediaQuery.sizeOf(context).width;
+        final isCompactMobile = !state.tvMode &&
+            (screenWidth < 680 || Platform.isAndroid || Platform.isIOS);
+        final currentVerDisplay =
+            isCompactMobile ? state.appShortVersion : state.appFullVersion;
+
+        return _buildSectionCard(
+          title: '软件自动更新与跨平台升级',
+          subtitle:
+              '自动检测 GitHub 最新发布包（${platform.displayName}），支持 SHA-256 安全校验、镜像加速与原位升级',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: hasNew
+                      ? VideoPlatformTheme.accent.withValues(alpha: 0.12)
+                      : VideoPlatformTheme.bgCard.withValues(alpha: 0.55),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: hasNew
+                        ? VideoPlatformTheme.accent.withValues(alpha: 0.55)
+                        : VideoPlatformTheme.borderSubtle,
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      alignment: WrapAlignment.spaceBetween,
+                      children: [
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              hasNew && rel != null
+                                  ? '发现可用更新：${rel.displayVersion}（当前 ${state.appShortVersion}）'
+                                  : '当前版本：$currentVerDisplay · 目标架构：${platform.displayName}',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                                color: hasNew
+                                    ? VideoPlatformTheme.accent
+                                    : VideoPlatformTheme.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              updater.statusMessage.isNotEmpty
+                                  ? updater.statusMessage
+                                  : '开启自动检查后，客户端启动时将自动静默检测新版本',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: updater.status == AppUpdateStatus.error
+                                    ? Colors.redAccent
+                                    : VideoPlatformTheme.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            ElevatedButton.icon(
+                              key: const ValueKey(
+                                'settings_card_check_update_btn',
+                              ),
+                              onPressed: checking
+                                  ? null
+                                  : () => updater.checkForUpdates(manual: true),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: VideoPlatformTheme.accent,
+                                foregroundColor: Colors.white,
+                              ),
+                              icon: Icon(
+                                checking
+                                    ? Icons.sync_rounded
+                                    : Icons.refresh_rounded,
+                                size: 16,
+                              ),
+                              label: Text(checking ? '正在检查...' : '立即检查更新'),
+                            ),
+                            if (hasNew)
+                              ElevatedButton.icon(
+                                key: const ValueKey(
+                                  'settings_card_open_update_dialog_btn',
+                                ),
+                                onPressed: () => showAppUpdateDialog(
+                                  context,
+                                  service: updater,
+                                ),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.green.shade600,
+                                  foregroundColor: Colors.white,
+                                ),
+                                icon: const Icon(
+                                  Icons.system_update_alt_rounded,
+                                  size: 16,
+                                ),
+                                label: Text(
+                                  updater.status ==
+                                          AppUpdateStatus.readyToInstall
+                                      ? '立即安装 ${rel?.displayVersion ?? ""}'
+                                      : '查看并升级 ${rel?.displayVersion ?? ""}',
+                                ),
+                              ),
+                            OutlinedButton.icon(
+                              onPressed: () => updater.openReleaseInBrowser(),
+                              icon: const Icon(
+                                Icons.open_in_new_rounded,
+                                size: 15,
+                              ),
+                              label: const Text('GitHub 发布页'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                    if (downloading) ...[
+                      const SizedBox(height: 10),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(4),
+                        child: LinearProgressIndicator(
+                          value: updater.totalBytes > 0
+                              ? updater.downloadProgress
+                              : null,
+                          minHeight: 5,
+                          backgroundColor: Colors.white.withValues(alpha: 0.12),
+                          valueColor: AlwaysStoppedAnimation<Color>(
+                            VideoPlatformTheme.accent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: Text(
+                  '启动时自动检查新版本',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: VideoPlatformTheme.textPrimary,
+                  ),
+                ),
+                subtitle: Text(
+                  '打开客户端后自动连接 GitHub 检测是否有新版本发布并弹出升级提示',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: VideoPlatformTheme.textMuted,
+                  ),
+                ),
+                value: updater.autoCheckEnabled,
+                activeColor: VideoPlatformTheme.accent,
+                onChanged: (v) => updater.setAutoCheckEnabled(v),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: Text(
+                  '发现新版本时自动后台下载安装包',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: VideoPlatformTheme.textPrimary,
+                  ),
+                ),
+                subtitle: Text(
+                  platform.supportsSilentInPlaceRestart
+                      ? '后台静默下载并完成 SHA-256 校验，点击升级即可一键原位替换并自动重启'
+                      : '后台自动下载对应架构安装包，下载完成后一键调起系统安装器',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: VideoPlatformTheme.textMuted,
+                  ),
+                ),
+                value: updater.autoDownloadEnabled,
+                activeColor: VideoPlatformTheme.accent,
+                onChanged: (v) => updater.setAutoDownloadEnabled(v),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: Text(
+                  '启用 GitHub 镜像加速与自动故障切换',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: VideoPlatformTheme.textPrimary,
+                  ),
+                ),
+                subtitle: Text(
+                  '直连或代理受阻时自动切换高速镜像下载，并强制校验 SHA256SUMS 防止篡改',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: VideoPlatformTheme.textMuted,
+                  ),
+                ),
+                value: updater.useMirrorAcceleration,
+                activeColor: VideoPlatformTheme.accent,
+                onChanged: (v) => updater.setUseMirrorAcceleration(v),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: Text(
+                  '接收预览版 / Beta 测试更新',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: VideoPlatformTheme.textPrimary,
+                  ),
+                ),
+                subtitle: Text(
+                  '开启后将同时检测 Pre-release 抢先体验版本（默认仅接收正式稳定版）',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: VideoPlatformTheme.textMuted,
+                  ),
+                ),
+                value: updater.includePrerelease,
+                activeColor: VideoPlatformTheme.accent,
+                onChanged: (v) => updater.setIncludePrerelease(v),
+              ),
+            ],
+          ),
+        );
       },
     );
   }

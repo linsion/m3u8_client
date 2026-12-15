@@ -10,6 +10,7 @@ import '../theme.dart';
 import '../widgets/source_picker_sheet.dart';
 import '../widgets/vod_poster_card.dart';
 import 'vod_detail_player_screen.dart';
+import '../widgets/tv_ink_well.dart';
 
 class VodHomeScreen extends StatefulWidget {
   final AppState appState;
@@ -370,7 +371,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
           ),
           if (!isCompactMobile && !state.tvMode && categories.length > 5) ...[
             const SizedBox(width: 6),
-            InkWell(
+            TvInkWell(
               borderRadius: BorderRadius.circular(14),
               onTap: () => _scrollCategoriesBy(-260),
               child: Padding(
@@ -382,7 +383,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                 ),
               ),
             ),
-            InkWell(
+            TvInkWell(
               borderRadius: BorderRadius.circular(14),
               onTap: () => _scrollCategoriesBy(260),
               child: Padding(
@@ -397,7 +398,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
           ],
           const SizedBox(width: 6),
           // "筛选/分类" pill button that toggles the floating category dropdown window
-          InkWell(
+          TvInkWell(
             borderRadius: BorderRadius.circular(16),
             onFocusChange: (_) {
               if (mounted) setState(() {});
@@ -488,7 +489,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
               message: state.aggregatedSearch
                   ? '当前：全网多站点聚合搜索（点击切换为单站搜索）'
                   : '当前：仅搜索当前站点（点击开启全网聚合搜索）',
-              child: InkWell(
+              child: TvInkWell(
                 borderRadius: BorderRadius.circular(5),
                 onFocusChange: (_) {
                   if (mounted) setState(() {});
@@ -912,7 +913,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                   ),
                 ),
               ),
-              InkWell(
+              TvInkWell(
                 borderRadius: const BorderRadius.vertical(
                   bottom: Radius.circular(14),
                 ),
@@ -959,7 +960,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
     required bool selected,
     required VoidCallback onTap,
   }) {
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(7),
       onFocusChange: (_) {
         if (mounted) setState(() {});
@@ -1021,7 +1022,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
     required VoidCallback onTap,
     IconData? icon,
   }) {
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(8),
       onFocusChange: (_) {
         if (mounted) setState(() {});
@@ -1124,7 +1125,8 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
     return Align(
       alignment: Alignment.center,
       widthFactor: 1.0,
-      child: InkWell(
+      child: TvInkWell(
+        showFocusOverlay: false,
         borderRadius: BorderRadius.circular(16),
         onFocusChange: (_) {
           if (mounted) setState(() {});
@@ -1168,7 +1170,9 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                   borderRadius: BorderRadius.circular(16),
                   border: isFocused
                       ? Border.all(
-                          color: isTv ? Colors.white : VideoPlatformTheme.accent,
+                          color: isTv
+                              ? VideoPlatformTheme.tvFocusBorderColor
+                              : VideoPlatformTheme.accent,
                           width: isTv ? 2.2 : 2.0,
                         )
                       : (selected && isTv
@@ -1310,7 +1314,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
     required bool selected,
     required VoidCallback onTap,
   }) {
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(14),
       onFocusChange: (_) {
         if (mounted) setState(() {});
@@ -1379,7 +1383,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
         scrollDirection: Axis.horizontal,
         child: Row(
           children: [
-            InkWell(
+            TvInkWell(
               onTap: () => state.navigateToDirectoryBreadcrumb(-1),
               child: Text(
                 '根目录',
@@ -1398,7 +1402,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                   color: VideoPlatformTheme.textMuted,
                 ),
               ),
-              InkWell(
+              TvInkWell(
                 onTap: () => state.navigateToDirectoryBreadcrumb(i),
                 child: Text(
                   state.directoryBreadcrumbs[i].title,
@@ -1656,7 +1660,8 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                             const Spacer(),
                             Row(
                               children: [
-                                InkWell(
+                                TvInkWell(
+                                  showFocusOverlay: false,
                                   autofocus: _tvFocusedHeroItem == null,
                                   borderRadius: BorderRadius.circular(22),
                                   onFocusChange: (_) {
@@ -1682,7 +1687,8 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                                                 BorderRadius.circular(22),
                                             border: isFocused
                                                 ? Border.all(
-                                                    color: Colors.white,
+                                                    color: VideoPlatformTheme
+                                                        .tvFocusBorderColor,
                                                     width: 2.4,
                                                   )
                                                 : null,
@@ -1724,7 +1730,8 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                                   ),
                                 ),
                                 const SizedBox(width: 12),
-                                InkWell(
+                                TvInkWell(
+                                  showFocusOverlay: false,
                                   borderRadius: BorderRadius.circular(22),
                                   onFocusChange: (_) {
                                     if (mounted) setState(() {});
@@ -1761,7 +1768,8 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                                                 BorderRadius.circular(22),
                                             border: Border.all(
                                               color: isFocused
-                                                  ? Colors.white
+                                                  ? VideoPlatformTheme
+                                                      .tvFocusBorderColor
                                                   : Colors.white
                                                       .withValues(alpha: 0.18),
                                               width: isFocused ? 2.2 : 1.0,
@@ -2201,7 +2209,8 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                       ? '看到 ${mins.toString().padLeft(2, "0")}:${secs.toString().padLeft(2, "0")}'
                       : '继续观看';
 
-                  return InkWell(
+                  return TvInkWell(
+                    showFocusOverlay: false,
                     borderRadius: BorderRadius.circular(10),
                     onFocusChange: (_) {
                       if (mounted) setState(() {});
@@ -2231,7 +2240,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                               borderRadius: BorderRadius.circular(10),
                               border: Border.all(
                                 color: isFocused
-                                    ? Colors.white
+                                    ? VideoPlatformTheme.tvFocusBorderColor
                                     : Colors.white.withValues(alpha: 0.08),
                                 width: isFocused ? 2.4 : 1.0,
                               ),

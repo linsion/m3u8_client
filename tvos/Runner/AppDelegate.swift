@@ -338,6 +338,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     let handleMenuBack: () -> Void = { [weak self, weak hosting] in
       Task { @MainActor in
         guard let self = self else { return }
+        if self.appState.showAppUpdateModal {
+          self.appState.showAppUpdateModal = false
+          return
+        }
         if self.appState.showLanQuickInputModal {
           self.appState.showLanQuickInputModal = false
           return
@@ -602,6 +606,18 @@ struct TvRootView: View {
         )
         .environmentObject(appState)
         .zIndex(95)
+      }
+
+      // Apple TV Auto-Update & Release Modal Overlay
+      if appState.showAppUpdateModal, let release = appState.availableAppUpdate {
+        TvAppUpdateModalView(
+          release: release,
+          onClose: {
+            appState.showAppUpdateModal = false
+          }
+        )
+        .environmentObject(appState)
+        .zIndex(96)
       }
 
       // Floating Apple-style Toast Capsule
@@ -13121,6 +13137,106 @@ struct TvSettingsSectionView: View {
           .stroke(Color.white.opacity(0.14), lineWidth: 1)
       )
 
+      // Auto-Update & tvOS Self-Upgrade Center Card
+      VStack(alignment: .leading, spacing: 18) {
+        HStack {
+          Label("软件自动更新与 tvOS 客户端升级", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+            .font(.system(size: 20, weight: .bold))
+            .foregroundColor(.white)
+          Spacer()
+          if let rel = appState.availableAppUpdate {
+            Text("发现新版本 \(rel.displayVersion)")
+              .font(.system(size: 14, weight: .bold, design: .monospaced))
+              .foregroundColor(.black)
+              .padding(.horizontal, 12)
+              .padding(.vertical, 5)
+              .background(Color.green)
+              .clipShape(Capsule())
+          } else {
+            Text("当前 \(appState.appShortVersion)")
+              .font(.system(size: 14, weight: .semibold, design: .monospaced))
+              .foregroundColor(theme.accentHover)
+              .padding(.horizontal, 12)
+              .padding(.vertical, 5)
+              .background(Color.white.opacity(0.08))
+              .clipShape(Capsule())
+          }
+        }
+
+        Text(appState.appUpdateStatusText)
+          .font(.system(size: 15, weight: .medium))
+          .foregroundColor(.white.opacity(0.82))
+
+        if appState.isDownloadingAppUpdate {
+          ProgressView(value: appState.appUpdateDownloadProgress)
+            .tint(theme.accentHover)
+        }
+
+        HStack(spacing: 16) {
+          Button {
+            Task {
+              await appState.checkForAppUpdates(manual: true)
+            }
+          } label: {
+            Label(
+              appState.isCheckingAppUpdate ? "正在检查..." : "立即检查新版本",
+              systemImage: "arrow.clockwise.circle.fill"
+            )
+          }
+          .buttonStyle(TvApplePillButtonStyle(isPrimary: true))
+          .disabled(appState.isCheckingAppUpdate)
+
+          if let rel = appState.availableAppUpdate {
+            Button {
+              appState.showAppUpdateModal = true
+            } label: {
+              Label("升级 \(rel.displayVersion)", systemImage: "sparkles")
+            }
+            .buttonStyle(TvApplePillButtonStyle(isPrimary: true))
+          }
+
+          Button {
+            appState.autoCheckUpdatesEnabled.toggle()
+            appState.showToast(
+              appState.autoCheckUpdatesEnabled
+                ? "✅ 已开启启动时自动检查新版本"
+                : "⏸️ 已关闭启动时自动检查新版本"
+            )
+          } label: {
+            Label(
+              "启动自动检查：\(appState.autoCheckUpdatesEnabled ? "开启" : "关闭")",
+              systemImage: appState.autoCheckUpdatesEnabled ? "checkmark.circle.fill" : "circle"
+            )
+          }
+          .buttonStyle(TvApplePillButtonStyle(isPrimary: false))
+
+          Button {
+            appState.updateUseMirrorAcceleration.toggle()
+            appState.showToast(
+              appState.updateUseMirrorAcceleration
+                ? "⚡ 已启用 GitHub 镜像加速与 SHA-256 校验"
+                : "🌐 已切换为仅 GitHub 官方源直连/代理"
+            )
+          } label: {
+            Label(
+              "镜像加速：\(appState.updateUseMirrorAcceleration ? "开启" : "关闭")",
+              systemImage: "bolt.horizontal.circle.fill"
+            )
+          }
+          .buttonStyle(TvApplePillButtonStyle(isPrimary: false))
+        }
+      }
+      .padding(28)
+      .background(.ultraThinMaterial)
+      .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 26, style: .continuous)
+          .stroke(
+            appState.availableAppUpdate != nil ? Color.green.opacity(0.55) : Color.white.opacity(0.14),
+            lineWidth: 1.2
+          )
+      )
+
       // Runtime & Diagnostics Card
       VStack(alignment: .leading, spacing: 16) {
         Label("Apple TV 运行环境与本地加速服务状态", systemImage: "appletv.fill")
@@ -13186,6 +13302,143 @@ struct TvSettingsSectionView: View {
           .stroke(Color.white.opacity(0.14), lineWidth: 1)
       )
     }
+  }
+}
+
+struct TvAppUpdateModalView: View {
+  @EnvironmentObject var appState: TvAppState
+  let release: TvAppReleaseInfo
+  let onClose: () -> Void
+
+  var body: some View {
+    let theme = appState.activeTheme
+    let qrUrl = appState.preferredTvosIpaInstallUrl(for: release)
+
+    ZStack {
+      Color.black.opacity(0.80)
+        .ignoresSafeArea()
+
+      HStack(spacing: 38) {
+        VStack(spacing: 14) {
+          TvQRCodeImageView(content: qrUrl, size: 240)
+            .shadow(color: .black.opacity(0.5), radius: 18, y: 8)
+
+          Text("扫码获取 tvOS 安装包 (.ipa)")
+            .font(.system(size: 15, weight: .bold))
+            .foregroundColor(theme.accentHover)
+
+          Text("\(release.ipaAssetName)\n\(release.formattedSize)")
+            .font(.system(size: 12, design: .monospaced))
+            .foregroundColor(.white.opacity(0.68))
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 260)
+        }
+
+        VStack(alignment: .leading, spacing: 16) {
+          HStack(spacing: 12) {
+            Image(systemName: "arrow.down.app.fill")
+              .font(.system(size: 30, weight: .bold))
+              .foregroundColor(theme.accentHover)
+            Text("发现新版本 \(release.displayVersion)")
+              .font(.system(size: 30, weight: .bold, design: .rounded))
+              .foregroundColor(.white)
+            if !release.publishedDateText.isEmpty {
+              Text(release.publishedDateText)
+                .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                .foregroundColor(.white.opacity(0.75))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.white.opacity(0.10))
+                .clipShape(Capsule())
+            }
+          }
+
+          Text("当前版本 \(appState.appShortVersion) → 最新版本 \(release.displayVersion) · 支持 TrollStore tvOS 一键升级 / Sideloadly 无线覆盖安装")
+            .font(.system(size: 15, weight: .medium))
+            .foregroundColor(.white.opacity(0.78))
+
+          ScrollView {
+            Text(release.releaseNotes)
+              .font(.system(size: 15))
+              .foregroundColor(.white.opacity(0.88))
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(16)
+          }
+          .frame(maxHeight: 230)
+          .background(Color.white.opacity(0.07))
+          .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+          VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+              Text(appState.appUpdateStatusText)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(theme.accentHover)
+              if appState.downloadedUpdateSha256Verified {
+                Label("SHA-256 已校验", systemImage: "checkmark.shield.fill")
+                  .font(.system(size: 13, weight: .bold))
+                  .foregroundColor(.green)
+              }
+            }
+            if appState.isDownloadingAppUpdate {
+              ProgressView(value: appState.appUpdateDownloadProgress)
+                .tint(theme.accentHover)
+            }
+          }
+
+          HStack(spacing: 14) {
+            Button {
+              appState.launchTrollStoreTvInstall()
+            } label: {
+              Label("TrollStore 一键升级", systemImage: "bolt.fill")
+            }
+            .buttonStyle(TvApplePillButtonStyle(isPrimary: true))
+
+            if appState.isDownloadingAppUpdate {
+              Button {
+                appState.cancelUpdateIpaDownload()
+              } label: {
+                Label("取消下载", systemImage: "xmark.octagon.fill")
+              }
+              .buttonStyle(TvApplePillButtonStyle(isPrimary: false))
+            } else {
+              Button {
+                appState.downloadAvailableUpdateIpa()
+              } label: {
+                Label(
+                  appState.downloadedUpdateIpaPath != nil ? "已缓存 IPA (重新校验)" : "下载 IPA 到本机",
+                  systemImage: "arrow.down.circle.fill"
+                )
+              }
+              .buttonStyle(TvApplePillButtonStyle(isPrimary: false))
+            }
+
+            Button {
+              appState.skipAvailableUpdateVersion()
+            } label: {
+              Label("跳过此版本", systemImage: "forward.end.fill")
+            }
+            .buttonStyle(TvApplePillButtonStyle(isPrimary: false))
+
+            Button {
+              onClose()
+            } label: {
+              Label("稍后提醒", systemImage: "xmark.circle.fill")
+            }
+            .buttonStyle(TvApplePillButtonStyle(isPrimary: false))
+          }
+        }
+        .frame(maxWidth: 920, alignment: .leading)
+      }
+      .padding(40)
+      .background(.ultraThinMaterial)
+      .clipShape(RoundedRectangle(cornerRadius: 32, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 32, style: .continuous)
+          .stroke(Color.white.opacity(0.22), lineWidth: 1.2)
+      )
+      .shadow(color: .black.opacity(0.6), radius: 32, y: 14)
+    }
+    .focusSection()
   }
 }
 

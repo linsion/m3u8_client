@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../services/proxy_routing_service.dart';
 import '../theme.dart';
+import 'tv_ink_well.dart';
 
 /// Shared real-time speed tracker so [GlobalFloatingSpeedBadge] across all screens
 /// reflects both [LocalProxyTunnelBridge] downstream traffic and any active [Player].
@@ -1217,7 +1218,7 @@ class _PlayerVolumeControlState extends State<PlayerVolumeControl> {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            InkWell(
+            TvInkWell(
               borderRadius: BorderRadius.circular(10),
               onTap: _toggleMute,
               child: Padding(

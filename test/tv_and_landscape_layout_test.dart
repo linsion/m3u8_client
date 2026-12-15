@@ -443,4 +443,187 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500));
     },
   );
+
+  testWidgets(
+    'TV mode displays persistent gold focus highlight on Music Queue list across playback ticks and defers IME popup on TextField focus until Confirm/OK is pressed',
+    (tester) async {
+      const tvViewport = Size(960, 540);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = tvViewport;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final tracks = _buildSampleTracks(8);
+      SharedPreferences.setMockInitialValues({
+        'm3u8_tv_mode_v2': true,
+        'm3u8_default_music_queue_v1': jsonEncode(
+          tracks.map((t) => t.toJson()).toList(),
+        ),
+      });
+
+      final appState = AppState(customApi: _StubApiClient());
+      await appState.proxyService.initialize();
+      await appState.setTvMode(true);
+      await appState.updateServerConfig(
+        const ServerConfig(
+          baseUrl: 'https://127.0.0.1:59999',
+          authMode: AuthMode.none,
+        ),
+      );
+      await appState.telegramNotifications.setSystemNotificationsEnabled(false);
+      await appState.telegramNotifications.setSoundEnabled(false);
+      await appState.telegramNotifications.setInAppNotificationsEnabled(false);
+      addTearDown(appState.dispose);
+
+      final musicCtrl = CloudMusicController(appState: appState);
+      musicCtrl.customPlayUrlForTesting = (_, __, ___) async {};
+      addTearDown(() async {
+        TvImeGate.lock();
+        musicCtrl.customPlayUrlForTesting = null;
+        await musicCtrl.stopAndClose(clearPersistedQueue: true);
+      });
+
+      await tester.pumpWidget(M3u8VideoClientApp(appState: appState));
+      await tester.pump(const Duration(milliseconds: 250));
+
+      await tester.runAsync(
+        () => musicCtrl.playSearchResults(
+          tracks: tracks,
+          startIndex: 0,
+          shuffle: false,
+        ),
+      );
+      appState.selectTab(9); // Switch to 流光音乐 (Music Hall)
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // 1. Focus the Music Queue search TextField ('在队列中搜歌...'):
+      //    IME MUST NOT pop up automatically when focus lands on it!
+      final searchFieldFinder = find.byType(TextField).first;
+      expect(searchFieldFinder, findsOneWidget);
+      final searchEditable = tester.state<EditableTextState>(
+        find.descendant(
+          of: searchFieldFinder,
+          matching: find.byType(EditableText),
+        ),
+      );
+      searchEditable.widget.focusNode.requestFocus();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(searchEditable.widget.focusNode.hasPrimaryFocus, isTrue);
+      expect(
+        TvImeGate.shouldBlockImeShow(),
+        isTrue,
+        reason: 'TvImeGate must block auto IME popup when TextField merely receives focus',
+      );
+      expect(
+        tester.testTextInput.isVisible,
+        isFalse,
+        reason: 'Soft keyboard must NOT pop up immediately when TextField gains focus on TV',
+      );
+      expect(find.text('按【确定/OK】键弹出输入法'), findsOneWidget);
+      expect(find.text('手机扫码快捷输入'), findsNothing);
+
+      // 2. Pressing D-Pad Down from the unactivated TextField moves focus straight into
+      //    the Music Queue track list WITHOUT getting trapped inside EditableText!
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump(const Duration(milliseconds: 140));
+      expect(searchEditable.widget.focusNode.hasPrimaryFocus, isFalse);
+
+      // Helper to inspect whether track row [i] renders the gold TV focus border (0xFFFFE066)
+      bool hasGoldFocusHighlightOnSong(int zeroBasedIdx) {
+        final cardFinder = find.byKey(
+          ValueKey('music_q_track_${zeroBasedIdx}_${tracks[zeroBasedIdx].path}'),
+        );
+        if (cardFinder.evaluate().isEmpty) return false;
+        final containers = tester.widgetList<Container>(
+          find.descendant(
+            of: cardFinder,
+            matching: find.byType(Container),
+          ),
+        );
+        for (final c in containers) {
+          final fg = c.foregroundDecoration;
+          if (fg is BoxDecoration && fg.border is Border) {
+            final border = fg.border as Border;
+            if (border.top.color == const Color(0xFFFFE066) &&
+                border.top.width >= 2.0) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+
+      // Focus Song #1 explicitly via D-Pad navigation into the track InkWell
+      final song1InkWell = find
+          .descendant(
+            of: find.byKey(ValueKey('music_q_track_0_${tracks[0].path}')),
+            matching: find.byType(InkWell),
+          )
+          .first;
+      final song1FocusNode = tester.widget<InkWell>(song1InkWell).focusNode!;
+      song1FocusNode.requestFocus();
+      await tester.pump(const Duration(milliseconds: 140));
+
+      expect(
+        hasGoldFocusHighlightOnSong(0),
+        isTrue,
+        reason: 'Focused music list row #1 must display bright gold TV highlight border',
+      );
+
+      // Simulate multiple live playback position/lyrics notifyListeners() rebuilds!
+      // Previously, parent rebuilds wiped local `bool isRowFocused = false;` back to false!
+      for (int tick = 0; tick < 5; tick++) {
+        // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+        musicCtrl.notifyListeners();
+        await tester.pump(const Duration(milliseconds: 60));
+      }
+      expect(
+        hasGoldFocusHighlightOnSong(0),
+        isTrue,
+        reason: 'Music list row #1 focus highlight must persist across live playback ticks',
+      );
+
+      // Step D-Pad Down to Song #2 -> gold highlight transfers cleanly from Song #1 to Song #2!
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump(const Duration(milliseconds: 140));
+      expect(hasGoldFocusHighlightOnSong(0), isFalse);
+      expect(
+        hasGoldFocusHighlightOnSong(1),
+        isTrue,
+        reason: 'Stepping D-Pad Down must highlight Song #2 with bright gold TV border',
+      );
+
+      // 3. Re-focus the TextField and verify pressing Confirm/OK (LogicalKeyboardKey.select)
+      //    unlocks TvImeGate and pops up the soft keyboard!
+      searchEditable.widget.focusNode.requestFocus();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(TvImeGate.shouldBlockImeShow(), isTrue);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(
+        TvImeGate.shouldBlockImeShow(),
+        isFalse,
+        reason: 'Pressing Confirm/OK on focused TextField must unlock TvImeGate',
+      );
+      expect(
+        tester.testTextInput.isVisible,
+        isTrue,
+        reason: 'Pressing Confirm/OK on focused TextField must open the soft keyboard',
+      );
+
+      // Pressing Escape/Back closes the soft keyboard and relocks TvImeGate without losing focus
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(TvImeGate.shouldBlockImeShow(), isTrue);
+      expect(tester.testTextInput.isVisible, isFalse);
+
+      await musicCtrl.stopAndClose(clearPersistedQueue: true);
+      await tester.pump(const Duration(milliseconds: 500));
+    },
+  );
 }

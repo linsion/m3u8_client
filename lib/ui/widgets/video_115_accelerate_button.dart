@@ -205,22 +205,26 @@ class _Video115AccelerateButtonState extends State<Video115AccelerateButton> {
 
         if (active) {
           bgColor = const Color(0xFF10B981).withValues(
-            alpha: useDarkSurface ? (_isFocused ? 0.36 : 0.28) : (_isFocused ? 0.22 : 0.14),
+            alpha: useDarkSurface
+                ? (_isFocused ? 0.38 : 0.28)
+                : (_isFocused ? 0.24 : 0.14),
           );
-          borderColor = _isFocused
-              ? (useDarkSurface ? Colors.white : const Color(0xFF047857))
-              : (useDarkSurface
-                  ? const Color(0xFF34D399)
-                  : const Color(0xFF059669));
+          borderColor = useDarkSurface
+              ? const Color(0xFF34D399)
+              : const Color(0xFF059669);
           fgColor = useDarkSurface
               ? const Color(0xFF6EE7B7)
               : const Color(0xFF047857);
           iconColor = fgColor;
         } else if (_isFocused) {
-          bgColor = VideoPlatformTheme.accent;
-          borderColor = isDarkTheme ? Colors.white : VideoPlatformTheme.textPrimary;
+          bgColor = Color.lerp(
+            useDarkSurface ? const Color(0xFF172030) : VideoPlatformTheme.bgCard,
+            VideoPlatformTheme.accent,
+            0.55,
+          )!;
+          borderColor = VideoPlatformTheme.tvFocusBorderColor;
           fgColor = Colors.white;
-          iconColor = Colors.white;
+          iconColor = VideoPlatformTheme.tvFocusBorderColor;
         } else if (running) {
           bgColor = widget.overlayStyle
               ? const Color(0xCC0F172A)
@@ -253,7 +257,28 @@ class _Video115AccelerateButtonState extends State<Video115AccelerateButton> {
           focusNode: widget.focusNode,
           onFocusChange: (f) {
             if (mounted) setState(() => _isFocused = f);
-            if (f) widget.onInteraction?.call();
+            if (f) {
+              widget.onInteraction?.call();
+              if (VideoPlatformTheme.isTvMode) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (!mounted || !_isFocused) return;
+                  try {
+                    Scrollable.ensureVisible(
+                      context,
+                      alignmentPolicy:
+                          ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+                      duration: const Duration(milliseconds: 110),
+                    );
+                    Scrollable.ensureVisible(
+                      context,
+                      alignmentPolicy:
+                          ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+                      duration: const Duration(milliseconds: 110),
+                    );
+                  } catch (_) {}
+                });
+              }
+            }
           },
           onKeyEvent: (node, event) {
             if (event is! KeyDownEvent) return KeyEventResult.ignored;
@@ -297,6 +322,7 @@ class _Video115AccelerateButtonState extends State<Video115AccelerateButton> {
             child: Material(
               color: Colors.transparent,
               child: InkWell(
+                canRequestFocus: false,
                 borderRadius: BorderRadius.circular(18),
                 onTap: _handleTap,
                 child: AnimatedContainer(
@@ -310,9 +336,28 @@ class _Video115AccelerateButtonState extends State<Video115AccelerateButton> {
                     borderRadius: BorderRadius.circular(18),
                     border: Border.all(
                       color: borderColor,
-                      width: _isFocused ? 1.8 : 1.0,
+                      width: 1.0,
                     ),
+                    boxShadow: _isFocused
+                        ? [
+                            BoxShadow(
+                              color: VideoPlatformTheme.tvFocusBorderColor
+                                  .withValues(alpha: 0.40),
+                              blurRadius: 10,
+                              spreadRadius: 0.5,
+                            ),
+                          ]
+                        : null,
                   ),
+                  foregroundDecoration: _isFocused
+                      ? BoxDecoration(
+                          borderRadius: BorderRadius.circular(18),
+                          border: Border.all(
+                            color: VideoPlatformTheme.tvFocusBorderColor,
+                            width: 2.2,
+                          ),
+                        )
+                      : null,
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [

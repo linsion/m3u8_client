@@ -213,6 +213,25 @@ class _VideoProxyNodeSelectorState extends State<VideoProxyNodeSelector> {
           onFocusChange: (focused) {
             if (focused) {
               widget.onInteraction?.call();
+              if (VideoPlatformTheme.isTvMode) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (!mounted || !_isFocused) return;
+                  try {
+                    Scrollable.ensureVisible(
+                      context,
+                      alignmentPolicy:
+                          ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+                      duration: const Duration(milliseconds: 110),
+                    );
+                    Scrollable.ensureVisible(
+                      context,
+                      alignmentPolicy:
+                          ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+                      duration: const Duration(milliseconds: 110),
+                    );
+                  } catch (_) {}
+                });
+              }
             }
             if (mounted && _isFocused != focused) {
               setState(() => _isFocused = focused);
@@ -494,33 +513,47 @@ class _VideoProxyNodeSelectorState extends State<VideoProxyNodeSelector> {
                   ),
                   decoration: BoxDecoration(
                     color: isFocused
-                        ? VideoPlatformTheme.accent
+                        ? Color.lerp(
+                            const Color(0xFF172030),
+                            VideoPlatformTheme.accent,
+                            0.55,
+                          )!
                         : (overlayStyle
                             ? const Color(0xBB090E14)
                             : VideoPlatformTheme.bgCard),
                     borderRadius: BorderRadius.circular(compact ? 10 : 18),
                     border: Border.all(
                       color: isFocused
-                          ? Colors.white
+                          ? VideoPlatformTheme.tvFocusBorderColor
                           : (isDirect
                               ? (overlayStyle
                                   ? Colors.white.withValues(alpha: 0.25)
                                   : VideoPlatformTheme.borderSubtle)
                               : const Color(0xFF34D399)
                                   .withValues(alpha: 0.65)),
-                      width: isFocused ? 2.2 : 1.0,
+                      width: 1.0,
                     ),
                     boxShadow: isFocused
                         ? [
                             BoxShadow(
-                              color: VideoPlatformTheme.accent
-                                  .withValues(alpha: 0.65),
+                              color: VideoPlatformTheme.tvFocusBorderColor
+                                  .withValues(alpha: 0.42),
                               blurRadius: 10,
-                              spreadRadius: 1,
+                              spreadRadius: 0.5,
                             ),
                           ]
                         : null,
                   ),
+                  foregroundDecoration: isFocused
+                      ? BoxDecoration(
+                          borderRadius:
+                              BorderRadius.circular(compact ? 10 : 18),
+                          border: Border.all(
+                            color: VideoPlatformTheme.tvFocusBorderColor,
+                            width: 2.2,
+                          ),
+                        )
+                      : null,
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [

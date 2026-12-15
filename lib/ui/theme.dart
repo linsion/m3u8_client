@@ -204,12 +204,37 @@ class VideoPlatformTheme {
   static Color get textSecondary => _currentPalette.textSecondary;
   static Color get textMuted => _currentPalette.textMuted;
 
+  /// High-contrast TV D-Pad focus highlight border color (`#FFE066` bright gold).
+  static const Color tvFocusBorderColor = Color(0xFFFFE066);
+
+  /// Tracks whether the active MaterialApp theme was built in TV Leanback mode.
+  static bool isTvMode = false;
+
+  /// Resolves a custom [BorderSide] when unfocused while preserving a prominent
+  /// `#FFE066` gold focus ring when focused via TV remote or keyboard.
+  static WidgetStateProperty<BorderSide?> focusableBorderSide(
+    BorderSide? unfocused, {
+    Color? focusColor,
+    double? focusWidth,
+  }) {
+    return WidgetStateProperty.resolveWith((states) {
+      if (states.contains(WidgetState.focused)) {
+        return BorderSide(
+          color: focusColor ?? (isTvMode ? tvFocusBorderColor : accent),
+          width: focusWidth ?? (isTvMode ? 2.2 : 1.5),
+        );
+      }
+      return unfocused;
+    });
+  }
+
   static ThemeData buildDarkTheme() => buildTheme(_currentPalette.id);
 
-  static ThemeData buildTheme([String? themeId]) {
+  static ThemeData buildTheme([String? themeId, bool tvMode = false]) {
     if (themeId != null) {
       _currentPalette = paletteById(themeId);
     }
+    isTvMode = tvMode;
     final p = _currentPalette;
     final isLight = p.brightness == Brightness.light;
     final colorScheme = isLight
@@ -242,7 +267,9 @@ class VideoPlatformTheme {
       scaffoldBackgroundColor: p.bgPrimary,
       colorScheme: colorScheme,
       dividerColor: p.borderSubtle,
-      focusColor: p.accent.withValues(alpha: 0.36),
+      focusColor: tvMode
+          ? const Color(0x38FFE066)
+          : p.accent.withValues(alpha: 0.36),
       splashFactory: NoSplash.splashFactory,
       highlightColor: Colors.transparent,
       pageTransitionsTheme: const PageTransitionsTheme(
@@ -301,7 +328,10 @@ class VideoPlatformTheme {
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(6),
-          borderSide: BorderSide(color: p.accent, width: 1.2),
+          borderSide: BorderSide(
+            color: tvMode ? const Color(0xFFFFE066) : p.accent,
+            width: tvMode ? 2.2 : 1.2,
+          ),
         ),
       ),
       filledButtonTheme: FilledButtonThemeData(
@@ -313,8 +343,12 @@ class VideoPlatformTheme {
             if (states.contains(WidgetState.disabled)) {
               return p.bgHover;
             }
-            if (states.contains(WidgetState.focused) ||
-                states.contains(WidgetState.hovered)) {
+            if (states.contains(WidgetState.focused)) {
+              return tvMode
+                  ? Color.lerp(p.accentHover, const Color(0xFF1F2937), 0.16)!
+                  : p.accentHover;
+            }
+            if (states.contains(WidgetState.hovered)) {
               return p.accentHover;
             }
             return p.accent;
@@ -327,10 +361,67 @@ class VideoPlatformTheme {
           ),
           side: WidgetStateProperty.resolveWith((states) {
             if (states.contains(WidgetState.focused)) {
-              return const BorderSide(color: Colors.white, width: 1.2);
+              return BorderSide(
+                color: tvMode ? tvFocusBorderColor : Colors.white,
+                width: tvMode ? 2.2 : 1.5,
+              );
             }
-            return const BorderSide(color: Colors.transparent, width: 1.2);
+            return BorderSide(
+              color: Colors.transparent,
+              width: tvMode ? 2.2 : 1.2,
+            );
           }),
+          shape: WidgetStateProperty.all(
+            RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(6),
+            ),
+          ),
+          textStyle: WidgetStateProperty.all(
+            const TextStyle(
+              fontSize: 12.5,
+              height: 1.2,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ),
+      elevatedButtonTheme: ElevatedButtonThemeData(
+        style: ButtonStyle(
+          visualDensity: VisualDensity.compact,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          minimumSize: WidgetStateProperty.all(const Size(44, 34)),
+          backgroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.disabled)) {
+              return p.bgHover;
+            }
+            if (states.contains(WidgetState.focused)) {
+              return p.accent.withValues(alpha: tvMode ? 0.42 : 0.34);
+            }
+            if (states.contains(WidgetState.hovered)) {
+              return p.bgHover;
+            }
+            return p.bgCard;
+          }),
+          foregroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return Colors.white;
+            }
+            return p.textPrimary;
+          }),
+          elevation: WidgetStateProperty.all(0),
+          shadowColor: WidgetStateProperty.all(Colors.transparent),
+          side: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return BorderSide(
+                color: tvMode ? tvFocusBorderColor : Colors.white,
+                width: tvMode ? 2.2 : 1.5,
+              );
+            }
+            return BorderSide(color: p.borderStrong, width: 1.2);
+          }),
+          padding: WidgetStateProperty.all(
+            const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          ),
           shape: WidgetStateProperty.all(
             RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(6),
@@ -352,7 +443,7 @@ class VideoPlatformTheme {
           minimumSize: WidgetStateProperty.all(const Size(44, 34)),
           backgroundColor: WidgetStateProperty.resolveWith((states) {
             if (states.contains(WidgetState.focused)) {
-              return p.accent.withValues(alpha: 0.34);
+              return p.accent.withValues(alpha: tvMode ? 0.40 : 0.34);
             }
             if (states.contains(WidgetState.hovered)) {
               return p.bgHover;
@@ -369,7 +460,10 @@ class VideoPlatformTheme {
           shadowColor: WidgetStateProperty.all(Colors.transparent),
           side: WidgetStateProperty.resolveWith((states) {
             if (states.contains(WidgetState.focused)) {
-              return const BorderSide(color: Colors.white, width: 1.2);
+              return BorderSide(
+                color: tvMode ? tvFocusBorderColor : Colors.white,
+                width: tvMode ? 2.2 : 1.5,
+              );
             }
             return BorderSide(color: p.borderStrong, width: 1.2);
           }),
@@ -397,7 +491,7 @@ class VideoPlatformTheme {
           minimumSize: WidgetStateProperty.all(const Size(40, 32)),
           backgroundColor: WidgetStateProperty.resolveWith((states) {
             if (states.contains(WidgetState.focused)) {
-              return p.accent.withValues(alpha: 0.34);
+              return p.accent.withValues(alpha: tvMode ? 0.40 : 0.34);
             }
             if (states.contains(WidgetState.hovered)) {
               return p.bgHover;
@@ -412,7 +506,10 @@ class VideoPlatformTheme {
           }),
           side: WidgetStateProperty.resolveWith((states) {
             if (states.contains(WidgetState.focused)) {
-              return const BorderSide(color: Colors.white, width: 1.2);
+              return BorderSide(
+                color: tvMode ? tvFocusBorderColor : Colors.white,
+                width: tvMode ? 2.2 : 1.5,
+              );
             }
             return const BorderSide(color: Colors.transparent, width: 1.2);
           }),
@@ -442,8 +539,8 @@ class VideoPlatformTheme {
         color: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.focused)) {
             return states.contains(WidgetState.selected)
-                ? p.accentHover
-                : p.accent.withValues(alpha: 0.36);
+                ? Color.lerp(p.accentHover, const Color(0xFF1F2937), 0.16)!
+                : p.accent.withValues(alpha: tvMode ? 0.42 : 0.36);
           }
           if (states.contains(WidgetState.selected)) {
             return p.accent;
@@ -452,7 +549,10 @@ class VideoPlatformTheme {
         }),
         side: WidgetStateBorderSide.resolveWith((states) {
           if (states.contains(WidgetState.focused)) {
-            return const BorderSide(color: Color(0xFFFFE066), width: 1.2);
+            return BorderSide(
+              color: tvFocusBorderColor,
+              width: tvMode ? 2.2 : 1.5,
+            );
           }
           if (states.contains(WidgetState.selected)) {
             return BorderSide(color: p.accent, width: 1.2);
@@ -478,11 +578,27 @@ class VideoPlatformTheme {
           borderRadius: BorderRadius.circular(8),
         ),
       ),
+      switchTheme: SwitchThemeData(
+        overlayColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.focused)) {
+            return const Color(0x55FFE066);
+          }
+          return null;
+        }),
+      ),
+      checkboxTheme: CheckboxThemeData(
+        overlayColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.focused)) {
+            return const Color(0x55FFE066);
+          }
+          return null;
+        }),
+      ),
       iconButtonTheme: IconButtonThemeData(
         style: ButtonStyle(
           backgroundColor: WidgetStateProperty.resolveWith((states) {
             if (states.contains(WidgetState.focused)) {
-              return p.accent.withValues(alpha: 0.38);
+              return p.accent.withValues(alpha: tvMode ? 0.44 : 0.38);
             }
             if (states.contains(WidgetState.hovered)) {
               return p.bgHover;
@@ -497,7 +613,10 @@ class VideoPlatformTheme {
           }),
           side: WidgetStateProperty.resolveWith((states) {
             if (states.contains(WidgetState.focused)) {
-              return const BorderSide(color: Colors.white, width: 1.2);
+              return BorderSide(
+                color: tvMode ? tvFocusBorderColor : Colors.white,
+                width: tvMode ? 2.2 : 1.5,
+              );
             }
             return const BorderSide(color: Colors.transparent, width: 1.2);
           }),
@@ -517,6 +636,27 @@ class VideoPlatformTheme {
           side: BorderSide(color: p.borderStrong),
         ),
       ),
+    );
+  }
+}
+
+extension TvFocusableButtonStyleExt on ButtonStyle {
+  /// Preserves this [ButtonStyle]'s unfocused [side] while guaranteeing a
+  /// high-contrast `#FFE066` gold focus border when focused via TV remote or keyboard.
+  ButtonStyle withTvFocusBorder() {
+    final baseSide = side;
+    return copyWith(
+      side: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.focused)) {
+          return BorderSide(
+            color: VideoPlatformTheme.isTvMode
+                ? VideoPlatformTheme.tvFocusBorderColor
+                : VideoPlatformTheme.accent,
+            width: VideoPlatformTheme.isTvMode ? 2.2 : 1.5,
+          );
+        }
+        return baseSide?.resolve(states);
+      }),
     );
   }
 }

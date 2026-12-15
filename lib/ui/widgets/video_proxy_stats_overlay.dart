@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import '../../services/proxy_routing_service.dart';
 import '../theme.dart';
+import 'tv_ink_well.dart';
 
 /// Toggle button placed in video player control bars to show or hide
 /// the real-time proxy IP & inbound/outbound traffic statistics detail window.
@@ -63,6 +64,25 @@ class _VideoProxyStatsButtonState extends State<VideoProxyStatsButton> {
       onFocusChange: (focused) {
         if (focused) {
           widget.onInteraction?.call();
+          if (VideoPlatformTheme.isTvMode) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || !_isFocused) return;
+              try {
+                Scrollable.ensureVisible(
+                  context,
+                  alignmentPolicy:
+                      ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+                  duration: const Duration(milliseconds: 110),
+                );
+                Scrollable.ensureVisible(
+                  context,
+                  alignmentPolicy:
+                      ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+                  duration: const Duration(milliseconds: 110),
+                );
+              } catch (_) {}
+            });
+          }
         }
         if (mounted && _isFocused != focused) {
           setState(() => _isFocused = focused);
@@ -121,7 +141,11 @@ class _VideoProxyStatsButtonState extends State<VideoProxyStatsButton> {
             ),
             decoration: BoxDecoration(
               color: _isFocused
-                  ? VideoPlatformTheme.accent.withValues(alpha: 0.34)
+                  ? Color.lerp(
+                      const Color(0xFF172030),
+                      VideoPlatformTheme.accent,
+                      0.55,
+                    )!
                   : (active
                       ? const Color(0xFF0284C7).withValues(alpha: 0.28)
                       : (overlayStyle
@@ -130,15 +154,34 @@ class _VideoProxyStatsButtonState extends State<VideoProxyStatsButton> {
               borderRadius: BorderRadius.circular(6),
               border: Border.all(
                 color: _isFocused
-                    ? Colors.white
+                    ? VideoPlatformTheme.tvFocusBorderColor
                     : (active
                         ? const Color(0xFF38BDF8).withValues(alpha: 0.75)
                         : (overlayStyle
                             ? Colors.white24
                             : VideoPlatformTheme.borderSubtle)),
-                width: _isFocused ? 1.8 : 1.0,
+                width: 1.0,
               ),
+              boxShadow: _isFocused
+                  ? [
+                      BoxShadow(
+                        color: VideoPlatformTheme.tvFocusBorderColor
+                            .withValues(alpha: 0.40),
+                        blurRadius: 10,
+                        spreadRadius: 0.5,
+                      ),
+                    ]
+                  : null,
             ),
+            foregroundDecoration: _isFocused
+                ? BoxDecoration(
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: VideoPlatformTheme.tvFocusBorderColor,
+                      width: 2.2,
+                    ),
+                  )
+                : null,
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -433,7 +476,7 @@ class _VideoProxyStatsDetailPanelState
                         ),
                       ),
                     ),
-                    InkWell(
+                    TvInkWell(
                       borderRadius: BorderRadius.circular(6),
                       onTap: () => _refreshIpTelemetry(force: true),
                       child: Padding(
@@ -473,7 +516,7 @@ class _VideoProxyStatsDetailPanelState
                       ),
                     ),
                     const SizedBox(width: 4),
-                    InkWell(
+                    TvInkWell(
                       borderRadius: BorderRadius.circular(6),
                       onTap: widget.onClose,
                       child: const Padding(
@@ -615,7 +658,7 @@ class _VideoProxyStatsDetailPanelState
                         ),
                       ),
                     ),
-                    InkWell(
+                    TvInkWell(
                       borderRadius: BorderRadius.circular(4),
                       onTap: svc.resetTrafficCounters,
                       child: const Padding(

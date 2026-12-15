@@ -16,6 +16,7 @@ import '../../services/tv_platform_service.dart';
 import '../../state/app_state.dart';
 import '../theme.dart';
 import '../widgets/video_115_accelerate_button.dart';
+import '../widgets/tv_ink_well.dart';
 
 class PeerMeshScreen extends StatefulWidget {
   final AppState appState;
@@ -1823,7 +1824,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                     ),
                   ),
                   const SizedBox(width: 4),
-                  InkWell(
+                  TvInkWell(
                     onTap: _showRenameDeviceDialog,
                     borderRadius: BorderRadius.circular(4),
                     child: Padding(
@@ -2049,7 +2050,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         itemBuilder: (_, idx) {
           final p = peers[idx];
           final isSel = selectedPeer?.deviceId == p.deviceId;
-          return InkWell(
+          return TvInkWell(
             key: ValueKey('mobile_peer_${p.deviceId}'),
             borderRadius: BorderRadius.circular(18),
             onTap: () => _selectPeer(p),
@@ -2204,7 +2205,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                       itemBuilder: (_, idx) {
                         final peer = peers[idx];
                         final isSel = selectedPeer?.deviceId == peer.deviceId;
-                        return InkWell(
+                        return TvInkWell(
                           key: ValueKey('desktop_peer_${peer.deviceId}'),
                           borderRadius: BorderRadius.circular(12),
                           onTap: () => _selectPeer(peer),
@@ -2425,7 +2426,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                   final selected = _workspaceTabIndex == idx;
                   return Padding(
                     padding: const EdgeInsets.only(right: 6),
-                    child: InkWell(
+                    child: TvInkWell(
                       borderRadius: BorderRadius.circular(16),
                       onTap: () {
                         setState(() => _workspaceTabIndex = idx);
@@ -2733,7 +2734,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                       for (final z in const [1.0, 1.5, 2.0, 3.0, 4.0])
                         Padding(
                           padding: const EdgeInsets.only(right: 4),
-                          child: InkWell(
+                          child: TvInkWell(
                             borderRadius: BorderRadius.circular(12),
                             onTap: () => _setDesktopZoom(z),
                             child: Container(
@@ -3228,7 +3229,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
   }) {
     return Padding(
       padding: const EdgeInsets.only(right: 6),
-      child: InkWell(
+      child: TvInkWell(
         borderRadius: BorderRadius.circular(10),
         onTap: onTap,
         child: Container(
@@ -4081,7 +4082,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 2,
                                 ),
-                                child: InkWell(
+                                child: TvInkWell(
                                   key: ValueKey('quick_disp_$di'),
                                   borderRadius: BorderRadius.circular(12),
                                   onTap: () {
@@ -4160,7 +4161,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                               color: Colors.white,
                             ),
                           ),
-                          InkWell(
+                          TvInkWell(
                             onTap:
                                 () => _setDesktopZoom(
                                   1.0,
@@ -4245,7 +4246,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          InkWell(
+                          TvInkWell(
                             onTap: () {
                               setState(() {
                                 _touchInputMode =
@@ -4272,7 +4273,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                             ),
                           ),
                           const SizedBox(width: 4),
-                          InkWell(
+                          TvInkWell(
                             onTap:
                                 () => _setDesktopZoom(
                                   _currentZoomScale < 2.0 ? 2.2 : 1.0,
@@ -4295,7 +4296,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                             ),
                           ),
                           const SizedBox(width: 4),
-                          InkWell(
+                          TvInkWell(
                             onTap: _exitFullscreenDesktop,
                             child: Container(
                               padding: const EdgeInsets.symmetric(
@@ -4451,7 +4452,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                               () => _sendRemoteKey('right'),
                             ),
                           ),
-                          InkWell(
+                          TvInkWell(
                             borderRadius: BorderRadius.circular(40),
                             onTap: () => _sendRemoteKey('enter'),
                             child: Container(
@@ -4904,7 +4905,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     required String label,
     required VoidCallback onTap,
   }) {
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(12),
       onTap: onTap,
       child: Container(
@@ -4934,7 +4935,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
   }
 
   Widget _buildDpadDirButton(IconData icon, VoidCallback onTap) {
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(28),
       onTap: onTap,
       child: Container(
@@ -5681,7 +5682,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                       ),
                     ),
                     const SizedBox(height: 3),
-                    InkWell(
+                    TvInkWell(
                       borderRadius: BorderRadius.circular(6),
                       onTap: _chooseReceiveDirectoryFromMediaLibrary,
                       child: Row(
@@ -6051,7 +6052,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
               spacing: 8,
               runSpacing: 4,
               children: [
-                InkWell(
+                TvInkWell(
                   onTap: () {
                     Clipboard.setData(ClipboardData(text: msg.text));
                     ScaffoldMessenger.of(context).showSnackBar(
@@ -6071,7 +6072,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                   ),
                 ),
                 if (hasHttpLink)
-                  InkWell(
+                  TvInkWell(
                     onTap: () {
                       final m = RegExp(r'https?://\S+').firstMatch(msg.text);
                       final url = m?.group(0) ?? '';
@@ -6095,7 +6096,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                     ),
                   ),
                 if (msg.localFilePath.isNotEmpty && !kIsWeb) ...[
-                  InkWell(
+                  TvInkWell(
                     onTap: () {
                       NativeUtilsChannelHub.openLocalFile(
                         msg.localFilePath,
@@ -6111,7 +6112,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                       ),
                     ),
                   ),
-                  InkWell(
+                  TvInkWell(
                     onTap: () {
                       NativeUtilsChannelHub.openLocalFile(
                         msg.localFilePath,
@@ -6127,7 +6128,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                       ),
                     ),
                   ),
-                  InkWell(
+                  TvInkWell(
                     onTap: () {
                       _revealOrOpenSavedFile(msg.localFilePath);
                     },

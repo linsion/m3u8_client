@@ -10,6 +10,7 @@ import '../../models/models.dart';
 import '../../services/proxy_routing_service.dart';
 import '../../state/app_state.dart';
 import '../theme.dart';
+import '../widgets/tv_ink_well.dart';
 
 const MethodChannel _qrScannerChannel =
     MethodChannel('com.linsion.m3u8_client/qr_scanner');
@@ -580,7 +581,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
                 ),
                 backgroundColor:
                     VideoPlatformTheme.accent.withValues(alpha: 0.10),
-              ),
+              ).withTvFocusBorder(),
               onPressed: widget.onBackToPrevious,
               icon: const Icon(Icons.arrow_back_rounded, size: 15),
               label: Text(
@@ -878,7 +879,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
     required String label,
     required VoidCallback onTap,
   }) {
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(6),
       onTap: onTap,
       child: Container(
@@ -975,7 +976,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
     required String label,
   }) {
     final selected = _activeTab == index;
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(8),
       onTap: () => setState(() => _activeTab = index),
       child: Container(
@@ -1322,7 +1323,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
                 ),
               ),
               const SizedBox(width: 8),
-              InkWell(
+              TvInkWell(
                 borderRadius: BorderRadius.circular(4),
                 onTap: () {
                   Clipboard.setData(ClipboardData(text: sub.url));
@@ -1774,7 +1775,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
   }) {
     final isTestingThis = _proxySvc.testingNodeId == node.id;
 
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(8),
       onTap: () => _activateNodeFromCard(node.id),
       child: AnimatedContainer(
@@ -1896,7 +1897,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
             const SizedBox(height: 6),
             Row(
               children: [
-                InkWell(
+                TvInkWell(
                   onTap: () => _proxySvc.toggleNodeFavorite(node.id),
                   child: Icon(
                     node.favorite
@@ -1909,7 +1910,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
                   ),
                 ),
                 const SizedBox(width: 10),
-                InkWell(
+                TvInkWell(
                   onTap: isTestingThis
                       ? null
                       : () => _proxySvc.testSingleNodeLatency(node.id),
@@ -1922,7 +1923,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
                   ),
                 ),
                 const SizedBox(width: 10),
-                InkWell(
+                TvInkWell(
                   onTap: () {
                     Clipboard.setData(ClipboardData(text: node.toShareUri()));
                     ScaffoldMessenger.of(context).showSnackBar(
@@ -1941,7 +1942,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
                   ),
                 ),
                 const Spacer(),
-                InkWell(
+                TvInkWell(
                   onTap: () => _showManualNodeDialog(node),
                   child: Icon(
                     Icons.edit_outlined,
@@ -1950,7 +1951,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
                   ),
                 ),
                 const SizedBox(width: 8),
-                InkWell(
+                TvInkWell(
                   onTap: () => _proxySvc.deleteNode(node.id),
                   child: Icon(
                     Icons.delete_outline_rounded,
@@ -2890,7 +2891,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
         final hasError = (runtime?.error.isNotEmpty == true) && s.enabled;
         final isEditing = _editingId == s.id;
 
-        return InkWell(
+        return TvInkWell(
           borderRadius: BorderRadius.circular(6),
           onTap: () => _resetEditor(s),
           child: Container(

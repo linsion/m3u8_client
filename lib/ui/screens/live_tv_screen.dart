@@ -18,6 +18,7 @@ import '../widgets/cloud_music_player.dart';
 import '../widgets/video_download_speed_badge.dart';
 import '../widgets/video_proxy_node_selector.dart';
 import '../widgets/video_proxy_stats_overlay.dart';
+import '../widgets/tv_ink_well.dart';
 
 class LiveTvScreen extends StatefulWidget {
   final AppState appState;
@@ -812,7 +813,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
         'stream-lavf-o':
             'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=3',
         'demuxer-lavf-o':
-            'fpsprobesize=5,seg_max_retry=10,http_persistent=1,http_multiple=1,allowed_extensions=ALL,protocol_whitelist=file,http,https,httpproxy,tcp,tls,crypto,data,rtp,udp,subfile',
+            'fpsprobesize=5,seg_max_retry=10,http_persistent=0,http_multiple=0,allowed_extensions=ALL,protocol_whitelist=file,http,https,httpproxy,tcp,tls,crypto,data,rtp,udp,subfile',
       };
       await Future.wait(
         props.entries.map(
@@ -1786,7 +1787,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                                   child: Center(
                                     child: Material(
                                       color: Colors.transparent,
-                                      child: InkWell(
+                                      child: TvInkWell(
                                         borderRadius:
                                             const BorderRadius.horizontal(
                                           right: Radius.circular(8),
@@ -1998,7 +1999,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
           ),
           if (ch.urls.length > 1) ...[
             const SizedBox(width: 4),
-            InkWell(
+            TvInkWell(
               borderRadius: BorderRadius.circular(14),
               onTap: () => _playChannel(
                 ch,
@@ -2034,7 +2035,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
             ),
           ],
           const SizedBox(width: 4),
-          InkWell(
+          TvInkWell(
             borderRadius: BorderRadius.circular(14),
             onTap: _cycleLiveAspectMode,
             child: Container(
@@ -2065,7 +2066,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
             ),
           ),
           const SizedBox(width: 6),
-          InkWell(
+          TvInkWell(
             borderRadius: BorderRadius.circular(14),
             onTap: () => _toggleLiveFullscreen(),
             child: Container(
@@ -2612,7 +2613,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                             backgroundColor: VideoPlatformTheme.accent
                                 .withValues(alpha: 0.16),
                             side: BorderSide(color: VideoPlatformTheme.accent),
-                          )
+                          ).withTvFocusBorder()
                         : null,
                     icon: Icon(
                       _isMultiViewMode
@@ -2763,7 +2764,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                   const SizedBox(width: 6),
                   StatefulBuilder(
                     builder: (ctx, setBtnState) {
-                      return InkWell(
+                      return TvInkWell(
                         borderRadius: BorderRadius.circular(6),
                         onFocusChange: (_) {
                           if (ctx.mounted) setBtnState(() {});
@@ -2856,7 +2857,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                     final selected = g == _selectedGroup;
                     return StatefulBuilder(
                       builder: (chipCtx, setChipState) {
-                        return InkWell(
+                        return TvInkWell(
                           borderRadius: BorderRadius.circular(5),
                           onFocusChange: (_) {
                             if (chipCtx.mounted) setChipState(() {});
@@ -2934,7 +2935,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
         Expanded(
           child: StatefulBuilder(
             builder: (btnCtx, setBtnState) {
-              return InkWell(
+              return TvInkWell(
                 borderRadius: BorderRadius.circular(6),
                 onFocusChange: (_) {
                   if (btnCtx.mounted) setBtnState(() {});
@@ -3147,7 +3148,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                 const Spacer(),
                 StatefulBuilder(
                   builder: (colCtx, setColState) {
-                    return InkWell(
+                    return TvInkWell(
                       borderRadius: BorderRadius.circular(4),
                       onFocusChange: (_) {
                         if (colCtx.mounted) setColState(() {});
@@ -3231,7 +3232,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                 final hasPlayingChannel = item.hasPlayingChannel;
                 return StatefulBuilder(
                   builder: (hdrStateCtx, setHdrState) {
-                    return InkWell(
+                    return TvInkWell(
                       onFocusChange: (_) {
                         if (hdrStateCtx.mounted) setHdrState(() {});
                       },
@@ -3351,7 +3352,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                   return Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      InkWell(
+                      TvInkWell(
                         onFocusChange: (_) {
                           if (rowStateCtx.mounted) setRowState(() {});
                         },
@@ -3860,7 +3861,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                                     const SizedBox(width: 8),
                                     StatefulBuilder(
                                       builder: (aspCtx, setAspState) {
-                                        return InkWell(
+                                        return TvInkWell(
                                           borderRadius:
                                               BorderRadius.circular(18),
                                           onFocusChange: (_) {
@@ -3923,7 +3924,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                                             Platform.isIOS) &&
                                         !widget.appState.tvMode) ...[
                                       const SizedBox(width: 8),
-                                      InkWell(
+                                      TvInkWell(
                                         borderRadius: BorderRadius.circular(18),
                                         onTap: _toggleLiveOrientation,
                                         child: Container(
@@ -3964,7 +3965,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                                     const SizedBox(width: 8),
                                     StatefulBuilder(
                                       builder: (fsBtnCtx, setFsBtnState) {
-                                        return InkWell(
+                                        return TvInkWell(
                                           borderRadius:
                                               BorderRadius.circular(18),
                                           onFocusChange: (_) {
@@ -4401,7 +4402,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                     if (widget.appState.liveSources.length > 1)
                       StatefulBuilder(
                         builder: (srcBtnCtx, setSrcBtnState) {
-                          return InkWell(
+                          return TvInkWell(
                             borderRadius: BorderRadius.circular(6),
                             onFocusChange: (_) {
                               if (srcBtnCtx.mounted) setSrcBtnState(() {});
@@ -4520,7 +4521,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                           final selected = g == _selectedGroup;
                           return StatefulBuilder(
                             builder: (grpCtx, setGrpState) {
-                              return InkWell(
+                              return TvInkWell(
                                 onFocusChange: (_) {
                                   if (grpCtx.mounted) setGrpState(() {});
                                 },
@@ -4591,7 +4592,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                           final epg = _getChannelEpgInfo(ch);
                           return StatefulBuilder(
                             builder: (chItemCtx, setChItemState) {
-                              return InkWell(
+                              return TvInkWell(
                                 autofocus: isPlaying,
                                 onFocusChange: (_) {
                                   if (chItemCtx.mounted) setChItemState(() {});
@@ -4818,7 +4819,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                             padding: const EdgeInsets.only(right: 6),
                             child: StatefulBuilder(
                               builder: (lineCtx, setLineState) {
-                                return InkWell(
+                                return TvInkWell(
                                   borderRadius: BorderRadius.circular(4),
                                   onFocusChange: (_) {
                                     if (overlayMode) _pokeLiveOsd();
@@ -5480,7 +5481,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                               if ((track.codec ?? '').trim().isNotEmpty)
                                 track.codec!.trim().toUpperCase(),
                             ].where((s) => s.isNotEmpty).join(' · ');
-                            return InkWell(
+                            return TvInkWell(
                               borderRadius: BorderRadius.circular(12),
                               onTap: () async {
                                 Navigator.of(sheetCtx).pop();
@@ -5650,7 +5651,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                   ],
                 ),
                 const SizedBox(height: 8),
-                InkWell(
+                TvInkWell(
                   borderRadius: BorderRadius.circular(12),
                   onTap: () async {
                     Navigator.of(ctx).pop();
@@ -5713,7 +5714,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                           if ((track.language ?? '').trim().isNotEmpty)
                             track.language!.trim().toUpperCase(),
                         ].where((s) => s.isNotEmpty).join(' · ');
-                        return InkWell(
+                        return TvInkWell(
                           borderRadius: BorderRadius.circular(12),
                           onTap: () async {
                             Navigator.of(ctx).pop();

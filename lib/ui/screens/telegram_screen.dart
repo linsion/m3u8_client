@@ -26,6 +26,7 @@ import '../widgets/video_download_speed_badge.dart';
 import '../widgets/video_proxy_node_selector.dart';
 import '../widgets/video_proxy_stats_overlay.dart';
 import '../../services/local_115_direct_service.dart';
+import '../widgets/tv_ink_well.dart';
 
 class _TelegramDraft {
   final String text;
@@ -8944,7 +8945,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
               final isCurrent = acc.id == _activeAccountId;
               return StatefulBuilder(
                 builder: (accCtx, setAccState) {
-                  return InkWell(
+                  return TvInkWell(
                     borderRadius: BorderRadius.circular(12),
                     onFocusChange: (_) {
                       if (accCtx.mounted) setAccState(() {});
@@ -9234,7 +9235,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
                 return StatefulBuilder(
                   builder: (fCtx, setFState) {
-                    return InkWell(
+                    return TvInkWell(
                       onFocusChange: (_) {
                         if (fCtx.mounted) setFState(() {});
                       },
@@ -10353,7 +10354,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 itemBuilder: (_, idx) {
                   final f = _folders[idx];
                   final selected = f.key == _selectedFolderKey;
-                  return InkWell(
+                  return TvInkWell(
                     onTap: () => _switchFolder(f.key),
                     child: Container(
                       alignment: Alignment.center,
@@ -10464,7 +10465,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                       chat,
                                       details.globalPosition,
                                     ),
-                                    child: InkWell(
+                                    child: TvInkWell(
                                       hoverColor: isSelected
                                           ? tg.sidebarSelected
                                           : tg.sidebarHover,
@@ -11826,7 +11827,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 return Padding(
                                   padding: const EdgeInsets.only(bottom: 14),
                                   child: Center(
-                                    child: InkWell(
+                                    child: TvInkWell(
                                       borderRadius: BorderRadius.circular(16),
                                       onTap: _isLoadingMessages
                                           ? null
@@ -12640,7 +12641,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 ),
                 Row(
                   children: [
-                    InkWell(
+                    TvInkWell(
                       onTap: () => _openMediaGalleryViewer(
                         chat,
                         albumMessages.first,
@@ -12685,7 +12686,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                             downloadableItems.every(
                               (m) => _isUrlQueuedOrInTasks(m.attachment!.url),
                             );
-                        return InkWell(
+                        return TvInkWell(
                           borderRadius: BorderRadius.circular(8),
                           onTap: anyPending
                               ? null
@@ -12796,7 +12797,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                             : (anyFailed115
                                 ? const Color(0xFFFF6B6B)
                                 : const Color(0xFFFFB74D));
-                        return InkWell(
+                        return TvInkWell(
                           borderRadius: BorderRadius.circular(8),
                           onTap: anyPending115
                               ? null
@@ -12868,7 +12869,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     ),
                     const Spacer(),
                     if (captionMsg.text.trim().isNotEmpty)
-                      InkWell(
+                      TvInkWell(
                         onTap: () {
                           Clipboard.setData(
                             ClipboardData(text: captionMsg.text),
@@ -12883,7 +12884,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                           ),
                         ),
                       ),
-                    InkWell(
+                    TvInkWell(
                       onTap: () => _showForwardMessagesDialog(albumMessages),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -13044,7 +13045,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   ),
                 const SizedBox(width: 6),
                 Expanded(
-                  child: InkWell(
+                  child: TvInkWell(
                     borderRadius: BorderRadius.circular(6),
                     onTap: _jumpToPlayingAudioMessage,
                     child: Padding(
@@ -13138,7 +13139,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   ),
                   const SizedBox(width: 2),
                 ],
-                InkWell(
+                TvInkWell(
                   borderRadius: BorderRadius.circular(6),
                   onTap: _cycleAudioSpeed,
                   child: Container(
@@ -13682,7 +13683,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 Row(
                   children: [
                     if (allMusic)
-                      InkWell(
+                      TvInkWell(
                         borderRadius: BorderRadius.circular(6),
                         onTap: () => _togglePlayAudioMessage(
                           chat,
@@ -13716,7 +13717,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         ),
                       ),
                     const Spacer(),
-                    InkWell(
+                    TvInkWell(
                       onTap: () => _showForwardMessagesDialog(groupMessages),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -14269,7 +14270,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     if (isOutgoing &&
                         !chat.readOnly &&
                         msg.text.trim().isNotEmpty)
-                      InkWell(
+                      TvInkWell(
                         key: ValueKey('tg_msg_edit_btn_${msg.id}'),
                         onTap: () => _startEditingMessage(msg),
                         child: Padding(
@@ -14285,7 +14286,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         ),
                       ),
                     if (!chat.readOnly)
-                      InkWell(
+                      TvInkWell(
                         onTap: () {
                           setState(() => _replyingToMessage = msg);
                           _saveCurrentDraft();
@@ -14303,7 +14304,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         ),
                       ),
                     if (msg.text.trim().isNotEmpty)
-                      InkWell(
+                      TvInkWell(
                         onTap: () {
                           final selectedText = _activeSelectedBubbleText.trim();
                           final textToCopy = selectedText.isNotEmpty
@@ -14328,7 +14329,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                           ),
                         ),
                       ),
-                    InkWell(
+                    TvInkWell(
                       onTap: () => _showForwardMessagesDialog([msg]),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -14585,7 +14586,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Flexible(
-                          child: InkWell(
+                          child: TvInkWell(
                             key: ValueKey('tg_msg_link_chip_${msg.id}_$i'),
                             borderRadius: BorderRadius.circular(6),
                             onTap: () => _handleMessageContentLinkTap(
@@ -14648,7 +14649,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 : (isFailedDl
                                     ? const Color(0xFFFF6B6B)
                                     : tg.tgBlueBright);
-                            return InkWell(
+                            return TvInkWell(
                               key: ValueKey('tg_msg_link_dl_${msg.id}_$i'),
                               onTap: isPendingDl
                                   ? null
@@ -14725,7 +14726,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 : (isFailed115
                                     ? const Color(0xFFFF6B6B)
                                     : const Color(0xFFFFB74D));
-                            return InkWell(
+                            return TvInkWell(
                               key: ValueKey('tg_msg_link_115_${msg.id}_$i'),
                               borderRadius: const BorderRadius.horizontal(
                                 right: Radius.circular(6),
@@ -14813,7 +14814,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
               },
             ),
           if (hasOverflow)
-            InkWell(
+            TvInkWell(
               key: ValueKey('tg_msg_link_expand_${msg.id}'),
               borderRadius: BorderRadius.circular(6),
               onTap: () {
@@ -15132,7 +15133,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       }
     }
     if (failedId != null) {
-      return InkWell(
+      return TvInkWell(
         borderRadius: BorderRadius.circular(6),
         onTap: () => _retryFailedOptimisticMessage(failedId!),
         child: const Padding(
@@ -15253,7 +15254,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       padding: const EdgeInsets.fromLTRB(10, 6, 10, 2),
       child: Material(
         color: Colors.transparent,
-        child: InkWell(
+        child: TvInkWell(
           key: ValueKey(
             'tg_reply_quote_${chat.peer}_${sourceMessage?.id ?? 0}_$replyToId',
           ),
@@ -15408,7 +15409,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       padding: const EdgeInsets.fromLTRB(10, 6, 10, 2),
       child: Material(
         color: Colors.transparent,
-        child: InkWell(
+        child: TvInkWell(
           key: ValueKey('tg_linked_quote_${currentChat.peer}_$trimmed'),
           borderRadius: BorderRadius.circular(6),
           onTap: () {
@@ -15575,7 +15576,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     ],
                   ),
                   if (state.answerUrl.isNotEmpty)
-                    InkWell(
+                    TvInkWell(
                       borderRadius: BorderRadius.circular(6),
                       onTap: () => _openButtonUrl(state.answerUrl),
                       child: Padding(
@@ -15631,7 +15632,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
     return Material(
       color: Colors.transparent,
-      child: InkWell(
+      child: TvInkWell(
         key: ValueKey('tg_choice_btn_${msg.id}_${row}_$column'),
         borderRadius: BorderRadius.circular(8),
         onTap: disabled
@@ -15916,7 +15917,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
   Widget _buildLocalFilePathBanner(_TgPalette tg, String savedPath) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(8, 5, 8, 2),
-      child: InkWell(
+      child: TvInkWell(
         borderRadius: BorderRadius.circular(8),
         onTap: () => _openLocalFileDirectory(savedPath),
         child: Container(
@@ -16290,7 +16291,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                               ),
                             ),
                             if (isVideo)
-                              InkWell(
+                              TvInkWell(
                                 onFocusChange: refreshAttFocus,
                                 onTap: () => _openVideoInMiniPlayer(chat, msg),
                                 child: Builder(
@@ -16339,7 +16340,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 ),
                               ),
                             if (!_isOptimisticMsgId(msg.id))
-                              InkWell(
+                              TvInkWell(
                                 onFocusChange: refreshAttFocus,
                                 onTap: isSavingLocal
                                     ? null
@@ -16440,7 +16441,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 ),
                               ),
                             if (att.url.isNotEmpty)
-                              InkWell(
+                              TvInkWell(
                                 onFocusChange: refreshAttFocus,
                                 onTap: isQueueing
                                     ? null
@@ -16532,7 +16533,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                             if (!_isOptimisticMsgId(msg.id))
                               Padding(
                                 padding: const EdgeInsets.only(left: 6),
-                                child: InkWell(
+                                child: TvInkWell(
                                   onFocusChange: refreshAttFocus,
                                   onTap: () => _downloadTelegramTo115(
                                     url: att.url,
@@ -16748,7 +16749,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
             children: [
               StatefulBuilder(
                 builder: (fileStateCtx, setFileState) {
-                  return InkWell(
+                  return TvInkWell(
                     customBorder: const CircleBorder(),
                     onFocusChange: (_) {
                       if (fileStateCtx.mounted) setFileState(() {});
@@ -16832,7 +16833,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
               ),
               const SizedBox(width: 10),
               Expanded(
-                child: InkWell(
+                child: TvInkWell(
                   borderRadius: BorderRadius.circular(6),
                   onTap: canPreview && !_isOptimisticMsgId(msg.id)
                       ? () => _openFilePreviewDialog(chat, msg)
@@ -17806,7 +17807,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   Container(width: 2.5, height: 30, color: tg.tgBlueBright),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: InkWell(
+                    child: TvInkWell(
                       borderRadius: BorderRadius.circular(6),
                       onTap: () => _jumpToMessageInChat(
                         chat,
@@ -17872,7 +17873,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   Container(width: 2.5, height: 30, color: tg.tgBlueBright),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: InkWell(
+                    child: TvInkWell(
                       borderRadius: BorderRadius.circular(6),
                       onTap: () => _jumpToMessageInChat(
                         chat,
@@ -18182,7 +18183,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     ),
                   ),
                   const SizedBox(width: 2),
-                  InkWell(
+                  TvInkWell(
                     key: const ValueKey('tg_send_message_btn_mobile'),
                     borderRadius: BorderRadius.circular(20),
                     onTap: canSendNow ? () => _sendMessage() : null,
@@ -18666,7 +18667,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 const SizedBox(width: 4),
 
                 // 7. Official Telegram Send / Save Edited Message Button
-                InkWell(
+                TvInkWell(
                   key: const ValueKey('tg_send_message_btn'),
                   borderRadius: BorderRadius.circular(20),
                   onTap: canSendNow ? () => _sendMessage() : null,
@@ -18767,7 +18768,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 ),
                 const SizedBox(width: 6),
                 if (_isGroupConversation(chat) && _nextMessageOffset > 0)
-                  InkWell(
+                  TvInkWell(
                     borderRadius: BorderRadius.circular(6),
                     onTap: _isScanningMoreMembers
                         ? null
@@ -18787,7 +18788,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                       ),
                     ),
                   ),
-                InkWell(
+                TvInkWell(
                   key: const ValueKey('tg_dismiss_mention_popup_btn'),
                   borderRadius: BorderRadius.circular(12),
                   onTap: _dismissMentionPopup,
@@ -18819,7 +18820,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         : (member.isOnlineNow ? '在线' : ''));
                 return Material(
                   color: Colors.transparent,
-                  child: InkWell(
+                  child: TvInkWell(
                     key: ValueKey('tg_mention_item_${member.name}'),
                     borderRadius: BorderRadius.circular(8),
                     onTap: () => _insertMentionCandidate(member),
@@ -19790,7 +19791,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   ),
                 ),
                 const SizedBox(width: 12),
-                InkWell(
+                TvInkWell(
                   borderRadius: BorderRadius.circular(6),
                   onTap: _isSendingMessage
                       ? null
@@ -20022,7 +20023,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
   /// Text Formatting Toolbar (`B` / `I` / `S` / `||剧透||` / `` `代码` `` / `代码块`)
   Widget _buildFormattingToolbar(_TgPalette tg) {
     Widget fmtBtn(String label, String tip, VoidCallback onTap) {
-      return InkWell(
+      return TvInkWell(
         borderRadius: BorderRadius.circular(6),
         onTap: onTap,
         child: Container(
@@ -20275,7 +20276,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                           return GestureDetector(
                             onSecondaryTap: () =>
                                 _onEmojiSelected(emoji, sendImmediately: true),
-                            child: InkWell(
+                            child: TvInkWell(
                               borderRadius: BorderRadius.circular(8),
                               onTap: () => _onEmojiSelected(emoji),
                               child: Center(
@@ -20302,7 +20303,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     Key? key,
   }) {
     final active = _selectedEmojiTab == index && _emojiSearchQuery.isEmpty;
-    return InkWell(
+    return TvInkWell(
       key: key,
       borderRadius: BorderRadius.circular(8),
       onTap: () {
@@ -20432,7 +20433,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       itemBuilder: (ctx, idx) {
         if (idx < presets.length) {
           final preset = presets[idx];
-          return InkWell(
+          return TvInkWell(
             key: ValueKey('tg_builtin_tgs_sticker_${preset.id}'),
             borderRadius: BorderRadius.circular(12),
             onTap: () => _sendAnimatedTgsSticker(
@@ -20497,7 +20498,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 messageId: msg.id,
               )
             : '';
-        return InkWell(
+        return TvInkWell(
           key: ValueKey('tg_chat_tgs_sticker_${msg.id}'),
           borderRadius: BorderRadius.circular(12),
           onTap: chat == null
@@ -20658,7 +20659,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        InkWell(
+                        TvInkWell(
                           key: ValueKey('tg_sticker_zoom_btn_${msg.id}'),
                           borderRadius: BorderRadius.circular(8),
                           onTap: () =>
@@ -20695,7 +20696,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         ),
                         if (!chat.readOnly) ...[
                           const SizedBox(width: 5),
-                          InkWell(
+                          TvInkWell(
                             key: ValueKey('tg_sticker_send_same_btn_${msg.id}'),
                             borderRadius: BorderRadius.circular(8),
                             onTap: () =>
@@ -20733,7 +20734,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         ],
                         if (!_isOptimisticMsgId(msg.id)) ...[
                           const SizedBox(width: 5),
-                          InkWell(
+                          TvInkWell(
                             key:
                                 ValueKey('tg_sticker_save_local_btn_${msg.id}'),
                             borderRadius: BorderRadius.circular(8),
@@ -21155,7 +21156,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
               child: Row(
                 children: [
                   Expanded(
-                    child: InkWell(
+                    child: TvInkWell(
                       onTap: () {
                         setState(() => _rightInfoTab = 'members');
                         unawaited(_ensureGroupMembersPopulated(chat));
@@ -21201,7 +21202,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     ),
                   ),
                   Expanded(
-                    child: InkWell(
+                    child: TvInkWell(
                       onTap: () => setState(() => _rightInfoTab = 'media'),
                       child: Container(
                         padding: const EdgeInsets.symmetric(vertical: 10),
@@ -21338,7 +21339,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                               horizontal: 6,
                               vertical: 8,
                             ),
-                            child: InkWell(
+                            child: TvInkWell(
                               borderRadius: BorderRadius.circular(10),
                               onTap: _isScanningMoreMembers
                                   ? null
@@ -21722,7 +21723,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Material(
         color: Colors.transparent,
-        child: InkWell(
+        child: TvInkWell(
           borderRadius: BorderRadius.circular(10),
           onTap: () => _showGroupMemberActionSheet(tg, groupChat, member),
           child: Padding(
@@ -22959,7 +22960,7 @@ class _TelegramSendPreviewDialogState
               const SizedBox(height: 10),
 
               // Official Telegram "Send as photo/media" vs "Send as uncompressed file" toggle
-              InkWell(
+              TvInkWell(
                 borderRadius: BorderRadius.circular(8),
                 onTap: () => setState(() => _asFile = !_asFile),
                 child: Padding(
@@ -23013,7 +23014,7 @@ class _TelegramSendPreviewDialogState
                   suffixIcon: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: ['👍', '😂', '❤️', '🔥', '🎉'].map((e) {
-                      return InkWell(
+                      return TvInkWell(
                         borderRadius: BorderRadius.circular(12),
                         onTap: () {
                           _captionCtrl.text = '${_captionCtrl.text}$e';
@@ -26319,6 +26320,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
         'audio-channels': 'stereo',
         'audio-normalize-downmix': 'yes',
         'audio-spdif': '',
+        'hr-seek': 'no',
         'hr-seek-framedrop': 'yes',
         'network-timeout': '20',
         'tls-verify': 'no',
@@ -26326,7 +26328,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
         'stream-lavf-o':
             'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=5',
         'demuxer-lavf-o':
-            'http_persistent=1,http_multiple=1,allowed_extensions=ALL',
+            'http_persistent=0,http_multiple=0,allowed_extensions=ALL',
       };
       for (final entry in props.entries) {
         await platform.setProperty(entry.key, entry.value);
@@ -26728,7 +26730,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              InkWell(
+                              TvInkWell(
                                 onTap: _toggleMute,
                                 child: Icon(
                                   _isMuted || _volume <= 0
@@ -26770,7 +26772,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                           ),
                         ),
                       ),
-                    InkWell(
+                    TvInkWell(
                       onTap: _toggleInlinePlay,
                       child: Container(
                         padding: const EdgeInsets.symmetric(
@@ -26809,7 +26811,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                       ),
                     ),
                     const SizedBox(width: 4),
-                    InkWell(
+                    TvInkWell(
                       onTap: () {
                         final posSec = _position.inSeconds;
                         _inlinePlayer?.pause();
@@ -26931,7 +26933,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                             ),
                           ),
                         ),
-                        InkWell(
+                        TvInkWell(
                           onTap: widget.isSavingLocal
                               ? null
                               : widget.onSaveLocal,
@@ -26976,7 +26978,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                         ),
                         if (widget.onQueueDownload != null) ...[
                           const SizedBox(width: 4),
-                          InkWell(
+                          TvInkWell(
                             onTap: widget.isQueueing
                                 ? null
                                 : widget.onQueueDownload,
@@ -27048,7 +27050,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                         ],
                         if (widget.onDownload115 != null) ...[
                           const SizedBox(width: 4),
-                          InkWell(
+                          TvInkWell(
                             onTap: widget.isPending115
                                 ? null
                                 : widget.onDownload115,
@@ -27906,6 +27908,7 @@ class _TelegramPhotoGalleryDialogState
         'audio-channels': 'stereo',
         'audio-normalize-downmix': 'yes',
         'audio-spdif': '',
+        'hr-seek': 'no',
         'hr-seek-framedrop': 'yes',
         'network-timeout': '20',
         'tls-verify': 'no',
@@ -27913,7 +27916,7 @@ class _TelegramPhotoGalleryDialogState
         'stream-lavf-o':
             'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=5',
         'demuxer-lavf-o':
-            'http_persistent=1,http_multiple=1,allowed_extensions=ALL',
+            'http_persistent=0,http_multiple=0,allowed_extensions=ALL',
       };
       for (final entry in props.entries) {
         await platform.setProperty(entry.key, entry.value);
@@ -30138,7 +30141,7 @@ class _TelegramPhotoGalleryDialogState
                           if (_captionDragOffset != Offset.zero)
                             Padding(
                               padding: const EdgeInsets.only(right: 4),
-                              child: InkWell(
+                              child: TvInkWell(
                                 onTap: () => setState(
                                   () => _captionDragOffset = Offset.zero,
                                 ),
@@ -30149,7 +30152,7 @@ class _TelegramPhotoGalleryDialogState
                                 ),
                               ),
                             ),
-                          InkWell(
+                          TvInkWell(
                             onTap: () => setState(() => _captionHidden = true),
                             child: const Icon(
                               Icons.close_rounded,
@@ -31347,7 +31350,7 @@ class _TelegramInlineAudioPlayer extends StatelessWidget {
   }
 
   Widget _buildSpeedBadge() {
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(6),
       onTap: onCycleSpeed,
       child: Container(
@@ -31396,7 +31399,7 @@ class _TelegramInlineAudioPlayer extends StatelessWidget {
         ),
         const SizedBox(height: 3),
         if (errorText.isNotEmpty)
-          InkWell(
+          TvInkWell(
             onTap: onTogglePlay,
             child: Row(
               mainAxisSize: MainAxisSize.min,

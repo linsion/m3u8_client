@@ -499,17 +499,17 @@ class _VodPosterCardState extends State<VodPosterCard> {
                     borderRadius: BorderRadius.circular(10),
                     border: Border.all(
                       color: _focused
-                          ? Colors.white
+                          ? VideoPlatformTheme.tvFocusBorderColor
                           : (activeHighlight
                               ? VideoPlatformTheme.accent
                               : Colors.white.withValues(alpha: 0.07)),
-                      width: _focused ? 2.4 : 1.0,
+                      width: 1.0,
                     ),
                     boxShadow: _focused
                         ? [
                             BoxShadow(
-                              color: VideoPlatformTheme.accent
-                                  .withValues(alpha: 0.55),
+                              color: VideoPlatformTheme.tvFocusBorderColor
+                                  .withValues(alpha: 0.50),
                               blurRadius: 16,
                               spreadRadius: 1.5,
                             ),
@@ -527,6 +527,15 @@ class _VodPosterCardState extends State<VodPosterCard> {
                             ),
                           ],
                   ),
+                  foregroundDecoration: _focused
+                      ? BoxDecoration(
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: VideoPlatformTheme.tvFocusBorderColor,
+                            width: 2.4,
+                          ),
+                        )
+                      : null,
                   clipBehavior: Clip.antiAlias,
                   child: Stack(
                     fit: StackFit.expand,

@@ -13,6 +13,7 @@ import '../../services/remote_storage_service.dart';
 import '../../services/tv_platform_service.dart';
 import '../../state/app_state.dart';
 import '../theme.dart';
+import '../widgets/tv_ink_well.dart';
 
 // =============================================================================
 // 1. Data Models: Host Profiles, SFTP Entries, Transfer Tasks & Server Metrics
@@ -3354,7 +3355,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                       separatorBuilder: (_, __) => const SizedBox(width: 6),
                       itemBuilder: (_, idx) {
                         if (idx == _tabs.length) {
-                          return InkWell(
+                          return TvInkWell(
                             borderRadius: BorderRadius.circular(6),
                             onTap: () => _createNewTab(autoConnect: false),
                             child: Container(
@@ -3377,7 +3378,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                         }
                         final t = _tabs[idx];
                         final selected = idx == _activeTabIndex;
-                        return InkWell(
+                        return TvInkWell(
                           borderRadius: BorderRadius.circular(6),
                           onTap: () {
                             setState(() {
@@ -3429,7 +3430,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                                   ),
                                 ),
                                 const SizedBox(width: 4),
-                                InkWell(
+                                TvInkWell(
                                   onTap: () => _closeTab(idx),
                                   child: Icon(
                                     Icons.close_rounded,
@@ -3604,7 +3605,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
             child: Row(
               children: [
                 Expanded(
-                  child: InkWell(
+                  child: TvInkWell(
                     onTap: () {
                       setState(() => _mobilePageIndex = 0);
                       tab.focusNode.requestFocus();
@@ -3658,7 +3659,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                   color: VideoPlatformTheme.borderSubtle,
                 ),
                 Expanded(
-                  child: InkWell(
+                  child: TvInkWell(
                     onTap: () {
                       setState(() => _mobilePageIndex = 1);
                       if (tab.sftpEntries.isEmpty && !tab.isLoadingSftp) {
@@ -4045,7 +4046,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                 builder: (_) {
                   final t = _tabs[idx];
                   final selected = idx == _activeTabIndex;
-                  return InkWell(
+                  return TvInkWell(
                     borderRadius: BorderRadius.circular(6),
                     onTap: () {
                       setState(() {
@@ -4099,7 +4100,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                           ),
                           if (_tabs.length > 1) ...[
                             const SizedBox(width: 6),
-                            InkWell(
+                            TvInkWell(
                               onTap: () => _closeTab(idx),
                               child: Icon(
                                 Icons.close_rounded,
@@ -4637,7 +4638,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
               itemBuilder: (_, idx) {
                 final s = _quickSnippets[idx];
                 return Center(
-                  child: InkWell(
+                  child: TvInkWell(
                     borderRadius: BorderRadius.circular(5),
                     onTap: !tab.isConnected
                         ? null
@@ -4680,7 +4681,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
           ),
           const SizedBox(width: 6),
           if (!isMobile && _tabs.length > 1)
-            InkWell(
+            TvInkWell(
               borderRadius: BorderRadius.circular(5),
               onTap: () {
                 setState(() => _broadcastToAllTabs = !_broadcastToAllTabs);
@@ -4728,7 +4729,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
             ),
           const SizedBox(width: 4),
           if (isMobile)
-            InkWell(
+            TvInkWell(
               borderRadius: BorderRadius.circular(5),
               onTap: _showAddSnippetDialog,
               child: Container(
@@ -4914,7 +4915,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                               itemBuilder: (_, idx) {
                                 final p = _hostProfiles[idx];
                                 final isCur = activeTab.hostProfile.id == p.id;
-                                return InkWell(
+                                return TvInkWell(
                                   borderRadius: BorderRadius.circular(10),
                                   onTap: () => _connectTab(
                                     activeTab,
@@ -5176,7 +5177,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                     ),
                     Tooltip(
                       message: '在当前终端中 cd 到此 SFTP 目录',
-                      child: InkWell(
+                      child: TvInkWell(
                         borderRadius: BorderRadius.circular(5),
                         onTap: !tab.isConnected
                             ? null
@@ -5668,7 +5669,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
           final isLocked = (k.label.startsWith('CTRL') && _ctrlLocked) ||
               (k.label.startsWith('ALT') && _altLocked);
           return Center(
-            child: InkWell(
+            child: TvInkWell(
               borderRadius: BorderRadius.circular(5),
               onTap: () {
                 if (k.custom != null) {

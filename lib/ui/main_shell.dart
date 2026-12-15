@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' show max, min;
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
@@ -11,6 +12,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../models/models.dart';
+import '../services/app_update_service.dart';
 import '../services/local_115_direct_service.dart';
 import '../services/peer_mesh_service.dart';
 import '../services/proxy_routing_service.dart';
@@ -29,12 +31,14 @@ import 'screens/vod_detail_player_screen.dart';
 import 'screens/vod_home_screen.dart';
 import 'theme.dart';
 import 'widgets/app_brand_logo.dart';
+import 'widgets/app_update_dialog.dart';
 import 'widgets/cloud_music_player.dart';
 import 'widgets/mobile_edge_swipe_back.dart';
 import 'widgets/source_picker_sheet.dart';
 import 'widgets/video_115_accelerate_button.dart';
 import 'widgets/video_download_speed_badge.dart';
 import 'widgets/video_proxy_node_selector.dart';
+import 'widgets/tv_ink_well.dart';
 
 class MainShell extends StatefulWidget {
   final AppState appState;
@@ -57,6 +61,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   bool _isExitDialogShowing = false;
   Offset? _tgNotifManualPosition;
   Offset? _peerNotifManualPosition;
+  Timer? _startupUpdateCheckTimer;
   final GlobalKey _sidebarContainerKey = GlobalKey();
   final Map<int, FocusNode> _sidebarTabFocusNodes = {
     for (int i = 0; i <= 10; i++) i: FocusNode(debugLabel: 'SidebarTab_$i'),
@@ -183,6 +188,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         serverSecret: widget.appState.serverConfig.secret,
       );
     }());
+    final updater = AppUpdateService.instance;
+    updater.proxyService = widget.appState.proxyService;
+    updater.isTvMode = widget.appState.tvMode;
+    updater.addListener(_onAppUpdateChanged);
+    if (!kIsWeb && !Platform.environment.containsKey('FLUTTER_TEST')) {
+      _startupUpdateCheckTimer = Timer(
+        const Duration(milliseconds: 2200),
+        _runStartupAutoUpdateCheck,
+      );
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       widget.appState.updateTelegramReadingContext(
@@ -190,6 +205,27 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         isAppForeground: true,
       );
     });
+  }
+
+  void _onAppUpdateChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _runStartupAutoUpdateCheck() async {
+    if (!mounted) return;
+    final updater = AppUpdateService.instance;
+    updater.proxyService = widget.appState.proxyService;
+    updater.isTvMode = widget.appState.tvMode;
+    await updater.ensureInitialized();
+    if (!updater.autoCheckEnabled || !mounted) return;
+    final found = await updater.checkForUpdates(manual: false);
+    if (!mounted || found == null) return;
+    if (updater.shouldShowBadge && !updater.hasPromptedThisSession) {
+      updater.markPromptedThisSession();
+      await showAppUpdateDialog(context, service: updater);
+    }
   }
 
   void _onPeerMeshUpdated() {
@@ -228,6 +264,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _startupUpdateCheckTimer?.cancel();
+    AppUpdateService.instance.removeListener(_onAppUpdateChanged);
     PeerMeshService.instance.removeListener(_onPeerMeshUpdated);
     if (widget.appState.onNavigateToTab != null) {
       widget.appState.onNavigateToTab = null;
@@ -250,6 +288,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       unawaited(WakelockPlus.enable().catchError((_) {}));
       widget.appState.updateTelegramReadingContext(isAppForeground: true);
       unawaited(widget.appState.handleAppLifecycleStateChanged(true));
+      unawaited(AppUpdateService.instance.handleAppResumed());
       if (widget.appState.isAuthenticated) {
         _sniffClipboardOnResume();
       }
@@ -1031,7 +1070,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     }
 
     Widget buildSourceSelectorButton({double maxWidth = 140}) {
-      return InkWell(
+      return TvInkWell(
         borderRadius: BorderRadius.circular(18),
         onFocusChange: (_) {
           if (mounted) setState(() {});
@@ -1142,7 +1181,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       setState(() {});
                     },
                   ),
-                InkWell(
+                TvInkWell(
                   onTap:
                       () => state.setAggregatedSearch(!state.aggregatedSearch),
                   child: Container(
@@ -1240,7 +1279,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           ),
           const SizedBox(width: 4),
           // Brand Logo & Title
-          InkWell(
+          TvInkWell(
             onTap: () {
               _selectTab(0);
               if (state.searchKeyword.isNotEmpty) {
@@ -1318,7 +1357,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     if (isDesktop && !state.tvMode) ...[
-                      InkWell(
+                      TvInkWell(
                         borderRadius: BorderRadius.circular(6),
                         onFocusChange: (_) {
                           if (mounted) setState(() {});
@@ -1376,7 +1415,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       const SizedBox(width: 8),
                     ],
                     // Quick download indicator button
-                    InkWell(
+                    TvInkWell(
                       borderRadius: BorderRadius.circular(6),
                       onFocusChange: (_) {
                         if (mounted) setState(() {});
@@ -1808,7 +1847,13 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     bool compact = false,
   }) {
     final selected = _selectedIndex == index;
-    return InkWell(
+    final focusedFg =
+        ThemeData.estimateBrightnessForColor(VideoPlatformTheme.accent) ==
+                Brightness.light
+            ? Colors.black
+            : Colors.white;
+    return TvInkWell(
+      showFocusOverlay: false,
       focusNode: _sidebarTabFocusNodes[index],
       borderRadius: BorderRadius.circular(20),
       onFocusChange: (_) {
@@ -1852,7 +1897,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 border: Border.all(
                   color:
                       isFocused
-                          ? Colors.white
+                          ? VideoPlatformTheme.tvFocusBorderColor
                           : (selected
                               ? VideoPlatformTheme.accent
                               : Colors.transparent),
@@ -1862,9 +1907,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     isFocused
                         ? [
                           BoxShadow(
-                            color: VideoPlatformTheme.accent.withValues(
-                              alpha: 0.55,
-                            ),
+                            color: VideoPlatformTheme.tvFocusBorderColor
+                                .withValues(alpha: 0.50),
                             blurRadius: 12,
                             spreadRadius: 1,
                           ),
@@ -1879,7 +1923,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     size: compact ? 15.5 : 17,
                     color:
                         isFocused
-                            ? Colors.black
+                            ? focusedFg
                             : (selected
                                 ? VideoPlatformTheme.accent
                                 : VideoPlatformTheme.textSecondary),
@@ -1895,7 +1939,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                               : FontWeight.w500,
                       color:
                           isFocused
-                              ? Colors.black
+                              ? focusedFg
                               : (selected
                                   ? VideoPlatformTheme.accent
                                   : VideoPlatformTheme.textPrimary),
@@ -1947,7 +1991,13 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     bool iconOnlyWhenUnfocused = false,
     double maxLabelWidth = 118,
   }) {
-    return InkWell(
+    final focusedFg =
+        ThemeData.estimateBrightnessForColor(VideoPlatformTheme.accent) ==
+                Brightness.light
+            ? Colors.black
+            : Colors.white;
+    return TvInkWell(
+      showFocusOverlay: false,
       borderRadius: BorderRadius.circular(20),
       onFocusChange: (_) {
         if (mounted) setState(() {});
@@ -1976,7 +2026,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 border: Border.all(
                   color:
                       isFocused
-                          ? Colors.white
+                          ? VideoPlatformTheme.tvFocusBorderColor
                           : (highlighted
                               ? VideoPlatformTheme.accent
                               : Colors.transparent),
@@ -1986,9 +2036,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     isFocused
                         ? [
                           BoxShadow(
-                            color: VideoPlatformTheme.accent.withValues(
-                              alpha: 0.55,
-                            ),
+                            color: VideoPlatformTheme.tvFocusBorderColor
+                                .withValues(alpha: 0.50),
                             blurRadius: 12,
                             spreadRadius: 1,
                           ),
@@ -2003,7 +2052,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     size: compact ? 15.5 : 17,
                     color:
                         isFocused
-                            ? Colors.black
+                            ? focusedFg
                             : (highlighted
                                 ? VideoPlatformTheme.accent
                                 : VideoPlatformTheme.textSecondary),
@@ -2024,7 +2073,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                                   : FontWeight.w500,
                           color:
                               isFocused
-                                  ? Colors.black
+                                  ? focusedFg
                                   : (highlighted
                                       ? VideoPlatformTheme.accent
                                       : VideoPlatformTheme.textPrimary),
@@ -2110,7 +2159,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   ),
                   if (_searchController.text.isNotEmpty ||
                       state.searchKeyword.isNotEmpty)
-                    InkWell(
+                    TvInkWell(
                       borderRadius: BorderRadius.circular(12),
                       onTap: () {
                         _searchController.clear();
@@ -2126,7 +2175,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
-                  InkWell(
+                  TvInkWell(
                     borderRadius: BorderRadius.circular(14),
                     onTap:
                         () =>
@@ -2171,7 +2220,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           ),
           const SizedBox(width: 8),
           // 3. Compact Proxy indicator button (tap -> Proxy settings / back, long-press -> toggle)
-          InkWell(
+          TvInkWell(
             borderRadius: BorderRadius.circular(18),
             onTap: () {
               if (_selectedIndex == 6) {
@@ -2307,7 +2356,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     return Row(
       children: [
         Expanded(
-          child: InkWell(
+          child: TvInkWell(
             borderRadius: BorderRadius.circular(6),
             onFocusChange: (_) {
               if (mounted) setState(() {});
@@ -2370,7 +2419,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           ),
         ),
         const SizedBox(width: 6),
-        InkWell(
+        TvInkWell(
           borderRadius: BorderRadius.circular(6),
           onFocusChange: (_) {
             if (mounted) setState(() {});
@@ -2496,7 +2545,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     final isOnProxyTab = _selectedIndex == 6;
     final prevName = _tabDisplayName(_resolvePreviousTabIndex());
 
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(6),
       onFocusChange: (_) {
         if (mounted) setState(() {});
@@ -2715,7 +2764,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 ),
                 const Spacer(),
                 if (onCollapse != null)
-                  InkWell(
+                  TvInkWell(
                     borderRadius: BorderRadius.circular(5),
                     onFocusChange: (_) {
                       if (mounted) setState(() {});
@@ -2851,7 +2900,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           if (onCollapse != null)
             Padding(
               padding: const EdgeInsets.fromLTRB(10, 4, 10, 2),
-              child: InkWell(
+              child: TvInkWell(
                 borderRadius: BorderRadius.circular(6),
                 onFocusChange: (_) {
                   if (mounted) setState(() {});
@@ -2912,7 +2961,52 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
             index: 8,
             icon: Icons.settings_outlined,
             label: '偏好设置',
+            badgeCount: AppUpdateService.instance.shouldShowBadge ? 1 : 0,
           ),
+          if (AppUpdateService.instance.shouldShowBadge &&
+              AppUpdateService.instance.latestRelease != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+              child: TvInkWell(
+                borderRadius: BorderRadius.circular(6),
+                onTap: () => showAppUpdateDialog(context),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: VideoPlatformTheme.accent.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: VideoPlatformTheme.accent.withValues(alpha: 0.55),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.system_update_alt_rounded,
+                        size: 13,
+                        color: VideoPlatformTheme.accent,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          '新版本 ${AppUpdateService.instance.latestRelease!.displayVersion} · 点击升级',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: VideoPlatformTheme.accent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
             child: Text(
@@ -2933,7 +3027,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Widget _buildCollapsedSidebarExpandHandle() {
     return Material(
       color: Colors.transparent,
-      child: InkWell(
+      child: TvInkWell(
         borderRadius: const BorderRadius.horizontal(right: Radius.circular(8)),
         onFocusChange: (_) {
           if (mounted) setState(() {});
@@ -3022,7 +3116,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     final selected = _selectedIndex == index;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
-      child: InkWell(
+      child: TvInkWell(
         focusNode: _sidebarTabFocusNodes[index],
         borderRadius: BorderRadius.circular(6),
         focusColor: VideoPlatformTheme.accent.withValues(alpha: 0.28),
@@ -3199,7 +3293,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         children: [
           for (final item in items)
             Expanded(
-              child: InkWell(
+              child: TvInkWell(
                 onTap: item.onTap,
                 child: Center(
                   child: AnimatedContainer(
@@ -3559,7 +3653,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           required String subtitle,
         }) {
           final selected = _selectedIndex == tabIndex;
-          return InkWell(
+          return TvInkWell(
             borderRadius: BorderRadius.circular(12),
             onTap: () {
               Navigator.of(ctx).pop();
@@ -3720,7 +3814,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                         ),
                       ),
                       const Spacer(),
-                      InkWell(
+                      TvInkWell(
                         borderRadius: BorderRadius.circular(10),
                         onTap: () {
                           Navigator.of(ctx).pop();
@@ -3756,7 +3850,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       itemBuilder: (_, idx) {
                         final src = visibleSources[idx];
                         final isCurrent = state.selectedSource?.id == src.id;
-                        return InkWell(
+                        return TvInkWell(
                           borderRadius: BorderRadius.circular(16),
                           onTap: () {
                             Navigator.of(ctx).pop();
@@ -3912,7 +4006,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                                   final isSel = p.id == state.themeId;
                                   return Padding(
                                     padding: const EdgeInsets.only(right: 6),
-                                    child: InkWell(
+                                    child: TvInkWell(
                                       borderRadius: BorderRadius.circular(14),
                                       onTap: () {
                                         state.setThemeId(p.id);
@@ -4341,7 +4435,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     ),
                   ),
                   if (items.length > 1)
-                    InkWell(
+                    TvInkWell(
                       borderRadius: BorderRadius.circular(14),
                       onTap: state.telegramNotifications.dismissAll,
                       child: Container(
@@ -4396,7 +4490,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     width: 1.1,
                   ),
                 ),
-                child: InkWell(
+                child: TvInkWell(
                   borderRadius: BorderRadius.circular(12),
                   onTap:
                       () => state.telegramNotifications.openNotification(
@@ -4645,7 +4739,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       width: 1.2,
                     ),
                   ),
-                  child: InkWell(
+                  child: TvInkWell(
                     borderRadius: BorderRadius.circular(12),
                     onTap: () {
                       mesh.dismissToastMessage(msg.id);
@@ -4936,8 +5030,8 @@ class _FloatingMiniPlayerOverlayState
         'demuxer-max-back-bytes': isMobileOrTv ? '25165824' : '33554432',
         'demuxer-readahead-secs': widget.session.isLive ? '30' : '60',
         'stream-buffer-size': '131072',
-        'demuxer-lavf-probesize': '524288',
-        'demuxer-lavf-analyzeduration': '0.5',
+        'demuxer-lavf-probesize': widget.session.isLive ? '524288' : '1048576',
+        'demuxer-lavf-analyzeduration': widget.session.isLive ? '0.6' : '1.0',
         'demuxer-mkv-probe-start-time': 'no',
         'demuxer-mkv-probe-video-duration': 'no',
         'framedrop': 'vo',
@@ -4952,11 +5046,13 @@ class _FloatingMiniPlayerOverlayState
         'network-timeout': '15',
         'tls-verify': 'no',
         'keep-open': 'no',
+        if (!widget.session.isLive) 'hr-seek': 'no',
         if (!widget.session.isLive) 'hr-seek-framedrop': 'yes',
         'stream-lavf-o':
             'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=3',
-        'demuxer-lavf-o':
-            'fpsprobesize=5,seg_max_retry=10,http_persistent=1,http_multiple=1,allowed_extensions=ALL,protocol_whitelist=file,http,https,httpproxy,tcp,tls,crypto,data,rtp,udp,subfile',
+        'demuxer-lavf-o': widget.session.isLive
+            ? 'fpsprobesize=5,seg_max_retry=10,http_persistent=0,http_multiple=0,allowed_extensions=ALL,protocol_whitelist=file,http,https,httpproxy,tcp,tls,crypto,data,rtp,udp,subfile'
+            : 'seg_max_retry=10,http_persistent=0,http_multiple=0,allowed_extensions=ALL,protocol_whitelist=file,http,https,httpproxy,tcp,tls,crypto,data,rtp,udp,subfile',
         if (widget.session.isLive) ...{'loop-playlist': 'inf'},
       };
       await Future.wait(
@@ -5777,7 +5873,7 @@ class _FloatingMiniPlayerOverlayState
                               ),
                             ),
                             const Spacer(),
-                            InkWell(
+                            TvInkWell(
                               onTap:
                                   () => widget.onRestoreFullScreen(
                                     _player.state.position.inSeconds > 0

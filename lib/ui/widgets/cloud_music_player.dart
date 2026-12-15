@@ -21,6 +21,7 @@ import '../../state/app_state.dart';
 import '../theme.dart';
 import 'video_115_accelerate_button.dart';
 import 'video_download_speed_badge.dart';
+import 'tv_ink_well.dart';
 
 class CloudLrcLine {
   final Duration timestamp;
@@ -5997,7 +5998,7 @@ class _CloudMusicFolderPickerDialogState
                           child: StatefulBuilder(
                             builder: (mCtx, setMState) {
                               final isSelected = activeMount?.id == m.id;
-                              return InkWell(
+                              return TvInkWell(
                                 borderRadius: BorderRadius.circular(18),
                                 onFocusChange: (_) {
                                   if (mCtx.mounted) setMState(() {});
@@ -6162,7 +6163,7 @@ class _CloudMusicFolderPickerDialogState
                                       ),
                                     StatefulBuilder(
                                       builder: (crumbCtx, setCrumbState) {
-                                        return InkWell(
+                                        return TvInkWell(
                                           borderRadius: BorderRadius.circular(
                                             5,
                                           ),
@@ -6923,7 +6924,7 @@ class _CloudMusicFolderPickerDialogState
                                                                   const SizedBox(
                                                                     width: 4,
                                                                   ),
-                                                                  InkWell(
+                                                                  TvInkWell(
                                                                     borderRadius:
                                                                         BorderRadius.circular(
                                                                           8,
@@ -7059,7 +7060,7 @@ class _CloudMusicFolderPickerDialogState
                   children: [
                     StatefulBuilder(
                       builder: (recCtx, setRecState) {
-                        return InkWell(
+                        return TvInkWell(
                           borderRadius: BorderRadius.circular(6),
                           onFocusChange: (_) {
                             if (recCtx.mounted) setRecState(() {});
@@ -8054,7 +8055,7 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                     Widget buildTrackInfoButton() {
                       return StatefulBuilder(
                         builder: (dockInfoCtx, setDockInfoState) {
-                          return InkWell(
+                          return TvInkWell(
                             onFocusChange: (_) {
                               if (dockInfoCtx.mounted) {
                                 setDockInfoState(() {});
@@ -8232,7 +8233,7 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                     Widget buildPlayPauseCircle({double size = 38}) {
                       return StatefulBuilder(
                         builder: (dockPlayCtx, setDockPlayState) {
-                          return InkWell(
+                          return TvInkWell(
                             onFocusChange: (_) {
                               if (dockPlayCtx.mounted) {
                                 setDockPlayState(() {});
@@ -8355,7 +8356,7 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                             ),
                           ),
                           const SizedBox(width: 2),
-                          InkWell(
+                          TvInkWell(
                             borderRadius: BorderRadius.circular(14),
                             onTap: onExpandFullscreen,
                             child: Container(
@@ -8473,7 +8474,7 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                               const SizedBox(width: 2),
                               StatefulBuilder(
                                 builder: (dockSpdCtx, setDockSpdState) {
-                                  return InkWell(
+                                  return TvInkWell(
                                     onFocusChange: (_) {
                                       if (dockSpdCtx.mounted) {
                                         setDockSpdState(() {});
@@ -9227,78 +9228,150 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                             }
                           }
 
-                          return ListTile(
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            selected: isActive,
-                            selectedColor: VideoPlatformTheme.accent,
-                            selectedTileColor: VideoPlatformTheme.accent
-                                .withValues(alpha: 0.12),
-                            leading: Icon(
-                              isActive
-                                  ? Icons.check_circle_rounded
-                                  : Icons.queue_music_rounded,
-                            ),
-                            title: Text(
-                              playlist.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            subtitle: Text(
-                              '${isActive ? '当前列表 · ' : ''}${playlist.tracks.length} 首',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            onTap: select,
-                            trailing: PopupMenuButton<String>(
-                              tooltip: '列表操作',
-                              onSelected: (action) async {
-                                switch (action) {
-                                  case 'play':
-                                    select(shuffle: false);
-                                  case 'shuffle':
-                                    select(shuffle: true);
-                                  case 'rename':
-                                    final name = await _promptPlaylistName(
-                                      currentName: playlist.name,
+                          return StatefulBuilder(
+                            builder: (plRowCtx, setPlRowState) {
+                              return Focus(
+                                canRequestFocus: false,
+                                onFocusChange: (_) {
+                                  if (plRowCtx.mounted) setPlRowState(() {});
+                                },
+                                child: Builder(
+                                  builder: (ctx) {
+                                    final isFocused = Focus.of(ctx).hasFocus;
+                                    return Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 2,
+                                      ),
+                                      child: Material(
+                                        color: isFocused
+                                            ? VideoPlatformTheme.accent
+                                                .withValues(alpha: 0.30)
+                                            : (isActive
+                                                ? VideoPlatformTheme.accent
+                                                    .withValues(alpha: 0.12)
+                                                : Colors.transparent),
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(12),
+                                          side: BorderSide(
+                                            color: isFocused
+                                                ? const Color(0xFFFFE066)
+                                                : (isActive
+                                                    ? VideoPlatformTheme.accent
+                                                        .withValues(alpha: 0.5)
+                                                    : Colors.transparent),
+                                            width: isFocused ? 2.2 : 1.0,
+                                          ),
+                                        ),
+                                        clipBehavior: Clip.antiAlias,
+                                        child: ListTile(
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(12),
+                                        ),
+                                        selected: isActive,
+                                        selectedColor:
+                                            isFocused
+                                                ? Colors.white
+                                                : VideoPlatformTheme.accent,
+                                        leading: Icon(
+                                          isActive
+                                              ? Icons.check_circle_rounded
+                                              : Icons.queue_music_rounded,
+                                          color: isFocused
+                                              ? Colors.white
+                                              : (isActive
+                                                  ? VideoPlatformTheme.accent
+                                                  : VideoPlatformTheme
+                                                      .textSecondary),
+                                        ),
+                                        title: Text(
+                                          playlist.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontWeight: isFocused
+                                                ? FontWeight.w800
+                                                : FontWeight.w600,
+                                            color: isFocused
+                                                ? Colors.white
+                                                : (isActive
+                                                    ? VideoPlatformTheme.accent
+                                                    : VideoPlatformTheme
+                                                        .textPrimary),
+                                          ),
+                                        ),
+                                        subtitle: Text(
+                                          '${isActive ? '当前列表 · ' : ''}${playlist.tracks.length} 首',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            color: isFocused
+                                                ? Colors.white70
+                                                : VideoPlatformTheme
+                                                    .textSecondary,
+                                          ),
+                                        ),
+                                        onTap: select,
+                                        trailing: PopupMenuButton<String>(
+                                          tooltip: '列表操作',
+                                          onSelected: (action) async {
+                                            switch (action) {
+                                              case 'play':
+                                                select(shuffle: false);
+                                              case 'shuffle':
+                                                select(shuffle: true);
+                                              case 'rename':
+                                                final name =
+                                                    await _promptPlaylistName(
+                                                      currentName:
+                                                          playlist.name,
+                                                    );
+                                                if (name != null) {
+                                                  await _ctrl
+                                                      .renameSavedPlaylist(
+                                                        playlist.id,
+                                                        name,
+                                                      );
+                                                }
+                                              case 'delete':
+                                                await _ctrl.deleteSavedPlaylist(
+                                                  playlist.id,
+                                                );
+                                            }
+                                          },
+                                          itemBuilder:
+                                              (_) => [
+                                                if (canPlay)
+                                                  const PopupMenuItem(
+                                                    value: 'play',
+                                                    child: Text('顺序播放'),
+                                                  ),
+                                                if (canPlay)
+                                                  const PopupMenuItem(
+                                                    value: 'shuffle',
+                                                    child: Text('随机播放'),
+                                                  ),
+                                                const PopupMenuItem(
+                                                  value: 'rename',
+                                                  child: Text('重命名'),
+                                                ),
+                                                if (playlist.id !=
+                                                        'default_playlist' ||
+                                                    playlists.length > 1)
+                                                    const PopupMenuItem(
+                                                      value: 'delete',
+                                                      child: Text('删除列表'),
+                                                    ),
+                                                ],
+                                          ),
+                                        ),
+                                      ),
                                     );
-                                    if (name != null) {
-                                      await _ctrl.renameSavedPlaylist(
-                                        playlist.id,
-                                        name,
-                                      );
-                                    }
-                                  case 'delete':
-                                    await _ctrl.deleteSavedPlaylist(
-                                      playlist.id,
-                                    );
-                                }
-                              },
-                              itemBuilder:
-                                  (_) => [
-                                    if (canPlay)
-                                      const PopupMenuItem(
-                                        value: 'play',
-                                        child: Text('顺序播放'),
-                                      ),
-                                    if (canPlay)
-                                      const PopupMenuItem(
-                                        value: 'shuffle',
-                                        child: Text('随机播放'),
-                                      ),
-                                    const PopupMenuItem(
-                                      value: 'rename',
-                                      child: Text('重命名'),
-                                    ),
-                                    if (playlist.id != 'default_playlist' ||
-                                        playlists.length > 1)
-                                      const PopupMenuItem(
-                                        value: 'delete',
-                                        child: Text('删除列表'),
-                                      ),
-                                  ],
-                            ),
+                                  },
+                                ),
+                              );
+                            },
                           );
                         },
                       ),
@@ -9725,7 +9798,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
               child: StatefulBuilder(
                 builder: (swCtx, setSwState) {
                   final isSelected = _mobileViewIndex == items[i].$1;
-                  return InkWell(
+                  return TvInkWell(
                     borderRadius: BorderRadius.circular(16),
                     onFocusChange: (_) {
                       if (swCtx.mounted) setSwState(() {});
@@ -9974,7 +10047,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 ),
                 const SizedBox(height: 12),
                 // Live 2-line synchronized lyrics card (tap to open full-screen lyrics)
-                InkWell(
+                TvInkWell(
                   borderRadius: BorderRadius.circular(12),
                   onTap: () => setState(() => _mobileViewIndex = 1),
                   child: Container(
@@ -10222,7 +10295,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 side: BorderSide(
                   color: VideoPlatformTheme.accent.withValues(alpha: 0.65),
                 ),
-              ),
+              ).withTvFocusBorder(),
               onPressed: _openQuickSearchDialog,
               icon: Icon(Icons.bolt_rounded, size: compact ? 15 : 16),
               label: Text(
@@ -10248,7 +10321,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 side: BorderSide(
                   color: VideoPlatformTheme.success.withValues(alpha: 0.58),
                 ),
-              ),
+              ).withTvFocusBorder(),
               onPressed: _openOnlineMusicBrowserDialog,
               icon: Icon(Icons.public_rounded, size: compact ? 14 : 15),
               label: Text(
@@ -10416,7 +10489,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   backgroundColor: VideoPlatformTheme.danger.withValues(
                     alpha: 0.10,
                   ),
-                ),
+                ).withTvFocusBorder(),
                 icon: Icon(
                   Icons.power_settings_new_rounded,
                   size: compact ? 14 : 15,
@@ -10478,7 +10551,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     child: StatefulBuilder(
                       builder: (plCtx, setPlState) {
                         final isActive = pl.id == _ctrl.activePlaylistId;
-                        return InkWell(
+                        return TvInkWell(
                           borderRadius: BorderRadius.circular(14),
                           onFocusChange: (_) {
                             if (plCtx.mounted) setPlState(() {});
@@ -10591,7 +10664,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   Center(
                     child: StatefulBuilder(
                       builder: (rndAllCtx, setRndAllState) {
-                        return InkWell(
+                        return TvInkWell(
                           borderRadius: BorderRadius.circular(14),
                           onFocusChange: (_) {
                             if (rndAllCtx.mounted) setRndAllState(() {});
@@ -10664,7 +10737,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     Center(
                       child: StatefulBuilder(
                         builder: (svCtx, setSvState) {
-                          return InkWell(
+                          return TvInkWell(
                             borderRadius: BorderRadius.circular(14),
                             onFocusChange: (_) {
                               if (svCtx.mounted) setSvState(() {});
@@ -10885,7 +10958,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                         horizontal: 18,
                         vertical: 10,
                       ),
-                    ),
+                    ).withTvFocusBorder(),
                     onPressed: _openFolderAndArchivePicker,
                     icon: const Icon(Icons.shuffle_rounded, size: 18),
                     label: const Text(
@@ -10913,7 +10986,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                         horizontal: 18,
                         vertical: 10,
                       ),
-                    ),
+                    ).withTvFocusBorder(),
                     onPressed: _openQuickSearchDialog,
                     icon: const Icon(Icons.bolt_rounded, size: 18),
                     label: const Text(
@@ -10941,7 +11014,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                         horizontal: 18,
                         vertical: 10,
                       ),
-                    ),
+                    ).withTvFocusBorder(),
                     onPressed: _openOnlineMusicBrowserDialog,
                     icon: const Icon(Icons.public_rounded, size: 18),
                     label: const Text(
@@ -11238,7 +11311,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 // Live 2-line synchronized lyrics preview (keeps lyrics visible while right pane shows playlist!)
                 StatefulBuilder(
                   builder: (lCtx, setLState) {
-                    return InkWell(
+                    return TvInkWell(
                       borderRadius: BorderRadius.circular(10),
                       onFocusChange: (_) {
                         if (lCtx.mounted) setLState(() {});
@@ -11426,39 +11499,65 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   color: VideoPlatformTheme.textPrimary,
                 ),
               ),
-              InkWell(
-                focusNode: _playPauseBtnFocusNode,
-                onTap: _ctrl.togglePlayPause,
-                customBorder: const CircleBorder(),
-                child: Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: LinearGradient(
-                      colors: [
-                        VideoPlatformTheme.accent,
-                        VideoPlatformTheme.accentHover,
-                      ],
-                    ),
-                  ),
-                  child:
-                      _ctrl.isLoadingTrack
-                          ? const Padding(
-                            padding: EdgeInsets.all(8),
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
+              StatefulBuilder(
+                builder: (ppCtx, setPpState) {
+                  return TvInkWell(
+                    focusNode: _playPauseBtnFocusNode,
+                    onFocusChange: (_) {
+                      if (ppCtx.mounted) setPpState(() {});
+                    },
+                    onTap: _ctrl.togglePlayPause,
+                    customBorder: const CircleBorder(),
+                    child: Builder(
+                      builder: (ctx) {
+                        final isFocused = Focus.of(ctx).hasPrimaryFocus;
+                        return Container(
+                          width: 34,
+                          height: 34,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            gradient: LinearGradient(
+                              colors: [
+                                VideoPlatformTheme.accent,
+                                VideoPlatformTheme.accentHover,
+                              ],
                             ),
-                          )
-                          : Icon(
-                            _ctrl.isPlaying
-                                ? Icons.pause_rounded
-                                : Icons.play_arrow_rounded,
-                            color: Colors.white,
-                            size: 20,
+                            border: isFocused
+                                ? Border.all(
+                                    color: const Color(0xFFFFE066),
+                                    width: 2.4,
+                                  )
+                                : null,
+                            boxShadow: isFocused
+                                ? [
+                                    BoxShadow(
+                                      color: const Color(0xFFFFE066)
+                                          .withValues(alpha: 0.45),
+                                      blurRadius: 10,
+                                    ),
+                                  ]
+                                : null,
                           ),
-                ),
+                          child: _ctrl.isLoadingTrack
+                              ? const Padding(
+                                  padding: EdgeInsets.all(8),
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : Icon(
+                                  _ctrl.isPlaying
+                                      ? Icons.pause_rounded
+                                      : Icons.play_arrow_rounded,
+                                  color: Colors.white,
+                                  size: 20,
+                                ),
+                        );
+                      },
+                    ),
+                  );
+                },
               ),
               IconButton(
                 tooltip: '下一首',
@@ -11472,28 +11571,50 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   color: VideoPlatformTheme.textPrimary,
                 ),
               ),
-              InkWell(
-                borderRadius: BorderRadius.circular(8),
-                onTap: _ctrl.cycleSpeed,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: VideoPlatformTheme.bgElevated,
+              StatefulBuilder(
+                builder: (spCtx, setSpState) {
+                  return TvInkWell(
                     borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: VideoPlatformTheme.borderSubtle),
-                  ),
-                  child: Text(
-                    '${_ctrl.speed}x',
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w700,
-                      color: VideoPlatformTheme.textPrimary,
+                    onFocusChange: (_) {
+                      if (spCtx.mounted) setSpState(() {});
+                    },
+                    onTap: _ctrl.cycleSpeed,
+                    child: Builder(
+                      builder: (ctx) {
+                        final isFocused = Focus.of(ctx).hasPrimaryFocus;
+                        return Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: isFocused
+                                ? VideoPlatformTheme.accent
+                                    .withValues(alpha: 0.34)
+                                : VideoPlatformTheme.bgElevated,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: isFocused
+                                  ? const Color(0xFFFFE066)
+                                  : VideoPlatformTheme.borderSubtle,
+                              width: isFocused ? 2.0 : 1.0,
+                            ),
+                          ),
+                          child: Text(
+                            '${_ctrl.speed}x',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w700,
+                              color: isFocused
+                                  ? Colors.white
+                                  : VideoPlatformTheme.textPrimary,
+                            ),
+                          ),
+                        );
+                      },
                     ),
-                  ),
-                ),
+                  );
+                },
               ),
             ],
           ),
@@ -11632,6 +11753,13 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(8),
                         ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          borderSide: const BorderSide(
+                            color: Color(0xFFFFE066),
+                            width: 2.2,
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -11724,7 +11852,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
     final selected = _rightTabIndex == index;
     return StatefulBuilder(
       builder: (pillCtx, setPillState) {
-        return InkWell(
+        return TvInkWell(
           onFocusChange: (_) {
             if (pillCtx.mounted) setPillState(() {});
           },
@@ -11879,7 +12007,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
         final isActive = idx == activeIdx;
         return StatefulBuilder(
           builder: (lRowCtx, setLRowState) {
-            return InkWell(
+            return TvInkWell(
               onFocusChange: (_) {
                 if (lRowCtx.mounted) setLRowState(() {});
               },
@@ -12208,6 +12336,13 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(8),
                         ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          borderSide: const BorderSide(
+                            color: Color(0xFFFFE066),
+                            width: 2.2,
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -12253,7 +12388,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 return Center(
                   child: StatefulBuilder(
                     builder: (pgCtx, setPgState) {
-                      return InkWell(
+                      return TvInkWell(
                         borderRadius: BorderRadius.circular(14),
                         onFocusChange: (_) {
                           if (pgCtx.mounted) setPgState(() {});
@@ -12393,179 +12528,17 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
         item.entry.normalizedExt.replaceAll('.', '').toUpperCase();
     final format = item.entry.isInsideArchive ? '📦 $extension' : extension;
 
-    bool isRowFocused = false;
-    bool isRemoveFocused = false;
-
-    return StatefulBuilder(
-      builder: (qRowCtx, setQRowState) {
-        return Container(
-          decoration: BoxDecoration(
-            color:
-                isRowFocused
-                    ? VideoPlatformTheme.accent.withValues(alpha: 0.30)
-                    : (isCurrent
-                        ? VideoPlatformTheme.accent.withValues(alpha: 0.16)
-                        : VideoPlatformTheme.bgCard),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color:
-                  isRowFocused
-                      ? const Color(0xFFFFE066)
-                      : (isRemoveFocused
-                          ? VideoPlatformTheme.danger
-                          : (isCurrent
-                              ? VideoPlatformTheme.accent.withValues(
-                                alpha: 0.65,
-                              )
-                              : VideoPlatformTheme.borderSubtle)),
-              width: (isRowFocused || isRemoveFocused) ? 2.2 : 1.0,
-            ),
-          ),
-          child: Row(
-            children: [
-              Expanded(
-                child: InkWell(
-                  onFocusChange: (focused) {
-                    if (isRowFocused != focused && qRowCtx.mounted) {
-                      setQRowState(() => isRowFocused = focused);
-                    }
-                  },
-                  onTap: () => _ctrl.playQueueIndex(item.index),
-                  borderRadius: const BorderRadius.horizontal(
-                    left: Radius.circular(10),
-                  ),
-                  child: Padding(
-                    padding: EdgeInsets.fromLTRB(
-                      dense ? 10 : 12,
-                      dense ? 5 : 8,
-                      6,
-                      dense ? 5 : 8,
-                    ),
-                    child: Row(
-                      children: [
-                        SizedBox(
-                          width: dense ? 24 : 28,
-                          child:
-                              isCurrent
-                                  ? Icon(
-                                    Icons.equalizer_rounded,
-                                    color:
-                                        isRowFocused
-                                            ? Colors.white
-                                            : VideoPlatformTheme.accent,
-                                    size: dense ? 18 : 20,
-                                  )
-                                  : Text(
-                                    '${item.index + 1}'.padLeft(2, '0'),
-                                    style: TextStyle(
-                                      fontSize: dense ? 11.5 : 12,
-                                      color:
-                                          isRowFocused
-                                              ? Colors.white70
-                                              : VideoPlatformTheme.textMuted,
-                                    ),
-                                  ),
-                        ),
-                        Expanded(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                meta.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: dense ? 13 : 13.5,
-                                  height: 1.2,
-                                  fontWeight:
-                                      (isCurrent || isRowFocused)
-                                          ? FontWeight.w700
-                                          : FontWeight.w500,
-                                  color:
-                                      isRowFocused
-                                          ? Colors.white
-                                          : (isCurrent
-                                              ? VideoPlatformTheme.accent
-                                              : VideoPlatformTheme.textPrimary),
-                                ),
-                              ),
-                              SizedBox(height: dense ? 1 : 2),
-                              Text(
-                                subtitleParts.join(' · '),
-                                maxLines: compact ? 2 : 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: dense ? 10.5 : 11,
-                                  height: 1.15,
-                                  color:
-                                      isRowFocused
-                                          ? Colors.white70
-                                          : VideoPlatformTheme.textMuted,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Container(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: dense ? 5 : 6,
-                            vertical: dense ? 1.5 : 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: VideoPlatformTheme.bgHover,
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: Text(
-                            format,
-                            style: TextStyle(
-                              fontSize: dense ? 9.5 : 10,
-                              fontWeight: FontWeight.w700,
-                              color: VideoPlatformTheme.accent,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              Focus(
-                onFocusChange: (focused) {
-                  if (isRemoveFocused != focused && qRowCtx.mounted) {
-                    setQRowState(() => isRemoveFocused = focused);
-                  }
-                },
-                child: IconButton(
-                  tooltip: '从队列移除',
-                  focusColor: VideoPlatformTheme.danger.withValues(alpha: 0.24),
-                  style: IconButton.styleFrom(
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  constraints: BoxConstraints(
-                    minWidth: dense ? 30 : 34,
-                    minHeight: dense ? 30 : 34,
-                  ),
-                  padding: const EdgeInsets.all(4),
-                  visualDensity:
-                      compact ? VisualDensity.standard : VisualDensity.compact,
-                  onPressed: () => _ctrl.removeTrackAt(item.index),
-                  icon: Icon(
-                    Icons.close_rounded,
-                    size: dense ? 15 : 16,
-                    color:
-                        isRemoveFocused
-                            ? VideoPlatformTheme.danger
-                            : VideoPlatformTheme.textMuted,
-                  ),
-                ),
-              ),
-              SizedBox(width: dense ? 4 : 6),
-            ],
-          ),
-        );
-      },
+    return _MusicQueueTrackCard(
+      key: ValueKey('music_q_track_${item.index}_${item.entry.path}'),
+      trackIndex: item.index,
+      title: meta.title,
+      subtitle: subtitleParts.join(' · '),
+      format: format,
+      isCurrent: isCurrent,
+      compact: compact,
+      dense: dense,
+      onPlay: () => _ctrl.playQueueIndex(item.index),
+      onRemove: () => _ctrl.removeTrackAt(item.index),
     );
   }
 
@@ -12824,7 +12797,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     ),
                     StatefulBuilder(
                       builder: (cPlayCtx, setCPlayState) {
-                        return InkWell(
+                        return TvInkWell(
                           focusNode: _playPauseBtnFocusNode,
                           onFocusChange: (_) {
                             if (cPlayCtx.mounted) setCPlayState(() {});
@@ -12921,7 +12894,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                         size: 19,
                       ),
                     ),
-                    InkWell(
+                    TvInkWell(
                       borderRadius: BorderRadius.circular(10),
                       onTap: _ctrl.cycleSpeed,
                       child: Container(
@@ -13106,7 +13079,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                       const SizedBox(width: 6),
                       StatefulBuilder(
                         builder: (playBtnCtx, setPlayBtnState) {
-                          return InkWell(
+                          return TvInkWell(
                             focusNode: _playPauseBtnFocusNode,
                             onFocusChange: (_) {
                               if (playBtnCtx.mounted) setPlayBtnState(() {});
@@ -13280,7 +13253,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                   horizontal: 10,
                                   vertical: 6,
                                 ),
-                              ),
+                              ).withTvFocusBorder(),
                               icon: const Icon(
                                 Icons.power_settings_new_rounded,
                                 size: 15,
@@ -15592,6 +15565,283 @@ class _CloudOnlineMusicBrowserDialogState
   }
 }
 
+class _MusicQueueTrackCard extends StatefulWidget {
+  final int trackIndex;
+  final String title;
+  final String subtitle;
+  final String format;
+  final bool isCurrent;
+  final bool compact;
+  final bool dense;
+  final VoidCallback onPlay;
+  final VoidCallback onRemove;
+
+  const _MusicQueueTrackCard({
+    super.key,
+    required this.trackIndex,
+    required this.title,
+    required this.subtitle,
+    required this.format,
+    required this.isCurrent,
+    required this.compact,
+    required this.dense,
+    required this.onPlay,
+    required this.onRemove,
+  });
+
+  @override
+  State<_MusicQueueTrackCard> createState() => _MusicQueueTrackCardState();
+}
+
+class _MusicQueueTrackCardState extends State<_MusicQueueTrackCard> {
+  late final FocusNode _rowFocusNode = FocusNode(
+    debugLabel: 'MusicQueueRow_${widget.trackIndex}',
+  );
+  late final FocusNode _removeFocusNode = FocusNode(
+    debugLabel: 'MusicQueueRemove_${widget.trackIndex}',
+  );
+  bool _isRowFocused = false;
+  bool _isRemoveFocused = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _rowFocusNode.addListener(_syncFocusState);
+    _removeFocusNode.addListener(_syncFocusState);
+  }
+
+  void _syncFocusState() {
+    final rowFocused = _rowFocusNode.hasPrimaryFocus || _rowFocusNode.hasFocus;
+    final remFocused =
+        _removeFocusNode.hasPrimaryFocus || _removeFocusNode.hasFocus;
+    if ((_isRowFocused != rowFocused || _isRemoveFocused != remFocused) &&
+        mounted) {
+      setState(() {
+        _isRowFocused = rowFocused;
+        _isRemoveFocused = remFocused;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _rowFocusNode.removeListener(_syncFocusState);
+    _removeFocusNode.removeListener(_syncFocusState);
+    _rowFocusNode.dispose();
+    _removeFocusNode.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isRowFocused =
+        _isRowFocused || _rowFocusNode.hasPrimaryFocus || _rowFocusNode.hasFocus;
+    final isRemoveFocused =
+        _isRemoveFocused ||
+        _removeFocusNode.hasPrimaryFocus ||
+        _removeFocusNode.hasFocus;
+    final isCurrent = widget.isCurrent;
+    final dense = widget.dense;
+    final compact = widget.compact;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: isRowFocused
+            ? VideoPlatformTheme.accent.withValues(alpha: 0.36)
+            : (isCurrent
+                ? VideoPlatformTheme.accent.withValues(alpha: 0.18)
+                : VideoPlatformTheme.bgCard),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: isRowFocused
+              ? const Color(0xFFFFE066)
+              : (isRemoveFocused
+                  ? VideoPlatformTheme.danger
+                  : (isCurrent
+                      ? VideoPlatformTheme.accent.withValues(alpha: 0.68)
+                      : VideoPlatformTheme.borderSubtle)),
+          width: 1.0,
+        ),
+        boxShadow: isRowFocused
+            ? [
+                BoxShadow(
+                  color: const Color(0xFFFFE066).withValues(alpha: 0.28),
+                  blurRadius: 10,
+                  spreadRadius: 0.5,
+                ),
+              ]
+            : null,
+      ),
+      foregroundDecoration: (isRowFocused || isRemoveFocused)
+          ? BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: isRowFocused
+                    ? const Color(0xFFFFE066)
+                    : VideoPlatformTheme.danger,
+                width: 2.4,
+              ),
+            )
+          : null,
+      child: Row(
+        children: [
+          Expanded(
+            child: TvInkWell(
+              focusNode: _rowFocusNode,
+              onFocusChange: (focused) {
+                if (_isRowFocused != focused && mounted) {
+                  setState(() => _isRowFocused = focused);
+                }
+              },
+              onTap: widget.onPlay,
+              borderRadius: const BorderRadius.horizontal(
+                left: Radius.circular(10),
+              ),
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  dense ? 10 : 12,
+                  dense ? 5 : 8,
+                  6,
+                  dense ? 5 : 8,
+                ),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: dense ? 24 : 28,
+                      child: isCurrent
+                          ? Icon(
+                              Icons.equalizer_rounded,
+                              color: isRowFocused
+                                  ? const Color(0xFFFFE066)
+                                  : VideoPlatformTheme.accent,
+                              size: dense ? 18 : 20,
+                            )
+                          : Text(
+                              '${widget.trackIndex + 1}'.padLeft(2, '0'),
+                              style: TextStyle(
+                                fontSize: dense ? 11.5 : 12,
+                                fontWeight: isRowFocused
+                                    ? FontWeight.w800
+                                    : FontWeight.w500,
+                                color: isRowFocused
+                                    ? const Color(0xFFFFE066)
+                                    : VideoPlatformTheme.textMuted,
+                              ),
+                            ),
+                    ),
+                    Expanded(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            widget.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: dense ? 13 : 13.5,
+                              height: 1.2,
+                              fontWeight: (isCurrent || isRowFocused)
+                                  ? FontWeight.w800
+                                  : FontWeight.w500,
+                              color: isRowFocused
+                                  ? Colors.white
+                                  : (isCurrent
+                                      ? VideoPlatformTheme.accent
+                                      : VideoPlatformTheme.textPrimary),
+                            ),
+                          ),
+                          SizedBox(height: dense ? 1 : 2),
+                          Text(
+                            widget.subtitle,
+                            maxLines: compact ? 2 : 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: dense ? 10.5 : 11,
+                              height: 1.15,
+                              color: isRowFocused
+                                  ? Colors.white.withValues(alpha: 0.88)
+                                  : VideoPlatformTheme.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: dense ? 5 : 6,
+                        vertical: dense ? 1.5 : 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isRowFocused
+                            ? Colors.black.withValues(alpha: 0.28)
+                            : VideoPlatformTheme.bgHover,
+                        borderRadius: BorderRadius.circular(4),
+                        border: isRowFocused
+                            ? Border.all(
+                                color: const Color(0xFFFFE066)
+                                    .withValues(alpha: 0.6),
+                                width: 0.8,
+                              )
+                            : null,
+                      ),
+                      child: Text(
+                        widget.format,
+                        style: TextStyle(
+                          fontSize: dense ? 9.5 : 10,
+                          fontWeight: FontWeight.w700,
+                          color: isRowFocused
+                              ? const Color(0xFFFFE066)
+                              : VideoPlatformTheme.accent,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Container(
+            decoration: isRemoveFocused
+                ? BoxDecoration(
+                    color: VideoPlatformTheme.danger.withValues(alpha: 0.25),
+                    borderRadius: BorderRadius.circular(6),
+                  )
+                : null,
+            child: IconButton(
+              focusNode: _removeFocusNode,
+              tooltip: '从队列移除',
+              focusColor: VideoPlatformTheme.danger.withValues(alpha: 0.28),
+              style: IconButton.styleFrom(
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              constraints: BoxConstraints(
+                minWidth: dense ? 30 : 34,
+                minHeight: dense ? 30 : 34,
+              ),
+              padding: const EdgeInsets.all(4),
+              visualDensity:
+                  compact ? VisualDensity.standard : VisualDensity.compact,
+              onPressed: widget.onRemove,
+              icon: Icon(
+                Icons.close_rounded,
+                size: dense ? 15 : 16,
+                color: isRemoveFocused
+                    ? Colors.white
+                    : (isRowFocused
+                        ? Colors.white70
+                        : VideoPlatformTheme.textMuted),
+              ),
+            ),
+          ),
+          SizedBox(width: dense ? 4 : 6),
+        ],
+      ),
+    );
+  }
+}
+
 class _OnlineMusicDpadTrackRow extends StatefulWidget {
   final String title;
   final String artist;
@@ -15629,38 +15879,82 @@ class _OnlineMusicDpadTrackRow extends StatefulWidget {
 }
 
 class _OnlineMusicDpadTrackRowState extends State<_OnlineMusicDpadTrackRow> {
+  final FocusNode _primaryFocusNode = FocusNode();
   bool _isPrimaryFocused = false;
+  bool _isPlayNextFocused = false;
+  bool _isEnqueueFocused = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _primaryFocusNode.addListener(_syncFocus);
+  }
+
+  void _syncFocus() {
+    final focused =
+        _primaryFocusNode.hasPrimaryFocus || _primaryFocusNode.hasFocus;
+    if (_isPrimaryFocused != focused && mounted) {
+      setState(() => _isPrimaryFocused = focused);
+    }
+  }
+
+  @override
+  void dispose() {
+    _primaryFocusNode.removeListener(_syncFocus);
+    _primaryFocusNode.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final accent = VideoPlatformTheme.accent;
+    final rowFocused =
+        _isPrimaryFocused ||
+        _primaryFocusNode.hasPrimaryFocus ||
+        _primaryFocusNode.hasFocus;
+    final anyActionFocused = _isPlayNextFocused || _isEnqueueFocused;
+
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
       decoration: BoxDecoration(
         color:
-            _isPrimaryFocused
-                ? accent.withValues(alpha: 0.18)
-                : (widget.isPlayingThis
-                    ? accent.withValues(alpha: 0.12)
-                    : Colors.transparent),
+            rowFocused
+                ? accent.withValues(alpha: 0.34)
+                : (anyActionFocused
+                    ? accent.withValues(alpha: 0.18)
+                    : (widget.isPlayingThis
+                        ? accent.withValues(alpha: 0.14)
+                        : Colors.transparent)),
         borderRadius: BorderRadius.circular(8),
         border: Border.all(
           color:
-              _isPrimaryFocused
-                  ? accent
-                  : (widget.isPlayingThis
-                      ? accent.withValues(alpha: 0.35)
-                      : Colors.transparent),
-          width: _isPrimaryFocused ? 1.8 : 1.0,
+              rowFocused
+                  ? const Color(0xFFFFE066)
+                  : (anyActionFocused
+                      ? const Color(0xFFFFE066).withValues(alpha: 0.7)
+                      : (widget.isPlayingThis
+                          ? accent.withValues(alpha: 0.45)
+                          : Colors.transparent)),
+          width: rowFocused ? 2.2 : 1.0,
         ),
+        boxShadow:
+            rowFocused
+                ? [
+                  BoxShadow(
+                    color: const Color(0xFFFFE066).withValues(alpha: 0.24),
+                    blurRadius: 8,
+                  ),
+                ]
+                : null,
       ),
       child: Row(
         children: [
           Expanded(
-            child: InkWell(
+            child: TvInkWell(
+              focusNode: _primaryFocusNode,
               borderRadius: BorderRadius.circular(8),
               onFocusChange: (focused) {
-                if (_isPrimaryFocused != focused) {
+                if (_isPrimaryFocused != focused && mounted) {
                   setState(() => _isPrimaryFocused = focused);
                 }
               },
@@ -15681,9 +15975,11 @@ class _OnlineMusicDpadTrackRowState extends State<_OnlineMusicDpadTrackRow> {
                               ? Icons.radio_rounded
                               : Icons.play_circle_outline_rounded),
                       color:
-                          (widget.isPlayingThis || _isPrimaryFocused)
-                              ? accent
-                              : VideoPlatformTheme.textSecondary,
+                          rowFocused
+                              ? const Color(0xFFFFE066)
+                              : (widget.isPlayingThis
+                                  ? accent
+                                  : VideoPlatformTheme.textSecondary),
                       size: 22,
                     ),
                     const SizedBox(width: 10),
@@ -15702,14 +15998,16 @@ class _OnlineMusicDpadTrackRowState extends State<_OnlineMusicDpadTrackRow> {
                                   style: TextStyle(
                                     fontSize: 13,
                                     fontWeight:
-                                        (widget.isPlayingThis ||
-                                                _isPrimaryFocused)
+                                        (widget.isPlayingThis || rowFocused)
                                             ? FontWeight.w800
                                             : FontWeight.w600,
                                     color:
-                                        widget.isPlayingThis
-                                            ? accent
-                                            : VideoPlatformTheme.textPrimary,
+                                        rowFocused
+                                            ? Colors.white
+                                            : (widget.isPlayingThis
+                                                ? accent
+                                                : VideoPlatformTheme
+                                                    .textPrimary),
                                   ),
                                 ),
                               ),
@@ -15720,10 +16018,13 @@ class _OnlineMusicDpadTrackRowState extends State<_OnlineMusicDpadTrackRow> {
                                   vertical: 1,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: (widget.isLive
-                                          ? VideoPlatformTheme.success
-                                          : accent)
-                                      .withValues(alpha: 0.15),
+                                  color:
+                                      rowFocused
+                                          ? Colors.black.withValues(alpha: 0.28)
+                                          : (widget.isLive
+                                                  ? VideoPlatformTheme.success
+                                                  : accent)
+                                              .withValues(alpha: 0.15),
                                   borderRadius: BorderRadius.circular(4),
                                 ),
                                 child: Text(
@@ -15732,9 +16033,11 @@ class _OnlineMusicDpadTrackRowState extends State<_OnlineMusicDpadTrackRow> {
                                     fontSize: 10,
                                     fontWeight: FontWeight.w700,
                                     color:
-                                        widget.isLive
-                                            ? VideoPlatformTheme.success
-                                            : accent,
+                                        rowFocused
+                                            ? const Color(0xFFFFE066)
+                                            : (widget.isLive
+                                                ? VideoPlatformTheme.success
+                                                : accent),
                                   ),
                                 ),
                               ),
@@ -15748,7 +16051,10 @@ class _OnlineMusicDpadTrackRowState extends State<_OnlineMusicDpadTrackRow> {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: 11,
-                              color: VideoPlatformTheme.textMuted,
+                              color:
+                                  rowFocused
+                                      ? Colors.white.withValues(alpha: 0.88)
+                                      : VideoPlatformTheme.textMuted,
                             ),
                           ),
                         ],
@@ -15759,23 +16065,73 @@ class _OnlineMusicDpadTrackRowState extends State<_OnlineMusicDpadTrackRow> {
               ),
             ),
           ),
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            focusColor: accent.withValues(alpha: 0.28),
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-            padding: const EdgeInsets.all(4),
-            tooltip: '下一首播放',
-            onPressed: widget.onPlayNext,
-            icon: const Icon(Icons.playlist_play_rounded, size: 19),
+          Focus(
+            canRequestFocus: false,
+            onFocusChange: (f) {
+              if (_isPlayNextFocused != f && mounted) {
+                setState(() => _isPlayNextFocused = f);
+              }
+            },
+            child: Container(
+              decoration:
+                  _isPlayNextFocused
+                      ? BoxDecoration(
+                        color: accent.withValues(alpha: 0.34),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: const Color(0xFFFFE066),
+                          width: 1.8,
+                        ),
+                      )
+                      : null,
+              child: IconButton(
+                visualDensity: VisualDensity.compact,
+                focusColor: accent.withValues(alpha: 0.28),
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                padding: const EdgeInsets.all(4),
+                tooltip: '下一首播放',
+                onPressed: widget.onPlayNext,
+                icon: Icon(
+                  Icons.playlist_play_rounded,
+                  size: 19,
+                  color: _isPlayNextFocused ? Colors.white : null,
+                ),
+              ),
+            ),
           ),
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            focusColor: accent.withValues(alpha: 0.28),
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-            padding: const EdgeInsets.all(4),
-            tooltip: widget.enqueueTooltip,
-            onPressed: widget.onEnqueue,
-            icon: const Icon(Icons.add_to_queue_rounded, size: 17),
+          Focus(
+            canRequestFocus: false,
+            onFocusChange: (f) {
+              if (_isEnqueueFocused != f && mounted) {
+                setState(() => _isEnqueueFocused = f);
+              }
+            },
+            child: Container(
+              decoration:
+                  _isEnqueueFocused
+                      ? BoxDecoration(
+                        color: accent.withValues(alpha: 0.34),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: const Color(0xFFFFE066),
+                          width: 1.8,
+                        ),
+                      )
+                      : null,
+              child: IconButton(
+                visualDensity: VisualDensity.compact,
+                focusColor: accent.withValues(alpha: 0.28),
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                padding: const EdgeInsets.all(4),
+                tooltip: widget.enqueueTooltip,
+                onPressed: widget.onEnqueue,
+                icon: Icon(
+                  Icons.add_to_queue_rounded,
+                  size: 17,
+                  color: _isEnqueueFocused ? Colors.white : null,
+                ),
+              ),
+            ),
           ),
           SizedBox(width: widget.isMobile ? 4 : 8),
         ],
@@ -15811,7 +16167,7 @@ class _OnlineMusicDpadLoadMoreFooterState
     final accent = VideoPlatformTheme.accent;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
-      child: InkWell(
+      child: TvInkWell(
         borderRadius: BorderRadius.circular(8),
         onFocusChange: (f) {
           if (_focused != f) setState(() => _focused = f);
@@ -16782,7 +17138,7 @@ class _CloudMusicSmartPlaylistDialogState
     required String label,
   }) {
     final selected = _activeTab == index;
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(10),
       onTap: () => setState(() => _activeTab = index),
       child: Container(
@@ -17516,55 +17872,93 @@ class _CloudMusicSmartPlaylistDialogState
                       itemBuilder: (context, idx) {
                         final vm = _matchedTrackVms[idx];
                         final checked = !_uncheckedTrackKeys.contains(vm.key);
-                        return CheckboxListTile(
-                          dense: true,
-                          value: checked,
-                          activeColor: VideoPlatformTheme.accent,
-                          onChanged: (v) {
-                            setState(() {
-                              if (v == true) {
-                                _uncheckedTrackKeys.remove(vm.key);
-                              } else {
-                                _uncheckedTrackKeys.add(vm.key);
-                              }
-                            });
+                        return StatefulBuilder(
+                          builder: (smRowCtx, setSmRowState) {
+                            return Focus(
+                              canRequestFocus: false,
+                              onFocusChange: (_) {
+                                if (smRowCtx.mounted) setSmRowState(() {});
+                              },
+                              child: Builder(
+                                builder: (ctx) {
+                                  final isFocused = Focus.of(ctx).hasFocus;
+                                  return Material(
+                                    color: isFocused
+                                        ? VideoPlatformTheme.accent
+                                            .withValues(alpha: 0.28)
+                                        : Colors.transparent,
+                                    shape: RoundedRectangleBorder(
+                                      side: isFocused
+                                          ? const BorderSide(
+                                              color: Color(0xFFFFE066),
+                                              width: 2.0,
+                                            )
+                                          : BorderSide.none,
+                                    ),
+                                    child: CheckboxListTile(
+                                      dense: true,
+                                      value: checked,
+                                      activeColor: VideoPlatformTheme.accent,
+                                      onChanged: (v) {
+                                        setState(() {
+                                          if (v == true) {
+                                            _uncheckedTrackKeys.remove(vm.key);
+                                          } else {
+                                            _uncheckedTrackKeys.add(vm.key);
+                                          }
+                                        });
+                                      },
+                                      secondary: IconButton(
+                                        visualDensity: VisualDensity.compact,
+                                        tooltip: '立即试听此歌曲',
+                                        onPressed: () {
+                                          unawaited(
+                                            _ctrl.playSearchResults(
+                                              tracks: _matchedTracks,
+                                              startIndex: idx,
+                                              shuffle: false,
+                                            ),
+                                          );
+                                        },
+                                        icon: Icon(
+                                          Icons.play_circle_outline_rounded,
+                                          size: 20,
+                                          color: isFocused
+                                              ? const Color(0xFFFFE066)
+                                              : VideoPlatformTheme.accent,
+                                        ),
+                                      ),
+                                      title: Text(
+                                        vm.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: isFocused
+                                              ? FontWeight.w800
+                                              : FontWeight.w600,
+                                          color: isFocused
+                                              ? Colors.white
+                                              : VideoPlatformTheme.textPrimary,
+                                        ),
+                                      ),
+                                      subtitle: Text(
+                                        vm.subtitle,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: isFocused
+                                              ? Colors.white70
+                                              : VideoPlatformTheme.textMuted,
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                            );
                           },
-                          secondary: IconButton(
-                            visualDensity: VisualDensity.compact,
-                            tooltip: '立即试听此歌曲',
-                            onPressed: () {
-                              unawaited(
-                                _ctrl.playSearchResults(
-                                  tracks: _matchedTracks,
-                                  startIndex: idx,
-                                  shuffle: false,
-                                ),
-                              );
-                            },
-                            icon: Icon(
-                              Icons.play_circle_outline_rounded,
-                              size: 20,
-                              color: VideoPlatformTheme.accent,
-                            ),
-                          ),
-                          title: Text(
-                            vm.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          subtitle: Text(
-                            vm.subtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: VideoPlatformTheme.textMuted,
-                            ),
-                          ),
                         );
                       },
                     ),
@@ -17981,99 +18375,130 @@ class _CloudMusicSmartPlaylistDialogState
                     )
                     .join('、');
 
-                return Material(
-                  color: VideoPlatformTheme.bgCard,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                    side: BorderSide(
-                      color:
-                          checked
-                              ? VideoPlatformTheme.accent
-                              : VideoPlatformTheme.borderSubtle,
-                    ),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: CheckboxListTile(
-                    dense: isMobile,
-                    value: checked,
-                    activeColor: VideoPlatformTheme.accent,
-                    onChanged: (v) {
-                      setState(() {
-                        if (v == true) {
-                          _selectedAiDraftIndices.add(idx);
-                        } else {
-                          _selectedAiDraftIndices.remove(idx);
-                        }
-                      });
-                    },
-                    title: Row(
-                      children: [
-                        Icon(
-                          Icons.queue_music_rounded,
-                          size: 16,
-                          color: VideoPlatformTheme.accent,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            draft.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: isMobile ? 13 : 14,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: VideoPlatformTheme.accent.withValues(
-                              alpha: 0.16,
-                            ),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Text(
-                            '${draft.tracks.length} 首',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              color: VideoPlatformTheme.accent,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    subtitle: Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          if (draft.description.isNotEmpty)
-                            Text(
-                              draft.description,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: VideoPlatformTheme.textSecondary,
+                return StatefulBuilder(
+                  builder: (aiRowCtx, setAiRowState) {
+                    return Focus(
+                      canRequestFocus: false,
+                      onFocusChange: (_) {
+                        if (aiRowCtx.mounted) setAiRowState(() {});
+                      },
+                      child: Builder(
+                        builder: (ctx) {
+                          final isFocused = Focus.of(ctx).hasFocus;
+                          return Material(
+                            color: isFocused
+                                ? VideoPlatformTheme.accent
+                                    .withValues(alpha: 0.24)
+                                : VideoPlatformTheme.bgCard,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              side: BorderSide(
+                                color: isFocused
+                                    ? const Color(0xFFFFE066)
+                                    : (checked
+                                        ? VideoPlatformTheme.accent
+                                        : VideoPlatformTheme.borderSubtle),
+                                width: isFocused ? 2.2 : 1.0,
                               ),
                             ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '包含曲目：$previewNames${draft.tracks.length > 6 ? " 等 ${draft.tracks.length} 首" : ""}',
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: VideoPlatformTheme.textMuted,
+                            clipBehavior: Clip.antiAlias,
+                            child: CheckboxListTile(
+                              dense: isMobile,
+                              value: checked,
+                              activeColor: VideoPlatformTheme.accent,
+                              onChanged: (v) {
+                                setState(() {
+                                  if (v == true) {
+                                    _selectedAiDraftIndices.add(idx);
+                                  } else {
+                                    _selectedAiDraftIndices.remove(idx);
+                                  }
+                                });
+                              },
+                              title: Row(
+                                children: [
+                                  Icon(
+                                    Icons.queue_music_rounded,
+                                    size: 16,
+                                    color: isFocused
+                                        ? const Color(0xFFFFE066)
+                                        : VideoPlatformTheme.accent,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      draft.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: isMobile ? 13 : 14,
+                                        fontWeight: FontWeight.w700,
+                                        color: isFocused
+                                            ? Colors.white
+                                            : VideoPlatformTheme.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: VideoPlatformTheme.accent
+                                          .withValues(alpha: 0.16),
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Text(
+                                      '${draft.tracks.length} 首',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: isFocused
+                                            ? const Color(0xFFFFE066)
+                                            : VideoPlatformTheme.accent,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              subtitle: Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    if (draft.description.isNotEmpty)
+                                      Text(
+                                        draft.description,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: isFocused
+                                              ? Colors.white70
+                                              : VideoPlatformTheme
+                                                  .textSecondary,
+                                        ),
+                                      ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      '包含曲目：$previewNames${draft.tracks.length > 6 ? " 等 ${draft.tracks.length} 首" : ""}',
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: isFocused
+                                            ? Colors.white70
+                                            : VideoPlatformTheme.textMuted,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
                             ),
-                          ),
-                        ],
+                          );
+                        },
                       ),
-                    ),
-                  ),
+                    );
+                  },
                 );
               },
             ),
@@ -18415,7 +18840,7 @@ class _SmartPlaylistDirectoryPickerDialogState
                           child: StatefulBuilder(
                             builder: (mCtx, setMState) {
                               final isSelected = activeMount?.id == m.id;
-                              return InkWell(
+                              return TvInkWell(
                                 borderRadius: BorderRadius.circular(16),
                                 onFocusChange: (_) {
                                   if (mCtx.mounted) setMState(() {});
@@ -18487,7 +18912,7 @@ class _SmartPlaylistDirectoryPickerDialogState
                         StatefulBuilder(
                           builder: (upCtx, setUpState) {
                             final canGoUp = _breadcrumbs.length >= 2;
-                            return InkWell(
+                            return TvInkWell(
                               borderRadius: BorderRadius.circular(6),
                               onFocusChange: (_) {
                                 if (upCtx.mounted) setUpState(() {});
@@ -18571,7 +18996,7 @@ class _SmartPlaylistDirectoryPickerDialogState
                         const SizedBox(width: 8),
                         StatefulBuilder(
                           builder: (curCtx, setCurState) {
-                            return InkWell(
+                            return TvInkWell(
                               borderRadius: BorderRadius.circular(8),
                               onFocusChange: (_) {
                                 if (curCtx.mounted) setCurState(() {});
@@ -18870,7 +19295,7 @@ class _SmartPlaylistDirectoryPickerDialogState
                                                         rowCtx,
                                                         setRowState,
                                                       ) {
-                                                        return InkWell(
+                                                        return TvInkWell(
                                                           autofocus: idx == 0,
                                                           borderRadius:
                                                               BorderRadius.circular(
@@ -19028,7 +19453,7 @@ class _SmartPlaylistDirectoryPickerDialogState
                                                       chkCtx,
                                                       setChkState,
                                                     ) {
-                                                      return InkWell(
+                                                      return TvInkWell(
                                                         borderRadius:
                                                             BorderRadius.circular(
                                                               8,

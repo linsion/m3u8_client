@@ -112,6 +112,7 @@ class MainActivity : FlutterActivity() {
     private val qrChannelName = "com.linsion.m3u8_client/qr_scanner"
     private val mediaSessionChannelName = "com.linsion.m3u8_client/media_session"
     private val utilsChannelName = "com.linsion.m3u8_client/native_utils"
+    private val appUpdaterChannelName = "com.linsion.m3u8_client/app_updater"
     private val telegramChannelId = "telegram_messages_channel"
     private val musicChannelId = "cloud_music_playback_channel"
     private val musicNotificationId = 880102
@@ -237,6 +238,96 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 handleNativeUtilsMethodCall(call, result)
             }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, appUpdaterChannelName)
+            .setMethodCallHandler { call, result ->
+                handleAppUpdaterMethodCall(call, result)
+            }
+    }
+
+    private fun handleAppUpdaterMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "getDeviceAbis" -> {
+                result.success(Build.SUPPORTED_ABIS?.toList() ?: emptyList<String>())
+            }
+            "canRequestPackageInstalls" -> {
+                val allowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    packageManager.canRequestPackageInstalls()
+                } else {
+                    true
+                }
+                result.success(allowed)
+            }
+            "openUnknownSourcesSettings" -> {
+                var opened = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    try {
+                        val intent = Intent(
+                            android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName")
+                        ).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                        opened = true
+                    } catch (_: Exception) {}
+                }
+                if (!opened) {
+                    try {
+                        val secIntent = Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(secIntent)
+                        opened = true
+                    } catch (_: Exception) {
+                        try {
+                            val fallback = Intent(android.provider.Settings.ACTION_SETTINGS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(fallback)
+                            opened = true
+                        } catch (_: Exception) {}
+                    }
+                }
+                result.success(opened)
+            }
+            "installApk" -> {
+                val rawPath = (call.argument<String>("path") ?: "").trim()
+                if (rawPath.isEmpty()) {
+                    result.success(mapOf("ok" to false, "reason" to "empty_path"))
+                    return
+                }
+                val apkFile = java.io.File(rawPath)
+                if (!apkFile.exists() || apkFile.length() <= 0L) {
+                    result.success(mapOf("ok" to false, "reason" to "file_not_found"))
+                    return
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    !packageManager.canRequestPackageInstalls()
+                ) {
+                    result.success(mapOf("ok" to false, "reason" to "permission_required"))
+                    return
+                }
+                try {
+                    val apkUri = FileProvider.getUriForFile(
+                        this,
+                        "${packageName}.fileprovider",
+                        apkFile
+                    )
+                    val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(apkUri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+                    }
+                    startActivity(installIntent)
+                    result.success(mapOf("ok" to true))
+                } catch (e: Exception) {
+                    result.success(mapOf("ok" to false, "reason" to (e.message ?: "install_failed")))
+                }
+            }
+            else -> result.notImplemented()
+        }
     }
 
     private fun startCameraQrScan(result: MethodChannel.Result) {

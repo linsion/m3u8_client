@@ -2929,6 +2929,9 @@ class LocalProxyTunnelBridge {
   int _listenerGeneration = 0;
   int _prefetchGeneration = 0;
   final _cancelPrefetches = <void Function()>{};
+  final Map<String, void Function()> _inFlightSegmentCancelers =
+      <String, void Function()>{};
+  int? _lastActiveSegmentIndex;
   String? _playlistScope;
   List<String> _playlistSegmentUrls = <String>[];
   final Map<String, int> _playlistSegmentIndexMap = <String, int>{};
@@ -3164,6 +3167,8 @@ class LocalProxyTunnelBridge {
     for (final cancel in _cancelPrefetches) {
       cancel();
     }
+    _inFlightSegmentCancelers.clear();
+    _lastActiveSegmentIndex = null;
     _playlistScope = null;
     _playlistSegmentUrls = [];
     _playlistSegmentIndexMap.clear();
@@ -3305,6 +3310,10 @@ class LocalProxyTunnelBridge {
       } else if (lower.contains('.ts')) {
         suffix = 'segment.ts';
       } else if (lower.contains('.mp4') ||
+          lower.contains('.mkv') ||
+          lower.contains('.webm') ||
+          lower.contains('.m4v') ||
+          lower.contains('.mov') ||
           lower.contains('/api/telegram/video')) {
         suffix = 'video.mp4';
       } else if (lower.contains('.key')) {
@@ -3785,20 +3794,23 @@ class LocalProxyTunnelBridge {
 
       final reqPathLower = reqUri?.path.toLowerCase() ?? '';
       final targetPathLower = targetUri.path.toLowerCase();
-      final isExplicitSeekableContainer = reqPathLower.endsWith('/video.mp4') ||
-          targetPathLower.endsWith('.mp4') ||
-          targetPathLower.endsWith('.mkv') ||
-          targetPathLower.endsWith('.webm') ||
-          targetPathLower.endsWith('.m4v') ||
-          targetPathLower.contains('/api/telegram/');
-      // libmpv / Lavf sends `Range: bytes=0-` by default on every HTTP GET request
-      // (including `.m3u8` playlists, `.ts` segments, and `enc.key` files).
-      // Stripping `bytes=0-` for non-MP4/non-Telegram requests prevents upstream VOD CDNs
-      // from returning `206 Partial Content` on `.m3u8` playlists and ensures `.ts` segment
-      // requests hit `_prefetchedSegmentCache` in 0ms!
+      final isExplicitHlsOrFlvAsset =
+          reqPathLower.endsWith('/playlist.m3u8') ||
+          reqPathLower.endsWith('/segment.ts') ||
+          reqPathLower.endsWith('/enc.key') ||
+          reqPathLower.endsWith('/live.flv') ||
+          targetPathLower.contains('.m3u8') ||
+          targetPathLower.endsWith('.ts') ||
+          targetPathLower.endsWith('.key') ||
+          targetPathLower.endsWith('.flv');
+      // libmpv / Lavf sends `Range: bytes=0-` by default on every HTTP GET request.
+      // Only strip `bytes=0-` on explicit HLS/FLV assets (`.m3u8`, `.ts`, `enc.key`, `.flv`)
+      // so `.ts` segments hit `_prefetchedSegmentCache` in 0ms, while `/video.mp4` and
+      // extensionless `/stream.bin` container URLs preserve `Range: bytes=0-` and receive
+      // `206 Partial Content` (keeping `libmpv` HTTP seekability `is_streamed = 0` intact!).
       if (rangeHeader != null &&
           rangeHeader.toLowerCase() == 'bytes=0-' &&
-          !isExplicitSeekableContainer) {
+          isExplicitHlsOrFlvAsset) {
         rangeHeader = null;
       }
 
@@ -3871,6 +3883,26 @@ class LocalProxyTunnelBridge {
                 idx <= segIndex ||
                 idx > segIndex + prefetchLookaheadCount;
           });
+        }
+        // If the user sought to a new position, immediately abort any stale in-flight
+        // segment prefetches outside `[segIndex .. segIndex + prefetchLookaheadCount]`
+        // (while keeping `enc.key` and the seek target window intact) so 100% of bandwidth
+        // and connection slots serve the seek target segment immediately!
+        final prevIdx = _lastActiveSegmentIndex;
+        _lastActiveSegmentIndex = segIndex;
+        if (prevIdx != null && (segIndex - prevIdx).abs() > 2) {
+          final staleUrls = <String>[];
+          _inFlightSegmentCancelers.forEach((inFlightUrl, _) {
+            final idx = _playlistSegmentIndexMap[inFlightUrl];
+            if (idx != null &&
+                (idx < segIndex || idx > segIndex + prefetchLookaheadCount)) {
+              staleUrls.add(inFlightUrl);
+            }
+          });
+          for (final staleUrl in staleUrls) {
+            _inFlightSegmentCancelers.remove(staleUrl)?.call();
+            _inFlightSegmentFetches.remove(staleUrl);
+          }
         }
       }
 
@@ -4445,8 +4477,27 @@ class LocalProxyTunnelBridge {
           reqPathLower.endsWith('/enc.key') ||
           reqPathLower.endsWith('/video.mp4') ||
           reqPathLower.endsWith('/live.flv');
+      final normalizedRange = rangeHeader?.trim().toLowerCase() ?? '';
+      final isNonZeroRangeRequest = normalizedRange.isNotEmpty &&
+          !normalizedRange.startsWith('bytes=0-');
+      final respContentRange =
+          (resp.headers.value('content-range') ?? '').trim().toLowerCase();
+      final isNonZeroPartialResponse = resp.statusCode == 206 &&
+          respContentRange.isNotEmpty &&
+          !respContentRange.startsWith('bytes 0-');
+      final respContentTypeLower =
+          (resp.headers.value('content-type') ?? '').trim().toLowerCase();
+      final isExplicitBinaryContainerType =
+          (respContentTypeLower.startsWith('video/') &&
+              !respContentTypeLower.contains('mpegurl') &&
+              !respContentTypeLower.contains('mp2t')) ||
+          (respContentTypeLower.startsWith('audio/') &&
+              !respContentTypeLower.contains('mpegurl'));
       final isLikelyM3u8 = !isHead &&
           !isRelaySegment &&
+          !isNonZeroRangeRequest &&
+          !isNonZeroPartialResponse &&
+          !isExplicitBinaryContainerType &&
           (resp.contentLength <= 0 || resp.contentLength <= 2 * 1024 * 1024);
 
       Uint8List? preBufferedBinaryChunk;
@@ -4846,6 +4897,8 @@ class LocalProxyTunnelBridge {
       final acceptRanges = resp.headers.value('accept-ranges');
       if (acceptRanges != null) {
         respHeader.write('Accept-Ranges: $acceptRanges\r\n');
+      } else if (resp.statusCode == 206 || contentRange != null) {
+        respHeader.write('Accept-Ranges: bytes\r\n');
       }
       respHeader
         ..write('Access-Control-Allow-Origin: *\r\n')
@@ -5773,12 +5826,15 @@ class LocalProxyTunnelBridge {
   }) async {
     final uri = Uri.tryParse(url);
     if (uri == null || uri.host.isEmpty) return null;
+    var abortedBySeek = false;
     final directAlreadyFailed = forceDirect && _isHostMarkedDirectFailed(uri);
     final routes = forceDirect
         ? (directAlreadyFailed ? <ProxyNode?>[] : <ProxyNode?>[null])
         : [...candidateNodes, null];
     for (final node in routes) {
-      if (generation != _prefetchGeneration || !isRunning) return null;
+      if (abortedBySeek || generation != _prefetchGeneration || !isRunning) {
+        return null;
+      }
       HttpClientRequest? request;
       StreamIterator<List<int>>? body;
       const timeout = Duration(seconds: 6);
@@ -5788,8 +5844,15 @@ class LocalProxyTunnelBridge {
         request?.abort();
         if (body != null) unawaited(body.cancel());
       }
+      void abortForSeek() {
+        abortedBySeek = true;
+        cancel();
+      }
 
       _cancelPrefetches.add(cancel);
+      if (!isRawAsset) {
+        _inFlightSegmentCancelers[url] = abortForSeek;
+      }
       try {
         final hc =
             node == null
@@ -5863,16 +5926,21 @@ class LocalProxyTunnelBridge {
         _storePrefetchedSegment(url, cleanBytes, cleanContentType);
         return (bytes: cleanBytes, contentType: cleanContentType);
       } catch (_) {
-        if (node == null) {
+        if (node == null && !abortedBySeek) {
           _markHostDirectFailed(uri);
         }
         // Try the next route if the upstream failed.
       } finally {
         _cancelPrefetches.remove(cancel);
+        if (identical(_inFlightSegmentCancelers[url], abortForSeek)) {
+          _inFlightSegmentCancelers.remove(url);
+        }
         cancel();
         await body?.cancel();
       }
     }
+
+    if (abortedBySeek) return null;
 
     // Fallback prefetch via backend `/api/vod/proxy` when direct/proxy failed
     final srv = _resolveServerVodProxy?.call(uri, customHeaders);
@@ -5886,8 +5954,15 @@ class LocalProxyTunnelBridge {
         request?.abort();
         if (body != null) unawaited(body.cancel());
       }
+      void abortForSeek() {
+        abortedBySeek = true;
+        cancel();
+      }
 
       _cancelPrefetches.add(cancel);
+      if (!isRawAsset) {
+        _inFlightSegmentCancelers[url] = abortForSeek;
+      }
       try {
         final hc = _getOrCreateDirectRelayHttpClient();
         final openedRequest = await hc
@@ -5949,6 +6024,9 @@ class LocalProxyTunnelBridge {
         return null;
       } finally {
         _cancelPrefetches.remove(cancel);
+        if (identical(_inFlightSegmentCancelers[url], abortForSeek)) {
+          _inFlightSegmentCancelers.remove(url);
+        }
         cancel();
         await body?.cancel();
       }

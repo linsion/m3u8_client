@@ -15,6 +15,7 @@ import '../../state/app_state.dart';
 import '../theme.dart';
 import '../widgets/cloud_music_player.dart';
 import '../widgets/mobile_edge_swipe_back.dart';
+import '../widgets/tv_ink_well.dart';
 import '../widgets/video_115_accelerate_button.dart';
 import '../widgets/video_download_speed_badge.dart';
 import '../widgets/video_proxy_node_selector.dart';
@@ -165,6 +166,8 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
   })? _verifiedFastestBackupLine;
   Duration _lastValidPosition = Duration.zero;
   Duration _lastValidDuration = Duration.zero;
+  Duration? _lastUserSeekTarget;
+  DateTime _lastUserSeekAt = DateTime.fromMillisecondsSinceEpoch(0);
   int _prematureEofRecoveryCount = 0;
   DateTime _lastHistorySync = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime? _lastBackHandledAt;
@@ -534,9 +537,14 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         final durSec = _player.state.duration.inSeconds > 0
             ? _player.state.duration.inSeconds
             : _lastValidDuration.inSeconds;
-        final posSec = _lastValidPosition.inSeconds;
-        final isPrematureEof =
-            durSec > 15 && posSec > 3 && posSec < durSec - 8;
+        final recentUserSeek = _lastUserSeekTarget != null &&
+            DateTime.now().difference(_lastUserSeekAt).inSeconds < 8;
+        final posSec = recentUserSeek
+            ? _lastUserSeekTarget!.inSeconds
+            : _lastValidPosition.inSeconds;
+        final isPrematureEof = durSec > 15 &&
+            (recentUserSeek || posSec > 3) &&
+            posSec < durSec - 8;
         if (isPrematureEof &&
             _activeStreamUrl.isNotEmpty &&
             _prematureEofRecoveryCount < 4) {
@@ -545,6 +553,16 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
           _hasAppliedInitialSeek = false;
           final usingLocalRelay = _activeStreamUrl.contains('/__m3u8_proxy__/') ||
               _activeStreamUrl.contains('://127.0.0.1:');
+          final resumeOffset =
+              posSec > 0 ? Duration(seconds: posSec) : null;
+          if (usingLocalRelay && posSec > 0) {
+            unawaited(
+              widget.appState.proxyService.prewarmRelayedStream(
+                _activeStreamUrl,
+                startSeconds: posSec.toDouble(),
+              ),
+            );
+          }
           unawaited(
             Future<void>(() async {
               await GlobalVideoVolumeController.instance.applyToPlayer(_player);
@@ -552,6 +570,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                 Media(
                   _activeStreamUrl,
                   httpHeaders: usingLocalRelay ? const {} : _activeStreamHeaders,
+                  start: resumeOffset,
                 ),
                 play: true,
               );
@@ -709,8 +728,8 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         'demuxer-max-back-bytes': isMobileOrTv ? '25165824' : '33554432',
         'demuxer-readahead-secs': isMobileOrTv ? '60' : '90',
         'stream-buffer-size': '131072',
-        'demuxer-lavf-probesize': '524288',
-        'demuxer-lavf-analyzeduration': '0.5',
+        'demuxer-lavf-probesize': '1048576',
+        'demuxer-lavf-analyzeduration': '1.0',
         'demuxer-mkv-probe-start-time': 'no',
         'demuxer-mkv-probe-video-duration': 'no',
         'framedrop': 'vo',
@@ -726,13 +745,14 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         'audio-channels': 'stereo',
         'audio-normalize-downmix': 'yes',
         'audio-spdif': '',
+        'hr-seek': 'no',
         'hr-seek-framedrop': 'yes',
         'network-timeout': '15',
         'tls-verify': 'no',
         'stream-lavf-o':
             'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=3',
         'demuxer-lavf-o':
-            'fpsprobesize=5,seg_max_retry=10,http_persistent=1,http_multiple=1,allowed_extensions=ALL,protocol_whitelist=file,http,https,httpproxy,tcp,tls,crypto,data,rtp,udp,subfile',
+            'seg_max_retry=10,http_persistent=0,http_multiple=0,allowed_extensions=ALL,protocol_whitelist=file,http,https,httpproxy,tcp,tls,crypto,data,rtp,udp,subfile',
       };
       await Future.wait(
         props.entries.map(
@@ -1024,7 +1044,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                           ('boost', '人声/音量增强'),
                           ('native', '原生多声道'),
                         ])
-                          InkWell(
+                          TvInkWell(
                             borderRadius: BorderRadius.circular(10),
                             onTap: () async {
                               await _applyVodAudioChannelMode(item.$1);
@@ -1093,7 +1113,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                             final label = _formatVodAudioTrackLabel(t, idx);
                             return StatefulBuilder(
                               builder: (itemCtx, setItemState) {
-                                return InkWell(
+                                return TvInkWell(
                                   autofocus: isSelected || idx == 0,
                                   borderRadius: BorderRadius.circular(12),
                                   onFocusChange: (_) {
@@ -1292,7 +1312,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                       child: ListView(
                         shrinkWrap: true,
                         children: [
-                          InkWell(
+                          TvInkWell(
                             borderRadius: BorderRadius.circular(12),
                             onTap: () async {
                               await _player.setSubtitleTrack(SubtitleTrack.no());
@@ -1352,7 +1372,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                 final isSelected = current.id == t.id;
                                 final label =
                                     _formatSubtitleTrackLabel(t, idx);
-                                return InkWell(
+                                return TvInkWell(
                                   autofocus: isSelected,
                                   borderRadius: BorderRadius.circular(12),
                                   onTap: () async {
@@ -1473,7 +1493,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                   runSpacing: 10,
                   children: [
                     for (final s in speeds)
-                      InkWell(
+                      TvInkWell(
                         borderRadius: BorderRadius.circular(12),
                         onTap: () {
                           setState(() => _playbackSpeed = s);
@@ -1529,6 +1549,29 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     });
   }
 
+  void _seekToUserPosition(Duration target) {
+    final totalDur = _player.state.duration > Duration.zero
+        ? _player.state.duration
+        : _lastValidDuration;
+    var clamped = target < Duration.zero ? Duration.zero : target;
+    if (totalDur > const Duration(seconds: 2) &&
+        clamped > totalDur - const Duration(seconds: 1)) {
+      clamped = totalDur - const Duration(seconds: 1);
+    }
+    _lastUserSeekTarget = clamped;
+    _lastUserSeekAt = DateTime.now();
+    _lastValidPosition = clamped;
+    final wasCompleted = _player.state.completed;
+    unawaited(
+      Future<void>(() async {
+        await _player.seek(clamped);
+        if (wasCompleted && mounted) {
+          await _player.play();
+        }
+      }),
+    );
+  }
+
   void _skipForwardSeconds(int seconds, {String? customReason}) {
     final currentPos = _player.state.position;
     final totalDur = _player.state.duration;
@@ -1536,7 +1579,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     if (totalDur > Duration.zero && nextPos > totalDur) {
       nextPos = totalDur - const Duration(seconds: 1);
     }
-    _player.seek(nextPos);
+    _seekToUserPosition(nextPos);
     _showAdToast(customReason ?? '已快进跳过广告 ${seconds}s');
   }
 
@@ -1546,7 +1589,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
     if (nextPos < Duration.zero) {
       nextPos = Duration.zero;
     }
-    _player.seek(nextPos);
+    _seekToUserPosition(nextPos);
     _showAdToast('已快退 ${seconds}s');
   }
 
@@ -2010,6 +2053,11 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       _playError = null;
       _pendingSeekSeconds = effectiveSeek;
       _hasAppliedInitialSeek = false;
+      _lastValidPosition =
+          effectiveSeek > 0 ? Duration(seconds: effectiveSeek.round()) : Duration.zero;
+      _lastValidDuration = Duration.zero;
+      _lastUserSeekTarget = null;
+      _prematureEofRecoveryCount = 0;
       _isAutoIntroSkipPending = useIntroSkip;
       _hasTriggeredOutroSkip = false;
       _removedAdSegments = 0;
@@ -3494,7 +3542,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                         itemBuilder: (_, idx) {
                           final ep = group.episodes[idx];
                           final checked = selectedIndices.contains(ep.index);
-                          return InkWell(
+                          return TvInkWell(
                             borderRadius: BorderRadius.circular(6),
                             onTap: isSubmitting
                                 ? null
@@ -4346,7 +4394,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               top: 16,
                               child: Material(
                                 color: Colors.transparent,
-                                child: InkWell(
+                                child: TvInkWell(
                                   borderRadius: const BorderRadius.horizontal(
                                     left: Radius.circular(8),
                                   ),
@@ -4776,7 +4824,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                             itemBuilder: (_, idx) {
                               final grp = detail.playGroups[idx];
                               final selected = idx == _selectedGroupIndex;
-                              return InkWell(
+                              return TvInkWell(
                                 borderRadius: BorderRadius.circular(8),
                                 onFocusChange: (_) {
                                   if (mounted) setState(() {});
@@ -4980,7 +5028,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                           itemBuilder: (_, idx) {
                             final grp = detail.playGroups[idx];
                             final selected = idx == _selectedGroupIndex;
-                            return InkWell(
+                            return TvInkWell(
                               borderRadius: BorderRadius.circular(6),
                               onFocusChange: (_) => setDialogState(() {}),
                               onTap: () {
@@ -5054,7 +5102,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                             final isPlaying =
                                 _currentEpisode?.groupName == ep.groupName &&
                                     _currentEpisode?.index == ep.index;
-                            return InkWell(
+                            return TvInkWell(
                               autofocus: isPlaying,
                               borderRadius: BorderRadius.circular(6),
                               onFocusChange: (_) => setDialogState(() {}),
@@ -5180,6 +5228,25 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       child: Builder(
         builder: (ctx) {
           final hasFocus = Focus.of(ctx).hasPrimaryFocus;
+          if (hasFocus && VideoPlatformTheme.isTvMode) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!ctx.mounted) return;
+              try {
+                Scrollable.ensureVisible(
+                  ctx,
+                  alignmentPolicy:
+                      ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+                  duration: const Duration(milliseconds: 110),
+                );
+                Scrollable.ensureVisible(
+                  ctx,
+                  alignmentPolicy:
+                      ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+                  duration: const Duration(milliseconds: 110),
+                );
+              } catch (_) {}
+            });
+          }
           final fgColor = hasFocus
               ? Colors.white
               : (isPrimary
@@ -5189,7 +5256,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                       : VideoPlatformTheme.textPrimary));
           return Tooltip(
             message: tooltip ?? label,
-            child: InkWell(
+            child: TvInkWell(
               canRequestFocus: false,
               borderRadius: BorderRadius.circular(6),
               onTap: onPressed == null
@@ -5209,7 +5276,11 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                 ),
                 decoration: BoxDecoration(
                   color: hasFocus
-                      ? VideoPlatformTheme.accent
+                      ? Color.lerp(
+                          const Color(0xFF172030),
+                          VideoPlatformTheme.accent,
+                          0.58,
+                        )!
                       : (isPrimary
                           ? VideoPlatformTheme.accent
                               .withValues(alpha: overlayStyle ? 0.22 : 0.16)
@@ -5219,32 +5290,43 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                   borderRadius: BorderRadius.circular(6),
                   border: Border.all(
                     color: hasFocus
-                        ? Colors.white
+                        ? VideoPlatformTheme.tvFocusBorderColor
                         : (isPrimary
                             ? VideoPlatformTheme.accent
                             : (overlayStyle
                                 ? Colors.white24
                                 : VideoPlatformTheme.borderSubtle)),
-                    width: hasFocus ? 2.0 : 1.0,
+                    width: 1.0,
                   ),
                   boxShadow: hasFocus
                       ? [
                           BoxShadow(
-                            color: VideoPlatformTheme.accent
-                                .withValues(alpha: 0.55),
+                            color: VideoPlatformTheme.tvFocusBorderColor
+                                .withValues(alpha: 0.42),
                             blurRadius: 10,
-                            spreadRadius: 1,
+                            spreadRadius: 0.5,
                           ),
                         ]
                       : null,
                 ),
+                foregroundDecoration: hasFocus
+                    ? BoxDecoration(
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: VideoPlatformTheme.tvFocusBorderColor,
+                          width: 2.2,
+                        ),
+                      )
+                    : null,
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(
                       icon,
                       size: 18,
-                      color: fgColor,
+                      color: hasFocus
+                          ? VideoPlatformTheme.tvFocusBorderColor
+                          : fgColor,
                     ),
                     if (showLabel) ...[
                       const SizedBox(width: 5),
@@ -5397,16 +5479,26 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                           decoration: BoxDecoration(
                             color: hasBarFocus
                                 ? VideoPlatformTheme.accent
-                                    .withValues(alpha: 0.12)
+                                    .withValues(alpha: 0.16)
                                 : Colors.transparent,
                             borderRadius: BorderRadius.circular(6),
                             border: Border.all(
                               color: hasBarFocus
-                                  ? VideoPlatformTheme.accent
+                                  ? VideoPlatformTheme.tvFocusBorderColor
                                   : Colors.transparent,
-                              width: hasBarFocus ? 1.8 : 1.0,
+                              width: 1.0,
                             ),
                           ),
+                          foregroundDecoration: hasBarFocus
+                              ? BoxDecoration(
+                                  borderRadius: BorderRadius.circular(6),
+                                  border: Border.all(
+                                    color:
+                                        VideoPlatformTheme.tvFocusBorderColor,
+                                    width: 2.2,
+                                  ),
+                                )
+                              : null,
                           child: Row(
                             children: [
                               Text(
@@ -5467,7 +5559,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                           _isSliderDragging = false;
                                           _sliderPreviewSeconds = val;
                                         });
-                                        _player.seek(
+                                        _seekToUserPosition(
                                           Duration(seconds: val.round()),
                                         );
                                         if (isFullscreen) {
@@ -5930,7 +6022,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
           setState(() {
             _isHorizontalSeeking = false;
           });
-          _player.seek(Duration(seconds: targetSec));
+          _seekToUserPosition(Duration(seconds: targetSec));
         },
         onLongPressStart: (_) {
           if (isFullscreen && _isFullscreenLocked) return;
@@ -6116,7 +6208,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                   top: 0,
                   bottom: 0,
                   child: Center(
-                    child: InkWell(
+                    child: TvInkWell(
                       borderRadius: BorderRadius.circular(22),
                       onTap: () {
                         setState(
@@ -6249,7 +6341,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                 child: Row(
                   children: [
                     if (isFullscreen)
-                      InkWell(
+                      TvInkWell(
                         borderRadius: BorderRadius.circular(18),
                         onTap: () => _toggleFullscreenMode(forceValue: false),
                         child: Container(
@@ -6414,7 +6506,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    InkWell(
+                                    TvInkWell(
                                       borderRadius:
                                           const BorderRadius.horizontal(
                                         left: Radius.circular(18),
@@ -6454,7 +6546,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                       color:
                                           Colors.white.withValues(alpha: 0.18),
                                     ),
-                                    InkWell(
+                                    TvInkWell(
                                       onTap: () => _skipForwardSeconds(15),
                                       child: const Padding(
                                         padding: EdgeInsets.symmetric(
@@ -6476,7 +6568,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                       color:
                                           Colors.white.withValues(alpha: 0.18),
                                     ),
-                                    InkWell(
+                                    TvInkWell(
                                       borderRadius:
                                           const BorderRadius.horizontal(
                                         right: Radius.circular(18),
@@ -6976,7 +7068,9 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                     _isSliderDragging = false;
                                     _sliderPreviewSeconds = val;
                                   });
-                                  _player.seek(Duration(seconds: val.round()));
+                                  _seekToUserPosition(
+                                    Duration(seconds: val.round()),
+                                  );
                                   if (overlayOnStage) {
                                     _pokeWindowedStageOsd();
                                   }
@@ -7025,7 +7119,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                           initialData: _player.state.playing,
                           builder: (_, playSnap) {
                             final playing = playSnap.data ?? false;
-                            return InkWell(
+                            return TvInkWell(
                               borderRadius: BorderRadius.circular(16),
                               onTap: () {
                                 _player.playOrPause();
@@ -7048,7 +7142,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                           },
                         ),
                         if (hasMultipleEps)
-                          InkWell(
+                          TvInkWell(
                             borderRadius: BorderRadius.circular(16),
                             onTap: () {
                               if (overlayOnStage) _pokeWindowedStageOsd();
@@ -7073,7 +7167,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                InkWell(
+                                TvInkWell(
                                   borderRadius: BorderRadius.circular(14),
                                   onTap: () {
                                     if (overlayOnStage) _pokeWindowedStageOsd();
@@ -7126,7 +7220,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                 ),
                                 const SizedBox(width: 4),
                                 // Audio track pop-up list pill
-                                InkWell(
+                                TvInkWell(
                                   borderRadius: BorderRadius.circular(12),
                                   onTap: () {
                                     if (overlayOnStage) _pokeWindowedStageOsd();
@@ -7165,7 +7259,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                 ),
                                 const SizedBox(width: 4),
                                 // Subtitle pop-up list pill
-                                InkWell(
+                                TvInkWell(
                                   borderRadius: BorderRadius.circular(12),
                                   onTap: () {
                                     if (overlayOnStage) _pokeWindowedStageOsd();
@@ -7204,7 +7298,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                 ),
                                 const SizedBox(width: 4),
                                 // Aspect ratio / Fit-Cover quick toggle pill
-                                InkWell(
+                                TvInkWell(
                                   borderRadius: BorderRadius.circular(12),
                                   onTap: () {
                                     if (overlayOnStage) _pokeWindowedStageOsd();
@@ -7245,7 +7339,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                 ),
                                 const SizedBox(width: 5),
                                 // Speed selector pill (VidHub sheet)
-                                InkWell(
+                                TvInkWell(
                                   borderRadius: BorderRadius.circular(12),
                                   onTap: () {
                                     if (overlayOnStage) _pokeWindowedStageOsd();
@@ -7286,7 +7380,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                         ),
                         const SizedBox(width: 6),
                         // Fullscreen button pinned on right edge of video window
-                        InkWell(
+                        TvInkWell(
                           borderRadius: BorderRadius.circular(14),
                           onTap: () => _toggleFullscreenMode(),
                           child: Container(
@@ -7352,7 +7446,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       Color? activeColor,
     }) {
       final accent = activeColor ?? VideoPlatformTheme.accent;
-      return InkWell(
+      return TvInkWell(
         borderRadius: BorderRadius.circular(18),
         onTap: onTap,
         child: Container(
@@ -7629,7 +7723,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                           Expanded(
                             child: Padding(
                               padding: const EdgeInsets.only(right: 6),
-                              child: InkWell(
+                              child: TvInkWell(
                                 borderRadius: BorderRadius.circular(8),
                                 onTap: () {
                                   setState(() => _videoAspectMode = entry.$1);
@@ -7908,11 +8002,15 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
               final isFailed115 =
                   epKey.isNotEmpty && _failed115DownloadKeys.contains(epKey);
               return OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
+                style: ButtonStyle(
                   side: isDone115
-                      ? const BorderSide(color: Color(0xFF22C55E))
+                      ? VideoPlatformTheme.focusableBorderSide(
+                          const BorderSide(color: Color(0xFF22C55E)),
+                        )
                       : (isFailed115
-                          ? BorderSide(color: VideoPlatformTheme.danger)
+                          ? VideoPlatformTheme.focusableBorderSide(
+                              BorderSide(color: VideoPlatformTheme.danger),
+                            )
                           : null),
                 ),
                 onPressed: (ep == null || isAdding115)
@@ -8196,8 +8294,10 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
           // Apple TV AirPlay & External TV Player menu
           if (_resolvedPlayback != null &&
               _resolvedPlayback!.directUrl.isNotEmpty)
-            PopupMenuButton<String>(
-              tooltip: '投屏至 Apple TV (AirPlay) / 外部专业播放器 (IINA / VLC / Infuse / PotPlayer)',
+            TvFocusablePopupWrapper(
+              borderRadius: BorderRadius.circular(6),
+              child: PopupMenuButton<String>(
+                tooltip: '投屏至 Apple TV (AirPlay) / 外部专业播放器 (IINA / VLC / Infuse / PotPlayer)',
               onSelected: (action) async {
                 final url = _resolvedPlayback!.directUrl;
                 final hdrs = _resolvedPlayback!.headers;
@@ -8336,7 +8436,8 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                         color: VideoPlatformTheme.textPrimary,
                       ),
                     ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -8471,7 +8572,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                     final e = ((chunkIdx + 1) * 50).clamp(1, totalEpisodes);
                     label = '$s-$e';
                   }
-                  return InkWell(
+                  return TvInkWell(
                     borderRadius: BorderRadius.circular(14),
                     onFocusChange: (_) {
                       if (mounted) setState(() {});
@@ -8612,7 +8713,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                   });
                 },
               ),
-              InkWell(
+              TvInkWell(
                 borderRadius: BorderRadius.circular(4),
                 onFocusChange: (_) {
                   if (mounted) setState(() {});
@@ -8669,7 +8770,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                 ),
               ),
               const SizedBox(width: 4),
-              InkWell(
+              TvInkWell(
                 borderRadius: BorderRadius.circular(5),
                 onFocusChange: (_) {
                   if (mounted) setState(() {});
@@ -8736,7 +8837,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
             itemBuilder: (_, idx) {
               final grp = detail.playGroups[idx];
               final selected = idx == _selectedGroupIndex;
-              return InkWell(
+              return TvInkWell(
                 borderRadius: BorderRadius.circular(5),
                 onFocusChange: (_) {
                   if (mounted) setState(() {});
@@ -8924,7 +9025,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
               itemBuilder: (_, idx) {
                 final grp = detail.playGroups[idx];
                 final selected = idx == _selectedGroupIndex;
-                return InkWell(
+                return TvInkWell(
                   borderRadius: BorderRadius.circular(16),
                   onTap: () => setState(() {
                     _selectedGroupIndex = idx;
@@ -8995,11 +9096,11 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         savedProg.episodeIndex == ep.index &&
         savedProg.positionSeconds > 5;
 
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(10),
       focusColor: VideoPlatformTheme.accent.withValues(alpha: 0.35),
-      onFocusChange: (focused) {
-        if (focused && mounted) {
+      onFocusChange: (_) {
+        if (mounted) {
           setState(() {});
         }
       },
@@ -9011,36 +9112,29 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       child: Builder(
         builder: (ctx) {
           final isFocused = Focus.of(ctx).hasPrimaryFocus;
-          if (isFocused) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (ctx.mounted) {
-                Scrollable.ensureVisible(
-                  ctx,
-                  alignment: 0.5,
-                  duration: const Duration(milliseconds: 140),
-                );
-              }
-            });
-          }
           return Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
             alignment: Alignment.center,
             decoration: BoxDecoration(
               color: isFocused
-                  ? VideoPlatformTheme.accent
+                  ? Color.lerp(
+                      VideoPlatformTheme.bgCard,
+                      VideoPlatformTheme.accent,
+                      0.48,
+                    )!
                   : (isPlaying
                       ? VideoPlatformTheme.accent.withValues(alpha: 0.18)
                       : VideoPlatformTheme.bgCard),
               borderRadius: BorderRadius.circular(10),
               border: Border.all(
                 color: isFocused
-                    ? Colors.white
+                    ? VideoPlatformTheme.tvFocusBorderColor
                     : (isPlaying
                         ? VideoPlatformTheme.accent
                         : (isSavedEpisode
                             ? VideoPlatformTheme.accent.withValues(alpha: 0.5)
                             : VideoPlatformTheme.borderSubtle)),
-                width: isFocused ? 2.2 : 1.0,
+                width: 1.0,
               ),
             ),
             child: Column(
@@ -9053,7 +9147,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                   style: TextStyle(
                     fontSize: 12,
                     color: isFocused
-                        ? Colors.black
+                        ? Colors.white
                         : (isPlaying
                             ? VideoPlatformTheme.accent
                             : VideoPlatformTheme.textPrimary),
@@ -9068,7 +9162,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                     style: TextStyle(
                       fontSize: 9.5,
                       color: isFocused
-                          ? Colors.black87
+                          ? VideoPlatformTheme.tvFocusBorderColor
                           : VideoPlatformTheme.accent,
                     ),
                   ),

@@ -16,6 +16,7 @@ import '../widgets/cloud_music_player.dart';
 import '../widgets/mobile_edge_swipe_back.dart';
 import '../widgets/video_115_accelerate_button.dart';
 import '../widgets/video_download_speed_badge.dart';
+import '../widgets/tv_ink_well.dart';
 
 class DownloadsScreen extends StatefulWidget {
   final AppState appState;
@@ -557,7 +558,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                                 child: Row(
                                   children: [
                                     Expanded(
-                                      child: InkWell(
+                                      child: TvInkWell(
                                         onTap: () {
                                           setDialogState(() {
                                             urlCtrl.text = c.url;
@@ -1238,8 +1239,10 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                           ),
                         ),
                       ),
-                      PopupMenuButton<String>(
-                        tooltip: '队列排序方式',
+                      TvFocusablePopupWrapper(
+                        borderRadius: BorderRadius.circular(7),
+                        child: PopupMenuButton<String>(
+                          tooltip: '队列排序方式',
                         initialValue: _taskSortMode,
                         onSelected: (v) => setState(() => _taskSortMode = v),
                         itemBuilder: (_) => const [
@@ -1299,8 +1302,9 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                                       ? FontWeight.w600
                                       : FontWeight.w400,
                                 ),
-                              ),
-                            ],
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -1628,7 +1632,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
 
   Widget _buildFilterChip(String key, String label, IconData icon) {
     final selected = _statusFilter == key;
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(7),
       onFocusChange: (_) {
         if (mounted) setState(() {});
@@ -1987,7 +1991,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
           Row(
             children: [
               Expanded(
-                child: InkWell(
+                child: TvInkWell(
                   borderRadius: BorderRadius.circular(4),
                   onTap: () {
                     Clipboard.setData(ClipboardData(text: task.url));
@@ -2154,7 +2158,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                                         color: VideoPlatformTheme.danger,
                                       )
                                     : null),
-                          ),
+                          ).withTvFocusBorder(),
                           onPressed: (isDone115 || isPending115)
                               ? null
                               : () async {
@@ -2266,7 +2270,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                                         color: VideoPlatformTheme.danger,
                                       )
                                     : null),
-                          ),
+                          ).withTvFocusBorder(),
                           onPressed: isPending115
                               ? null
                               : () async {
@@ -2577,6 +2581,7 @@ class _DirectVideoPlayerDialogState extends State<_DirectVideoPlayerDialog> {
         'audio-channels': 'stereo',
         'audio-normalize-downmix': 'yes',
         'audio-spdif': '',
+        'hr-seek': 'no',
         'hr-seek-framedrop': 'yes',
         'framedrop': 'vo',
         'demuxer-thread': 'yes',
@@ -2956,7 +2961,7 @@ class _DirectVideoPlayerDialogState extends State<_DirectVideoPlayerDialog> {
                             ('boost', '人声/音量增强'),
                             ('native', '原生多声道'),
                           ])
-                            InkWell(
+                            TvInkWell(
                               borderRadius: BorderRadius.circular(10),
                               onTap: () async {
                                 await _applyAudioChannelMode(item.$1);
@@ -3026,7 +3031,7 @@ class _DirectVideoPlayerDialogState extends State<_DirectVideoPlayerDialog> {
                               final t = tracks[idx];
                               final isSelected = current.id == t.id;
                               final label = _formatAudioTrackTitle(t, idx);
-                              return InkWell(
+                              return TvInkWell(
                                 borderRadius: BorderRadius.circular(14),
                                 onTap: () async {
                                   await _player.setAudioTrack(t);
@@ -3187,7 +3192,7 @@ class _DirectVideoPlayerDialogState extends State<_DirectVideoPlayerDialog> {
                     child: ListView(
                       shrinkWrap: true,
                       children: [
-                        InkWell(
+                        TvInkWell(
                           borderRadius: BorderRadius.circular(14),
                           onTap: () async {
                             await _player.setSubtitleTrack(SubtitleTrack.no());
@@ -3248,7 +3253,7 @@ class _DirectVideoPlayerDialogState extends State<_DirectVideoPlayerDialog> {
                               final t = subs[idx];
                               final isSelected = !isOff && current.id == t.id;
                               final label = _formatSubtitleTrackTitle(t, idx);
-                              return InkWell(
+                              return TvInkWell(
                                 borderRadius: BorderRadius.circular(14),
                                 onTap: () async {
                                   await _player.setSubtitleTrack(t);
@@ -3370,7 +3375,7 @@ class _DirectVideoPlayerDialogState extends State<_DirectVideoPlayerDialog> {
                   runSpacing: 10,
                   children: speeds.map((spd) {
                     final selected = (_rate - spd).abs() < 0.01;
-                    return InkWell(
+                    return TvInkWell(
                       borderRadius: BorderRadius.circular(14),
                       onTap: () {
                         setState(() => _rate = spd);
@@ -3421,7 +3426,7 @@ class _DirectVideoPlayerDialogState extends State<_DirectVideoPlayerDialog> {
     required VoidCallback onTap,
     bool highlighted = false,
   }) {
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(18),
       onTap: onTap,
       child: Container(
@@ -3909,7 +3914,7 @@ class _DirectVideoPlayerDialogState extends State<_DirectVideoPlayerDialog> {
                       ),
                       child: Row(
                         children: [
-                          InkWell(
+                          TvInkWell(
                             borderRadius: BorderRadius.circular(20),
                             onTap: () => Navigator.of(context).pop(),
                             child: Container(
@@ -3980,7 +3985,7 @@ class _DirectVideoPlayerDialogState extends State<_DirectVideoPlayerDialog> {
                           ),
                           if (widget.onEnterMiniPlayer != null) ...[
                             const SizedBox(width: 8),
-                            InkWell(
+                            TvInkWell(
                               borderRadius: BorderRadius.circular(20),
                               onTap: () {
                                 final pos =
@@ -4006,7 +4011,7 @@ class _DirectVideoPlayerDialogState extends State<_DirectVideoPlayerDialog> {
                           ],
                           if (Platform.isAndroid || Platform.isIOS) ...[
                             const SizedBox(width: 8),
-                            InkWell(
+                            TvInkWell(
                               borderRadius: BorderRadius.circular(20),
                               onTap: _toggleOrientation,
                               child: Container(
@@ -4043,7 +4048,7 @@ class _DirectVideoPlayerDialogState extends State<_DirectVideoPlayerDialog> {
                     child: AnimatedOpacity(
                       opacity: _controlsVisible ? 1.0 : 0.0,
                       duration: const Duration(milliseconds: 180),
-                      child: InkWell(
+                      child: TvInkWell(
                         borderRadius: BorderRadius.circular(22),
                         onTap: () {
                           setState(() {
@@ -4194,7 +4199,7 @@ class _DirectVideoPlayerDialogState extends State<_DirectVideoPlayerDialog> {
                           // Tier 2: VidHub Feature Controls Strip
                           Row(
                             children: [
-                              InkWell(
+                              TvInkWell(
                                 borderRadius: BorderRadius.circular(20),
                                 onTap: () {
                                   _player.playOrPause();
@@ -4212,7 +4217,7 @@ class _DirectVideoPlayerDialogState extends State<_DirectVideoPlayerDialog> {
                                 ),
                               ),
                               const SizedBox(width: 4),
-                              InkWell(
+                              TvInkWell(
                                 borderRadius: BorderRadius.circular(20),
                                 onTap: () => _seekRelativeSeconds(-10),
                                 child: const Padding(
@@ -4225,7 +4230,7 @@ class _DirectVideoPlayerDialogState extends State<_DirectVideoPlayerDialog> {
                                 ),
                               ),
                               const SizedBox(width: 2),
-                              InkWell(
+                              TvInkWell(
                                 borderRadius: BorderRadius.circular(20),
                                 onTap: () => _seekRelativeSeconds(10),
                                 child: const Padding(

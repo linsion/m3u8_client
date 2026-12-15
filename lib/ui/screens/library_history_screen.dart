@@ -9,6 +9,7 @@ import '../../state/app_state.dart';
 import '../theme.dart';
 import '../widgets/vod_poster_card.dart';
 import 'vod_detail_player_screen.dart';
+import '../widgets/tv_ink_well.dart';
 
 class LibraryHistoryScreen extends StatefulWidget {
   final AppState appState;
@@ -333,7 +334,7 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
                   message: state.watchHistoryEnabled
                       ? '已开启观看历史记录（点击可暂停记录观看历史与播放进度）'
                       : '已暂停观看历史记录（点击可重新开启记录）',
-                  child: InkWell(
+                  child: TvInkWell(
                     key: const ValueKey('library_watch_history_toggle_btn'),
                     borderRadius: BorderRadius.circular(6),
                     onFocusChange: (_) {
@@ -724,7 +725,7 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
     final selected = _sourceFilterKey == key;
     return Padding(
       padding: const EdgeInsets.only(right: 8, top: 5, bottom: 5),
-      child: InkWell(
+      child: TvInkWell(
         borderRadius: BorderRadius.circular(14),
         onFocusChange: (_) {
           if (mounted) setState(() {});
@@ -782,7 +783,7 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
 
   Widget _buildTabButton(int index, String label) {
     final selected = _tabIndex == index;
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(5),
       onFocusChange: (_) {
         if (mounted) setState(() {});
@@ -841,7 +842,7 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
         ? (item.position / item.duration).clamp(0.02, 1.0)
         : 0.0;
 
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(6),
       onFocusChange: (_) {
         if (mounted) setState(() {});

@@ -195,6 +195,11 @@ class TvLanInputService extends ChangeNotifier {
 
   Future<String> ensureStarted() async {
     if (kIsWeb) return '';
+    if (Platform.environment.containsKey('FLUTTER_TEST')) {
+      _lanUrl = 'http://127.0.0.1:18089';
+      notifyListeners();
+      return _lanUrl;
+    }
     if (_server != null && _lanUrl.isNotEmpty) {
       if (_qrPngBytes == null) {
         _qrPngBytes = await generateQrPng(_lanUrl, size: 320);

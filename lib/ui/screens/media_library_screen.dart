@@ -21,6 +21,7 @@ import '../widgets/cloud_music_player.dart';
 import '../widgets/mobile_edge_swipe_back.dart';
 import '../widgets/video_115_accelerate_button.dart';
 import '../widgets/video_download_speed_badge.dart';
+import '../widgets/tv_ink_well.dart';
 
 class MediaLibraryScreen extends StatefulWidget {
   final AppState appState;
@@ -3206,7 +3207,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
                 child: StatefulBuilder(
                   builder: (mountCtx, setMountState) {
                     final isSelected = mount.id == _activeMountId;
-                    return InkWell(
+                    return TvInkWell(
                       borderRadius: BorderRadius.circular(18),
                       onFocusChange: (_) {
                         if (mountCtx.mounted) setMountState(() {});
@@ -3340,7 +3341,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
     final runningCount = _runningTransfersCount;
     final isUpload = top.direction == FileTransferDirection.upload;
 
-    return InkWell(
+    return TvInkWell(
       onTap: _showTransferCenterDialog,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
@@ -3470,7 +3471,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
                   ),
                 StatefulBuilder(
                   builder: (crumbCtx, setCrumbState) {
-                    return InkWell(
+                    return TvInkWell(
                       borderRadius: BorderRadius.circular(5),
                       onFocusChange: (_) {
                         if (crumbCtx.mounted) setCrumbState(() {});
@@ -3546,7 +3547,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
           children: [
             StatefulBuilder(
               builder: (rootCrumbCtx, setRootCrumbState) {
-                return InkWell(
+                return TvInkWell(
                   borderRadius: BorderRadius.circular(5),
                   onFocusChange: (_) {
                     if (rootCrumbCtx.mounted) setRootCrumbState(() {});
@@ -3605,7 +3606,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
               ),
               StatefulBuilder(
                 builder: (partCtx, setPartState) {
-                  return InkWell(
+                  return TvInkWell(
                     borderRadius: BorderRadius.circular(5),
                     onFocusChange: (_) {
                       if (partCtx.mounted) setPartState(() {});
@@ -3948,7 +3949,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
                             child: StatefulBuilder(
                               builder: (catCtx, setCatState) {
                                 final isSelected = _categoryFilter == cat.$1;
-                                return InkWell(
+                                return TvInkWell(
                                   borderRadius: BorderRadius.circular(14),
                                   onFocusChange: (_) {
                                     if (catCtx.mounted) setCatState(() {});
@@ -4373,7 +4374,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
                           return Center(
                             child: StatefulBuilder(
                               builder: (bmCtx, setBmState) {
-                                return InkWell(
+                                return TvInkWell(
                                   borderRadius: BorderRadius.circular(5),
                                   onFocusChange: (_) {
                                     if (bmCtx.mounted) setBmState(() {});
@@ -4676,7 +4677,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
           if (_canNavigateUp && rawIdx == 0) {
             return StatefulBuilder(
               builder: (upCtx, setUpState) {
-                return InkWell(
+                return TvInkWell(
                   borderRadius: BorderRadius.circular(12),
                   onFocusChange: (_) {
                     if (upCtx.mounted) setUpState(() {});
@@ -4737,7 +4738,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
           final checked = _selectedPaths.contains(entry.path);
           return StatefulBuilder(
             builder: (gridCtx, setGridState) {
-              return InkWell(
+              return TvInkWell(
                 borderRadius: BorderRadius.circular(12),
                 onFocusChange: (_) {
                   if (gridCtx.mounted) setGridState(() {});
@@ -5801,6 +5802,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
         'audio-channels': 'stereo',
         'audio-normalize-downmix': 'yes',
         'audio-spdif': '',
+        'hr-seek': 'no',
         'hr-seek-framedrop': 'yes',
         'framedrop': 'vo',
         'demuxer-thread': 'yes',
@@ -6190,7 +6192,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
                             ('boost', '人声/音量增强'),
                             ('native', '原生多声道'),
                           ])
-                            InkWell(
+                            TvInkWell(
                               borderRadius: BorderRadius.circular(10),
                               onTap: () async {
                                 await _applyAudioChannelMode(item.$1);
@@ -6260,7 +6262,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
                               final t = tracks[idx];
                               final isSelected = current.id == t.id;
                               final label = _formatAudioTrackTitle(t, idx);
-                              return InkWell(
+                              return TvInkWell(
                                 autofocus: isSelected || idx == 0,
                                 borderRadius: BorderRadius.circular(14),
                                 onTap: () async {
@@ -6423,7 +6425,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
                     child: ListView(
                       shrinkWrap: true,
                       children: [
-                        InkWell(
+                        TvInkWell(
                           borderRadius: BorderRadius.circular(14),
                           onTap: () async {
                             await _player.setSubtitleTrack(SubtitleTrack.no());
@@ -6497,7 +6499,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
                                 final t = subs[idx];
                                 final isSelected = !isOff && current.id == t.id;
                                 final label = _formatSubtitleTrackTitle(t, idx);
-                                return InkWell(
+                                return TvInkWell(
                                   borderRadius: BorderRadius.circular(14),
                                   onTap: () async {
                                     await _player.setSubtitleTrack(t);
@@ -6629,7 +6631,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
                   runSpacing: 10,
                   children: speeds.map((spd) {
                     final selected = (_rate - spd).abs() < 0.01;
-                    return InkWell(
+                    return TvInkWell(
                       borderRadius: BorderRadius.circular(14),
                       onTap: () {
                         setState(() => _rate = spd);
@@ -6680,7 +6682,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
     required VoidCallback onTap,
     bool highlighted = false,
   }) {
-    return InkWell(
+    return TvInkWell(
       borderRadius: BorderRadius.circular(18),
       onTap: onTap,
       child: Container(
@@ -7172,7 +7174,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
                       child: Row(
                         children: [
                           // VidHub circular frosted back button
-                          InkWell(
+                          TvInkWell(
                             borderRadius: BorderRadius.circular(20),
                             onTap: () => Navigator.of(context).pop(),
                             child: Container(
@@ -7244,7 +7246,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
                           ),
                           if (widget.onEnterMiniPlayer != null) ...[
                             const SizedBox(width: 8),
-                            InkWell(
+                            TvInkWell(
                               borderRadius: BorderRadius.circular(20),
                               onTap: () {
                                 final posSec =
@@ -7275,7 +7277,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
                           ],
                           if (Platform.isAndroid || Platform.isIOS) ...[
                             const SizedBox(width: 8),
-                            InkWell(
+                            TvInkWell(
                               borderRadius: BorderRadius.circular(20),
                               onTap: _toggleOrientation,
                               child: Container(
@@ -7312,7 +7314,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
                     child: AnimatedOpacity(
                       opacity: _controlsVisible ? 1.0 : 0.0,
                       duration: const Duration(milliseconds: 180),
-                      child: InkWell(
+                      child: TvInkWell(
                         borderRadius: BorderRadius.circular(22),
                         onTap: () {
                           setState(() {
@@ -7466,7 +7468,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
                           Row(
                             children: [
                               // Left transport group
-                              InkWell(
+                              TvInkWell(
                                 borderRadius: BorderRadius.circular(20),
                                 onTap: () {
                                   _player.playOrPause();
@@ -7484,7 +7486,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
                                 ),
                               ),
                               const SizedBox(width: 4),
-                              InkWell(
+                              TvInkWell(
                                 borderRadius: BorderRadius.circular(20),
                                 onTap: () => _seekRelativeSeconds(-10),
                                 child: const Padding(
@@ -7497,7 +7499,7 @@ class _MediaFilePlayerDialogState extends State<_MediaFilePlayerDialog> {
                                 ),
                               ),
                               const SizedBox(width: 2),
-                              InkWell(
+                              TvInkWell(
                                 borderRadius: BorderRadius.circular(20),
                                 onTap: () => _seekRelativeSeconds(10),
                                 child: const Padding(

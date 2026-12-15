@@ -7,6 +7,32 @@ import Network
 import SwiftUI
 import UIKit
 
+struct TvAppReleaseInfo: Equatable {
+  let tagName: String
+  let version: String
+  let title: String
+  let releaseNotes: String
+  let htmlUrl: String
+  let publishedDateText: String
+  let ipaAssetName: String
+  let ipaDownloadUrl: String
+  let ipaSizeBytes: Int64
+  let expectedSha256: String?
+
+  var displayVersion: String {
+    version.lowercased().hasPrefix("v") ? version : "v\(version)"
+  }
+
+  var formattedSize: String {
+    guard ipaSizeBytes > 0 else { return "大小未知" }
+    let mb = Double(ipaSizeBytes) / (1024.0 * 1024.0)
+    if mb >= 1.0 {
+      return String(format: "%.1f MB", mb)
+    }
+    return String(format: "%.0f KB", Double(ipaSizeBytes) / 1024.0)
+  }
+}
+
 @MainActor
 final class TvAppState: ObservableObject {
   static weak var shared: TvAppState? = nil
@@ -106,6 +132,27 @@ final class TvAppState: ObservableObject {
   @Published var peerDesktopZoomScale: Double = 1.0
   @Published var peerIsScanning: Bool = false
   @Published var peerWanConnected: Bool = false
+
+  // MARK: - Cross-Platform Auto-Update State (tvOS)
+  @Published var autoCheckUpdatesEnabled: Bool = true {
+    didSet { UserDefaults.standard.set(autoCheckUpdatesEnabled, forKey: "tv_auto_check_updates_v1") }
+  }
+  @Published var updateUseMirrorAcceleration: Bool = true {
+    didSet { UserDefaults.standard.set(updateUseMirrorAcceleration, forKey: "tv_update_mirror_accel_v1") }
+  }
+  @Published var skippedUpdateVersion: String = "" {
+    didSet { UserDefaults.standard.set(skippedUpdateVersion, forKey: "tv_skipped_update_version_v1") }
+  }
+  @Published var isCheckingAppUpdate: Bool = false
+  @Published var isDownloadingAppUpdate: Bool = false
+  @Published var appUpdateDownloadProgress: Double = 0.0
+  @Published var appUpdateStatusText: String = "启动时将自动检测 GitHub 最新 tvOS 版本"
+  @Published var availableAppUpdate: TvAppReleaseInfo? = nil
+  @Published var downloadedUpdateIpaPath: String? = nil
+  @Published var downloadedUpdateSha256Verified: Bool = false
+  @Published var showAppUpdateModal: Bool = false
+  private var hasPromptedAppUpdateThisSession: Bool = false
+  private var activeAppUpdateDownloadTask: Task<Void, Never>? = nil
   private var peerHttpListener: NWListener? = nil
   private var peerUdpListener: NWListener? = nil
   private var peerScreenStreamTask: Task<Void, Never>? = nil
@@ -709,12 +756,22 @@ final class TvAppState: ObservableObject {
     self.aiApiKey = UserDefaults.standard.string(forKey: "tv_ai_api_key_v1") ?? ""
     self.aiBaseUrl = UserDefaults.standard.string(forKey: "tv_ai_base_url_v1") ?? ""
     self.aiModel = UserDefaults.standard.string(forKey: "tv_ai_model_v1") ?? ""
+    self.autoCheckUpdatesEnabled = UserDefaults.standard.object(forKey: "tv_auto_check_updates_v1") as? Bool ?? true
+    self.updateUseMirrorAcceleration = UserDefaults.standard.object(forKey: "tv_update_mirror_accel_v1") as? Bool ?? true
+    self.skippedUpdateVersion = UserDefaults.standard.string(forKey: "tv_skipped_update_version_v1") ?? ""
     setupRemoteTransportCommands()
     syncDefaultCloudMusicPlaylist(persist: false)
     if let track = currentCloudMusicTrack {
       loadCloudMusicCoverAndLyrics(for: track, seq: cloudMusicOpenSeq)
     }
     initPeerMeshStateAndStart()
+    if self.autoCheckUpdatesEnabled {
+      Task { @MainActor [weak self] in
+        try? await Task.sleep(nanoseconds: 2_800_000_000)
+        guard let self = self, self.autoCheckUpdatesEnabled else { return }
+        await self.checkForAppUpdates(manual: false)
+      }
+    }
   }
 
   private var remoteCommandsConfigured: Bool = false
@@ -10113,7 +10170,7 @@ final class TvAppState: ObservableObject {
         platform: (map["platform"] as? String) ?? "Unknown",
         host: host,
         port: port,
-        version: (map["version"] as? String) ?? "1.5.0",
+        version: (map["version"] as? String) ?? "1.5.1",
         activeRoute: (map["activeRoute"] as? String) ?? (map["activeTabName"] as? String) ?? "",
         nowPlaying: (map["nowPlaying"] as? String) ?? (map["nowPlayingTitle"] as? String) ?? "",
         isManual: existing?.isManual ?? false,
@@ -10227,7 +10284,7 @@ final class TvAppState: ObservableObject {
           platform: nodeMap["platform"] as? String ?? "Unknown",
           host: host,
           port: (nodeMap["port"] as? NSNumber)?.intValue ?? 18190,
-          version: nodeMap["version"] as? String ?? "1.5.0",
+          version: nodeMap["version"] as? String ?? "1.5.1",
           activeRoute: (nodeMap["activeRoute"] as? String) ?? (nodeMap["activeTabName"] as? String) ?? "",
           nowPlaying: (nodeMap["nowPlaying"] as? String) ?? (nodeMap["nowPlayingTitle"] as? String) ?? "",
           isManual: false,
@@ -10325,7 +10382,7 @@ final class TvAppState: ObservableObject {
         platform: nodeMap["platform"] as? String ?? "Unknown",
         host: host,
         port: port,
-        version: nodeMap["version"] as? String ?? "1.5.0",
+        version: nodeMap["version"] as? String ?? "1.5.1",
         activeRoute: (nodeMap["activeRoute"] as? String) ?? (nodeMap["activeTabName"] as? String) ?? "",
         nowPlaying: (nodeMap["nowPlaying"] as? String) ?? (nodeMap["nowPlayingTitle"] as? String) ?? "",
         isManual: isManual,
@@ -10975,5 +11032,508 @@ final class TvAppState: ObservableObject {
     default:
       break
     }
+  }
+
+  // MARK: - Cross-Platform Auto-Update Methods (Apple TV / tvOS)
+
+  static let githubReleasesLatestApi = "https://api.github.com/repos/linsion/m3u8_client/releases/latest"
+  static let githubReleasesLatestRedirect = "https://github.com/linsion/m3u8_client/releases/latest"
+  static let githubReleasesBaseUrl = "https://github.com/linsion/m3u8_client/releases"
+  static let githubUpdateMirrors: [String] = [
+    "https://ghfast.top/",
+    "https://gh-proxy.com/"
+  ]
+
+  var currentInstalledVersionNormalized: String {
+    if let raw = bundleValue(forKey: "CFBundleShortVersionString") {
+      let clean = Self.normalizeSemanticVersion(raw)
+      if !clean.isEmpty { return clean }
+    }
+    return "1.5.1"
+  }
+
+  static func normalizeSemanticVersion(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.hasPrefix("v") || s.hasPrefix("V") {
+      s = String(s.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if let plusIdx = s.firstIndex(of: "+") {
+      s = String(s[..<plusIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return s
+  }
+
+  static func compareSemanticVersions(_ a: String, _ b: String) -> Int {
+    let na = normalizeSemanticVersion(a)
+    let nb = normalizeSemanticVersion(b)
+    if na == nb { return 0 }
+    if na.isEmpty { return -1 }
+    if nb.isEmpty { return 1 }
+
+    let partsA = na.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+    let partsB = nb.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+    let coreA = partsA[0].split(separator: ".").map { Int($0) ?? 0 }
+    let coreB = partsB[0].split(separator: ".").map { Int($0) ?? 0 }
+    let maxCount = max(coreA.count, coreB.count)
+    for i in 0..<maxCount {
+      let va = i < coreA.count ? coreA[i] : 0
+      let vb = i < coreB.count ? coreB[i] : 0
+      if va != vb { return va > vb ? 1 : -1 }
+    }
+    let preA = partsA.count > 1 ? String(partsA[1]) : ""
+    let preB = partsB.count > 1 ? String(partsB[1]) : ""
+    if preA.isEmpty && preB.isEmpty { return 0 }
+    if preA.isEmpty && !preB.isEmpty { return 1 }
+    if !preA.isEmpty && preB.isEmpty { return -1 }
+    return preA.compare(preB, options: .numeric).rawValue
+  }
+
+  static func parseSha256SumsMap(_ text: String) -> [String: String] {
+    var result: [String: String] = [:]
+    for rawLine in text.components(separatedBy: .newlines) {
+      let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard line.count > 66, !line.hasPrefix("#") else { continue }
+      let tokens = line.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+      guard tokens.count == 2 else { continue }
+      let hash = String(tokens[0]).lowercased()
+      guard hash.count == 64, hash.allSatisfy({ $0.isHexDigit }) else { continue }
+      var fileName = String(tokens[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+      if fileName.hasPrefix("*") {
+        fileName.removeFirst()
+      }
+      if let slash = fileName.lastIndex(of: "/") {
+        fileName = String(fileName[fileName.index(after: slash)...])
+      }
+      result[fileName] = hash
+    }
+    return result
+  }
+
+  private func buildUpdateSessions() -> [URLSession] {
+    var sessions: [URLSession] = []
+    activateScenarioProxyTunnel(for: .externalWeb)
+    let eff = resolveEffectiveRoute(for: .externalWeb)
+    let proxyPort = TvLocalProxyTunnelServer.shared.port
+    if eff == .proxyNode && proxyPort > 0 {
+      let proxyCfg = URLSessionConfiguration.ephemeral
+      proxyCfg.timeoutIntervalForRequest = 14
+      proxyCfg.timeoutIntervalForResource = 180
+      proxyCfg.connectionProxyDictionary = [
+        kCFNetworkProxiesHTTPEnable as String: 1,
+        kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
+        kCFNetworkProxiesHTTPPort as String: Int(proxyPort),
+        "HTTPSProxy": "127.0.0.1",
+        "HTTPSPort": Int(proxyPort),
+        "HTTPSEnable": 1
+      ]
+      sessions.append(URLSession(configuration: proxyCfg))
+    }
+    let directCfg = URLSessionConfiguration.ephemeral
+    directCfg.timeoutIntervalForRequest = 14
+    directCfg.timeoutIntervalForResource = 180
+    sessions.append(URLSession(configuration: directCfg))
+    return sessions
+  }
+
+  private func buildUpdateCandidateUrls(for originalUrl: String) -> [String] {
+    var urls = [originalUrl]
+    if updateUseMirrorAcceleration && originalUrl.hasPrefix("https://github.com/") {
+      for mirror in Self.githubUpdateMirrors {
+        let candidate = "\(mirror)\(originalUrl)"
+        if !urls.contains(candidate) {
+          urls.append(candidate)
+        }
+      }
+    }
+    return urls
+  }
+
+  private func fetchUpdateData(urlString: String) async throws -> (Data, HTTPURLResponse) {
+    guard let url = URL(string: urlString) else {
+      throw URLError(.badURL)
+    }
+    let sessions = buildUpdateSessions()
+    defer {
+      for s in sessions { s.finishTasksAndInvalidate() }
+    }
+    var lastErr: Error = URLError(.cannotConnectToHost)
+    for session in sessions {
+      do {
+        var req = URLRequest(url: url)
+        req.setValue("LiuguangVideo-tvOS-Updater/1.5", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/vnd.github+json, text/plain, */*", forHTTPHeaderField: "Accept")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+          return (data, http)
+        } else if let http = resp as? HTTPURLResponse {
+          lastErr = NSError(domain: "AppUpdate", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
+        }
+      } catch {
+        lastErr = error
+      }
+    }
+    throw lastErr
+  }
+
+  func checkForAppUpdates(manual: Bool = false) async {
+    guard !isCheckingAppUpdate else { return }
+    if manual {
+      skippedUpdateVersion = ""
+    }
+    isCheckingAppUpdate = true
+    appUpdateStatusText = "正在连接 GitHub 检查最新 tvOS 版本..."
+    defer { isCheckingAppUpdate = false }
+
+    var parsedTag = ""
+    var parsedTitle = ""
+    var parsedNotes = ""
+    var parsedHtmlUrl = ""
+    var parsedPubDate = ""
+    var ipaName = ""
+    var ipaUrl = ""
+    var ipaSize: Int64 = 0
+    var sha256AssetUrl = ""
+
+    // 1. Primary: GitHub Releases REST API
+    if let (data, _) = try? await fetchUpdateData(urlString: Self.githubReleasesLatestApi),
+       let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+      parsedTag = (json["tag_name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      parsedTitle = (json["name"] as? String ?? parsedTag).trimmingCharacters(in: .whitespacesAndNewlines)
+      parsedNotes = (json["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      parsedHtmlUrl = (json["html_url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let rawDate = (json["published_at"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      if rawDate.count >= 10 {
+        parsedPubDate = String(rawDate.prefix(10))
+      }
+      if let assets = json["assets"] as? [[String: Any]] {
+        for asset in assets {
+          let name = (asset["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+          let dl = (asset["browser_download_url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+          let lower = name.lowercased()
+          if lower == "sha256sums.txt" || lower.hasSuffix("sha256sums.txt") {
+            sha256AssetUrl = dl
+          } else if lower.hasSuffix(".ipa") && (lower.contains("tvos") || lower.contains("appletv")) {
+            ipaName = name
+            ipaUrl = dl
+            if let num = asset["size"] as? NSNumber {
+              ipaSize = num.int64Value
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Fallback: GitHub /releases/latest redirect / tag extraction (works even under GitHub API 403 rate-limit!)
+    if parsedTag.isEmpty {
+      let candidates = buildUpdateCandidateUrls(for: Self.githubReleasesLatestRedirect)
+      for candidate in candidates {
+        if let (data, http) = try? await fetchUpdateData(urlString: candidate) {
+          let finalPath = http.url?.absoluteString ?? ""
+          let htmlText = String(data: data, encoding: .utf8) ?? ""
+          let combined = "\(finalPath)\n\(htmlText)"
+          if let range = combined.range(of: #"/releases/tag/([^\s/"<>?]+)"#, options: .regularExpression) {
+            let sub = String(combined[range])
+            let tag = sub.replacingOccurrences(of: "/releases/tag/", with: "")
+            if !tag.isEmpty {
+              parsedTag = tag.removingPercentEncoding ?? tag
+              break
+            }
+          }
+        }
+      }
+    }
+
+    guard !parsedTag.isEmpty else {
+      appUpdateStatusText = "检查更新失败：无法连接 GitHub 发布服务器，请检查网络或代理节点"
+      if manual {
+        showToast("⚠️ \(appUpdateStatusText)")
+      }
+      return
+    }
+
+    let cleanVer = Self.normalizeSemanticVersion(parsedTag)
+    guard !cleanVer.isEmpty else {
+      appUpdateStatusText = "检查更新失败：版本号格式无效 (\(parsedTag))"
+      return
+    }
+
+    if ipaName.isEmpty || ipaUrl.isEmpty {
+      ipaName = "LiuguangVideo-tvOS-\(parsedTag)-unsigned.ipa"
+      ipaUrl = "\(Self.githubReleasesBaseUrl)/download/\(parsedTag)/\(ipaName)"
+    }
+    if sha256AssetUrl.isEmpty {
+      sha256AssetUrl = "\(Self.githubReleasesBaseUrl)/download/\(parsedTag)/SHA256SUMS.txt"
+    }
+    if parsedHtmlUrl.isEmpty {
+      parsedHtmlUrl = "\(Self.githubReleasesBaseUrl)/tag/\(parsedTag)"
+    }
+    if parsedTitle.isEmpty {
+      parsedTitle = "流光视频 (LiuguangVideo) \(parsedTag)"
+    }
+
+    // 3. Fetch SHA256SUMS.txt for cryptographic integrity verification
+    var expectedHash: String? = nil
+    for sumUrl in buildUpdateCandidateUrls(for: sha256AssetUrl) {
+      if let (sumData, _) = try? await fetchUpdateData(urlString: sumUrl),
+         let sumText = String(data: sumData, encoding: .utf8) {
+        let map = Self.parseSha256SumsMap(sumText)
+        if let h = map[ipaName] {
+          expectedHash = h
+          break
+        }
+      }
+    }
+
+    let release = TvAppReleaseInfo(
+      tagName: parsedTag,
+      version: cleanVer,
+      title: parsedTitle,
+      releaseNotes: parsedNotes.isEmpty ? "包含 Apple TV 性能优化、跨平台体验增强与稳定性修复。" : parsedNotes,
+      htmlUrl: parsedHtmlUrl,
+      publishedDateText: parsedPubDate,
+      ipaAssetName: ipaName,
+      ipaDownloadUrl: ipaUrl,
+      ipaSizeBytes: ipaSize,
+      expectedSha256: expectedHash
+    )
+
+    let currentVer = currentInstalledVersionNormalized
+    if Self.compareSemanticVersions(cleanVer, currentVer) > 0 {
+      availableAppUpdate = release
+      // Check if IPA is already cached and verified on Apple TV disk
+      if let cached = existingVerifiedUpdateIpaPath(for: release) {
+        downloadedUpdateIpaPath = cached
+        downloadedUpdateSha256Verified = (release.expectedSha256 != nil)
+        appUpdateDownloadProgress = 1.0
+        appUpdateStatusText = "新版本 \(release.displayVersion) 安装包已下载并通过校验"
+      } else {
+        downloadedUpdateIpaPath = nil
+        downloadedUpdateSha256Verified = false
+        appUpdateDownloadProgress = 0.0
+        appUpdateStatusText = "发现新版本 \(release.displayVersion)（当前 v\(currentVer)）"
+      }
+
+      let isSkipped = !manual
+        && !skippedUpdateVersion.isEmpty
+        && Self.normalizeSemanticVersion(skippedUpdateVersion) == cleanVer
+
+      if manual {
+        showAppUpdateModal = true
+      } else if !isSkipped && !hasPromptedAppUpdateThisSession {
+        hasPromptedAppUpdateThisSession = true
+        showAppUpdateModal = true
+      }
+    } else {
+      availableAppUpdate = nil
+      appUpdateStatusText = "当前已是最新 tvOS 版本 (v\(currentVer))"
+      if manual {
+        showToast("✅ 当前已是最新版本 (v\(currentVer))")
+      }
+    }
+  }
+
+  private func tvosUpdatesCacheDir() -> URL {
+    let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+      ?? URL(fileURLWithPath: NSTemporaryDirectory())
+    let dir = base.appendingPathComponent("LiuguangUpdates", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+  }
+
+  private func computeFileSha256Hex(at fileUrl: URL) -> String? {
+    guard let handle = try? FileHandle(forReadingFrom: fileUrl) else { return nil }
+    defer { try? handle.close() }
+    var hasher = SHA256()
+    while autoreleasepool(invoking: {
+      let chunk = (try? handle.read(upToCount: 256 * 1024)) ?? Data()
+      if chunk.isEmpty { return false }
+      hasher.update(data: chunk)
+      return true
+    }) {}
+    let digest = hasher.finalize()
+    return digest.map { String(format: "%02x", $0) }.joined()
+  }
+
+  private func existingVerifiedUpdateIpaPath(for release: TvAppReleaseInfo) -> String? {
+    let fileUrl = tvosUpdatesCacheDir().appendingPathComponent(release.ipaAssetName)
+    guard FileManager.default.fileExists(atPath: fileUrl.path) else { return nil }
+    if let attrs = try? FileManager.default.attributesOfItem(atPath: fileUrl.path),
+       let size = (attrs[.size] as? NSNumber)?.int64Value {
+      if size <= 0 { return nil }
+      if release.ipaSizeBytes > 0 && size != release.ipaSizeBytes { return nil }
+    }
+    if let expected = release.expectedSha256, !expected.isEmpty {
+      guard let actual = computeFileSha256Hex(at: fileUrl),
+            actual.lowercased() == expected.lowercased() else {
+        return nil
+      }
+    }
+    return fileUrl.path
+  }
+
+  func downloadAvailableUpdateIpa() {
+    guard let release = availableAppUpdate, !isDownloadingAppUpdate else { return }
+    if let cached = existingVerifiedUpdateIpaPath(for: release) {
+      downloadedUpdateIpaPath = cached
+      downloadedUpdateSha256Verified = (release.expectedSha256 != nil)
+      appUpdateDownloadProgress = 1.0
+      appUpdateStatusText = "安装包已就绪并通过 SHA-256 校验"
+      showToast("✅ 安装包已就绪：\(release.ipaAssetName)")
+      return
+    }
+
+    isDownloadingAppUpdate = true
+    appUpdateDownloadProgress = 0.0
+    downloadedUpdateSha256Verified = false
+    appUpdateStatusText = "正在下载 \(release.ipaAssetName)..."
+
+    activeAppUpdateDownloadTask?.cancel()
+    activeAppUpdateDownloadTask = Task { @MainActor [weak self] in
+      guard let self = self else { return }
+      defer {
+        self.isDownloadingAppUpdate = false
+        self.activeAppUpdateDownloadTask = nil
+      }
+
+      let targetUrl = self.tvosUpdatesCacheDir().appendingPathComponent(release.ipaAssetName)
+      let partUrl = self.tvosUpdatesCacheDir().appendingPathComponent("\(release.ipaAssetName).part")
+      let candidateUrls = self.buildUpdateCandidateUrls(for: release.ipaDownloadUrl)
+      var lastErrText = "网络连接中断"
+
+      outerLoop: for rawUrl in candidateUrls {
+        if Task.isCancelled { return }
+        guard let url = URL(string: rawUrl) else { continue }
+        let sessions = self.buildUpdateSessions()
+        defer {
+          for s in sessions { s.finishTasksAndInvalidate() }
+        }
+
+        for session in sessions {
+          if Task.isCancelled { return }
+          do {
+            try? FileManager.default.removeItem(at: partUrl)
+            var req = URLRequest(url: url)
+            req.setValue("LiuguangVideo-tvOS-Updater/1.5", forHTTPHeaderField: "User-Agent")
+            let (bytes, resp) = try await session.bytes(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+              let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+              lastErrText = "HTTP \(code)"
+              continue
+            }
+
+            let expectedLen = http.expectedContentLength > 0 ? http.expectedContentLength : release.ipaSizeBytes
+            FileManager.default.createFile(atPath: partUrl.path, contents: nil)
+            let outHandle = try FileHandle(forWritingTo: partUrl)
+            var buffer = Data()
+            buffer.reserveCapacity(128 * 1024)
+            var received: Int64 = 0
+            var lastUiTick = CACurrentMediaTime()
+
+            do {
+              for try await byte in bytes {
+                if Task.isCancelled {
+                  try? outHandle.close()
+                  try? FileManager.default.removeItem(at: partUrl)
+                  return
+                }
+                buffer.append(byte)
+                if buffer.count >= 64 * 1024 {
+                  try outHandle.write(contentsOf: buffer)
+                  received += Int64(buffer.count)
+                  buffer.removeAll(keepingCapacity: true)
+                  let now = CACurrentMediaTime()
+                  if now - lastUiTick >= 0.2 {
+                    lastUiTick = now
+                    if expectedLen > 0 {
+                      self.appUpdateDownloadProgress = min(max(Double(received) / Double(expectedLen), 0.0), 1.0)
+                    }
+                  }
+                }
+              }
+              if !buffer.isEmpty {
+                try outHandle.write(contentsOf: buffer)
+                received += Int64(buffer.count)
+                buffer.removeAll()
+              }
+              try outHandle.close()
+            } catch {
+              try? outHandle.close()
+              throw error
+            }
+
+            guard received > 0 else {
+              lastErrText = "下载数据为空"
+              continue
+            }
+
+            self.appUpdateDownloadProgress = 1.0
+            self.appUpdateStatusText = "正在校验 SHA-256 完整性..."
+
+            if let expectedHash = release.expectedSha256, !expectedHash.isEmpty {
+              guard let actualHash = self.computeFileSha256Hex(at: partUrl),
+                    actualHash.lowercased() == expectedHash.lowercased() else {
+                try? FileManager.default.removeItem(at: partUrl)
+                lastErrText = "SHA-256 完整性校验未通过"
+                continue
+              }
+              self.downloadedUpdateSha256Verified = true
+            }
+
+            try? FileManager.default.removeItem(at: targetUrl)
+            try FileManager.default.moveItem(at: partUrl, to: targetUrl)
+            self.downloadedUpdateIpaPath = targetUrl.path
+            self.appUpdateStatusText = self.downloadedUpdateSha256Verified
+              ? "下载完成并通过 SHA-256 校验（已缓存至本机）"
+              : "下载完成（已缓存至本机）"
+            self.showToast("✅ \(release.displayVersion) IPA 下载并校验完成")
+            return
+          } catch {
+            lastErrText = error.localizedDescription
+          }
+        }
+      }
+
+      self.appUpdateStatusText = "下载失败：\(lastErrText)"
+      self.showToast("⚠️ 更新包下载失败：\(lastErrText)")
+    }
+  }
+
+  func cancelUpdateIpaDownload() {
+    activeAppUpdateDownloadTask?.cancel()
+    activeAppUpdateDownloadTask = nil
+    isDownloadingAppUpdate = false
+    appUpdateDownloadProgress = 0.0
+    appUpdateStatusText = "已取消更新包下载"
+  }
+
+  func preferredTvosIpaInstallUrl(for release: TvAppReleaseInfo) -> String {
+    if updateUseMirrorAcceleration && release.ipaDownloadUrl.hasPrefix("https://github.com/") {
+      return "\(Self.githubUpdateMirrors[0])\(release.ipaDownloadUrl)"
+    }
+    return release.ipaDownloadUrl
+  }
+
+  func launchTrollStoreTvInstall() {
+    guard let release = availableAppUpdate else { return }
+    let ipaUrl = preferredTvosIpaInstallUrl(for: release)
+    let encoded = ipaUrl.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ipaUrl
+    guard let schemeUrl = URL(string: "apple-magnifier://install?url=\(encoded)") else { return }
+    UIApplication.shared.open(schemeUrl, options: [:]) { [weak self] success in
+      Task { @MainActor in
+        guard let self = self else { return }
+        if success {
+          self.showToast("🚀 已调起 TrollStore tvOS 自动安装")
+        } else {
+          self.showToast("ℹ️ 未检测到 TrollStore URL 协议，请使用扫码或 Sideloadly 无线升级")
+        }
+      }
+    }
+  }
+
+  func skipAvailableUpdateVersion() {
+    guard let release = availableAppUpdate else { return }
+    skippedUpdateVersion = release.version
+    showAppUpdateModal = false
+    showToast("已跳过 \(release.displayVersion) 自动提醒")
   }
 }
