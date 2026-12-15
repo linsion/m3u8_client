@@ -82,15 +82,18 @@ class _LoginScreenState extends State<LoginScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final mqSize = MediaQuery.sizeOf(context);
+    final isShortViewport = mqSize.height < 520;
+    final isTv = widget.appState.tvMode || widget.appState.isHardwareTv;
     return Scaffold(
       backgroundColor: VideoPlatformTheme.bgPrimary,
       body: Center(
         child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24),
+          padding: EdgeInsets.all(isShortViewport ? 12 : 24),
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 400),
             child: Container(
-              padding: const EdgeInsets.all(28),
+              padding: EdgeInsets.all(isShortViewport ? 18 : 28),
               decoration: BoxDecoration(
                 color: VideoPlatformTheme.bgElevated,
                 borderRadius: BorderRadius.circular(8),
@@ -102,7 +105,7 @@ class _LoginScreenState extends State<LoginScreen> {
                 children: [
                   Row(
                     children: [
-                      const AppBrandLogo(size: 36),
+                      AppBrandLogo(size: isShortViewport ? 30 : 36),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Column(
@@ -116,7 +119,7 @@ class _LoginScreenState extends State<LoginScreen> {
                                 Text(
                                   '流光视频',
                                   style: TextStyle(
-                                    fontSize: 18,
+                                    fontSize: isShortViewport ? 16 : 18,
                                     fontWeight: FontWeight.w700,
                                     color: VideoPlatformTheme.textPrimary,
                                   ),
@@ -161,12 +164,12 @@ class _LoginScreenState extends State<LoginScreen> {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 24),
+                  SizedBox(height: isShortViewport ? 14 : 24),
                   if (_authMode != AuthMode.none) ...[
                     TextField(
                       controller: _passwordController,
                       obscureText: _obscurePassword,
-                      autofocus: true,
+                      autofocus: !isTv && !isShortViewport,
                       onSubmitted: (_) => _handleLogin(),
                       decoration: InputDecoration(
                         labelText: _authMode == AuthMode.password

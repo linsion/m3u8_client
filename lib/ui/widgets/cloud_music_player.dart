@@ -5859,7 +5859,14 @@ class _CloudMusicFolderPickerDialogState
         _entries.where((e) => !e.isDir && e.isStreamableMusicArchive).length;
     final filteredEntries = _filteredEntries;
     final screenSize = MediaQuery.sizeOf(context);
+    final viewInsets = MediaQuery.viewInsetsOf(context);
     final isMobile = screenSize.width < 680;
+    final isShortDialog = screenSize.height < 620;
+    final compactChrome = isMobile || isShortDialog;
+    final dialogBodyHeight = (screenSize.height -
+            viewInsets.bottom -
+            (isShortDialog ? 104.0 : (isMobile ? 132.0 : 164.0)))
+        .clamp(180.0, isMobile ? 620.0 : 680.0);
 
     return PopScope(
       canPop: _breadcrumbs.length <= 1,
@@ -5885,63 +5892,75 @@ class _CloudMusicFolderPickerDialogState
         child: AlertDialog(
           backgroundColor: VideoPlatformTheme.bgElevated,
           insetPadding: EdgeInsets.symmetric(
-            horizontal: isMobile ? 10 : 24,
-            vertical: isMobile ? 12 : 24,
+            horizontal: compactChrome ? 10 : 24,
+            vertical: isShortDialog ? 6 : (isMobile ? 12 : 24),
           ),
           titlePadding: EdgeInsets.fromLTRB(
-            isMobile ? 14 : 20,
-            12,
-            isMobile ? 8 : 14,
-            4,
+            compactChrome ? 14 : 20,
+            isShortDialog ? 8 : 12,
+            compactChrome ? 8 : 14,
+            isShortDialog ? 2 : 4,
           ),
           contentPadding: EdgeInsets.fromLTRB(
-            isMobile ? 12 : 20,
-            8,
-            isMobile ? 12 : 20,
-            8,
+            compactChrome ? 12 : 20,
+            isShortDialog ? 4 : 8,
+            compactChrome ? 12 : 20,
+            isShortDialog ? 4 : 8,
           ),
           actionsPadding: EdgeInsets.fromLTRB(
-            isMobile ? 12 : 20,
-            4,
-            isMobile ? 12 : 20,
-            12,
+            compactChrome ? 12 : 20,
+            isShortDialog ? 2 : 4,
+            compactChrome ? 12 : 20,
+            isShortDialog ? 6 : 12,
           ),
           title: Row(
             children: [
               Icon(
                 Icons.folder_special_rounded,
                 color: VideoPlatformTheme.accent,
-                size: 20,
+                size: isShortDialog ? 18 : 20,
               ),
               const SizedBox(width: 8),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      isMobile
-                          ? '自选音乐目录 / 压缩包'
-                          : '自选音乐文件夹 / 压缩包 (支持 115 · AList · WebDAV · 本地)',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: isMobile ? 14.5 : 15.5,
-                        fontWeight: FontWeight.w800,
-                        color: VideoPlatformTheme.textPrimary,
-                      ),
-                    ),
-                    Text(
-                      '共 ${_entries.length} 项（$dirCount 个文件夹 · $archivesInCurrentDir 个压缩包 · $audioInCurrentDir 首音频）',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: VideoPlatformTheme.textSecondary,
-                      ),
-                    ),
-                  ],
-                ),
+                child:
+                    isShortDialog
+                        ? Text(
+                          '自选音乐目录 / 压缩包 · 共 ${_entries.length} 项 ($dirCount 文件夹 · $audioInCurrentDir 首音频)',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w800,
+                            color: VideoPlatformTheme.textPrimary,
+                          ),
+                        )
+                        : Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              isMobile
+                                  ? '自选音乐目录 / 压缩包'
+                                  : '自选音乐文件夹 / 压缩包 (支持 115 · AList · WebDAV · 本地)',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: isMobile ? 14.5 : 15.5,
+                                fontWeight: FontWeight.w800,
+                                color: VideoPlatformTheme.textPrimary,
+                              ),
+                            ),
+                            Text(
+                              '共 ${_entries.length} 项（$dirCount 个文件夹 · $archivesInCurrentDir 个压缩包 · $audioInCurrentDir 首音频）',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: VideoPlatformTheme.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
               ),
               IconButton(
                 visualDensity: VisualDensity.compact,
@@ -5963,10 +5982,7 @@ class _CloudMusicFolderPickerDialogState
           ),
           content: SizedBox(
             width: 980,
-            height:
-                isMobile
-                    ? (screenSize.height * 0.72).clamp(360.0, 620.0)
-                    : (screenSize.height * 0.72).clamp(520.0, 680.0),
+            height: dialogBodyHeight,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -7983,48 +7999,57 @@ class CloudMusicBottomDockBar extends StatelessWidget {
               ),
             ],
           ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SizedBox(
-                height: 14,
-                child: ExcludeFocus(
-                  child: SliderTheme(
-                    data: SliderTheme.of(context).copyWith(
-                      trackHeight: 2.5,
-                      thumbShape: const RoundSliderThumbShape(
-                        enabledThumbRadius: 5.5,
+          child: Builder(
+            builder: (context) {
+              final mqDock = MediaQuery.sizeOf(context);
+              final isShortDock = mqDock.height < 460;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    height: isShortDock ? 10 : 14,
+                    child: ExcludeFocus(
+                      child: SliderTheme(
+                        data: SliderTheme.of(context).copyWith(
+                          trackHeight: isShortDock ? 2.0 : 2.5,
+                          thumbShape: RoundSliderThumbShape(
+                            enabledThumbRadius: isShortDock ? 4.5 : 5.5,
+                          ),
+                          overlayShape: RoundSliderOverlayShape(
+                            overlayRadius: isShortDock ? 8 : 10,
+                          ),
+                          activeTrackColor: VideoPlatformTheme.accent,
+                          inactiveTrackColor: VideoPlatformTheme.borderStrong,
+                          thumbColor: VideoPlatformTheme.accentHover,
+                        ),
+                        child: Slider(
+                          value: progress,
+                          onChanged: (v) {
+                            if (controller.duration > Duration.zero) {
+                              controller.seekTo(
+                                Duration(
+                                  milliseconds:
+                                      (v * controller.duration.inMilliseconds)
+                                          .round(),
+                                ),
+                              );
+                            }
+                          },
+                        ),
                       ),
-                      overlayShape: const RoundSliderOverlayShape(
-                        overlayRadius: 10,
-                      ),
-                      activeTrackColor: VideoPlatformTheme.accent,
-                      inactiveTrackColor: VideoPlatformTheme.borderStrong,
-                      thumbColor: VideoPlatformTheme.accentHover,
-                    ),
-                    child: Slider(
-                      value: progress,
-                      onChanged: (v) {
-                        if (controller.duration > Duration.zero) {
-                          controller.seekTo(
-                            Duration(
-                              milliseconds:
-                                  (v * controller.duration.inMilliseconds)
-                                      .round(),
-                            ),
-                          );
-                        }
-                      },
                     ),
                   ),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 2, 10, 8),
-                child: Builder(
-                  builder: (context) {
-                    final screenW = MediaQuery.sizeOf(context).width;
-                    final isCompact = screenW < 760;
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      isShortDock ? 10 : 12,
+                      isShortDock ? 0 : 2,
+                      isShortDock ? 8 : 10,
+                      isShortDock ? 3 : 8,
+                    ),
+                    child: Builder(
+                      builder: (context) {
+                        final screenW = mqDock.width;
+                        final isCompact = screenW < 760;
 
                     Widget buildTrackInfoButton() {
                       return StatefulBuilder(
@@ -8621,7 +8646,9 @@ class CloudMusicBottomDockBar extends StatelessWidget {
                   },
                 ),
               ),
-            ],
+                ],
+              );
+            },
           ),
         );
       },
@@ -8763,24 +8790,25 @@ class CloudMusicFullscreenModal extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final mqSize = MediaQuery.sizeOf(context);
-    final isMobile = mqSize.width < 720 || mqSize.shortestSide < 600;
+    final isCompactModal =
+        mqSize.width < 720 || mqSize.height < 620 || mqSize.shortestSide < 600;
     return Dialog(
       backgroundColor: Colors.transparent,
       insetPadding: EdgeInsets.symmetric(
-        horizontal: isMobile ? 6 : 20,
-        vertical: isMobile ? 6 : 16,
+        horizontal: isCompactModal ? 6 : 20,
+        vertical: isCompactModal ? 4 : 16,
       ),
       child: SafeArea(
-        top: isMobile,
-        bottom: isMobile,
-        left: isMobile,
-        right: isMobile,
+        top: isCompactModal,
+        bottom: isCompactModal,
+        left: isCompactModal,
+        right: isCompactModal,
         child: Container(
-          width: 1140,
-          height: 730,
+          width: isCompactModal ? mqSize.width : 1140,
+          height: isCompactModal ? mqSize.height : 730,
           clipBehavior: Clip.antiAlias,
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(isMobile ? 16 : 20),
+            borderRadius: BorderRadius.circular(isCompactModal ? 14 : 20),
             border: Border.all(
               color: VideoPlatformTheme.accent.withValues(alpha: 0.38),
               width: 1.2,
@@ -8826,7 +8854,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
   final FocusNode _playPauseBtnFocusNode = FocusNode();
   final FocusNode _topPickerBtnFocusNode = FocusNode();
 
-  int _rightTabIndex = 0; // Desktop right pane: 0 = 实时同步歌词, 1 = 播放队列
+  int _rightTabIndex = 1; // Desktop/TV/Landscape right pane: 0 = 实时同步歌词, 1 = 播放队列 (default to playlist!)
   int _mobileViewIndex =
       0; // Mobile 3-pane switcher: 0 = 黑胶唱盘, 1 = 同步歌词, 2 = 播放队列
   int _queuePageIndex = 0;
@@ -9044,7 +9072,8 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
   }
 
   Future<void> _openPlaylistManagerDialog() async {
-    if (MediaQuery.sizeOf(context).width < 820) {
+    final mqSize = MediaQuery.sizeOf(context);
+    if (mqSize.width < 820 && mqSize.height >= 460) {
       await showModalBottomSheet<void>(
         context: context,
         backgroundColor: VideoPlatformTheme.bgElevated,
@@ -9066,9 +9095,13 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
         builder:
             (ctx) => Dialog(
               backgroundColor: VideoPlatformTheme.bgElevated,
+              insetPadding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 12,
+              ),
               child: SizedBox(
-                width: 480,
-                height: 420,
+                width: math.min(480, mqSize.width - 32),
+                height: math.min(420, math.max(240, mqSize.height - 24)),
                 child: _buildPlaylistManager(ctx),
               ),
             ),
@@ -9348,97 +9381,155 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
           final posMs = _ctrl.position.inMilliseconds.clamp(0, durMs);
           final progress = (posMs / durMs).clamp(0.0, 1.0);
           final mqSize = MediaQuery.sizeOf(context);
-          final screenW = mqSize.width;
-          final isWide = screenW >= 820 && mqSize.height >= 480;
-          final showMobileQueue =
-              !isWide &&
-              (_mobileViewIndex == 2 ||
-                  (track == null && _ctrl.activePlaylist != null));
-          final queueKeyboardVisible =
-              showMobileQueue &&
-              (MediaQuery.viewInsetsOf(context).bottom > 0 ||
-                  View.of(context).viewInsets.bottom > 0);
+          final anyKeyboardVisible =
+              MediaQuery.viewInsetsOf(context).bottom > 0 ||
+              View.of(context).viewInsets.bottom > 0;
 
-          final Widget content;
-          if (_ctrl.isScanningFolders) {
-            content = _buildScanningStatusBody();
-          } else if (showMobileQueue) {
-            content = _buildMobilePlaylistQueue();
-          } else if (track == null) {
-            content =
-                _ctrl.activePlaylist == null
-                    ? _buildEmptyStandaloneLauncherBody(isWide: isWide)
-                    : Center(
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.all(20),
-                        child: _buildEmptyPlaylistState(showName: true),
+          final builtHall = LayoutBuilder(
+            builder: (context, hallConstraints) {
+              final availW =
+                  hallConstraints.maxWidth.isFinite &&
+                          hallConstraints.maxWidth > 0
+                      ? hallConstraints.maxWidth
+                      : mqSize.width;
+              final availH =
+                  hallConstraints.maxHeight.isFinite &&
+                          hallConstraints.maxHeight > 0
+                      ? hallConstraints.maxHeight
+                      : mqSize.height;
+              final isWide = availW >= 620 && (availW > availH || availW >= 820);
+              final isShortHall = availH < 520;
+              final isUltraShortLandscape = isWide && availH < 430;
+              final showMobileQueue =
+                  !isWide &&
+                  (_mobileViewIndex == 2 ||
+                      (track == null && _ctrl.activePlaylist != null));
+              final queueKeyboardVisible =
+                  anyKeyboardVisible && (showMobileQueue || isShortHall);
+              final showSavedStrip =
+                  !showMobileQueue &&
+                  !isUltraShortLandscape &&
+                  ((isWide && _ctrl.savedPlaylists.length > 1) ||
+                      _ctrl.savedMusicFolders.isNotEmpty);
+
+              final Widget content;
+              if (_ctrl.isScanningFolders) {
+                content = _buildScanningStatusBody();
+              } else if (showMobileQueue) {
+                content = _buildMobilePlaylistQueue();
+              } else if (track == null) {
+                content =
+                    _ctrl.activePlaylist == null
+                        ? _buildEmptyStandaloneLauncherBody(
+                          isWide: isWide,
+                          compact: isShortHall,
+                        )
+                        : Center(
+                          child: SingleChildScrollView(
+                            padding: const EdgeInsets.all(16),
+                            child: _buildEmptyPlaylistState(showName: true),
+                          ),
+                        );
+              } else if (isWide) {
+                content = Row(
+                  children: [
+                    Expanded(
+                      flex: isShortHall ? 4 : 5,
+                      child: _buildVinylTurntablePane(
+                        track,
+                        meta,
+                        compact: isShortHall,
+                        embedTransportControls: isUltraShortLandscape,
+                        progress: progress,
                       ),
-                    );
-          } else if (isWide) {
-            content = Row(
-              children: [
-                Expanded(flex: 5, child: _buildVinylTurntablePane(track, meta)),
-                Container(width: 1, color: VideoPlatformTheme.borderSubtle),
-                Expanded(flex: 6, child: _buildRightLyricsAndQueuePane(track)),
-              ],
-            );
-          } else {
-            content = _buildMobileActivePaneBody(track, meta);
-          }
-
-          final builtHall = RepaintBoundary(
-            child: Container(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [
-                    VideoPlatformTheme.bgPrimary,
-                    VideoPlatformTheme.bgElevated,
-                    VideoPlatformTheme.bgCard,
+                    ),
+                    Container(width: 1, color: VideoPlatformTheme.borderSubtle),
+                    Expanded(
+                      flex: isShortHall ? 7 : 6,
+                      child: _buildRightLyricsAndQueuePane(
+                        track,
+                        compact: isShortHall,
+                      ),
+                    ),
                   ],
-                ),
-              ),
-              child: Stack(
-                children: [
-                  Column(
-                    children: [
-                      _buildHeaderBar(track, meta, isWide: isWide),
-                      if (!showMobileQueue &&
-                          ((isWide && _ctrl.savedPlaylists.isNotEmpty) ||
-                              _ctrl.savedMusicFolders.isNotEmpty))
-                        _buildSavedMusicFoldersStrip(isWide: isWide),
-                      if (!isWide && track != null && !_ctrl.isScanningFolders)
-                        _buildMobileThreePaneSwitcherBar(),
-                      Divider(
-                        height: 1,
-                        color: VideoPlatformTheme.borderSubtle,
-                      ),
-                      Expanded(child: content),
-                      if (track != null && !queueKeyboardVisible) ...[
-                        Divider(
-                          height: 1,
-                          color: VideoPlatformTheme.borderSubtle,
-                        ),
-                        _buildBottomControlDeck(progress, isWide: isWide),
+                );
+              } else {
+                content = _buildMobileActivePaneBody(track, meta);
+              }
+
+              return RepaintBoundary(
+                child: Container(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        VideoPlatformTheme.bgPrimary,
+                        VideoPlatformTheme.bgElevated,
+                        VideoPlatformTheme.bgCard,
                       ],
+                    ),
+                  ),
+                  child: Stack(
+                    children: [
+                      Column(
+                        children: [
+                          _buildHeaderBar(
+                            track,
+                            meta,
+                            isWide: isWide,
+                            compact: isShortHall,
+                          ),
+                          if (showSavedStrip)
+                            _buildSavedMusicFoldersStrip(
+                              isWide: isWide,
+                              compact: isShortHall,
+                            ),
+                          if (!isWide &&
+                              track != null &&
+                              !_ctrl.isScanningFolders)
+                            _buildMobileThreePaneSwitcherBar(),
+                          Divider(
+                            height: 1,
+                            color: VideoPlatformTheme.borderSubtle,
+                          ),
+                          Expanded(child: content),
+                          if (track != null &&
+                              !queueKeyboardVisible &&
+                              !isUltraShortLandscape) ...[
+                            Divider(
+                              height: 1,
+                              color: VideoPlatformTheme.borderSubtle,
+                            ),
+                            _buildBottomControlDeck(
+                              progress,
+                              isWide: isWide,
+                              compactHeight: isShortHall,
+                            ),
+                          ],
+                        ],
+                      ),
+                      // Right-edge vertical swipe gesture zone for volume adjustment on mobile / touch screens
+                      if (!isWide && track != null && !queueKeyboardVisible)
+                        _buildRightEdgeVolumeGestureZone(),
+                      if (_showGestureVolumeHud)
+                        _buildGestureVolumeHudOverlay(),
+                      // Floating movable / hideable / closable real-time speed tag placed in unoccupied margin
+                      if (!widget.isStandalonePage && !isUltraShortLandscape)
+                        Positioned(
+                          bottom:
+                              track != null && !queueKeyboardVisible
+                                  ? (isShortHall ? 82 : 104)
+                                  : 16,
+                          left: isWide ? 18 : null,
+                          right: isWide ? null : 14,
+                          child: const GlobalFloatingSpeedBadge(compact: true),
+                        ),
                     ],
                   ),
-                  // Right-edge vertical swipe gesture zone for volume adjustment on mobile / touch screens
-                  if (!isWide && track != null && !queueKeyboardVisible)
-                    _buildRightEdgeVolumeGestureZone(),
-                  if (_showGestureVolumeHud) _buildGestureVolumeHudOverlay(),
-                  // Floating movable / hideable / closable real-time speed tag placed in unoccupied margin
-                  if (!widget.isStandalonePage)
-                    Positioned(
-                      bottom: track != null && !queueKeyboardVisible ? 104 : 16,
-                      left: isWide ? 18 : null,
-                      right: isWide ? null : 14,
-                      child: const GlobalFloatingSpeedBadge(compact: true),
-                    ),
-                ],
-              ),
-            ),
+                ),
+              );
+            },
           );
           _cachedBackgroundChildWhileDialogOpen = builtHall;
           return builtHall;
@@ -9948,6 +10039,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
     FileEntry? track,
     ({String title, String artist, String qualityTag}) meta, {
     required bool isWide,
+    bool compact = false,
   }) {
     if (!isWide) {
       const compactIconConstraints = BoxConstraints(
@@ -10042,14 +10134,26 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
         ),
       );
     }
+    final btnDensity = compact ? VisualDensity.compact : VisualDensity.standard;
+    final btnMinSize = compact ? const Size(0, 30) : null;
+    final btnPad =
+        compact
+            ? const EdgeInsets.symmetric(horizontal: 10, vertical: 4)
+            : null;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 12, 16, 10),
+      padding:
+          compact
+              ? const EdgeInsets.fromLTRB(12, 4, 12, 4)
+              : const EdgeInsets.fromLTRB(20, 12, 16, 10),
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Row(
           children: [
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 8 : 10,
+                vertical: compact ? 3.5 : 5,
+              ),
               decoration: BoxDecoration(
                 gradient: LinearGradient(
                   colors: [
@@ -10059,15 +10163,19 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 ),
                 borderRadius: BorderRadius.circular(8),
               ),
-              child: const Row(
+              child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.album_rounded, size: 16, color: Colors.white),
-                  SizedBox(width: 6),
+                  Icon(
+                    Icons.album_rounded,
+                    size: compact ? 14 : 16,
+                    color: Colors.white,
+                  ),
+                  const SizedBox(width: 5),
                   Text(
-                    '流光 Hi-Fi 云端音乐厅',
+                    compact ? '音乐厅' : '流光 Hi-Fi 云端音乐厅',
                     style: TextStyle(
-                      fontSize: 12.5,
+                      fontSize: compact ? 11.5 : 12.5,
                       fontWeight: FontWeight.w800,
                       color: Colors.white,
                     ),
@@ -10075,23 +10183,38 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 ],
               ),
             ),
-            const SizedBox(width: 10),
+            SizedBox(width: compact ? 8 : 10),
             FilledButton.icon(
               focusNode: _topPickerBtnFocusNode,
               autofocus: track == null,
+              style: FilledButton.styleFrom(
+                visualDensity: btnDensity,
+                minimumSize: btnMinSize,
+                padding: btnPad,
+                tapTargetSize:
+                    compact ? MaterialTapTargetSize.shrinkWrap : null,
+              ),
               onPressed: _openFolderAndArchivePicker,
-              icon: const Icon(Icons.create_new_folder_rounded, size: 15),
+              icon: Icon(
+                Icons.create_new_folder_rounded,
+                size: compact ? 14 : 15,
+              ),
               label: Text(
-                '自选文件夹 / 压缩包随机播放',
-                style: const TextStyle(
-                  fontSize: 12,
+                compact ? '选择目录 / 压缩包' : '自选文件夹 / 压缩包随机播放',
+                style: TextStyle(
+                  fontSize: compact ? 11.5 : 12,
                   fontWeight: FontWeight.w700,
                 ),
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 6),
             FilledButton.tonalIcon(
               style: FilledButton.styleFrom(
+                visualDensity: btnDensity,
+                minimumSize: btnMinSize,
+                padding: btnPad,
+                tapTargetSize:
+                    compact ? MaterialTapTargetSize.shrinkWrap : null,
                 backgroundColor: VideoPlatformTheme.accent.withValues(
                   alpha: 0.22,
                 ),
@@ -10101,15 +10224,23 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 ),
               ),
               onPressed: _openQuickSearchDialog,
-              icon: const Icon(Icons.bolt_rounded, size: 16),
-              label: const Text(
+              icon: Icon(Icons.bolt_rounded, size: compact ? 15 : 16),
+              label: Text(
                 '快速搜歌',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                style: TextStyle(
+                  fontSize: compact ? 11.5 : 12,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 6),
             FilledButton.tonalIcon(
               style: FilledButton.styleFrom(
+                visualDensity: btnDensity,
+                minimumSize: btnMinSize,
+                padding: btnPad,
+                tapTargetSize:
+                    compact ? MaterialTapTargetSize.shrinkWrap : null,
                 backgroundColor: VideoPlatformTheme.success.withValues(
                   alpha: 0.18,
                 ),
@@ -10119,40 +10250,80 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 ),
               ),
               onPressed: _openOnlineMusicBrowserDialog,
-              icon: const Icon(Icons.public_rounded, size: 15),
-              label: const Text(
+              icon: Icon(Icons.public_rounded, size: compact ? 14 : 15),
+              label: Text(
                 '开源在线音源',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                style: TextStyle(
+                  fontSize: compact ? 11.5 : 12,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 6),
             OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                visualDensity: btnDensity,
+                minimumSize: btnMinSize,
+                padding: btnPad,
+                tapTargetSize:
+                    compact ? MaterialTapTargetSize.shrinkWrap : null,
+              ),
               onPressed: _openPlaylistManagerDialog,
-              icon: const Icon(Icons.library_music_rounded, size: 15),
+              icon: Icon(Icons.library_music_rounded, size: compact ? 14 : 15),
               label: Text(
                 '列表管理 (${_ctrl.savedPlaylists.length})',
-                style: const TextStyle(fontSize: 12),
+                style: TextStyle(fontSize: compact ? 11.5 : 12),
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 6),
             OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                visualDensity: btnDensity,
+                minimumSize: btnMinSize,
+                padding: btnPad,
+                tapTargetSize:
+                    compact ? MaterialTapTargetSize.shrinkWrap : null,
+              ),
               onPressed: _promptCreatePlaylist,
-              icon: const Icon(Icons.playlist_add_rounded, size: 16),
-              label: const Text('新建列表', style: TextStyle(fontSize: 12)),
+              icon: Icon(Icons.playlist_add_rounded, size: compact ? 15 : 16),
+              label: Text(
+                '新建列表',
+                style: TextStyle(fontSize: compact ? 11.5 : 12),
+              ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 6),
             OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                visualDensity: btnDensity,
+                minimumSize: btnMinSize,
+                padding: btnPad,
+                tapTargetSize:
+                    compact ? MaterialTapTargetSize.shrinkWrap : null,
+              ),
               onPressed: () => _openSmartPlaylistDialog(initialTab: 0),
-              icon: const Icon(Icons.manage_search_rounded, size: 16),
-              label: const Text('目录搜歌建表', style: TextStyle(fontSize: 12)),
+              icon: Icon(Icons.manage_search_rounded, size: compact ? 15 : 16),
+              label: Text(
+                '目录搜歌建表',
+                style: TextStyle(fontSize: compact ? 11.5 : 12),
+              ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 6),
             OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                visualDensity: btnDensity,
+                minimumSize: btnMinSize,
+                padding: btnPad,
+                tapTargetSize:
+                    compact ? MaterialTapTargetSize.shrinkWrap : null,
+              ),
               onPressed: () => _openSmartPlaylistDialog(initialTab: 1),
-              icon: const Icon(Icons.auto_awesome_rounded, size: 15),
-              label: const Text('AI 智能分类', style: TextStyle(fontSize: 12)),
+              icon: Icon(Icons.auto_awesome_rounded, size: compact ? 14 : 15),
+              label: Text(
+                'AI 智能分类',
+                style: TextStyle(fontSize: compact ? 11.5 : 12),
+              ),
             ),
-            if (_ctrl.queue.length > 1) ...[
+            if (_ctrl.queue.length > 1 && !compact) ...[
               const SizedBox(width: 8),
               OutlinedButton.icon(
                 onPressed: _ctrl.shuffleCurrentQueue,
@@ -10164,9 +10335,12 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
               ),
             ],
             if (track != null) ...[
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                padding: EdgeInsets.symmetric(
+                  horizontal: compact ? 6 : 8,
+                  vertical: compact ? 2.5 : 4,
+                ),
                 decoration: BoxDecoration(
                   color: VideoPlatformTheme.bgCard,
                   borderRadius: BorderRadius.circular(6),
@@ -10175,15 +10349,18 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 child: Text(
                   _ctrl.mountNameFor(track),
                   style: TextStyle(
-                    fontSize: 11.5,
+                    fontSize: compact ? 10.5 : 11.5,
                     color: VideoPlatformTheme.accent,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 5),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                padding: EdgeInsets.symmetric(
+                  horizontal: compact ? 6 : 8,
+                  vertical: compact ? 2.5 : 4,
+                ),
                 decoration: BoxDecoration(
                   color: VideoPlatformTheme.warning.withValues(alpha: 0.15),
                   borderRadius: BorderRadius.circular(6),
@@ -10194,7 +10371,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 child: Text(
                   '${meta.qualityTag} · ${track.formattedSize}',
                   style: TextStyle(
-                    fontSize: 11.5,
+                    fontSize: compact ? 10.5 : 11.5,
                     color: VideoPlatformTheme.warning,
                     fontWeight: FontWeight.w700,
                   ),
@@ -10202,21 +10379,36 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
               ),
             ],
             if (!widget.isStandalonePage) ...[
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  visualDensity: btnDensity,
+                  minimumSize: btnMinSize,
+                  padding: btnPad,
+                  tapTargetSize:
+                      compact ? MaterialTapTargetSize.shrinkWrap : null,
+                ),
                 onPressed: () => Navigator.of(context).pop(),
-                icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 17),
+                icon: Icon(
+                  Icons.keyboard_arrow_down_rounded,
+                  size: compact ? 15 : 17,
+                ),
                 label: Text(
-                  '收起至底部 (边听边逛目录)',
-                  style: const TextStyle(fontSize: 12),
+                  compact ? '收起' : '收起至底部 (边听边逛目录)',
+                  style: TextStyle(fontSize: compact ? 11.5 : 12),
                 ),
               ),
             ],
             if (track != null) ...[
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               OutlinedButton.icon(
                 onPressed: _exitMusicPlayer,
                 style: OutlinedButton.styleFrom(
+                  visualDensity: btnDensity,
+                  minimumSize: btnMinSize,
+                  padding: btnPad,
+                  tapTargetSize:
+                      compact ? MaterialTapTargetSize.shrinkWrap : null,
                   foregroundColor: VideoPlatformTheme.danger,
                   side: BorderSide(
                     color: VideoPlatformTheme.danger.withValues(alpha: 0.55),
@@ -10225,11 +10417,14 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     alpha: 0.10,
                   ),
                 ),
-                icon: const Icon(Icons.power_settings_new_rounded, size: 15),
+                icon: Icon(
+                  Icons.power_settings_new_rounded,
+                  size: compact ? 14 : 15,
+                ),
                 label: Text(
                   '退出播放',
-                  style: const TextStyle(
-                    fontSize: 12,
+                  style: TextStyle(
+                    fontSize: compact ? 11.5 : 12,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
@@ -10241,12 +10436,17 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
     );
   }
 
-  Widget _buildSavedMusicFoldersStrip({required bool isWide}) {
+  Widget _buildSavedMusicFoldersStrip({
+    required bool isWide,
+    bool compact = false,
+  }) {
     final saved = _ctrl.savedMusicFolders;
     final playlists = _ctrl.savedPlaylists;
     return Container(
-      height: 40,
-      padding: EdgeInsets.symmetric(horizontal: isWide ? 18 : 12),
+      height: compact ? 31 : 40,
+      padding: EdgeInsets.symmetric(
+        horizontal: isWide ? (compact ? 12 : 18) : 12,
+      ),
       decoration: BoxDecoration(
         color: VideoPlatformTheme.bgCard.withValues(alpha: 0.6),
         border: Border(top: BorderSide(color: VideoPlatformTheme.borderSubtle)),
@@ -10595,18 +10795,22 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
     );
   }
 
-  Widget _buildEmptyStandaloneLauncherBody({required bool isWide}) {
+  Widget _buildEmptyStandaloneLauncherBody({
+    required bool isWide,
+    bool compact = false,
+  }) {
+    final heroCircleSize = compact ? 58.0 : (isWide ? 104.0 : 80.0);
     return Center(
       child: SingleChildScrollView(
-        padding: EdgeInsets.all(isWide ? 28 : 18),
+        padding: EdgeInsets.all(compact ? 14 : (isWide ? 28 : 18)),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 680),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               Container(
-                width: isWide ? 104 : 80,
-                height: isWide ? 104 : 80,
+                width: heroCircleSize,
+                height: heroCircleSize,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   gradient: RadialGradient(
@@ -10631,32 +10835,34 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 ),
                 child: Icon(
                   Icons.album_rounded,
-                  size: isWide ? 52 : 40,
+                  size: heroCircleSize * 0.5,
                   color: Colors.white,
                 ),
               ),
-              SizedBox(height: isWide ? 18 : 14),
+              SizedBox(height: compact ? 10 : (isWide ? 18 : 14)),
               Text(
                 '流光 Hi-Fi 云端音乐播放器',
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                  fontSize: isWide ? 22 : 18,
+                  fontSize: compact ? 17 : (isWide ? 22 : 18),
                   fontWeight: FontWeight.w800,
                   color: VideoPlatformTheme.textPrimary,
                 ),
               ),
-              const SizedBox(height: 8),
+              SizedBox(height: compact ? 4 : 8),
               Text(
-                '支持 115 网盘直连 · AList / OpenList · WebDAV · 本机目录\n完整支持 APE / WAV / FLAC / ALAC / DSD / MP3 / M4A 等无损音频，支持直读 .zip / .tar 压缩包音乐与多目录随机播放',
+                compact
+                    ? '支持 115 网盘直连 · AList · WebDAV · 本地无损音乐与压缩包直读'
+                    : '支持 115 网盘直连 · AList / OpenList · WebDAV · 本机目录\n完整支持 APE / WAV / FLAC / ALAC / DSD / MP3 / M4A 等无损音频，支持直读 .zip / .tar 压缩包音乐与多目录随机播放',
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                  fontSize: isWide ? 13.5 : 12.5,
-                  height: 1.5,
+                  fontSize: compact ? 12 : (isWide ? 13.5 : 12.5),
+                  height: compact ? 1.35 : 1.5,
                   color: VideoPlatformTheme.textSecondary,
                 ),
               ),
               if (_ctrl.errorText.isNotEmpty) ...[
-                const SizedBox(height: 12),
+                const SizedBox(height: 8),
                 Text(
                   _ctrl.errorText,
                   textAlign: TextAlign.center,
@@ -10666,7 +10872,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   ),
                 ),
               ],
-              SizedBox(height: isWide ? 22 : 16),
+              SizedBox(height: compact ? 12 : (isWide ? 22 : 16)),
               Wrap(
                 spacing: 12,
                 runSpacing: 10,
@@ -10843,32 +11049,46 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
     FileEntry track,
     ({String title, String artist, String qualityTag}) meta, {
     bool compact = false,
+    bool embedTransportControls = false,
+    double progress = 0.0,
   }) {
+    final activeLyricIdx = _ctrl.activeLyricIndex;
+    final currentLyric = _ctrl.currentLyricLineText;
+    final nextLyric =
+        (activeLyricIdx >= 0 && activeLyricIdx + 1 < _ctrl.lyrics.length)
+            ? _ctrl.lyrics[activeLyricIdx + 1].text
+            : '';
+
     return LayoutBuilder(
       builder: (context, constraints) {
         final availH =
             constraints.maxHeight.isFinite ? constraints.maxHeight : 480.0;
-        final maxDisc = compact ? 155.0 : 270.0;
-        final discSize = (availH * 0.52).clamp(110.0, maxDisc);
+        final maxDisc =
+            embedTransportControls ? 114.0 : (compact ? 144.0 : 250.0);
+        final minDisc = embedTransportControls ? 76.0 : 96.0;
+        final discRatio =
+            embedTransportControls ? 0.30 : (compact ? 0.40 : 0.46);
+        final discSize = (availH * discRatio).clamp(minDisc, maxDisc);
+        final pad = embedTransportControls ? 8.0 : (compact ? 10.0 : 20.0);
         return SingleChildScrollView(
-          padding: EdgeInsets.all(compact ? 12 : 20),
+          padding: EdgeInsets.all(pad),
           child: ConstrainedBox(
             constraints: BoxConstraints(
-              minHeight: math.max(0.0, availH - (compact ? 24 : 40)),
+              minHeight: math.max(0.0, availH - pad * 2),
             ),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 SizedBox(
-                  width: discSize + 40,
-                  height: discSize + 16,
+                  width: discSize + (compact ? 16 : 40),
+                  height: discSize + (compact ? 8 : 16),
                   child: Stack(
                     alignment: Alignment.center,
                     children: [
                       AnimatedContainer(
                         duration: const Duration(milliseconds: 500),
-                        width: discSize + 10,
-                        height: discSize + 10,
+                        width: discSize + 8,
+                        height: discSize + 8,
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
                           boxShadow: [
@@ -10876,8 +11096,8 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                               color: VideoPlatformTheme.accent.withValues(
                                 alpha: _ctrl.isPlaying ? 0.25 : 0.08,
                               ),
-                              blurRadius: 36,
-                              spreadRadius: 6,
+                              blurRadius: compact ? 22 : 36,
+                              spreadRadius: compact ? 3 : 6,
                             ),
                           ],
                         ),
@@ -10903,12 +11123,12 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                 color: VideoPlatformTheme.accent.withValues(
                                   alpha: 0.45,
                                 ),
-                                width: 3,
+                                width: compact ? 2.2 : 3,
                               ),
                               boxShadow: [
                                 BoxShadow(
                                   color: Colors.black.withValues(alpha: 0.55),
-                                  blurRadius: 20,
+                                  blurRadius: compact ? 14 : 20,
                                 ),
                               ],
                             ),
@@ -10937,7 +11157,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                     border: Border.all(
                                       color: VideoPlatformTheme.accent
                                           .withValues(alpha: 0.75),
-                                      width: 2.5,
+                                      width: compact ? 1.8 : 2.5,
                                     ),
                                   ),
                                   child: ClipOval(
@@ -10945,14 +11165,14 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                   ),
                                 ),
                                 Container(
-                                  width: 14,
-                                  height: 14,
+                                  width: compact ? 10 : 14,
+                                  height: compact ? 10 : 14,
                                   decoration: BoxDecoration(
                                     shape: BoxShape.circle,
                                     color: VideoPlatformTheme.bgPrimary,
                                     border: Border.all(
                                       color: Colors.white38,
-                                      width: 2,
+                                      width: compact ? 1.5 : 2,
                                     ),
                                   ),
                                 ),
@@ -10984,41 +11204,301 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     ],
                   ),
                 ),
-                SizedBox(height: compact ? 8 : 14),
+                SizedBox(height: embedTransportControls ? 6 : (compact ? 8 : 14)),
                 Text(
                   meta.title,
                   textAlign: TextAlign.center,
-                  maxLines: 2,
+                  maxLines: embedTransportControls ? 1 : 2,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: compact ? 16 : 20,
+                    fontSize: embedTransportControls ? 14.5 : (compact ? 15.5 : 20),
                     fontWeight: FontWeight.w800,
                     color: VideoPlatformTheme.textPrimary,
                   ),
                 ),
-                const SizedBox(height: 6),
+                const SizedBox(height: 3),
                 Text(
                   '${meta.artist} · ${_ctrl.activeSubtitle.isNotEmpty ? _ctrl.activeSubtitle : track.formattedSize}',
                   textAlign: TextAlign.center,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 13,
+                    fontSize: compact ? 11.5 : 13,
                     color: VideoPlatformTheme.textSecondary,
                   ),
                 ),
                 if (!compact) ...[
-                  const SizedBox(height: 14),
+                  const SizedBox(height: 10),
                   _AnimatedAudioSpectrumBars(
                     isPlaying: _ctrl.isPlaying,
                     positionMs: _ctrl.position.inMilliseconds,
                   ),
+                ],
+                SizedBox(height: embedTransportControls ? 6 : 10),
+                // Live 2-line synchronized lyrics preview (keeps lyrics visible while right pane shows playlist!)
+                StatefulBuilder(
+                  builder: (lCtx, setLState) {
+                    return InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onFocusChange: (_) {
+                        if (lCtx.mounted) setLState(() {});
+                      },
+                      onTap:
+                          () => setState(() {
+                            _rightTabIndex = _rightTabIndex == 0 ? 1 : 0;
+                          }),
+                      child: Builder(
+                        builder: (ctx) {
+                          final isFocused = Focus.of(ctx).hasPrimaryFocus;
+                          return Container(
+                            width: double.infinity,
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: embedTransportControls ? 5 : 7,
+                            ),
+                            decoration: BoxDecoration(
+                              color:
+                                  isFocused
+                                      ? VideoPlatformTheme.accent.withValues(
+                                        alpha: 0.24,
+                                      )
+                                      : VideoPlatformTheme.bgCard.withValues(
+                                        alpha: 0.72,
+                                      ),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color:
+                                    isFocused
+                                        ? const Color(0xFFFFE066)
+                                        : VideoPlatformTheme.borderSubtle,
+                                width: isFocused ? 1.8 : 1.0,
+                              ),
+                            ),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  currentLyric.isNotEmpty
+                                      ? '♪ $currentLyric'
+                                      : (_ctrl.isLoadingLyrics
+                                          ? '正在匹配同步歌词...'
+                                          : (_rightTabIndex == 1
+                                              ? '点击切换右侧为全屏歌词 ›'
+                                              : '点击切换右侧为播放队列 ›')),
+                                  textAlign: TextAlign.center,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: compact ? 11.5 : 12.5,
+                                    fontWeight: FontWeight.w700,
+                                    color:
+                                        isFocused
+                                            ? Colors.white
+                                            : (currentLyric.isNotEmpty
+                                                ? VideoPlatformTheme.accent
+                                                : VideoPlatformTheme
+                                                    .textSecondary),
+                                  ),
+                                ),
+                                if (nextLyric.isNotEmpty &&
+                                    !embedTransportControls) ...[
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    nextLyric,
+                                    textAlign: TextAlign.center,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: VideoPlatformTheme.textMuted,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    );
+                  },
+                ),
+                if (embedTransportControls) ...[
+                  const SizedBox(height: 6),
+                  _buildInlineUltraShortTransportBar(progress),
                 ],
               ],
             ),
           ),
         );
       },
+    );
+  }
+
+  Widget _buildInlineUltraShortTransportBar(double progress) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
+      decoration: BoxDecoration(
+        color: VideoPlatformTheme.bgCard.withValues(alpha: 0.78),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: VideoPlatformTheme.borderSubtle),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Text(
+                CloudMusicBottomDockBar.formatDuration(_ctrl.position),
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: VideoPlatformTheme.textSecondary,
+                ),
+              ),
+              Expanded(
+                child: SizedBox(
+                  height: 18,
+                  child: SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 2.5,
+                      thumbShape: const RoundSliderThumbShape(
+                        enabledThumbRadius: 5,
+                      ),
+                      overlayShape: const RoundSliderOverlayShape(
+                        overlayRadius: 9,
+                      ),
+                      activeTrackColor: VideoPlatformTheme.accent,
+                      inactiveTrackColor: VideoPlatformTheme.borderStrong,
+                      thumbColor: VideoPlatformTheme.accentHover,
+                    ),
+                    child: Slider(
+                      value: progress,
+                      onChanged: (v) {
+                        if (_ctrl.duration > Duration.zero) {
+                          _ctrl.seekTo(
+                            Duration(
+                              milliseconds:
+                                  (v * _ctrl.duration.inMilliseconds).round(),
+                            ),
+                          );
+                        }
+                      },
+                    ),
+                  ),
+                ),
+              ),
+              Text(
+                CloudMusicBottomDockBar.formatDuration(_ctrl.duration),
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: VideoPlatformTheme.textSecondary,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 2),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              IconButton(
+                tooltip:
+                    '播放模式：${CloudMusicBottomDockBar.playModeLabel(_ctrl.playMode)}',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                onPressed: _ctrl.cyclePlayMode,
+                icon: Icon(
+                  CloudMusicBottomDockBar.playModeIcon(_ctrl.playMode),
+                  size: 16,
+                  color: VideoPlatformTheme.accent,
+                ),
+              ),
+              IconButton(
+                tooltip: '上一首',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                onPressed: () => _ctrl.stepTrack(-1),
+                icon: Icon(
+                  Icons.skip_previous_rounded,
+                  size: 21,
+                  color: VideoPlatformTheme.textPrimary,
+                ),
+              ),
+              InkWell(
+                focusNode: _playPauseBtnFocusNode,
+                onTap: _ctrl.togglePlayPause,
+                customBorder: const CircleBorder(),
+                child: Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: LinearGradient(
+                      colors: [
+                        VideoPlatformTheme.accent,
+                        VideoPlatformTheme.accentHover,
+                      ],
+                    ),
+                  ),
+                  child:
+                      _ctrl.isLoadingTrack
+                          ? const Padding(
+                            padding: EdgeInsets.all(8),
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                          : Icon(
+                            _ctrl.isPlaying
+                                ? Icons.pause_rounded
+                                : Icons.play_arrow_rounded,
+                            color: Colors.white,
+                            size: 20,
+                          ),
+                ),
+              ),
+              IconButton(
+                tooltip: '下一首',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                onPressed: () => _ctrl.stepTrack(1),
+                icon: Icon(
+                  Icons.skip_next_rounded,
+                  size: 21,
+                  color: VideoPlatformTheme.textPrimary,
+                ),
+              ),
+              InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: _ctrl.cycleSpeed,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: VideoPlatformTheme.bgElevated,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: VideoPlatformTheme.borderSubtle),
+                  ),
+                  child: Text(
+                    '${_ctrl.speed}x',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                      color: VideoPlatformTheme.textPrimary,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 
@@ -11070,47 +11550,157 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
     );
   }
 
-  Widget _buildRightLyricsAndQueuePane(FileEntry currentTrack) {
+  Widget _buildRightLyricsAndQueuePane(
+    FileEntry currentTrack, {
+    bool compact = false,
+  }) {
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(18, 12, 18, 10),
+          padding:
+              compact
+                  ? const EdgeInsets.fromLTRB(12, 4, 12, 4)
+                  : const EdgeInsets.fromLTRB(18, 12, 18, 10),
           child: Row(
             children: [
               _buildTabPill(
-                index: 0,
-                icon: Icons.lyrics_rounded,
-                label: '实时同步歌词',
-              ),
-              const SizedBox(width: 10),
-              _buildTabPill(
                 index: 1,
                 icon: Icons.queue_music_rounded,
-                label: '播放队列 (${_ctrl.queue.length})',
+                label:
+                    compact
+                        ? '队列 (${_ctrl.queue.length})'
+                        : '播放队列 (${_ctrl.queue.length})',
+                compact: compact,
               ),
-              const Spacer(),
-              if (_rightTabIndex == 0 && _ctrl.lyricsSourceLabel.isNotEmpty)
-                Flexible(
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: VideoPlatformTheme.accent.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      _ctrl.lyricsSourceLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: VideoPlatformTheme.accent,
+              SizedBox(width: compact ? 6 : 10),
+              _buildTabPill(
+                index: 0,
+                icon: Icons.lyrics_rounded,
+                label: compact ? '同步歌词' : '实时同步歌词',
+                compact: compact,
+              ),
+              if (compact && _rightTabIndex == 1) ...[
+                const SizedBox(width: 8),
+                Expanded(
+                  child: SizedBox(
+                    height: 30,
+                    child: TextField(
+                      controller: _queueFilterCtrl,
+                      onChanged:
+                          (v) => setState(() {
+                            _queueSearch = v;
+                            _queuePageIndex = 0;
+                          }),
+                      style: const TextStyle(fontSize: 12),
+                      decoration: InputDecoration(
+                        hintText: '在队列中搜歌...',
+                        prefixIcon: const Icon(Icons.search_rounded, size: 15),
+                        prefixIconConstraints: const BoxConstraints(
+                          minWidth: 30,
+                          minHeight: 28,
+                        ),
+                        suffixIcon:
+                            _queueSearch.isNotEmpty
+                                ? IconButton(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 26,
+                                    minHeight: 26,
+                                  ),
+                                  icon: const Icon(
+                                    Icons.clear_rounded,
+                                    size: 14,
+                                  ),
+                                  onPressed: () {
+                                    _queueFilterCtrl.clear();
+                                    setState(() {
+                                      _queueSearch = '';
+                                      _queuePageIndex =
+                                          _ctrl.currentIndex >= 0
+                                              ? _ctrl.currentIndex ~/
+                                                  _queuePageSize
+                                              : 0;
+                                    });
+                                  },
+                                )
+                                : null,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
                       ),
                     ),
                   ),
                 ),
+                const SizedBox(width: 4),
+                IconButton(
+                  tooltip: '随机重排',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 30,
+                    minHeight: 30,
+                  ),
+                  onPressed: _ctrl.shuffleCurrentQueue,
+                  icon: const Icon(Icons.shuffle_rounded, size: 16),
+                ),
+                IconButton(
+                  tooltip: '新建列表',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 30,
+                    minHeight: 30,
+                  ),
+                  onPressed: _promptCreatePlaylist,
+                  icon: const Icon(Icons.playlist_add_rounded, size: 17),
+                ),
+                IconButton(
+                  tooltip: '播放列表管理',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 30,
+                    minHeight: 30,
+                  ),
+                  onPressed: _openPlaylistManagerDialog,
+                  icon: Icon(
+                    Icons.library_music_rounded,
+                    size: 17,
+                    color: VideoPlatformTheme.accent,
+                  ),
+                ),
+              ] else ...[
+                const Spacer(),
+                if (_rightTabIndex == 0 && _ctrl.lyricsSourceLabel.isNotEmpty)
+                  Flexible(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: VideoPlatformTheme.accent.withValues(
+                          alpha: 0.14,
+                        ),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        _ctrl.lyricsSourceLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: VideoPlatformTheme.accent,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
             ],
           ),
         ),
@@ -11119,7 +11709,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
           child:
               _rightTabIndex == 0
                   ? _buildSynchronizedLyricsView()
-                  : _buildPlaylistQueueView(),
+                  : _buildPlaylistQueueView(compact: compact),
         ),
       ],
     );
@@ -11129,6 +11719,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
     required int index,
     required IconData icon,
     required String label,
+    bool compact = false,
   }) {
     final selected = _rightTabIndex == index;
     return StatefulBuilder(
@@ -11143,9 +11734,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
             builder: (ctx) {
               final isFocused = Focus.of(ctx).hasPrimaryFocus;
               return Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 7,
+                padding: EdgeInsets.symmetric(
+                  horizontal: compact ? 10 : 14,
+                  vertical: compact ? 4.5 : 7,
                 ),
                 decoration: BoxDecoration(
                   color:
@@ -11172,7 +11763,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   children: [
                     Icon(
                       icon,
-                      size: 16,
+                      size: compact ? 14 : 16,
                       color:
                           isFocused
                               ? Colors.white
@@ -11180,11 +11771,11 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                   ? VideoPlatformTheme.accent
                                   : VideoPlatformTheme.textSecondary),
                     ),
-                    const SizedBox(width: 6),
+                    SizedBox(width: compact ? 4 : 6),
                     Text(
                       label,
                       style: TextStyle(
-                        fontSize: 12.5,
+                        fontSize: compact ? 11.5 : 12.5,
                         height: 1.2,
                         fontWeight:
                             (selected || isFocused)
@@ -11281,66 +11872,102 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
     final activeIdx = _ctrl.activeLyricIndex;
     return ListView.builder(
       controller: _lyricsScrollController,
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 80),
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 40),
       itemCount: lines.length,
       itemBuilder: (context, idx) {
         final line = lines[idx];
         final isActive = idx == activeIdx;
-        return InkWell(
-          onTap: () => _ctrl.seekTo(line.timestamp),
-          borderRadius: BorderRadius.circular(8),
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 220),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color:
-                  isActive
-                      ? VideoPlatformTheme.accent.withValues(alpha: 0.14)
-                      : Colors.transparent,
+        return StatefulBuilder(
+          builder: (lRowCtx, setLRowState) {
+            return InkWell(
+              onFocusChange: (_) {
+                if (lRowCtx.mounted) setLRowState(() {});
+              },
+              onTap: () => _ctrl.seekTo(line.timestamp),
               borderRadius: BorderRadius.circular(8),
-            ),
-            child: Row(
-              children: [
-                Text(
-                  CloudMusicBottomDockBar.formatDuration(line.timestamp),
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    color:
-                        isActive
-                            ? VideoPlatformTheme.accent
-                            : VideoPlatformTheme.textMuted,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    line.text,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: isActive ? 16.5 : 13.5,
-                      fontWeight: isActive ? FontWeight.w800 : FontWeight.w400,
+              child: Builder(
+                builder: (ctx) {
+                  final isFocused = Focus.of(ctx).hasPrimaryFocus;
+                  return AnimatedContainer(
+                    duration: const Duration(milliseconds: 220),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
                       color:
-                          isActive
-                              ? VideoPlatformTheme.accent
-                              : VideoPlatformTheme.textSecondary,
-                      shadows:
-                          isActive
-                              ? [
-                                Shadow(
-                                  color: VideoPlatformTheme.accent.withValues(
-                                    alpha: 0.45,
-                                  ),
-                                  blurRadius: 12,
-                                ),
-                              ]
+                          isFocused
+                              ? VideoPlatformTheme.accent.withValues(
+                                alpha: 0.24,
+                              )
+                              : (isActive
+                                  ? VideoPlatformTheme.accent.withValues(
+                                    alpha: 0.14,
+                                  )
+                                  : Colors.transparent),
+                      borderRadius: BorderRadius.circular(8),
+                      border:
+                          isFocused
+                              ? Border.all(
+                                color: const Color(0xFFFFE066),
+                                width: 1.8,
+                              )
                               : null,
                     ),
-                  ),
-                ),
-              ],
-            ),
-          ),
+                    child: Row(
+                      children: [
+                        Text(
+                          CloudMusicBottomDockBar.formatDuration(
+                            line.timestamp,
+                          ),
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                            color:
+                                isFocused
+                                    ? Colors.white
+                                    : (isActive
+                                        ? VideoPlatformTheme.accent
+                                        : VideoPlatformTheme.textMuted),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            line.text,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: isActive ? 16 : 13.5,
+                              fontWeight:
+                                  (isActive || isFocused)
+                                      ? FontWeight.w800
+                                      : FontWeight.w400,
+                              color:
+                                  isFocused
+                                      ? Colors.white
+                                      : (isActive
+                                          ? VideoPlatformTheme.accent
+                                          : VideoPlatformTheme.textSecondary),
+                              shadows:
+                                  isActive
+                                      ? [
+                                        Shadow(
+                                          color: VideoPlatformTheme.accent
+                                              .withValues(alpha: 0.45),
+                                          blurRadius: 12,
+                                        ),
+                                      ]
+                                      : null,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            );
+          },
         );
       },
     );
@@ -11519,7 +12146,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
     );
   }
 
-  Widget _buildPlaylistQueueView() {
+  Widget _buildPlaylistQueueView({bool compact = false}) {
     final allMatching = _matchingQueueTracks();
     final totalCount = allMatching.length;
     final pageCount = math.max(
@@ -11536,82 +12163,86 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
 
     return Column(
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(14, 10, 14, 6),
-          child: Row(
-            children: [
-              Expanded(
-                child: SizedBox(
-                  height: 36,
-                  child: TextField(
-                    controller: _queueFilterCtrl,
-                    onChanged:
-                        (v) => setState(() {
-                          _queueSearch = v;
-                          _queuePageIndex = 0;
-                        }),
-                    style: const TextStyle(fontSize: 13),
-                    decoration: InputDecoration(
-                      hintText: '在播放队列中搜索歌曲...',
-                      prefixIcon: const Icon(Icons.search_rounded, size: 17),
-                      suffixIcon:
-                          _queueSearch.isNotEmpty
-                              ? IconButton(
-                                icon: const Icon(Icons.clear_rounded, size: 15),
-                                onPressed: () {
-                                  _queueFilterCtrl.clear();
-                                  setState(() {
-                                    _queueSearch = '';
-                                    _queuePageIndex =
-                                        _ctrl.currentIndex >= 0
-                                            ? _ctrl.currentIndex ~/
-                                                _queuePageSize
-                                            : 0;
-                                  });
-                                },
-                              )
-                              : null,
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
+        if (!compact)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 10, 14, 6),
+            child: Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 36,
+                    child: TextField(
+                      controller: _queueFilterCtrl,
+                      onChanged:
+                          (v) => setState(() {
+                            _queueSearch = v;
+                            _queuePageIndex = 0;
+                          }),
+                      style: const TextStyle(fontSize: 13),
+                      decoration: InputDecoration(
+                        hintText: '在播放队列中搜索歌曲...',
+                        prefixIcon: const Icon(Icons.search_rounded, size: 17),
+                        suffixIcon:
+                            _queueSearch.isNotEmpty
+                                ? IconButton(
+                                  icon: const Icon(
+                                    Icons.clear_rounded,
+                                    size: 15,
+                                  ),
+                                  onPressed: () {
+                                    _queueFilterCtrl.clear();
+                                    setState(() {
+                                      _queueSearch = '';
+                                      _queuePageIndex =
+                                          _ctrl.currentIndex >= 0
+                                              ? _ctrl.currentIndex ~/
+                                                  _queuePageSize
+                                              : 0;
+                                    });
+                                  },
+                                )
+                                : null,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              OutlinedButton.icon(
-                onPressed: _ctrl.shuffleCurrentQueue,
-                icon: const Icon(Icons.shuffle_rounded, size: 15),
-                label: const Text('随机重排', style: TextStyle(fontSize: 12)),
-              ),
-              const SizedBox(width: 6),
-              OutlinedButton.icon(
-                onPressed: _promptCreatePlaylist,
-                icon: const Icon(Icons.playlist_add_rounded, size: 15),
-                label: const Text('新建列表', style: TextStyle(fontSize: 12)),
-              ),
-              const SizedBox(width: 6),
-              IconButton(
-                tooltip: '播放列表管理',
-                visualDensity: VisualDensity.compact,
-                onPressed: _openPlaylistManagerDialog,
-                icon: Icon(
-                  Icons.library_music_rounded,
-                  size: 18,
-                  color: VideoPlatformTheme.accent,
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  onPressed: _ctrl.shuffleCurrentQueue,
+                  icon: const Icon(Icons.shuffle_rounded, size: 15),
+                  label: const Text('随机重排', style: TextStyle(fontSize: 12)),
                 ),
-              ),
-            ],
+                const SizedBox(width: 6),
+                OutlinedButton.icon(
+                  onPressed: _promptCreatePlaylist,
+                  icon: const Icon(Icons.playlist_add_rounded, size: 15),
+                  label: const Text('新建列表', style: TextStyle(fontSize: 12)),
+                ),
+                const SizedBox(width: 6),
+                IconButton(
+                  tooltip: '播放列表管理',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: _openPlaylistManagerDialog,
+                  icon: Icon(
+                    Icons.library_music_rounded,
+                    size: 18,
+                    color: VideoPlatformTheme.accent,
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
         if (pageCount > 1)
           SizedBox(
-            height: 32,
+            height: compact ? 26 : 32,
             child: ListView.separated(
-              padding: const EdgeInsets.symmetric(horizontal: 14),
+              padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 14),
               scrollDirection: Axis.horizontal,
               itemCount: pageCount,
               separatorBuilder: (_, __) => const SizedBox(width: 6),
@@ -11620,44 +12251,66 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 final e = math.min(totalCount, (pIdx + 1) * _queuePageSize);
                 final isSelectedPage = pIdx == safePage;
                 return Center(
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(14),
-                    onTap: () => setState(() => _queuePageIndex = pIdx),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color:
-                            isSelectedPage
-                                ? VideoPlatformTheme.accent.withValues(
-                                  alpha: 0.22,
-                                )
-                                : VideoPlatformTheme.bgCard,
+                  child: StatefulBuilder(
+                    builder: (pgCtx, setPgState) {
+                      return InkWell(
                         borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color:
-                              isSelectedPage
-                                  ? VideoPlatformTheme.accent
-                                  : VideoPlatformTheme.borderSubtle,
+                        onFocusChange: (_) {
+                          if (pgCtx.mounted) setPgState(() {});
+                        },
+                        onTap: () => setState(() => _queuePageIndex = pIdx),
+                        child: Builder(
+                          builder: (ctx) {
+                            final isFocused = Focus.of(ctx).hasPrimaryFocus;
+                            return Container(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: compact ? 8 : 10,
+                                vertical: compact ? 2 : 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color:
+                                    isFocused
+                                        ? VideoPlatformTheme.accent.withValues(
+                                          alpha: 0.34,
+                                        )
+                                        : (isSelectedPage
+                                            ? VideoPlatformTheme.accent
+                                                .withValues(alpha: 0.22)
+                                            : VideoPlatformTheme.bgCard),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color:
+                                      isFocused
+                                          ? const Color(0xFFFFE066)
+                                          : (isSelectedPage
+                                              ? VideoPlatformTheme.accent
+                                              : VideoPlatformTheme
+                                                  .borderSubtle),
+                                  width: isFocused ? 1.8 : 1.0,
+                                ),
+                              ),
+                              child: Text(
+                                '$s-$e',
+                                style: TextStyle(
+                                  fontSize: compact ? 10.5 : 11.5,
+                                  fontWeight:
+                                      (isSelectedPage || isFocused)
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                  color:
+                                      isFocused
+                                          ? Colors.white
+                                          : (isSelectedPage
+                                              ? VideoPlatformTheme.accent
+                                              : VideoPlatformTheme
+                                                  .textSecondary),
+                                ),
+                              ),
+                            );
+                          },
                         ),
-                      ),
-                      child: Text(
-                        '$s-$e',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight:
-                              isSelectedPage
-                                  ? FontWeight.w700
-                                  : FontWeight.w500,
-                          color:
-                              isSelectedPage
-                                  ? VideoPlatformTheme.accent
-                                  : VideoPlatformTheme.textSecondary,
-                        ),
-                      ),
-                    ),
+                      );
+                    },
                   ),
                 );
               },
@@ -11668,7 +12321,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
               pageItems.isEmpty
                   ? Center(
                     child: Padding(
-                      padding: const EdgeInsets.all(20),
+                      padding: const EdgeInsets.all(16),
                       child:
                           _ctrl.queue.isEmpty
                               ? _buildEmptyPlaylistState()
@@ -11682,7 +12335,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                     ),
                                   ),
                                   if (_queueSearch.trim().isNotEmpty) ...[
-                                    const SizedBox(height: 12),
+                                    const SizedBox(height: 10),
                                     FilledButton.tonalIcon(
                                       onPressed:
                                           () => _openQuickSearchDialog(
@@ -11702,14 +12355,18 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     ),
                   )
                   : ListView.separated(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
+                    padding: EdgeInsets.symmetric(
+                      horizontal: compact ? 10 : 12,
+                      vertical: compact ? 4 : 6,
                     ),
                     itemCount: pageItems.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 4),
+                    separatorBuilder:
+                        (_, __) => SizedBox(height: compact ? 3 : 4),
                     itemBuilder:
-                        (_, index) => _buildQueueTrackCard(pageItems[index]),
+                        (_, index) => _buildQueueTrackCard(
+                          pageItems[index],
+                          dense: compact,
+                        ),
                   ),
         ),
       ],
@@ -11719,6 +12376,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
   Widget _buildQueueTrackCard(
     ({int index, FileEntry entry}) item, {
     bool compact = false,
+    bool dense = false,
   }) {
     final isCurrent = item.index == _ctrl.currentIndex;
     final mountTitle = _ctrl.mountNameFor(item.entry);
@@ -11735,160 +12393,196 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
         item.entry.normalizedExt.replaceAll('.', '').toUpperCase();
     final format = item.entry.isInsideArchive ? '📦 $extension' : extension;
 
+    bool isRowFocused = false;
+    bool isRemoveFocused = false;
+
     return StatefulBuilder(
       builder: (qRowCtx, setQRowState) {
-        return InkWell(
-          onFocusChange: (_) {
-            if (qRowCtx.mounted) setQRowState(() {});
-          },
-          onTap: () => _ctrl.playQueueIndex(item.index),
-          borderRadius: BorderRadius.circular(10),
-          child: Builder(
-            builder: (ctx) {
-              final isFocused = Focus.of(ctx).hasPrimaryFocus;
-              return Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 9,
-                ),
-                decoration: BoxDecoration(
-                  color:
-                      isFocused
-                          ? VideoPlatformTheme.accent.withValues(alpha: 0.30)
+        return Container(
+          decoration: BoxDecoration(
+            color:
+                isRowFocused
+                    ? VideoPlatformTheme.accent.withValues(alpha: 0.30)
+                    : (isCurrent
+                        ? VideoPlatformTheme.accent.withValues(alpha: 0.16)
+                        : VideoPlatformTheme.bgCard),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color:
+                  isRowFocused
+                      ? const Color(0xFFFFE066)
+                      : (isRemoveFocused
+                          ? VideoPlatformTheme.danger
                           : (isCurrent
                               ? VideoPlatformTheme.accent.withValues(
-                                alpha: 0.16,
+                                alpha: 0.65,
                               )
-                              : VideoPlatformTheme.bgCard),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color:
-                        isFocused
-                            ? const Color(0xFFFFE066)
-                            : (isCurrent
-                                ? VideoPlatformTheme.accent.withValues(
-                                  alpha: 0.65,
-                                )
-                                : VideoPlatformTheme.borderSubtle),
-                    width: isFocused ? 2.2 : 1.0,
+                              : VideoPlatformTheme.borderSubtle)),
+              width: (isRowFocused || isRemoveFocused) ? 2.2 : 1.0,
+            ),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: InkWell(
+                  onFocusChange: (focused) {
+                    if (isRowFocused != focused && qRowCtx.mounted) {
+                      setQRowState(() => isRowFocused = focused);
+                    }
+                  },
+                  onTap: () => _ctrl.playQueueIndex(item.index),
+                  borderRadius: const BorderRadius.horizontal(
+                    left: Radius.circular(10),
                   ),
-                ),
-                child: Row(
-                  children: [
-                    SizedBox(
-                      width: 28,
-                      child:
-                          isCurrent
-                              ? Icon(
-                                Icons.equalizer_rounded,
-                                color:
-                                    isFocused
-                                        ? Colors.white
-                                        : VideoPlatformTheme.accent,
-                                size: 20,
-                              )
-                              : Text(
-                                '${item.index + 1}'.padLeft(2, '0'),
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      dense ? 10 : 12,
+                      dense ? 5 : 8,
+                      6,
+                      dense ? 5 : 8,
+                    ),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: dense ? 24 : 28,
+                          child:
+                              isCurrent
+                                  ? Icon(
+                                    Icons.equalizer_rounded,
+                                    color:
+                                        isRowFocused
+                                            ? Colors.white
+                                            : VideoPlatformTheme.accent,
+                                    size: dense ? 18 : 20,
+                                  )
+                                  : Text(
+                                    '${item.index + 1}'.padLeft(2, '0'),
+                                    style: TextStyle(
+                                      fontSize: dense ? 11.5 : 12,
+                                      color:
+                                          isRowFocused
+                                              ? Colors.white70
+                                              : VideoPlatformTheme.textMuted,
+                                    ),
+                                  ),
+                        ),
+                        Expanded(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                meta.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontSize: 12,
+                                  fontSize: dense ? 13 : 13.5,
+                                  height: 1.2,
+                                  fontWeight:
+                                      (isCurrent || isRowFocused)
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
                                   color:
-                                      isFocused
+                                      isRowFocused
+                                          ? Colors.white
+                                          : (isCurrent
+                                              ? VideoPlatformTheme.accent
+                                              : VideoPlatformTheme.textPrimary),
+                                ),
+                              ),
+                              SizedBox(height: dense ? 1 : 2),
+                              Text(
+                                subtitleParts.join(' · '),
+                                maxLines: compact ? 2 : 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: dense ? 10.5 : 11,
+                                  height: 1.15,
+                                  color:
+                                      isRowFocused
                                           ? Colors.white70
                                           : VideoPlatformTheme.textMuted,
                                 ),
                               ),
-                    ),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            meta.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13.5,
-                              fontWeight:
-                                  (isCurrent || isFocused)
-                                      ? FontWeight.w700
-                                      : FontWeight.w500,
-                              color:
-                                  isFocused
-                                      ? Colors.white
-                                      : (isCurrent
-                                          ? VideoPlatformTheme.accent
-                                          : VideoPlatformTheme.textPrimary),
-                            ),
+                            ],
                           ),
-                          const SizedBox(height: 2),
-                          Text(
-                            subtitleParts.join(' · '),
-                            maxLines: compact ? 2 : 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11,
-                              color:
-                                  isFocused
-                                      ? Colors.white70
-                                      : VideoPlatformTheme.textMuted,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: VideoPlatformTheme.bgHover,
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: Text(
-                        format,
-                        style: TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                          color: VideoPlatformTheme.accent,
                         ),
-                      ),
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: dense ? 5 : 6,
+                            vertical: dense ? 1.5 : 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: VideoPlatformTheme.bgHover,
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            format,
+                            style: TextStyle(
+                              fontSize: dense ? 9.5 : 10,
+                              fontWeight: FontWeight.w700,
+                              color: VideoPlatformTheme.accent,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 4),
-                    IconButton(
-                      tooltip: '从队列移除',
-                      visualDensity:
-                          compact
-                              ? VisualDensity.standard
-                              : VisualDensity.compact,
-                      onPressed: () => _ctrl.removeTrackAt(item.index),
-                      icon: Icon(
-                        Icons.close_rounded,
-                        size: 16,
-                        color: VideoPlatformTheme.textMuted,
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
-              );
-            },
+              ),
+              Focus(
+                onFocusChange: (focused) {
+                  if (isRemoveFocused != focused && qRowCtx.mounted) {
+                    setQRowState(() => isRemoveFocused = focused);
+                  }
+                },
+                child: IconButton(
+                  tooltip: '从队列移除',
+                  focusColor: VideoPlatformTheme.danger.withValues(alpha: 0.24),
+                  style: IconButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  constraints: BoxConstraints(
+                    minWidth: dense ? 30 : 34,
+                    minHeight: dense ? 30 : 34,
+                  ),
+                  padding: const EdgeInsets.all(4),
+                  visualDensity:
+                      compact ? VisualDensity.standard : VisualDensity.compact,
+                  onPressed: () => _ctrl.removeTrackAt(item.index),
+                  icon: Icon(
+                    Icons.close_rounded,
+                    size: dense ? 15 : 16,
+                    color:
+                        isRemoveFocused
+                            ? VideoPlatformTheme.danger
+                            : VideoPlatformTheme.textMuted,
+                  ),
+                ),
+              ),
+              SizedBox(width: dense ? 4 : 6),
+            ],
           ),
         );
       },
     );
   }
 
-  Widget _buildBottomControlDeck(double progress, {required bool isWide}) {
+  Widget _buildBottomControlDeck(
+    double progress, {
+    required bool isWide,
+    bool compactHeight = false,
+  }) {
     final screenW = MediaQuery.sizeOf(context).width;
     final isCompactDeck = screenW < 760;
 
     return Padding(
       padding: EdgeInsets.fromLTRB(
-        isCompactDeck ? 14 : 22,
-        isCompactDeck ? 6 : 10,
-        isCompactDeck ? 14 : 22,
-        isCompactDeck ? 10 : 16,
+        isCompactDeck ? 12 : (compactHeight ? 16 : 22),
+        compactHeight ? 3 : (isCompactDeck ? 6 : 10),
+        isCompactDeck ? 12 : (compactHeight ? 16 : 22),
+        compactHeight ? 5 : (isCompactDeck ? 10 : 16),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -11910,34 +12604,6 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                       return KeyEventResult.handled;
                     }
                     if (event is KeyDownEvent &&
-                        event.logicalKey == LogicalKeyboardKey.arrowUp) {
-                      final moved = node.focusInDirection(
-                        TraversalDirection.up,
-                      );
-                      if (!moved || node.hasPrimaryFocus) {
-                        if (_topPickerBtnFocusNode.canRequestFocus) {
-                          _topPickerBtnFocusNode.requestFocus();
-                        } else {
-                          node.previousFocus();
-                        }
-                      }
-                      return KeyEventResult.handled;
-                    }
-                    if (event is KeyDownEvent &&
-                        event.logicalKey == LogicalKeyboardKey.arrowDown) {
-                      final moved = node.focusInDirection(
-                        TraversalDirection.down,
-                      );
-                      if (!moved || node.hasPrimaryFocus) {
-                        if (_playPauseBtnFocusNode.canRequestFocus) {
-                          _playPauseBtnFocusNode.requestFocus();
-                        } else {
-                          node.nextFocus();
-                        }
-                      }
-                      return KeyEventResult.handled;
-                    }
-                    if (event is KeyDownEvent &&
                         (event.logicalKey == LogicalKeyboardKey.select ||
                             event.logicalKey == LogicalKeyboardKey.enter ||
                             event.logicalKey ==
@@ -11955,9 +12621,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                   builder: (ctx) {
                     final hasBarFocus = Focus.of(ctx).hasPrimaryFocus;
                     return Container(
-                      padding: const EdgeInsets.symmetric(
+                      padding: EdgeInsets.symmetric(
                         horizontal: 8,
-                        vertical: 2,
+                        vertical: compactHeight ? 1 : 2,
                       ),
                       decoration: BoxDecoration(
                         color:
@@ -11984,7 +12650,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                 _ctrl.position,
                               ),
                               style: TextStyle(
-                                fontSize: 11.5,
+                                fontSize: compactHeight ? 11 : 11.5,
                                 fontWeight:
                                     hasBarFocus
                                         ? FontWeight.w700
@@ -12000,40 +12666,47 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                             ),
                           ),
                           Expanded(
-                            child: ExcludeFocus(
-                              child: SliderTheme(
-                                data: SliderTheme.of(context).copyWith(
-                                  trackHeight: hasBarFocus ? 5.0 : 3.5,
-                                  thumbShape: RoundSliderThumbShape(
-                                    enabledThumbRadius: hasBarFocus ? 8.5 : 6.5,
+                            child: SizedBox(
+                              height: compactHeight ? 20 : 28,
+                              child: ExcludeFocus(
+                                child: SliderTheme(
+                                  data: SliderTheme.of(context).copyWith(
+                                    trackHeight: hasBarFocus ? 5.0 : 3.5,
+                                    thumbShape: RoundSliderThumbShape(
+                                      enabledThumbRadius:
+                                          hasBarFocus ? 8.0 : 6.0,
+                                    ),
+                                    overlayShape: RoundSliderOverlayShape(
+                                      overlayRadius: compactHeight ? 10 : 14,
+                                    ),
+                                    activeTrackColor:
+                                        hasBarFocus
+                                            ? const Color(0xFFFFE066)
+                                            : VideoPlatformTheme.accent,
+                                    inactiveTrackColor:
+                                        VideoPlatformTheme.borderStrong,
+                                    thumbColor:
+                                        hasBarFocus
+                                            ? const Color(0xFFFFE066)
+                                            : VideoPlatformTheme.accentHover,
                                   ),
-                                  activeTrackColor:
-                                      hasBarFocus
-                                          ? const Color(0xFFFFE066)
-                                          : VideoPlatformTheme.accent,
-                                  inactiveTrackColor:
-                                      VideoPlatformTheme.borderStrong,
-                                  thumbColor:
-                                      hasBarFocus
-                                          ? const Color(0xFFFFE066)
-                                          : VideoPlatformTheme.accentHover,
-                                ),
-                                child: Slider(
-                                  value: progress,
-                                  onChanged: (v) {
-                                    if (_ctrl.duration > Duration.zero) {
-                                      _ctrl.seekTo(
-                                        Duration(
-                                          milliseconds:
-                                              (v *
-                                                      _ctrl
-                                                          .duration
-                                                          .inMilliseconds)
-                                                  .round(),
-                                        ),
-                                      );
-                                    }
-                                  },
+                                  child: Slider(
+                                    value: progress,
+                                    onChanged: (v) {
+                                      if (_ctrl.duration > Duration.zero) {
+                                        _ctrl.seekTo(
+                                          Duration(
+                                            milliseconds:
+                                                (v *
+                                                        _ctrl
+                                                            .duration
+                                                            .inMilliseconds)
+                                                    .round(),
+                                          ),
+                                        );
+                                      }
+                                    },
+                                  ),
                                 ),
                               ),
                             ),
@@ -12046,7 +12719,7 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                               ),
                               textAlign: TextAlign.right,
                               style: TextStyle(
-                                fontSize: 11.5,
+                                fontSize: compactHeight ? 11 : 11.5,
                                 fontFeatures: const [
                                   FontFeature.tabularFigures(),
                                 ],
@@ -12378,9 +13051,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
 
                 // Center Zone: Core Hi-Fi Transport Controls
                 Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 4,
+                  padding: EdgeInsets.symmetric(
+                    horizontal: compactHeight ? 10 : 14,
+                    vertical: compactHeight ? 2 : 4,
                   ),
                   decoration: BoxDecoration(
                     color: VideoPlatformTheme.bgCard.withValues(alpha: 0.7),
@@ -12393,23 +13066,41 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                       IconButton(
                         tooltip: '快退 5 秒',
                         visualDensity: VisualDensity.compact,
+                        constraints:
+                            compactHeight
+                                ? const BoxConstraints(
+                                  minWidth: 32,
+                                  minHeight: 32,
+                                )
+                                : null,
+                        padding:
+                            compactHeight ? const EdgeInsets.all(4) : null,
                         onPressed:
                             () =>
                                 _ctrl.seekRelative(const Duration(seconds: -5)),
                         icon: Icon(
                           Icons.replay_5_rounded,
                           color: VideoPlatformTheme.textSecondary,
-                          size: 21,
+                          size: compactHeight ? 19 : 21,
                         ),
                       ),
                       IconButton(
                         tooltip: '上一首',
                         visualDensity: VisualDensity.compact,
+                        constraints:
+                            compactHeight
+                                ? const BoxConstraints(
+                                  minWidth: 34,
+                                  minHeight: 34,
+                                )
+                                : null,
+                        padding:
+                            compactHeight ? const EdgeInsets.all(4) : null,
                         onPressed: () => _ctrl.stepTrack(-1),
                         icon: Icon(
                           Icons.skip_previous_rounded,
                           color: VideoPlatformTheme.textPrimary,
-                          size: 28,
+                          size: compactHeight ? 24 : 28,
                         ),
                       ),
                       const SizedBox(width: 6),
@@ -12425,9 +13116,10 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                             child: Builder(
                               builder: (ctx) {
                                 final isFocused = Focus.of(ctx).hasPrimaryFocus;
+                                final playSize = compactHeight ? 38.0 : 48.0;
                                 return Container(
-                                  width: 48,
-                                  height: 48,
+                                  width: playSize,
+                                  height: playSize,
                                   decoration: BoxDecoration(
                                     shape: BoxShape.circle,
                                     gradient: LinearGradient(
@@ -12455,19 +13147,22 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                                   ),
                                   child:
                                       _ctrl.isLoadingTrack
-                                          ? const Padding(
-                                            padding: EdgeInsets.all(13),
-                                            child: CircularProgressIndicator(
-                                              strokeWidth: 2.4,
-                                              color: Colors.white,
+                                          ? Padding(
+                                            padding: EdgeInsets.all(
+                                              compactHeight ? 9 : 13,
                                             ),
+                                            child:
+                                                const CircularProgressIndicator(
+                                                  strokeWidth: 2.2,
+                                                  color: Colors.white,
+                                                ),
                                           )
                                           : Icon(
                                             _ctrl.isPlaying
                                                 ? Icons.pause_rounded
                                                 : Icons.play_arrow_rounded,
                                             color: Colors.white,
-                                            size: 28,
+                                            size: compactHeight ? 23 : 28,
                                           ),
                                 );
                               },
@@ -12479,23 +13174,41 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                       IconButton(
                         tooltip: '下一首',
                         visualDensity: VisualDensity.compact,
+                        constraints:
+                            compactHeight
+                                ? const BoxConstraints(
+                                  minWidth: 34,
+                                  minHeight: 34,
+                                )
+                                : null,
+                        padding:
+                            compactHeight ? const EdgeInsets.all(4) : null,
                         onPressed: () => _ctrl.stepTrack(1),
                         icon: Icon(
                           Icons.skip_next_rounded,
                           color: VideoPlatformTheme.textPrimary,
-                          size: 28,
+                          size: compactHeight ? 24 : 28,
                         ),
                       ),
                       IconButton(
                         tooltip: '快进 5 秒',
                         visualDensity: VisualDensity.compact,
+                        constraints:
+                            compactHeight
+                                ? const BoxConstraints(
+                                  minWidth: 32,
+                                  minHeight: 32,
+                                )
+                                : null,
+                        padding:
+                            compactHeight ? const EdgeInsets.all(4) : null,
                         onPressed:
                             () =>
                                 _ctrl.seekRelative(const Duration(seconds: 5)),
                         icon: Icon(
                           Icons.forward_5_rounded,
                           color: VideoPlatformTheme.textSecondary,
-                          size: 21,
+                          size: compactHeight ? 19 : 21,
                         ),
                       ),
                     ],
@@ -12505,78 +13218,85 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                 // Right Zone: Interactive Volume Control, Queue Switcher & Stop Button
                 Expanded(
                   flex: 4,
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      if (_ctrl.player != null)
-                        PlayerVolumeControl(
-                          player: _ctrl.player!,
-                          compact: true,
-                          sliderWidth: 82,
-                          showPercentage: true,
-                          syncGlobalVideoVolume: false,
-                          onVolumeChanged: (v) => _ctrl.setVolume(v),
-                        ),
-                      const SizedBox(width: 8),
-                      OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
-                          ),
-                        ),
-                        onPressed: () {
-                          setState(() {
-                            _rightTabIndex = _rightTabIndex == 1 ? 0 : 1;
-                          });
-                        },
-                        icon: Icon(
-                          _rightTabIndex == 1
-                              ? Icons.lyrics_rounded
-                              : Icons.queue_music_rounded,
-                          size: 15,
-                        ),
-                        label: Text(
-                          _rightTabIndex == 1
-                              ? '同步歌词'
-                              : '队列 (${_ctrl.currentIndex + 1}/${_ctrl.queue.length})',
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                      ),
-                      if (_ctrl.currentTrack != null) ...[
-                        const SizedBox(width: 8),
-                        OutlinedButton.icon(
-                          onPressed: _exitMusicPlayer,
-                          style: OutlinedButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            foregroundColor: VideoPlatformTheme.danger,
-                            side: BorderSide(
-                              color: VideoPlatformTheme.danger.withValues(
-                                alpha: 0.55,
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          if (_ctrl.player != null)
+                            PlayerVolumeControl(
+                              player: _ctrl.player!,
+                              compact: true,
+                              sliderWidth: compactHeight ? 62 : 82,
+                              showPercentage: !compactHeight,
+                              syncGlobalVideoVolume: false,
+                              onVolumeChanged: (v) => _ctrl.setVolume(v),
+                            ),
+                          const SizedBox(width: 8),
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
                               ),
                             ),
-                            backgroundColor: VideoPlatformTheme.danger
-                                .withValues(alpha: 0.10),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 6,
+                            onPressed: () {
+                              setState(() {
+                                _rightTabIndex = _rightTabIndex == 1 ? 0 : 1;
+                              });
+                            },
+                            icon: Icon(
+                              _rightTabIndex == 1
+                                  ? Icons.lyrics_rounded
+                                  : Icons.queue_music_rounded,
+                              size: 15,
+                            ),
+                            label: Text(
+                              _rightTabIndex == 1
+                                  ? '同步歌词'
+                                  : '队列 (${_ctrl.currentIndex + 1}/${_ctrl.queue.length})',
+                              style: const TextStyle(fontSize: 12),
                             ),
                           ),
-                          icon: const Icon(
-                            Icons.power_settings_new_rounded,
-                            size: 15,
-                          ),
-                          label: const Text(
-                            '停止退出',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
+                          if (_ctrl.currentTrack != null) ...[
+                            const SizedBox(width: 8),
+                            OutlinedButton.icon(
+                              onPressed: _exitMusicPlayer,
+                              style: OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                foregroundColor: VideoPlatformTheme.danger,
+                                side: BorderSide(
+                                  color: VideoPlatformTheme.danger.withValues(
+                                    alpha: 0.55,
+                                  ),
+                                ),
+                                backgroundColor: VideoPlatformTheme.danger
+                                    .withValues(alpha: 0.10),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
+                                ),
+                              ),
+                              icon: const Icon(
+                                Icons.power_settings_new_rounded,
+                                size: 15,
+                              ),
+                              label: const Text(
+                                '停止退出',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
                             ),
-                          ),
-                        ),
-                      ],
-                    ],
+                          ],
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ],
@@ -13090,10 +13810,12 @@ class _CloudMusicQuickSearchDialogState
     final screenSize = MediaQuery.sizeOf(context);
     final viewInsets = MediaQuery.viewInsetsOf(context);
     final isMobile = screenSize.width < 760;
+    final isShortDialog = screenSize.height < 620;
+    final compactChrome = isMobile || isShortDialog;
     final availableHeight = (screenSize.height -
             viewInsets.bottom -
-            (isMobile ? 76 : 112))
-        .clamp(240.0, isMobile ? 640.0 : 680.0);
+            (isShortDialog ? 62 : (isMobile ? 76 : 112)))
+        .clamp(160.0, isMobile ? 640.0 : 680.0);
     final has115Cookie = Local115DirectService.instance.hasLocalCookie;
     final elapsedSecStr = (_elapsedMs / 1000.0).toStringAsFixed(2);
     final visibleCount = math.min(_rowVms.length, _displayLimit);
@@ -13102,26 +13824,26 @@ class _CloudMusicQuickSearchDialogState
     return AlertDialog(
       backgroundColor: VideoPlatformTheme.bgElevated,
       insetPadding: EdgeInsets.symmetric(
-        horizontal: isMobile ? 8 : 24,
-        vertical: isMobile ? 10 : 20,
+        horizontal: compactChrome ? 8 : 24,
+        vertical: isShortDialog ? 6 : (isMobile ? 10 : 20),
       ),
       titlePadding: EdgeInsets.fromLTRB(
-        isMobile ? 14 : 20,
-        isMobile ? 10 : 14,
-        isMobile ? 8 : 12,
-        4,
+        compactChrome ? 14 : 20,
+        isShortDialog ? 6 : (isMobile ? 10 : 14),
+        compactChrome ? 8 : 12,
+        isShortDialog ? 2 : 4,
       ),
       contentPadding: EdgeInsets.fromLTRB(
-        isMobile ? 12 : 20,
-        6,
-        isMobile ? 12 : 20,
-        isMobile ? 8 : 12,
+        compactChrome ? 12 : 20,
+        isShortDialog ? 4 : 6,
+        compactChrome ? 12 : 20,
+        isShortDialog ? 6 : (isMobile ? 8 : 12),
       ),
       actionsPadding: EdgeInsets.fromLTRB(
-        isMobile ? 12 : 20,
+        compactChrome ? 12 : 20,
         0,
-        isMobile ? 12 : 20,
-        isMobile ? 10 : 14,
+        compactChrome ? 12 : 20,
+        isShortDialog ? 6 : (isMobile ? 10 : 14),
       ),
       title: Row(
         children: [
@@ -13608,8 +14330,19 @@ class _CloudMusicQuickSearchDialogState
                                             playState.key.isNotEmpty &&
                                             playState.key == row.identityKey;
 
-                                        return InkWell(
-                                          onTap: () {
+                                        return _OnlineMusicDpadTrackRow(
+                                          title: row.title,
+                                          artist: '',
+                                          qualityTag: row.qualityTag,
+                                          locationLabel: '',
+                                          subtitleOverride: row.subtitleText,
+                                          enqueueTooltip: '加入当前播放队列',
+                                          isLive: row.isLive,
+                                          isPlayingThis: isPlayingThis,
+                                          isActivelyPlaying:
+                                              playState.isPlaying,
+                                          isMobile: isMobile,
+                                          onPlay: () {
                                             unawaited(
                                               _ctrl.playSearchResults(
                                                 tracks: _results,
@@ -13618,225 +14351,44 @@ class _CloudMusicQuickSearchDialogState
                                               ),
                                             );
                                           },
-                                          child: Container(
-                                            padding: EdgeInsets.symmetric(
-                                              horizontal: isMobile ? 10 : 14,
-                                            ),
-                                            decoration: BoxDecoration(
-                                              color:
-                                                  isPlayingThis
-                                                      ? VideoPlatformTheme
-                                                          .accent
-                                                          .withValues(
-                                                            alpha: 0.12,
-                                                          )
-                                                      : null,
-                                              border: Border(
-                                                bottom: BorderSide(
-                                                  color:
-                                                      VideoPlatformTheme
-                                                          .borderSubtle,
-                                                  width: 0.7,
+                                          onPlayNext: () async {
+                                            await _ctrl.addToQueue(
+                                              track,
+                                              playNext: true,
+                                            );
+                                            if (!context.mounted) return;
+                                            ScaffoldMessenger.of(
+                                              context,
+                                            ).showSnackBar(
+                                              SnackBar(
+                                                duration: const Duration(
+                                                  milliseconds: 1200,
+                                                ),
+                                                content: Text(
+                                                  '已设为下一首播放：${row.title}',
                                                 ),
                                               ),
-                                            ),
-                                            child: Row(
-                                              children: [
-                                                Icon(
-                                                  isPlayingThis
-                                                      ? (playState.isPlaying
-                                                          ? Icons
-                                                              .graphic_eq_rounded
-                                                          : Icons
-                                                              .pause_circle_filled_rounded)
-                                                      : (row.isLive
-                                                          ? Icons.radio_rounded
-                                                          : Icons
-                                                              .play_circle_outline_rounded),
-                                                  color:
-                                                      isPlayingThis
-                                                          ? VideoPlatformTheme
-                                                              .accent
-                                                          : VideoPlatformTheme
-                                                              .textSecondary,
-                                                  size: 22,
+                                            );
+                                          },
+                                          onEnqueue: () async {
+                                            await _ctrl.addToQueue(
+                                              track,
+                                              playNext: false,
+                                            );
+                                            if (!context.mounted) return;
+                                            ScaffoldMessenger.of(
+                                              context,
+                                            ).showSnackBar(
+                                              SnackBar(
+                                                duration: const Duration(
+                                                  milliseconds: 1200,
                                                 ),
-                                                const SizedBox(width: 10),
-                                                Expanded(
-                                                  child: Column(
-                                                    mainAxisAlignment:
-                                                        MainAxisAlignment
-                                                            .center,
-                                                    crossAxisAlignment:
-                                                        CrossAxisAlignment
-                                                            .start,
-                                                    children: [
-                                                      Row(
-                                                        children: [
-                                                          Expanded(
-                                                            child: Text(
-                                                              row.title,
-                                                              maxLines: 1,
-                                                              overflow:
-                                                                  TextOverflow
-                                                                      .ellipsis,
-                                                              style: TextStyle(
-                                                                fontSize: 13,
-                                                                fontWeight:
-                                                                    isPlayingThis
-                                                                        ? FontWeight
-                                                                            .w800
-                                                                        : FontWeight
-                                                                            .w600,
-                                                                color:
-                                                                    isPlayingThis
-                                                                        ? VideoPlatformTheme
-                                                                            .accent
-                                                                        : VideoPlatformTheme
-                                                                            .textPrimary,
-                                                              ),
-                                                            ),
-                                                          ),
-                                                          const SizedBox(
-                                                            width: 6,
-                                                          ),
-                                                          Container(
-                                                            padding:
-                                                                const EdgeInsets.symmetric(
-                                                                  horizontal: 5,
-                                                                  vertical: 1,
-                                                                ),
-                                                            decoration: BoxDecoration(
-                                                              color: (row.isLive
-                                                                      ? VideoPlatformTheme
-                                                                          .success
-                                                                      : VideoPlatformTheme
-                                                                          .accent)
-                                                                  .withValues(
-                                                                    alpha: 0.14,
-                                                                  ),
-                                                              borderRadius:
-                                                                  BorderRadius.circular(
-                                                                    4,
-                                                                  ),
-                                                            ),
-                                                            child: Text(
-                                                              row.qualityTag,
-                                                              style: TextStyle(
-                                                                fontSize: 10,
-                                                                fontWeight:
-                                                                    FontWeight
-                                                                        .w700,
-                                                                color:
-                                                                    row.isLive
-                                                                        ? VideoPlatformTheme
-                                                                            .success
-                                                                        : VideoPlatformTheme
-                                                                            .accent,
-                                                              ),
-                                                            ),
-                                                          ),
-                                                        ],
-                                                      ),
-                                                      const SizedBox(height: 2),
-                                                      Text(
-                                                        row.subtitleText,
-                                                        maxLines: 1,
-                                                        overflow:
-                                                            TextOverflow
-                                                                .ellipsis,
-                                                        style: TextStyle(
-                                                          fontSize: 11,
-                                                          color:
-                                                              VideoPlatformTheme
-                                                                  .textMuted,
-                                                        ),
-                                                      ),
-                                                    ],
-                                                  ),
+                                                content: Text(
+                                                  '已加入播放队列：${row.title}',
                                                 ),
-                                                const SizedBox(width: 4),
-                                                IconButton(
-                                                  visualDensity:
-                                                      VisualDensity.compact,
-                                                  constraints:
-                                                      const BoxConstraints(
-                                                        minWidth: 32,
-                                                        minHeight: 32,
-                                                      ),
-                                                  padding: const EdgeInsets.all(
-                                                    4,
-                                                  ),
-                                                  tooltip: '下一首播放',
-                                                  onPressed: () async {
-                                                    await _ctrl.addToQueue(
-                                                      track,
-                                                      playNext: true,
-                                                    );
-                                                    if (!context.mounted)
-                                                      return;
-                                                    ScaffoldMessenger.of(
-                                                      context,
-                                                    ).showSnackBar(
-                                                      SnackBar(
-                                                        duration:
-                                                            const Duration(
-                                                              milliseconds:
-                                                                  1200,
-                                                            ),
-                                                        content: Text(
-                                                          '已设为下一首播放：${row.title}',
-                                                        ),
-                                                      ),
-                                                    );
-                                                  },
-                                                  icon: const Icon(
-                                                    Icons.playlist_play_rounded,
-                                                    size: 19,
-                                                  ),
-                                                ),
-                                                IconButton(
-                                                  visualDensity:
-                                                      VisualDensity.compact,
-                                                  constraints:
-                                                      const BoxConstraints(
-                                                        minWidth: 32,
-                                                        minHeight: 32,
-                                                      ),
-                                                  padding: const EdgeInsets.all(
-                                                    4,
-                                                  ),
-                                                  tooltip: '加入当前播放队列',
-                                                  onPressed: () async {
-                                                    await _ctrl.addToQueue(
-                                                      track,
-                                                      playNext: false,
-                                                    );
-                                                    if (!context.mounted)
-                                                      return;
-                                                    ScaffoldMessenger.of(
-                                                      context,
-                                                    ).showSnackBar(
-                                                      SnackBar(
-                                                        duration:
-                                                            const Duration(
-                                                              milliseconds:
-                                                                  1200,
-                                                            ),
-                                                        content: Text(
-                                                          '已加入播放队列：${row.title}',
-                                                        ),
-                                                      ),
-                                                    );
-                                                  },
-                                                  icon: const Icon(
-                                                    Icons.add_to_queue_rounded,
-                                                    size: 17,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
+                                              ),
+                                            );
+                                          },
                                         );
                                       },
                                     ),
@@ -14340,72 +14892,86 @@ class _CloudOnlineMusicBrowserDialogState
     final screenSize = MediaQuery.sizeOf(context);
     final viewInsets = MediaQuery.viewInsetsOf(context);
     final isMobile = screenSize.width < 760;
+    final isShortDialog = screenSize.height < 620;
+    final compactChrome = isMobile || isShortDialog;
     final availableHeight = (screenSize.height -
             viewInsets.bottom -
-            (isMobile ? 76 : 110))
-        .clamp(260.0, isMobile ? 650.0 : 700.0);
+            (isShortDialog ? 56 : (isMobile ? 76 : 110)))
+        .clamp(160.0, isMobile ? 650.0 : 700.0);
     final sources = _svc.allSources;
 
     return AlertDialog(
       backgroundColor: VideoPlatformTheme.bgElevated,
       insetPadding: EdgeInsets.symmetric(
-        horizontal: isMobile ? 8 : 24,
-        vertical: isMobile ? 10 : 20,
+        horizontal: compactChrome ? 8 : 24,
+        vertical: isShortDialog ? 6 : (isMobile ? 10 : 20),
       ),
       titlePadding: EdgeInsets.fromLTRB(
-        isMobile ? 14 : 20,
-        isMobile ? 10 : 14,
-        isMobile ? 8 : 12,
-        4,
+        compactChrome ? 14 : 20,
+        isShortDialog ? 6 : (isMobile ? 10 : 14),
+        compactChrome ? 8 : 12,
+        isShortDialog ? 2 : 4,
       ),
       contentPadding: EdgeInsets.fromLTRB(
-        isMobile ? 12 : 20,
-        6,
-        isMobile ? 12 : 20,
-        isMobile ? 8 : 12,
+        compactChrome ? 12 : 20,
+        isShortDialog ? 4 : 6,
+        compactChrome ? 12 : 20,
+        isShortDialog ? 6 : (isMobile ? 8 : 12),
       ),
       actionsPadding: EdgeInsets.fromLTRB(
-        isMobile ? 12 : 20,
+        compactChrome ? 12 : 20,
         0,
-        isMobile ? 12 : 20,
-        isMobile ? 10 : 14,
+        compactChrome ? 12 : 20,
+        isShortDialog ? 4 : (isMobile ? 10 : 14),
       ),
       title: Row(
         children: [
           Icon(
             Icons.public_rounded,
             color: VideoPlatformTheme.success,
-            size: isMobile ? 20 : 22,
+            size: compactChrome ? 19 : 22,
           ),
           const SizedBox(width: 8),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  isMobile
-                      ? '开源在线音乐馆'
-                      : '开源在线音乐直连馆 (FLAC 无损 · 热歌榜 · 全球电台 · 开源自建服)',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: isMobile ? 14.5 : 16,
-                    fontWeight: FontWeight.w800,
-                    color: VideoPlatformTheme.textPrimary,
-                  ),
-                ),
-                Text(
-                  _selectedSource.subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: VideoPlatformTheme.textSecondary,
-                  ),
-                ),
-              ],
-            ),
+            child:
+                isShortDialog
+                    ? Text(
+                      '开源在线音乐馆 · ${_selectedSource.name}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w800,
+                        color: VideoPlatformTheme.textPrimary,
+                      ),
+                    )
+                    : Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          isMobile
+                              ? '开源在线音乐馆'
+                              : '开源在线音乐直连馆 (FLAC 无损 · 热歌榜 · 全球电台 · 开源自建服)',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: isMobile ? 14.5 : 16,
+                            fontWeight: FontWeight.w800,
+                            color: VideoPlatformTheme.textPrimary,
+                          ),
+                        ),
+                        Text(
+                          _selectedSource.subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: VideoPlatformTheme.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
           ),
           TextButton.icon(
             style: TextButton.styleFrom(
@@ -14707,136 +15273,170 @@ class _CloudOnlineMusicBrowserDialogState
                               : Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Wrap(
-                                    spacing: 8,
-                                    runSpacing: 6,
-                                    crossAxisAlignment:
-                                        WrapCrossAlignment.center,
-                                    children: [
-                                      Text(
-                                        '共 ${_tracks.length} 首在线直连曲目',
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w700,
-                                          color: VideoPlatformTheme.success,
-                                        ),
-                                      ),
-                                      FilledButton.tonalIcon(
-                                        style: FilledButton.styleFrom(
-                                          visualDensity: VisualDensity.compact,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 10,
-                                            vertical: 4,
+                                  SingleChildScrollView(
+                                    scrollDirection: Axis.horizontal,
+                                    child: Row(
+                                      children: [
+                                        Text(
+                                          '共 ${_tracks.length} 首在线直连曲目',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w700,
+                                            color: VideoPlatformTheme.success,
                                           ),
                                         ),
-                                        onPressed: () {
-                                          unawaited(
-                                            _ctrl.playSearchResults(
-                                              tracks: _tracks,
-                                              startIndex: 0,
-                                              shuffle: false,
+                                        const SizedBox(width: 8),
+                                        FilledButton.tonalIcon(
+                                          style: FilledButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            tapTargetSize:
+                                                isShortDialog
+                                                    ? MaterialTapTargetSize
+                                                        .shrinkWrap
+                                                    : null,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                              vertical: 4,
                                             ),
-                                          );
-                                          Navigator.of(context).pop(true);
-                                        },
-                                        icon: const Icon(
-                                          Icons.play_arrow_rounded,
-                                          size: 15,
-                                        ),
-                                        label: const Text(
-                                          '顺序播放全部',
-                                          style: TextStyle(fontSize: 11.5),
-                                        ),
-                                      ),
-                                      OutlinedButton.icon(
-                                        style: OutlinedButton.styleFrom(
-                                          visualDensity: VisualDensity.compact,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 10,
-                                            vertical: 4,
+                                          ),
+                                          onPressed: () {
+                                            unawaited(
+                                              _ctrl.playSearchResults(
+                                                tracks: _tracks,
+                                                startIndex: 0,
+                                                shuffle: false,
+                                              ),
+                                            );
+                                            Navigator.of(context).pop(true);
+                                          },
+                                          icon: const Icon(
+                                            Icons.play_arrow_rounded,
+                                            size: 15,
+                                          ),
+                                          label: const Text(
+                                            '顺序播放全部',
+                                            style: TextStyle(fontSize: 11.5),
                                           ),
                                         ),
-                                        onPressed: () {
-                                          unawaited(
-                                            _ctrl.playSearchResults(
-                                              tracks: _tracks,
-                                              startIndex: 0,
-                                              shuffle: true,
+                                        const SizedBox(width: 6),
+                                        OutlinedButton.icon(
+                                          style: OutlinedButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            tapTargetSize:
+                                                isShortDialog
+                                                    ? MaterialTapTargetSize
+                                                        .shrinkWrap
+                                                    : null,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                              vertical: 4,
                                             ),
-                                          );
-                                          Navigator.of(context).pop(true);
-                                        },
-                                        icon: const Icon(
-                                          Icons.shuffle_rounded,
-                                          size: 14,
-                                        ),
-                                        label: const Text(
-                                          '随机播放',
-                                          style: TextStyle(fontSize: 11.5),
-                                        ),
-                                      ),
-                                      OutlinedButton.icon(
-                                        style: OutlinedButton.styleFrom(
-                                          visualDensity: VisualDensity.compact,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 10,
-                                            vertical: 4,
+                                          ),
+                                          onPressed: () {
+                                            unawaited(
+                                              _ctrl.playSearchResults(
+                                                tracks: _tracks,
+                                                startIndex: 0,
+                                                shuffle: true,
+                                              ),
+                                            );
+                                            Navigator.of(context).pop(true);
+                                          },
+                                          icon: const Icon(
+                                            Icons.shuffle_rounded,
+                                            size: 14,
+                                          ),
+                                          label: const Text(
+                                            '随机播放',
+                                            style: TextStyle(fontSize: 11.5),
                                           ),
                                         ),
-                                        onPressed: _refreshWithRandomBatch,
-                                        icon: const Icon(
-                                          Icons.autorenew_rounded,
-                                          size: 15,
-                                        ),
-                                        label: const Text(
-                                          '换一批',
-                                          style: TextStyle(fontSize: 11.5),
-                                        ),
-                                      ),
-                                      OutlinedButton.icon(
-                                        style: OutlinedButton.styleFrom(
-                                          visualDensity: VisualDensity.compact,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 10,
-                                            vertical: 4,
+                                        const SizedBox(width: 6),
+                                        OutlinedButton.icon(
+                                          style: OutlinedButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            tapTargetSize:
+                                                isShortDialog
+                                                    ? MaterialTapTargetSize
+                                                        .shrinkWrap
+                                                    : null,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                              vertical: 4,
+                                            ),
+                                          ),
+                                          onPressed: _refreshWithRandomBatch,
+                                          icon: const Icon(
+                                            Icons.autorenew_rounded,
+                                            size: 15,
+                                          ),
+                                          label: const Text(
+                                            '换一批',
+                                            style: TextStyle(fontSize: 11.5),
                                           ),
                                         ),
-                                        onPressed:
-                                            _isLoadingMore
-                                                ? null
-                                                : _loadMoreTracks,
-                                        icon: const Icon(
-                                          Icons.add_rounded,
-                                          size: 15,
-                                        ),
-                                        label: Text(
-                                          _isLoadingMore ? '获取中...' : '获取更多',
-                                          style: const TextStyle(
-                                            fontSize: 11.5,
+                                        const SizedBox(width: 6),
+                                        OutlinedButton.icon(
+                                          style: OutlinedButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            tapTargetSize:
+                                                isShortDialog
+                                                    ? MaterialTapTargetSize
+                                                        .shrinkWrap
+                                                    : null,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                              vertical: 4,
+                                            ),
+                                          ),
+                                          onPressed:
+                                              _isLoadingMore
+                                                  ? null
+                                                  : _loadMoreTracks,
+                                          icon: const Icon(
+                                            Icons.add_rounded,
+                                            size: 15,
+                                          ),
+                                          label: Text(
+                                            _isLoadingMore ? '获取中...' : '获取更多',
+                                            style: const TextStyle(
+                                              fontSize: 11.5,
+                                            ),
                                           ),
                                         ),
-                                      ),
-                                      OutlinedButton.icon(
-                                        style: OutlinedButton.styleFrom(
-                                          visualDensity: VisualDensity.compact,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 10,
-                                            vertical: 4,
+                                        const SizedBox(width: 6),
+                                        OutlinedButton.icon(
+                                          style: OutlinedButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            tapTargetSize:
+                                                isShortDialog
+                                                    ? MaterialTapTargetSize
+                                                        .shrinkWrap
+                                                    : null,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                              vertical: 4,
+                                            ),
+                                          ),
+                                          onPressed: _saveCurrentListAsPlaylist,
+                                          icon: const Icon(
+                                            Icons.playlist_add_check_rounded,
+                                            size: 15,
+                                          ),
+                                          label: const Text(
+                                            '存为本地歌单',
+                                            style: TextStyle(fontSize: 11.5),
                                           ),
                                         ),
-                                        onPressed: _saveCurrentListAsPlaylist,
-                                        icon: const Icon(
-                                          Icons.playlist_add_check_rounded,
-                                          size: 15,
-                                        ),
-                                        label: const Text(
-                                          '存为本地歌单',
-                                          style: TextStyle(fontSize: 11.5),
-                                        ),
-                                      ),
-                                    ],
+                                      ],
+                                    ),
                                   ),
-                                  const SizedBox(height: 6),
+                                  SizedBox(height: isShortDialog ? 4 : 6),
                                   Expanded(
                                     child: RepaintBoundary(
                                       child: ValueListenableBuilder<
@@ -14979,12 +15579,15 @@ class _CloudOnlineMusicBrowserDialogState
           ],
         ),
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(false),
-          child: const Text('关闭'),
-        ),
-      ],
+      actions:
+          isShortDialog
+              ? null
+              : [
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(false),
+                  child: const Text('关闭'),
+                ),
+              ],
     );
   }
 }
@@ -14994,6 +15597,8 @@ class _OnlineMusicDpadTrackRow extends StatefulWidget {
   final String artist;
   final String qualityTag;
   final String locationLabel;
+  final String? subtitleOverride;
+  final String enqueueTooltip;
   final bool isLive;
   final bool isPlayingThis;
   final bool isActivelyPlaying;
@@ -15007,6 +15612,8 @@ class _OnlineMusicDpadTrackRow extends StatefulWidget {
     required this.artist,
     required this.qualityTag,
     required this.locationLabel,
+    this.subtitleOverride,
+    this.enqueueTooltip = '加入播放队列',
     required this.isLive,
     required this.isPlayingThis,
     required this.isActivelyPlaying,
@@ -15135,7 +15742,8 @@ class _OnlineMusicDpadTrackRowState extends State<_OnlineMusicDpadTrackRow> {
                           ),
                           const SizedBox(height: 1),
                           Text(
-                            '${widget.artist} · ${widget.locationLabel}',
+                            widget.subtitleOverride ??
+                                '${widget.artist} · ${widget.locationLabel}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -15165,7 +15773,7 @@ class _OnlineMusicDpadTrackRowState extends State<_OnlineMusicDpadTrackRow> {
             focusColor: accent.withValues(alpha: 0.28),
             constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
             padding: const EdgeInsets.all(4),
-            tooltip: '加入播放队列',
+            tooltip: widget.enqueueTooltip,
             onPressed: widget.onEnqueue,
             icon: const Icon(Icons.add_to_queue_rounded, size: 17),
           ),
@@ -15953,34 +16561,36 @@ class _CloudMusicSmartPlaylistDialogState
     final screenSize = MediaQuery.sizeOf(context);
     final viewInsets = MediaQuery.viewInsetsOf(context);
     final isMobile = screenSize.width < 760;
+    final isShortDialog = screenSize.height < 620;
+    final compactChrome = isMobile || isShortDialog;
     final availableHeight = (screenSize.height -
             viewInsets.bottom -
-            (isMobile ? 84 : 120))
-        .clamp(220.0, isMobile ? 640.0 : 680.0);
+            (isShortDialog ? 66 : (isMobile ? 84 : 120)))
+        .clamp(160.0, isMobile ? 640.0 : 680.0);
 
     return AlertDialog(
       backgroundColor: VideoPlatformTheme.bgElevated,
       insetPadding: EdgeInsets.symmetric(
-        horizontal: isMobile ? 8 : 24,
-        vertical: isMobile ? 10 : 20,
+        horizontal: compactChrome ? 8 : 24,
+        vertical: isShortDialog ? 6 : (isMobile ? 10 : 20),
       ),
       titlePadding: EdgeInsets.fromLTRB(
-        isMobile ? 14 : 20,
-        isMobile ? 10 : 14,
-        isMobile ? 8 : 12,
-        4,
+        compactChrome ? 14 : 20,
+        isShortDialog ? 6 : (isMobile ? 10 : 14),
+        compactChrome ? 8 : 12,
+        isShortDialog ? 2 : 4,
       ),
       contentPadding: EdgeInsets.fromLTRB(
-        isMobile ? 12 : 20,
-        6,
-        isMobile ? 12 : 20,
-        isMobile ? 8 : 12,
+        compactChrome ? 12 : 20,
+        isShortDialog ? 4 : 6,
+        compactChrome ? 12 : 20,
+        isShortDialog ? 6 : (isMobile ? 8 : 12),
       ),
       actionsPadding: EdgeInsets.fromLTRB(
-        isMobile ? 12 : 20,
+        compactChrome ? 12 : 20,
         0,
-        isMobile ? 12 : 20,
-        isMobile ? 10 : 14,
+        compactChrome ? 12 : 20,
+        isShortDialog ? 6 : (isMobile ? 10 : 14),
       ),
       title: Row(
         children: [

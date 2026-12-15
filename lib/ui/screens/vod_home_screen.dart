@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -302,11 +303,14 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
 
   Widget _buildCategoryFilterBar(AppState state) {
     final categories = state.categories;
-    final screenWidth = MediaQuery.sizeOf(context).width;
+    final mqSize = MediaQuery.sizeOf(context);
+    final screenWidth = mqSize.width;
+    final screenHeight = mqSize.height;
     final isCompactMobile = screenWidth < 580;
+    final isShortViewport = screenHeight < 560;
 
     return Container(
-      height: 46,
+      height: isShortViewport ? 38 : 46,
       padding: EdgeInsets.symmetric(horizontal: isCompactMobile ? 10 : 16),
       decoration: BoxDecoration(
         color: VideoPlatformTheme.bgPrimary,
@@ -1444,6 +1448,8 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
     AppState state, {
     required bool isTv,
     required bool isMobile,
+    bool isPhoneLandscape = false,
+    double viewportHeight = 720,
   }) {
     final items = state.filteredVodItems;
     if (items.isEmpty ||
@@ -1455,6 +1461,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
     }
 
     if (isTv) {
+      final isCompactTv = viewportHeight < 580;
       final heroItem = _tvFocusedHeroItem ?? items.first;
       final metaTags = <String>[
         if (state.selectedSource != null) state.selectedSource!.name,
@@ -1467,9 +1474,14 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
       ];
       return SliverToBoxAdapter(
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 14, 20, 6),
+          padding: EdgeInsets.fromLTRB(
+            isCompactTv ? 16 : 20,
+            isCompactTv ? 8 : 14,
+            isCompactTv ? 16 : 20,
+            4,
+          ),
           child: Container(
-            height: 214,
+            height: isCompactTv ? 162 : 214,
             decoration: BoxDecoration(
               color: VideoPlatformTheme.bgElevated,
               borderRadius: BorderRadius.circular(16),
@@ -1526,9 +1538,9 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                 ),
                 // Left content + right poster card preview
                 Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 26,
-                    vertical: 18,
+                  padding: EdgeInsets.symmetric(
+                    horizontal: isCompactTv ? 20 : 26,
+                    vertical: isCompactTv ? 12 : 18,
                   ),
                   child: Row(
                     children: [
@@ -1601,28 +1613,28 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                                 ],
                               ],
                             ),
-                            const SizedBox(height: 10),
+                            SizedBox(height: isCompactTv ? 6 : 10),
                             Text(
                               heroItem.vodName,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 color: Colors.white,
-                                fontSize: 25,
+                                fontSize: isCompactTv ? 20 : 25,
                                 fontWeight: FontWeight.w800,
                                 letterSpacing: 0.3,
                               ),
                             ),
-                            const SizedBox(height: 8),
+                            SizedBox(height: isCompactTv ? 5 : 8),
                             Wrap(
                               spacing: 8,
-                              runSpacing: 6,
+                              runSpacing: 4,
                               children: metaTags
                                   .map(
                                     (t) => Container(
                                       padding: const EdgeInsets.symmetric(
                                         horizontal: 8,
-                                        vertical: 2.5,
+                                        vertical: 2,
                                       ),
                                       decoration: BoxDecoration(
                                         color: Colors.white
@@ -1632,7 +1644,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                                       child: Text(
                                         t,
                                         style: TextStyle(
-                                          fontSize: 12,
+                                          fontSize: isCompactTv ? 11 : 12,
                                           color:
                                               VideoPlatformTheme.textSecondary,
                                         ),
@@ -1645,6 +1657,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                             Row(
                               children: [
                                 InkWell(
+                                  autofocus: _tvFocusedHeroItem == null,
                                   borderRadius: BorderRadius.circular(22),
                                   onFocusChange: (_) {
                                     if (mounted) setState(() {});
@@ -1659,9 +1672,9 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                                         duration:
                                             const Duration(milliseconds: 140),
                                         child: Container(
-                                          height: 40,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 20,
+                                          height: isCompactTv ? 34 : 40,
+                                          padding: EdgeInsets.symmetric(
+                                            horizontal: isCompactTv ? 16 : 20,
                                           ),
                                           decoration: BoxDecoration(
                                             color: VideoPlatformTheme.accent,
@@ -1734,9 +1747,9 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                                         duration:
                                             const Duration(milliseconds: 140),
                                         child: Container(
-                                          height: 40,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 16,
+                                          height: isCompactTv ? 34 : 40,
+                                          padding: EdgeInsets.symmetric(
+                                            horizontal: isCompactTv ? 12 : 16,
                                           ),
                                           decoration: BoxDecoration(
                                             color: isFocused
@@ -1786,8 +1799,8 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                       const SizedBox(width: 24),
                       // Crisp vertical poster card on right of TV Hero
                       Container(
-                        width: 122,
-                        height: 176,
+                        width: isCompactTv ? 96 : 122,
+                        height: isCompactTv ? 138 : 176,
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(10),
                           border: Border.all(
@@ -1828,13 +1841,13 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
     return SliverToBoxAdapter(
       child: Padding(
         padding: EdgeInsets.fromLTRB(
-          isMobile ? 12 : 16,
-          isMobile ? 10 : 14,
-          isMobile ? 12 : 16,
+          (isMobile || isPhoneLandscape) ? 12 : 16,
+          isPhoneLandscape ? 6 : (isMobile ? 10 : 14),
+          (isMobile || isPhoneLandscape) ? 12 : 16,
           4,
         ),
         child: SizedBox(
-          height: isMobile ? 176 : 210,
+          height: isPhoneLandscape ? 140 : (isMobile ? 176 : 210),
           child: Stack(
             children: [
               PageView.builder(
@@ -1894,7 +1907,12 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                             ),
                           ),
                           Padding(
-                            padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
+                            padding: EdgeInsets.fromLTRB(
+                              16,
+                              isPhoneLandscape ? 8 : 14,
+                              14,
+                              isPhoneLandscape ? 8 : 14,
+                            ),
                             child: Row(
                               children: [
                                 // Left Info + Play Pill
@@ -1969,18 +1987,21 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                                           ],
                                         ],
                                       ),
-                                      const SizedBox(height: 8),
+                                      SizedBox(height: isPhoneLandscape ? 4 : 8),
                                       Text(
                                         item.vodName,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
                                           color: Colors.white,
-                                          fontSize: isMobile ? 17 : 20,
+                                          fontSize:
+                                              isPhoneLandscape
+                                                  ? 16
+                                                  : (isMobile ? 17 : 20),
                                           fontWeight: FontWeight.w800,
                                         ),
                                       ),
-                                      const SizedBox(height: 4),
+                                      SizedBox(height: isPhoneLandscape ? 2 : 4),
                                       Text(
                                         metaParts.isNotEmpty
                                             ? metaParts.join(' · ')
@@ -1991,14 +2012,14 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                                         style: TextStyle(
                                           color:
                                               VideoPlatformTheme.textSecondary,
-                                          fontSize: 12,
+                                          fontSize: isPhoneLandscape ? 11.5 : 12,
                                         ),
                                       ),
                                       const Spacer(),
                                       Container(
-                                        padding: const EdgeInsets.symmetric(
+                                        padding: EdgeInsets.symmetric(
                                           horizontal: 13,
-                                          vertical: 6,
+                                          vertical: isPhoneLandscape ? 4 : 6,
                                         ),
                                         decoration: BoxDecoration(
                                           color: VideoPlatformTheme.accent,
@@ -2549,11 +2570,29 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
           },
           child: Builder(
             builder: (context) {
-              final screenWidth = MediaQuery.sizeOf(context).width;
-              final effectiveTvMode = state.tvMode && screenWidth >= 680;
+              final mqSize = MediaQuery.sizeOf(context);
+              final screenWidth = mqSize.width;
+              final screenHeight = mqSize.height;
+              final effectiveTvMode =
+                  state.tvMode && (state.isHardwareTv || screenWidth >= 560);
               final isMobilePhone = screenWidth < 600 && !effectiveTvMode;
+              final isPhoneLandscape =
+                  !effectiveTvMode &&
+                  mqSize.shortestSide < 600 &&
+                  screenWidth > screenHeight &&
+                  (Platform.isAndroid ||
+                      Platform.isIOS ||
+                      screenHeight < 500);
+              final hasHeroSpotlight =
+                  state.filteredVodItems.isNotEmpty &&
+                  state.selectedTypeId.isEmpty &&
+                  state.searchKeyword.isEmpty &&
+                  state.directoryBreadcrumbs.isEmpty &&
+                  !state.filteredVodItems.first.isAlistDirectory;
               final gridHorizontalPad =
-                  effectiveTvMode ? 20.0 : (isMobilePhone ? 12.0 : 16.0);
+                  effectiveTvMode
+                      ? (screenHeight < 580 ? 16.0 : 20.0)
+                      : ((isMobilePhone || isPhoneLandscape) ? 12.0 : 16.0);
               final activeCategoryName = state.selectedTypeId.isEmpty
                   ? '海报墙 · 全部影片'
                   : (state.categories
@@ -2572,13 +2611,15 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                     state,
                     isTv: effectiveTvMode,
                     isMobile: isMobilePhone,
+                    isPhoneLandscape: isPhoneLandscape,
+                    viewportHeight: screenHeight,
                   ),
 
                   // 2. NetEase Filmly (网易爆米花) "Continue Watching" Horizontal Rail
                   _buildContinueWatchingSliver(
                     state,
                     isTv: effectiveTvMode,
-                    isMobile: isMobilePhone,
+                    isMobile: isMobilePhone || isPhoneLandscape,
                   ),
 
                   // 3. Poster Wall Section Title
@@ -2588,7 +2629,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                       child: Padding(
                         padding: EdgeInsets.fromLTRB(
                           gridHorizontalPad,
-                          effectiveTvMode ? 14 : 12,
+                          effectiveTvMode ? 10 : (isPhoneLandscape ? 8 : 12),
                           gridHorizontalPad,
                           2,
                         ),
@@ -2596,14 +2637,14 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                           children: [
                             Icon(
                               Icons.local_movies_rounded,
-                              size: effectiveTvMode ? 19 : 16,
+                              size: effectiveTvMode ? 18 : 16,
                               color: VideoPlatformTheme.accent,
                             ),
                             const SizedBox(width: 6),
                             Text(
                               activeCategoryName,
                               style: TextStyle(
-                                fontSize: effectiveTvMode ? 17 : 14.5,
+                                fontSize: effectiveTvMode ? 16 : 14.5,
                                 fontWeight: FontWeight.w800,
                                 color: VideoPlatformTheme.textPrimary,
                               ),
@@ -2622,11 +2663,11 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                       ),
                     ),
 
-                  // 4. NetEase Filmly (网易爆米花) Cinema Poster Wall (3-col on mobile, 6/7-col on TV/Desktop)
+                  // 4. NetEase Filmly (网易爆米花) Cinema Poster Wall (3-col on mobile, 5-col on phone landscape, 6/7-col on TV/Desktop)
                   SliverPadding(
                     padding: EdgeInsets.fromLTRB(
                       gridHorizontalPad,
-                      effectiveTvMode ? 12 : 10,
+                      effectiveTvMode ? 10 : 8,
                       gridHorizontalPad,
                       20,
                     ),
@@ -2639,9 +2680,20 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                               childAspectRatio: 0.54,
                             )
                           : SliverGridDelegateWithMaxCrossAxisExtent(
-                              maxCrossAxisExtent: effectiveTvMode ? 196 : 180,
-                              mainAxisSpacing: effectiveTvMode ? 22 : 16,
-                              crossAxisSpacing: effectiveTvMode ? 18 : 14,
+                              maxCrossAxisExtent:
+                                  isPhoneLandscape
+                                      ? 148
+                                      : (effectiveTvMode
+                                          ? (screenHeight < 580 ? 168 : 196)
+                                          : 180),
+                              mainAxisSpacing:
+                                  isPhoneLandscape
+                                      ? 12
+                                      : (effectiveTvMode ? 18 : 16),
+                              crossAxisSpacing:
+                                  isPhoneLandscape
+                                      ? 10
+                                      : (effectiveTvMode ? 16 : 14),
                               childAspectRatio: 0.56,
                             ),
                       delegate: SliverChildBuilderDelegate(
@@ -2654,7 +2706,10 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                             ),
                             item: item,
                             api: state.api,
-                            autofocus: effectiveTvMode && index == 0,
+                            autofocus:
+                                effectiveTvMode &&
+                                !hasHeroSpotlight &&
+                                index == 0,
                             showSourceBadge: state.searchKeyword.isNotEmpty &&
                                 state.aggregatedSearch,
                             onFocused: () {

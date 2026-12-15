@@ -1020,7 +1020,9 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     final failedCount = allTasks.where((t) => t.isFailed).length;
     final totalActiveSpeed =
         activeTasks.fold<double>(0.0, (sum, t) => sum + t.speed);
-    final isCompact = MediaQuery.sizeOf(context).width < 720;
+    final mqSize = MediaQuery.sizeOf(context);
+    final isCompact = mqSize.width < 720;
+    final isShortHeight = mqSize.height < 560;
 
     return Column(
       children: [
@@ -1028,9 +1030,9 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
         Container(
           padding: EdgeInsets.fromLTRB(
             isCompact ? 12 : 18,
-            12,
+            isShortHeight ? 6 : 12,
             isCompact ? 12 : 18,
-            12,
+            isShortHeight ? 6 : 12,
           ),
           decoration: BoxDecoration(
             gradient: LinearGradient(

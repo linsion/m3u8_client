@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -229,25 +230,11 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor> {
         );
       }
 
-      // Ensure focused widget is scrolled into view on TV
+      // Ensure focused widget is scrolled into view on TV in BOTH directions (Up/Left & Down/Right)
       if (ctx != null && ctx.mounted) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted || !ctx.mounted) return;
-          try {
-            final renderObj = ctx.findRenderObject();
-            if (renderObj is RenderBox && renderObj.hasSize) {
-              final screenH = MediaQuery.maybeSizeOf(ctx)?.height ?? 720;
-              if (renderObj.size.height < screenH * 0.6) {
-                Scrollable.ensureVisible(
-                  ctx,
-                  duration: const Duration(milliseconds: 140),
-                  curve: Curves.easeOutCubic,
-                  alignmentPolicy:
-                      ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
-                );
-              }
-            }
-          } catch (_) {}
+          _ensureFocusedWidgetVisible(ctx);
         });
       }
     } else {
@@ -261,6 +248,430 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor> {
         _hasActiveEditableFocus = nextHasEditableFocus;
       });
     }
+  }
+
+  /// Ensures [ctx] is scrolled into view across all ancestor vertical and horizontal
+  /// [ScrollableState] viewports, supporting BOTH backward (Up/Left) and forward (Down/Right) movement.
+  void _ensureFocusedWidgetVisible(BuildContext ctx) {
+    try {
+      final renderObj = ctx.findRenderObject();
+      if (renderObj is! RenderBox || !renderObj.hasSize || !renderObj.attached) {
+        return;
+      }
+      final screenSize = MediaQuery.maybeSizeOf(ctx);
+      if (screenSize != null &&
+          renderObj.size.height >= screenSize.height * 0.65 &&
+          renderObj.size.width >= screenSize.width * 0.65) {
+        return;
+      }
+
+      final itemTopLeft = renderObj.localToGlobal(Offset.zero);
+      final itemRect = itemTopLeft & renderObj.size;
+      bool handledAnyScrollable = false;
+
+      ctx.visitAncestorElements((ancestor) {
+        if (ancestor is StatefulElement && ancestor.state is ScrollableState) {
+          final scrollable = ancestor.state as ScrollableState;
+          final scrollRender = scrollable.context.findRenderObject();
+          if (scrollRender is RenderBox &&
+              scrollRender.hasSize &&
+              scrollRender.attached &&
+              scrollable.position.hasPixels &&
+              scrollable.position.hasContentDimensions) {
+            final vpRect =
+                scrollRender.localToGlobal(Offset.zero) & scrollRender.size;
+            final axis = axisDirectionToAxis(scrollable.axisDirection);
+
+            if (axis == Axis.vertical &&
+                renderObj.size.height < vpRect.height * 0.85) {
+              handledAnyScrollable = true;
+              final peekMargin = math.min(
+                math.max(58.0, renderObj.size.height * 1.15),
+                vpRect.height * 0.28,
+              );
+              final pos = scrollable.position;
+              if (itemRect.top < vpRect.top + peekMargin &&
+                  pos.pixels > pos.minScrollExtent) {
+                final delta = (vpRect.top + peekMargin) - itemRect.top;
+                final target = (pos.pixels - delta).clamp(
+                  pos.minScrollExtent,
+                  pos.maxScrollExtent,
+                );
+                pos.jumpTo(target);
+              } else if (itemRect.bottom > vpRect.bottom - peekMargin &&
+                  pos.pixels < pos.maxScrollExtent) {
+                final delta = itemRect.bottom - (vpRect.bottom - peekMargin);
+                final target = (pos.pixels + delta).clamp(
+                  pos.minScrollExtent,
+                  pos.maxScrollExtent,
+                );
+                pos.jumpTo(target);
+              }
+            } else if (axis == Axis.horizontal &&
+                renderObj.size.width < vpRect.width * 0.85) {
+              handledAnyScrollable = true;
+              final peekMargin = math.min(
+                math.max(64.0, renderObj.size.width * 0.9),
+                vpRect.width * 0.25,
+              );
+              final pos = scrollable.position;
+              if (itemRect.left < vpRect.left + peekMargin &&
+                  pos.pixels > pos.minScrollExtent) {
+                final delta = (vpRect.left + peekMargin) - itemRect.left;
+                final target = (pos.pixels - delta).clamp(
+                  pos.minScrollExtent,
+                  pos.maxScrollExtent,
+                );
+                pos.jumpTo(target);
+              } else if (itemRect.right > vpRect.right - peekMargin &&
+                  pos.pixels < pos.maxScrollExtent) {
+                final delta = itemRect.right - (vpRect.right - peekMargin);
+                final target = (pos.pixels + delta).clamp(
+                  pos.minScrollExtent,
+                  pos.maxScrollExtent,
+                );
+                pos.jumpTo(target);
+              }
+            }
+          }
+        }
+        return true;
+      });
+
+      if (!handledAnyScrollable) {
+        Scrollable.ensureVisible(
+          ctx,
+          duration: const Duration(milliseconds: 140),
+          curve: Curves.easeOutCubic,
+          alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+        );
+      }
+    } catch (_) {}
+  }
+
+  Rect? _globalRectForFocusNode(FocusNode node) {
+    final ctx = node.context;
+    if (ctx == null || !ctx.mounted) return null;
+    try {
+      final ro = ctx.findRenderObject();
+      if (ro is! RenderBox || !ro.hasSize || !ro.attached) return null;
+      final sz = ro.size;
+      if (sz.width <= 1 || sz.height <= 1) return null;
+      final topLeft = ro.localToGlobal(Offset.zero);
+      if (!topLeft.dx.isFinite || !topLeft.dy.isFinite) return null;
+      return topLeft & sz;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  ScrollableState? _nearestScrollableOfAxis(BuildContext? ctx, Axis targetAxis) {
+    if (ctx == null || !ctx.mounted) return null;
+    ScrollableState? found;
+    ctx.visitAncestorElements((ancestor) {
+      if (ancestor is StatefulElement && ancestor.state is ScrollableState) {
+        final s = ancestor.state as ScrollableState;
+        if (axisDirectionToAxis(s.axisDirection) == targetAxis) {
+          found = s;
+          return false;
+        }
+      }
+      return true;
+    });
+    return found;
+  }
+
+  /// Checks whether [node]'s center is visibly inside all of its ancestor [ScrollableState] viewports,
+  /// optionally allowing [exemptScrollable] to extend up to [exemptAllowance] past its scroll edge
+  /// so D-Pad stepping inside a scrollable list/ribbon smoothly reveals the next item.
+  bool _isNodeVisiblyUnclipped(
+    FocusNode node,
+    Rect rect, {
+    ScrollableState? exemptScrollable,
+    double exemptAllowance = 260.0,
+  }) {
+    final ctx = node.context;
+    if (ctx == null || !ctx.mounted) return false;
+    bool visible = true;
+    final c = rect.center;
+    ctx.visitAncestorElements((ancestor) {
+      if (ancestor is StatefulElement && ancestor.state is ScrollableState) {
+        final s = ancestor.state as ScrollableState;
+        final ro = s.context.findRenderObject();
+        if (ro is RenderBox && ro.hasSize && ro.attached) {
+          final vp = ro.localToGlobal(Offset.zero) & ro.size;
+          final pad = (s == exemptScrollable) ? exemptAllowance : 6.0;
+          final inflated = vp.inflate(pad);
+          if (!inflated.contains(c)) {
+            visible = false;
+            return false;
+          }
+        }
+      }
+      return true;
+    });
+    return visible;
+  }
+
+  bool _isAncestorOrDescendant(FocusNode a, FocusNode b) {
+    FocusNode? cur = a.parent;
+    while (cur != null) {
+      if (cur == b) return true;
+      cur = cur.parent;
+    }
+    cur = b.parent;
+    while (cur != null) {
+      if (cur == a) return true;
+      cur = cur.parent;
+    }
+    return false;
+  }
+
+  double? _scoreDirectionalCandidate({
+    required Rect origin,
+    required Rect candidate,
+    required TraversalDirection dir,
+  }) {
+    const epsilon = 2.0;
+    final oc = origin.center;
+    final cc = candidate.center;
+
+    switch (dir) {
+      case TraversalDirection.up:
+        if (cc.dy >= oc.dy - epsilon) return null;
+        if (candidate.top >= origin.top - 1.0 &&
+            candidate.bottom >= origin.bottom - 1.0) {
+          return null;
+        }
+        final primaryGap =
+            candidate.bottom <= origin.top + epsilon
+                ? math.max(0.0, origin.top - candidate.bottom)
+                : (oc.dy - cc.dy) * 0.85;
+        final crossOverlap =
+            math.min(origin.right, candidate.right) -
+            math.max(origin.left, candidate.left);
+        final crossGap = crossOverlap > 0 ? 0.0 : -crossOverlap;
+        final centerDx = (cc.dx - oc.dx).abs();
+        final alignBonus =
+            (crossOverlap > 4.0 && primaryGap < 260.0) ? -18.0 : 0.0;
+        return primaryGap * 2.45 +
+            crossGap * 1.15 +
+            centerDx * 0.24 +
+            alignBonus;
+
+      case TraversalDirection.down:
+        if (cc.dy <= oc.dy + epsilon) return null;
+        if (candidate.bottom <= origin.bottom + 1.0 &&
+            candidate.top <= origin.top + 1.0) {
+          return null;
+        }
+        final primaryGap =
+            candidate.top >= origin.bottom - epsilon
+                ? math.max(0.0, candidate.top - origin.bottom)
+                : (cc.dy - oc.dy) * 0.85;
+        final crossOverlap =
+            math.min(origin.right, candidate.right) -
+            math.max(origin.left, candidate.left);
+        final crossGap = crossOverlap > 0 ? 0.0 : -crossOverlap;
+        final centerDx = (cc.dx - oc.dx).abs();
+        final alignBonus =
+            (crossOverlap > 4.0 && primaryGap < 260.0) ? -18.0 : 0.0;
+        return primaryGap * 2.45 +
+            crossGap * 1.15 +
+            centerDx * 0.24 +
+            alignBonus;
+
+      case TraversalDirection.left:
+        if (cc.dx >= oc.dx - epsilon) return null;
+        if (candidate.left >= origin.left - 1.0 &&
+            candidate.right >= origin.right - 1.0) {
+          return null;
+        }
+        final primaryGap =
+            candidate.right <= origin.left + epsilon
+                ? math.max(0.0, origin.left - candidate.right)
+                : (oc.dx - cc.dx) * 0.85;
+        final crossOverlap =
+            math.min(origin.bottom, candidate.bottom) -
+            math.max(origin.top, candidate.top);
+        final crossGap = crossOverlap > 0 ? 0.0 : -crossOverlap;
+        final centerDy = (cc.dy - oc.dy).abs();
+        final rowBonus =
+            (crossOverlap > 4.0 && primaryGap < 320.0) ? -24.0 : 0.0;
+        return primaryGap * 1.95 +
+            crossGap * 3.60 +
+            centerDy * 0.45 +
+            rowBonus;
+
+      case TraversalDirection.right:
+        if (cc.dx <= oc.dx + epsilon) return null;
+        if (candidate.right <= origin.right + 1.0 &&
+            candidate.left <= origin.left + 1.0) {
+          return null;
+        }
+        final primaryGap =
+            candidate.left >= origin.right - epsilon
+                ? math.max(0.0, candidate.left - origin.right)
+                : (cc.dx - oc.dx) * 0.85;
+        final crossOverlap =
+            math.min(origin.bottom, candidate.bottom) -
+            math.max(origin.top, candidate.top);
+        final crossGap = crossOverlap > 0 ? 0.0 : -crossOverlap;
+        final centerDy = (cc.dy - oc.dy).abs();
+        final rowBonus =
+            (crossOverlap > 4.0 && primaryGap < 320.0) ? -24.0 : 0.0;
+        return primaryGap * 1.95 +
+            crossGap * 3.60 +
+            centerDy * 0.45 +
+            rowBonus;
+    }
+  }
+
+  /// Spatial 2D D-Pad focus mover for TV mode that eliminates cross-FocusTraversalGroup
+  /// corner jumps, stale column history jumps, and clipped horizontal ScrollView focus leaks.
+  bool _moveTvFocusSpatially(FocusNode primary, TraversalDirection dir) {
+    final originRect = _globalRectForFocusNode(primary);
+    final scope = primary.enclosingScope ?? FocusManager.instance.rootScope;
+    if (originRect == null) {
+      return primary.focusInDirection(dir);
+    }
+
+    final moveAxis =
+        (dir == TraversalDirection.left || dir == TraversalDirection.right)
+            ? Axis.horizontal
+            : Axis.vertical;
+    final activeAxisScrollable = _nearestScrollableOfAxis(
+      primary.context,
+      moveAxis,
+    );
+
+    final candidates = scope.traversalDescendants.toList();
+
+    // Pass 1: If currently inside a Scrollable matching the movement axis (e.g. horizontal tab ribbon
+    // or vertical song/channel list), first try stepping to the adjacent item inside that SAME Scrollable
+    // so horizontal ribbons & vertical lists never prematurely jump out to sibling sidebars/pills.
+    if (activeAxisScrollable != null) {
+      FocusNode? bestInScroll;
+      double bestInScrollScore = double.infinity;
+      for (final c in candidates) {
+        if (c == primary ||
+            !c.canRequestFocus ||
+            c.skipTraversal ||
+            c is FocusScopeNode ||
+            _isAncestorOrDescendant(primary, c)) {
+          continue;
+        }
+        if (_nearestScrollableOfAxis(c.context, moveAxis) !=
+            activeAxisScrollable) {
+          continue;
+        }
+        final rect = _globalRectForFocusNode(c);
+        if (rect == null) continue;
+        if (!_isNodeVisiblyUnclipped(
+          c,
+          rect,
+          exemptScrollable: activeAxisScrollable,
+          exemptAllowance: 320.0,
+        )) {
+          continue;
+        }
+        final score = _scoreDirectionalCandidate(
+          origin: originRect,
+          candidate: rect,
+          dir: dir,
+        );
+        if (score != null && score < bestInScrollScore) {
+          bestInScrollScore = score;
+          bestInScroll = c;
+        }
+      }
+      // Only stay in the same scrollable if the best candidate is reasonably aligned on the cross axis
+      if (bestInScroll != null && bestInScrollScore < 720.0) {
+        bestInScroll.requestFocus();
+        return true;
+      }
+
+      // If no painted candidate was found in activeAxisScrollable (e.g. lazy SliverList / SliverGrid
+      // marks 0-paintExtent off-screen children unfocusable during rapid D-Pad repeat), scroll the
+      // viewport forward/backward when primary is near that edge and scroll extent remains!
+      final pos = activeAxisScrollable.position;
+      final scrollRo = activeAxisScrollable.context.findRenderObject();
+      if (pos.hasPixels &&
+          pos.hasContentDimensions &&
+          scrollRo is RenderBox &&
+          scrollRo.hasSize &&
+          scrollRo.attached) {
+        final vp = scrollRo.localToGlobal(Offset.zero) & scrollRo.size;
+        final isForward =
+            dir == TraversalDirection.down || dir == TraversalDirection.right;
+        final nearTargetEdge = switch (dir) {
+          TraversalDirection.down =>
+            originRect.bottom >= vp.bottom - originRect.height * 1.35 - 24.0,
+          TraversalDirection.up =>
+            originRect.top <= vp.top + originRect.height * 1.35 + 24.0,
+          TraversalDirection.right =>
+            originRect.right >= vp.right - originRect.width * 1.35 - 24.0,
+          TraversalDirection.left =>
+            originRect.left <= vp.left + originRect.width * 1.35 + 24.0,
+        };
+        final canScrollFurther =
+            isForward
+                ? pos.pixels < pos.maxScrollExtent - 2.0
+                : pos.pixels > pos.minScrollExtent + 2.0;
+        if (nearTargetEdge && canScrollFurther) {
+          final step =
+              moveAxis == Axis.vertical
+                  ? math.max(originRect.height * 1.5, vp.height * 0.28)
+                  : math.max(originRect.width * 1.5, vp.width * 0.28);
+          final target = (pos.pixels + (isForward ? step : -step)).clamp(
+            pos.minScrollExtent,
+            pos.maxScrollExtent,
+          );
+          pos.jumpTo(target);
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || !primary.hasPrimaryFocus) return;
+            _moveTvFocusSpatially(primary, dir);
+            WidgetsBinding.instance.ensureVisualUpdate();
+          });
+          return true;
+        }
+      }
+    }
+
+    // Pass 2: Full-scope 2D spatial search across all visibly unclipped focusable controls
+    FocusNode? bestGlobal;
+    double bestGlobalScore = double.infinity;
+    for (final c in candidates) {
+      if (c == primary ||
+          !c.canRequestFocus ||
+          c.skipTraversal ||
+          c is FocusScopeNode ||
+          _isAncestorOrDescendant(primary, c)) {
+        continue;
+      }
+      final rect = _globalRectForFocusNode(c);
+      if (rect == null) continue;
+      if (!_isNodeVisiblyUnclipped(c, rect)) {
+        continue;
+      }
+      final score = _scoreDirectionalCandidate(
+        origin: originRect,
+        candidate: rect,
+        dir: dir,
+      );
+      if (score != null && score < bestGlobalScore) {
+        bestGlobalScore = score;
+        bestGlobal = c;
+      }
+    }
+
+    if (bestGlobal != null) {
+      bestGlobal.requestFocus();
+      return true;
+    }
+
+    // Fallback if all candidates in a lazy list were slightly beyond clip bounds
+    return primary.focusInDirection(dir);
   }
 
   bool _isDpadOrTvKey(LogicalKeyboardKey key) {
@@ -308,9 +719,14 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor> {
         editableState == null &&
         _isDpadOrTvKey(key)) {
       final mqSize = MediaQuery.maybeSizeOf(context);
+      final isExplicitTvRemoteKey = key == LogicalKeyboardKey.select ||
+          key == LogicalKeyboardKey.channelUp ||
+          key == LogicalKeyboardKey.channelDown ||
+          key == LogicalKeyboardKey.gameButtonSelect;
       final isLandscapeTvScreen = mqSize != null &&
-          mqSize.width >= 720 &&
-          mqSize.width > mqSize.height;
+          mqSize.width >= 560 &&
+          mqSize.width > mqSize.height &&
+          (mqSize.shortestSide >= 480 || isExplicitTvRemoteKey);
       if (widget.appState.isHardwareTv || isLandscapeTvScreen) {
         FocusManager.instance.highlightStrategy =
             FocusHighlightStrategy.alwaysTraditional;
@@ -338,7 +754,9 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor> {
         if (shouldEscape) {
           _explicitlyActivatedEditableNode = null;
           SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
-          final moved = primary.focusInDirection(dir);
+          final moved = widget.appState.tvMode
+              ? _moveTvFocusSpatially(primary, dir)
+              : primary.focusInDirection(dir);
           if (!moved) {
             if (dir == TraversalDirection.down ||
                 dir == TraversalDirection.right) {
@@ -352,20 +770,35 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor> {
         return KeyEventResult.ignored;
       }
 
-      // 2. If no focusable leaf widget has primary focus yet, focus the first available widget in the active scope.
+      // 2. If no focusable leaf widget has primary focus yet, focus the first visible widget in the active scope.
       if (primary == null ||
           primary == FocusManager.instance.rootScope ||
           primary is FocusScopeNode) {
         final scope = primary is FocusScopeNode
             ? primary
             : FocusManager.instance.rootScope;
-        if (scope.focusedChild == null) {
-          final descendants = scope.traversalDescendants.toList();
-          if (descendants.isNotEmpty) {
-            descendants.first.requestFocus();
-            return KeyEventResult.handled;
-          }
+        final descendants = scope.traversalDescendants
+            .where((n) => n.canRequestFocus && !n.skipTraversal && n is! FocusScopeNode)
+            .toList();
+        if (descendants.isNotEmpty) {
+          final visibleFirst = descendants.firstWhere(
+            (n) {
+              final r = _globalRectForFocusNode(n);
+              return r != null && _isNodeVisiblyUnclipped(n, r);
+            },
+            orElse: () => descendants.first,
+          );
+          visibleFirst.requestFocus();
+          return KeyEventResult.handled;
         }
+        return KeyEventResult.ignored;
+      }
+
+      // 3. In TV mode, use scroll-clip-aware 2D spatial focus traversal so D-Pad navigation
+      //    never jumps to far corners across FocusTraversalGroups or gets hijacked by clipped off-screen items.
+      if (widget.appState.tvMode) {
+        _moveTvFocusSpatially(primary, dir);
+        return KeyEventResult.handled;
       }
       return KeyEventResult.ignored;
     }

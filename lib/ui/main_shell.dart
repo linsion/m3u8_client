@@ -649,10 +649,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     }
 
     // Step 5: On TV / Desktop layout, step focus back from Content Area -> Main Navigation Bar/Sidebar -> Previous Tab / Tab 0 Focus
-    final screenW = MediaQuery.maybeSizeOf(context)?.width ?? 1024;
-    final isDesktopOrTv = screenW >= 860 || state.tvMode;
+    final mqSize = MediaQuery.maybeSizeOf(context) ?? const Size(1024, 768);
+    final effectiveTv = _isEffectiveTv(state, mqSize);
+    final isPhone = _isPhoneViewport(state, mqSize);
+    final isDesktopOrTv = (!isPhone && mqSize.width >= 860) || effectiveTv;
     if (isDesktopOrTv && !fromEdgeSwipe) {
-      if ((!state.tvMode && _isSidebarCollapsed) || !_isFocusInsideSidebar()) {
+      if ((!effectiveTv && _isSidebarCollapsed) || !_isFocusInsideSidebar()) {
         _focusSidebarTab(_selectedIndex);
         return;
       }
@@ -675,6 +677,20 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     }
   }
 
+  static bool _isEffectiveTv(AppState state, Size mqSize) {
+    return state.tvMode && (state.isHardwareTv || mqSize.width >= 560);
+  }
+
+  static bool _isPhoneViewport(AppState state, Size mqSize) {
+    if (_isEffectiveTv(state, mqSize)) return false;
+    return mqSize.shortestSide < 600 &&
+        (Platform.isAndroid || Platform.isIOS || mqSize.height < 500);
+  }
+
+  static bool _isPhoneLandscapeViewport(AppState state, Size mqSize) {
+    return _isPhoneViewport(state, mqSize) && mqSize.width > mqSize.height;
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -684,14 +700,18 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         if (!state.isAuthenticated) {
           return LoginScreen(appState: state);
         }
-        final screenWidth = MediaQuery.sizeOf(context).width;
-        final effectiveTvMode = state.tvMode && screenWidth >= 680;
-        final isDesktop = screenWidth >= 860 || effectiveTvMode;
+        final mqSize = MediaQuery.sizeOf(context);
+        final screenWidth = mqSize.width;
+        final effectiveTvMode = _isEffectiveTv(state, mqSize);
+        final isPhoneDevice = _isPhoneViewport(state, mqSize);
+        final isPhoneLandscape = _isPhoneLandscapeViewport(state, mqSize);
+        final isDesktop =
+            (!isPhoneDevice && screenWidth >= 860) || effectiveTvMode;
         final isImmersive = state.isImmersiveFullscreen;
         final isSidebarOpen =
             !isImmersive &&
             (isDesktop ? !_isSidebarCollapsed : _isMobileSidebarOpen);
-        final useOverlaySidebar = screenWidth < 860 && !effectiveTvMode;
+        final useOverlaySidebar = !isDesktop;
         final miniSession = state.miniPlayerSession;
 
         return PopScope(
@@ -732,41 +752,51 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       isImmersive ? Colors.black : VideoPlatformTheme.bgPrimary,
                   body: SafeArea(
                     top: !isImmersive,
-                    bottom: !isImmersive,
+                    bottom: !isImmersive && !isPhoneLandscape,
                     left: !isImmersive,
                     right: !isImmersive,
                     child: Stack(
                       children: [
-                        Column(
+                        Row(
                           children: [
-                            if (!isImmersive)
-                              FocusTraversalGroup(
-                                child: _buildTopHeader(
-                                  state,
-                                  isDesktop,
-                                  screenWidth,
-                                ),
-                              ),
+                            if (!isImmersive && isPhoneLandscape)
+                              _buildPhoneLandscapeNavRail(state),
                             Expanded(
-                              key: const ValueKey('main_shell_body_expanded'),
-                              child: Stack(
+                              child: Column(
                                 children: [
-                                  Row(
-                                    children: [
-                                      if (!isImmersive &&
-                                          !state.tvMode &&
-                                          !useOverlaySidebar &&
-                                          isSidebarOpen)
-                                        FocusTraversalGroup(
-                                          child: _buildDesktopSidebar(
-                                            state,
-                                            onCollapse:
-                                                () => setState(() {
-                                                  _isSidebarCollapsed = true;
-                                                  _isMobileSidebarOpen = false;
-                                                }),
-                                          ),
-                                        ),
+                                  if (!isImmersive)
+                                    FocusTraversalGroup(
+                                      child: _buildTopHeader(
+                                        state,
+                                        isDesktop,
+                                        screenWidth,
+                                        isPhoneLandscape: isPhoneLandscape,
+                                      ),
+                                    ),
+                                  Expanded(
+                                    key: const ValueKey(
+                                      'main_shell_body_expanded',
+                                    ),
+                                    child: Stack(
+                                      children: [
+                                        Row(
+                                          children: [
+                                            if (!isImmersive &&
+                                                !effectiveTvMode &&
+                                                !useOverlaySidebar &&
+                                                isSidebarOpen)
+                                              FocusTraversalGroup(
+                                                child: _buildDesktopSidebar(
+                                                  state,
+                                                  onCollapse:
+                                                      () => setState(() {
+                                                        _isSidebarCollapsed =
+                                                            true;
+                                                        _isMobileSidebarOpen =
+                                                            false;
+                                                      }),
+                                                ),
+                                              ),
                                       Expanded(
                                         key: const ValueKey(
                                           'main_shell_content_expanded',
@@ -888,15 +918,18 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                                 ],
                               ),
                             ),
-                            if (!isImmersive &&
-                                _selectedIndex != 3 &&
-                                _selectedIndex != 9)
-                              CloudMusicBottomDockBar(
-                                controller: CloudMusicController(
-                                  appState: state,
-                                ),
-                                onExpandFullscreen: () => _selectTab(9),
+                                  if (!isImmersive &&
+                                      _selectedIndex != 3 &&
+                                      _selectedIndex != 9)
+                                    CloudMusicBottomDockBar(
+                                      controller: CloudMusicController(
+                                        appState: state,
+                                      ),
+                                      onExpandFullscreen: () => _selectTab(9),
+                                    ),
+                                ],
                               ),
+                            ),
                           ],
                         ),
                         if (miniSession != null && !isImmersive)
@@ -943,28 +976,29 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                           _buildTelegramFloatingNotifications(
                             state,
                             isDesktop,
-                            MediaQuery.sizeOf(context),
+                            mqSize,
                           ),
                         if (!isImmersive)
                           _buildPeerFloatingNotifications(
                             state,
                             isDesktop,
-                            MediaQuery.sizeOf(context),
+                            mqSize,
                           ),
                         if (!isImmersive && _selectedIndex != 1)
                           _buildSmartAutoPlacedSpeedBadge(
                             state: state,
                             isDesktop: isDesktop,
+                            isPhoneLandscape: isPhoneLandscape,
                             useOverlaySidebar: useOverlaySidebar,
                             isSidebarOpen: isSidebarOpen,
                             hasMiniPlayer: miniSession != null,
-                            viewportSize: MediaQuery.sizeOf(context),
+                            viewportSize: mqSize,
                           ),
                       ],
                     ),
                   ),
                   bottomNavigationBar:
-                      (isDesktop || isImmersive)
+                      (isDesktop || isImmersive || isPhoneLandscape)
                           ? null
                           : _buildMobileBottomBar(state),
                 ),
@@ -976,7 +1010,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildTopHeader(AppState state, bool isDesktop, double screenWidth) {
+  Widget _buildTopHeader(
+    AppState state,
+    bool isDesktop,
+    double screenWidth, {
+    bool isPhoneLandscape = false,
+  }) {
     final activeSource = state.selectedSource;
     final isSidebarOpen =
         isDesktop ? !_isSidebarCollapsed : _isMobileSidebarOpen;
@@ -1148,14 +1187,17 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       );
     }
 
-    if (state.tvMode && screenWidth >= 680) {
+    final mqSize = MediaQuery.sizeOf(context);
+    if (_isEffectiveTv(state, mqSize)) {
       return _buildTvLeanbackHeader(state, activeSource: activeSource);
     }
 
     if (!isDesktop) {
-      // Live TV (1) and Telegram (5) have their own dedicated mobile headers;
+      // Live TV (1), Telegram (5), and Music Hall in Phone Landscape (9) have their own dedicated headers;
       // hiding MainShell's header prevents double-stacked headers on phones.
-      if (_selectedIndex == 1 || _selectedIndex == 5) {
+      if (_selectedIndex == 1 ||
+          _selectedIndex == 5 ||
+          (isPhoneLandscape && _selectedIndex == 9)) {
         return const SizedBox.shrink();
       }
       if (_selectedIndex == 0) {
@@ -1163,9 +1205,13 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           state,
           activeSource: activeSource,
           buildSourceSelectorButton: buildSourceSelectorButton,
+          isPhoneLandscape: isPhoneLandscape,
         );
       }
-      return _buildMobileContextualTopHeader(state);
+      return _buildMobileContextualTopHeader(
+        state,
+        isPhoneLandscape: isPhoneLandscape,
+      );
     }
 
     return Container(
@@ -1443,6 +1489,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     final proxyEnabled = proxySvc.proxyEnabled;
     final activeProxyNode = proxySvc.activeNode;
     final tgUnread = state.telegramNotifications.totalUnreadNotificationCount;
+    final mqSize = MediaQuery.sizeOf(context);
+    final isCompactTv = mqSize.width < 1160 || mqSize.height < 600;
+    final isVeryNarrowTv = mqSize.width < 1040;
+    final headerHeight = mqSize.height < 580 ? 52.0 : 64.0;
+    final capsuleHeight = mqSize.height < 580 ? 42.0 : 48.0;
+    final pillHeight = mqSize.height < 580 ? 34.0 : 38.0;
 
     return Focus(
       canRequestFocus: false,
@@ -1457,8 +1509,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       },
       child: Container(
         key: _sidebarContainerKey,
-        height: 68,
-        padding: const EdgeInsets.symmetric(horizontal: 24),
+        height: headerHeight,
+        padding: EdgeInsets.symmetric(horizontal: isCompactTv ? 14 : 24),
         decoration: BoxDecoration(
           color: VideoPlatformTheme.bgPrimary,
           border: Border(
@@ -1469,68 +1521,85 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         ),
         child: Row(
           children: [
-            // Brand Logo & NetEase Filmly TV Identity
-            const AppBrandLogo(size: 32),
-            const SizedBox(width: 10),
-            Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      '流光影院',
-                      style: TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w800,
-                        color: VideoPlatformTheme.textPrimary,
-                        letterSpacing: 0.4,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 5,
-                        vertical: 1,
-                      ),
-                      decoration: BoxDecoration(
-                        color: VideoPlatformTheme.accent,
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: const Text(
-                        'TV',
-                        style: TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w900,
-                          color: Colors.black,
-                        ),
-                      ),
-                    ),
-                  ],
+            // Brand Logo & NetEase Filmly TV Identity (compact on 960x540 / 853x480 Android TVs so 7-8 nav tabs remain visible)
+            AppBrandLogo(size: isCompactTv ? 26 : 32),
+            SizedBox(width: isCompactTv ? 6 : 10),
+            if (isCompactTv)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: VideoPlatformTheme.accent,
+                  borderRadius: BorderRadius.circular(5),
                 ),
-                Text(
-                  state.appShortVersion,
+                child: const Text(
+                  '流光TV',
                   style: TextStyle(
-                    fontSize: 10,
-                    color: VideoPlatformTheme.textMuted,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w900,
+                    color: Colors.black,
                   ),
                 ),
-              ],
-            ),
-            const SizedBox(width: 22),
+              )
+            else
+              Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '流光影院',
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w800,
+                          color: VideoPlatformTheme.textPrimary,
+                          letterSpacing: 0.4,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: VideoPlatformTheme.accent,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: const Text(
+                          'TV',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w900,
+                            color: Colors.black,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  Text(
+                    state.appShortVersion,
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: VideoPlatformTheme.textMuted,
+                    ),
+                  ),
+                ],
+              ),
+            SizedBox(width: isCompactTv ? 10 : 22),
             // Center: NetEase Filmly Floating Capsule Navigation Bar
             Expanded(
               child: Center(
                 child: Container(
-                  height: 48,
+                  height: capsuleHeight,
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 4,
+                    horizontal: 5,
+                    vertical: 3,
                   ),
                   decoration: BoxDecoration(
                     color: VideoPlatformTheme.bgElevated,
-                    borderRadius: BorderRadius.circular(24),
+                    borderRadius: BorderRadius.circular(capsuleHeight / 2),
                     border: Border.all(color: VideoPlatformTheme.borderSubtle),
                   ),
                   child: SingleChildScrollView(
@@ -1542,18 +1611,40 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                           index: 0,
                           icon: Icons.video_library_rounded,
                           label: '媒体库',
+                          pillHeight: pillHeight,
+                          compact: isCompactTv,
                         ),
                         const SizedBox(width: 4),
                         _buildTvNavTabButton(
                           index: 1,
                           icon: Icons.live_tv_rounded,
                           label: '电视直播',
+                          pillHeight: pillHeight,
+                          compact: isCompactTv,
                         ),
                         const SizedBox(width: 4),
                         _buildTvNavTabButton(
                           index: 4,
                           icon: Icons.bookmarks_rounded,
                           label: '我的片单',
+                          pillHeight: pillHeight,
+                          compact: isCompactTv,
+                        ),
+                        const SizedBox(width: 4),
+                        _buildTvNavTabButton(
+                          index: 3,
+                          icon: Icons.folder_copy_outlined,
+                          label: '本地视频',
+                          pillHeight: pillHeight,
+                          compact: isCompactTv,
+                        ),
+                        const SizedBox(width: 4),
+                        _buildTvNavTabButton(
+                          index: 9,
+                          icon: Icons.album_rounded,
+                          label: '流光音乐',
+                          pillHeight: pillHeight,
+                          compact: isCompactTv,
                         ),
                         const SizedBox(width: 4),
                         _buildTvNavTabButton(
@@ -1561,18 +1652,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                           icon: Icons.send_rounded,
                           label: 'Telegram',
                           badgeCount: tgUnread,
-                        ),
-                        const SizedBox(width: 4),
-                        _buildTvNavTabButton(
-                          index: 3,
-                          icon: Icons.folder_copy_outlined,
-                          label: '本地视频',
-                        ),
-                        const SizedBox(width: 4),
-                        _buildTvNavTabButton(
-                          index: 9,
-                          icon: Icons.album_rounded,
-                          label: '流光音乐',
+                          pillHeight: pillHeight,
+                          compact: isCompactTv,
                         ),
                         const SizedBox(width: 4),
                         _buildTvNavTabButton(
@@ -1580,12 +1661,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                           icon: Icons.downloading_rounded,
                           label: '下载',
                           badgeCount: state.activeTasksCount,
+                          pillHeight: pillHeight,
+                          compact: isCompactTv,
                         ),
                         const SizedBox(width: 4),
                         _buildTvNavTabButton(
                           index: 6,
                           icon: Icons.bolt_rounded,
                           label: '代理加速',
+                          pillHeight: pillHeight,
+                          compact: isCompactTv,
                         ),
                         const SizedBox(width: 4),
                         _buildTvNavTabButton(
@@ -1594,12 +1679,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                           label: '设备互联',
                           badgeCount:
                               PeerMeshService.instance.unreadMessageCount,
+                          pillHeight: pillHeight,
+                          compact: isCompactTv,
                         ),
                         const SizedBox(width: 4),
                         _buildTvNavTabButton(
                           index: 8,
                           icon: Icons.settings_outlined,
                           label: '设置',
+                          pillHeight: pillHeight,
+                          compact: isCompactTv,
                         ),
                       ],
                     ),
@@ -1607,14 +1696,14 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 ),
               ),
             ),
-            const SizedBox(width: 14),
-            // Right: Unified Floating Capsule Action Strip (1:1 matched height, capsule container, and pill button style with Center Tab Strip)
+            SizedBox(width: isCompactTv ? 8 : 14),
+            // Right: Unified Floating Capsule Action Strip
             Container(
-              height: 48,
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              height: capsuleHeight,
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
               decoration: BoxDecoration(
                 color: VideoPlatformTheme.bgElevated,
-                borderRadius: BorderRadius.circular(24),
+                borderRadius: BorderRadius.circular(capsuleHeight / 2),
                 border: Border.all(color: VideoPlatformTheme.borderSubtle),
               ),
               child: Row(
@@ -1626,6 +1715,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                         activeSource?.name ??
                         (state.isConnecting ? '加载中...' : '切换媒体库'),
                     highlighted: activeSource != null,
+                    pillHeight: pillHeight,
+                    compact: isCompactTv,
+                    iconOnlyWhenUnfocused: isVeryNarrowTv && _selectedIndex != 0,
+                    maxLabelWidth: isCompactTv ? 74 : 118,
                     onTap:
                         state.sources.isEmpty
                             ? null
@@ -1650,6 +1743,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                             ? '搜索: ${state.searchKeyword}'
                             : '搜索',
                     highlighted: state.searchKeyword.isNotEmpty,
+                    pillHeight: pillHeight,
+                    compact: isCompactTv,
+                    iconOnlyWhenUnfocused:
+                        isVeryNarrowTv && state.searchKeyword.isEmpty,
+                    maxLabelWidth: isCompactTv ? 72 : 118,
                     onTap: () {
                       if (_selectedIndex != 0) {
                         _selectTab(0);
@@ -1668,6 +1766,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                             ? (activeProxyNode?.displayTitle ?? '代理已开')
                             : '直连',
                     highlighted: proxyEnabled,
+                    pillHeight: pillHeight,
+                    compact: isCompactTv,
+                    iconOnlyWhenUnfocused: isVeryNarrowTv,
+                    maxLabelWidth: isCompactTv ? 68 : 118,
                     onTap: () => _selectTab(6),
                   ),
                   const SizedBox(width: 4),
@@ -1675,6 +1777,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     icon: Icons.tv_rounded,
                     label: 'TV模式',
                     highlighted: false,
+                    pillHeight: pillHeight,
+                    compact: isCompactTv,
+                    iconOnlyWhenUnfocused: isVeryNarrowTv,
                     onTap: () {
                       state.setTvMode(false);
                       ScaffoldMessenger.of(context).showSnackBar(
@@ -1699,6 +1804,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     required IconData icon,
     required String label,
     int badgeCount = 0,
+    double pillHeight = 38,
+    bool compact = false,
   }) {
     final selected = _selectedIndex == index;
     return InkWell(
@@ -1729,11 +1836,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
             });
           }
           return AnimatedScale(
-            scale: isFocused ? 1.06 : 1.0,
+            scale: isFocused ? 1.05 : 1.0,
             duration: const Duration(milliseconds: 140),
             child: Container(
-              height: 38,
-              padding: const EdgeInsets.symmetric(horizontal: 14),
+              height: pillHeight,
+              padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 14),
               decoration: BoxDecoration(
                 color:
                     isFocused
@@ -1769,7 +1876,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 children: [
                   Icon(
                     icon,
-                    size: 17,
+                    size: compact ? 15.5 : 17,
                     color:
                         isFocused
                             ? Colors.black
@@ -1777,11 +1884,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                                 ? VideoPlatformTheme.accent
                                 : VideoPlatformTheme.textSecondary),
                   ),
-                  const SizedBox(width: 6),
+                  SizedBox(width: compact ? 4 : 6),
                   Text(
                     label,
                     style: TextStyle(
-                      fontSize: 14,
+                      fontSize: compact ? 12.5 : 14,
                       fontWeight:
                           (selected || isFocused)
                               ? FontWeight.w800
@@ -1795,10 +1902,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     ),
                   ),
                   if (badgeCount > 0) ...[
-                    const SizedBox(width: 6),
+                    const SizedBox(width: 5),
                     Container(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
+                        horizontal: 5,
                         vertical: 1,
                       ),
                       decoration: BoxDecoration(
@@ -1835,6 +1942,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     required String label,
     required VoidCallback? onTap,
     bool highlighted = false,
+    double pillHeight = 38,
+    bool compact = false,
+    bool iconOnlyWhenUnfocused = false,
+    double maxLabelWidth = 118,
   }) {
     return InkWell(
       borderRadius: BorderRadius.circular(20),
@@ -1845,12 +1956,15 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       child: Builder(
         builder: (ctx) {
           final isFocused = Focus.of(ctx).hasPrimaryFocus;
+          final showText = !iconOnlyWhenUnfocused || isFocused;
           return AnimatedScale(
-            scale: isFocused ? 1.06 : 1.0,
+            scale: isFocused ? 1.05 : 1.0,
             duration: const Duration(milliseconds: 140),
             child: Container(
-              height: 38,
-              padding: const EdgeInsets.symmetric(horizontal: 14),
+              height: pillHeight,
+              padding: EdgeInsets.symmetric(
+                horizontal: showText ? (compact ? 10 : 14) : 9,
+              ),
               decoration: BoxDecoration(
                 color:
                     isFocused
@@ -1886,7 +2000,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 children: [
                   Icon(
                     icon,
-                    size: 17,
+                    size: compact ? 15.5 : 17,
                     color:
                         isFocused
                             ? Colors.black
@@ -1894,28 +2008,30 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                                 ? VideoPlatformTheme.accent
                                 : VideoPlatformTheme.textSecondary),
                   ),
-                  const SizedBox(width: 6),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 118),
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight:
-                            (isFocused || highlighted)
-                                ? FontWeight.w800
-                                : FontWeight.w500,
-                        color:
-                            isFocused
-                                ? Colors.black
-                                : (highlighted
-                                    ? VideoPlatformTheme.accent
-                                    : VideoPlatformTheme.textPrimary),
+                  if (showText) ...[
+                    SizedBox(width: compact ? 5 : 6),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: maxLabelWidth),
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: compact ? 12.5 : 14,
+                          fontWeight:
+                              (isFocused || highlighted)
+                                  ? FontWeight.w800
+                                  : FontWeight.w500,
+                          color:
+                              isFocused
+                                  ? Colors.black
+                                  : (highlighted
+                                      ? VideoPlatformTheme.accent
+                                      : VideoPlatformTheme.textPrimary),
+                        ),
                       ),
                     ),
-                  ),
+                  ],
                 ],
               ),
             ),
@@ -1929,11 +2045,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     AppState state, {
     required VodSource? activeSource,
     required Widget Function({double maxWidth}) buildSourceSelectorButton,
+    bool isPhoneLandscape = false,
   }) {
     final proxyEnabled = state.proxyService.proxyEnabled;
     return Container(
-      height: 52,
-      padding: const EdgeInsets.symmetric(horizontal: 12),
+      height: isPhoneLandscape ? 42 : 52,
+      padding: EdgeInsets.symmetric(horizontal: isPhoneLandscape ? 10 : 12),
       decoration: BoxDecoration(
         color: VideoPlatformTheme.bgPrimary,
         border: Border(
@@ -2116,7 +2233,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildMobileContextualTopHeader(AppState state) {
+  Widget _buildMobileContextualTopHeader(
+    AppState state, {
+    bool isPhoneLandscape = false,
+  }) {
     final (IconData icon, String title) = switch (_selectedIndex) {
       2 => (Icons.downloading_rounded, '离线下载与嗅探中心'),
       3 => (Icons.folder_copy_outlined, '本地视频媒体库'),
@@ -2131,7 +2251,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     final isSubPage = _selectedIndex != 4;
 
     return Container(
-      height: 48,
+      height: isPhoneLandscape ? 40 : 48,
       padding: const EdgeInsets.symmetric(horizontal: 10),
       decoration: BoxDecoration(
         color: VideoPlatformTheme.bgElevated,
@@ -2993,6 +3113,175 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     );
   }
 
+  Widget _buildPhoneLandscapeNavRail(AppState state) {
+    final unreadCount =
+        state.telegramNotifications.totalUnreadNotificationCount;
+    final activeTasks = state.activeTasksCount;
+    final moreSelected =
+        _selectedIndex != 0 &&
+        _selectedIndex != 1 &&
+        _selectedIndex != 5 &&
+        _selectedIndex != 9;
+    final moreLabel = switch (_selectedIndex) {
+      2 => '下载',
+      3 => '本地',
+      4 => '片单',
+      6 => '代理',
+      7 => '终端',
+      8 => '设置',
+      10 => '互联',
+      _ => '更多',
+    };
+
+    final items = <
+      ({
+        IconData icon,
+        IconData activeIcon,
+        String label,
+        bool selected,
+        int badge,
+        VoidCallback onTap,
+      })
+    >[
+      (
+        icon: Icons.video_library_outlined,
+        activeIcon: Icons.video_library_rounded,
+        label: '媒体库',
+        selected: _selectedIndex == 0,
+        badge: 0,
+        onTap: () => _selectTab(0),
+      ),
+      (
+        icon: Icons.live_tv_outlined,
+        activeIcon: Icons.live_tv_rounded,
+        label: '直播',
+        selected: _selectedIndex == 1,
+        badge: 0,
+        onTap: () => _selectTab(1),
+      ),
+      (
+        icon: Icons.forum_outlined,
+        activeIcon: Icons.forum_rounded,
+        label: '聊天',
+        selected: _selectedIndex == 5,
+        badge: unreadCount,
+        onTap: () => _selectTab(5),
+      ),
+      (
+        icon: Icons.album_outlined,
+        activeIcon: Icons.album_rounded,
+        label: '音乐',
+        selected: _selectedIndex == 9,
+        badge: 0,
+        onTap: () => _selectTab(9),
+      ),
+      (
+        icon: Icons.apps_rounded,
+        activeIcon: Icons.apps_rounded,
+        label: moreLabel,
+        selected: moreSelected,
+        badge: activeTasks,
+        onTap: () => _showMobileMoreHubSheet(state),
+      ),
+    ];
+
+    return Container(
+      key: const ValueKey('phone_landscape_nav_rail'),
+      width: 60,
+      decoration: BoxDecoration(
+        color: VideoPlatformTheme.bgElevated,
+        border: Border(
+          right: BorderSide(color: VideoPlatformTheme.borderSubtle),
+        ),
+      ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+        children: [
+          for (final item in items)
+            Expanded(
+              child: InkWell(
+                onTap: item.onTap,
+                child: Center(
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 160),
+                    width: 48,
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    decoration: BoxDecoration(
+                      color:
+                          item.selected
+                              ? VideoPlatformTheme.accent.withValues(
+                                alpha: 0.16,
+                              )
+                              : Colors.transparent,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            Icon(
+                              item.selected ? item.activeIcon : item.icon,
+                              size: 19,
+                              color:
+                                  item.selected
+                                      ? VideoPlatformTheme.accent
+                                      : VideoPlatformTheme.textSecondary,
+                            ),
+                            if (item.badge > 0)
+                              Positioned(
+                                right: -7,
+                                top: -5,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 3.5,
+                                    vertical: 0.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFEF4444),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    item.badge > 99 ? '99+' : '${item.badge}',
+                                    style: const TextStyle(
+                                      fontSize: 8.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          item.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight:
+                                item.selected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                            color:
+                                item.selected
+                                    ? VideoPlatformTheme.accent
+                                    : VideoPlatformTheme.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildMobileBottomBar(AppState state) {
     int navIdx;
     if (_selectedIndex == 0) {
@@ -3765,6 +4054,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Widget _buildSmartAutoPlacedSpeedBadge({
     required AppState state,
     required bool isDesktop,
+    bool isPhoneLandscape = false,
     required bool useOverlaySidebar,
     required bool isSidebarOpen,
     required bool hasMiniPlayer,
@@ -3774,10 +4064,15 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     const badgeH = 30.0;
     final w = viewportSize.width;
     final h = viewportSize.height;
-    final headerH = state.tvMode ? 68.0 : (isDesktop ? 56.0 : 52.0);
+    final effectiveTv = _isEffectiveTv(state, viewportSize);
+    final headerH =
+        effectiveTv
+            ? (h < 580 ? 52.0 : 64.0)
+            : (isDesktop ? 56.0 : (isPhoneLandscape ? 42.0 : 52.0));
     final permanentSidebarOpen =
-        isDesktop && !state.tvMode && !useOverlaySidebar && isSidebarOpen;
-    final contentLeft = permanentSidebarOpen ? 196.0 : 0.0;
+        isDesktop && !effectiveTv && !useOverlaySidebar && isSidebarOpen;
+    final contentLeft =
+        permanentSidebarOpen ? 196.0 : (isPhoneLandscape ? 60.0 : 0.0);
 
     final musicCtrl = CloudMusicController(appState: state);
     final musicDockActive = _selectedIndex != 3 &&

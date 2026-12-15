@@ -1676,9 +1676,12 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                 builder: (context, constraints) {
                   final mqSize = MediaQuery.sizeOf(context);
                   final isPhoneDevice =
-                      (Platform.isAndroid || Platform.isIOS) &&
                       !widget.appState.tvMode &&
-                      mqSize.shortestSide < 600;
+                      !widget.appState.isHardwareTv &&
+                      mqSize.shortestSide < 600 &&
+                      (Platform.isAndroid ||
+                          Platform.isIOS ||
+                          mqSize.height < 500);
                   final isPhoneLandscape =
                       isPhoneDevice &&
                       constraints.maxWidth > constraints.maxHeight;
@@ -1688,15 +1691,20 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                       (mqSize.width >= 760 ||
                           constraints.maxWidth >= 620 ||
                           widget.appState.tvMode);
-                  if (isDesktop) {
+                  if (isDesktop || (isPhoneLandscape && !_isLiveFullscreen)) {
                     final hideSidebar =
                         _isSidebarCollapsed || _isLiveFullscreen;
                     final effectiveSidebarWidth = hideSidebar
                         ? 0.0
-                        : _sidebarWidth.clamp(
-                            190.0,
-                            (constraints.maxWidth * 0.45).clamp(220.0, 480.0),
-                          );
+                        : (isPhoneLandscape
+                            ? _sidebarWidth.clamp(176.0, 224.0)
+                            : _sidebarWidth.clamp(
+                                190.0,
+                                (constraints.maxWidth * 0.45).clamp(
+                                  220.0,
+                                  480.0,
+                                ),
+                              ));
                     return Row(
                       children: [
                         SizedBox(
@@ -2095,12 +2103,21 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
 
   Widget _buildTopBar(AppState state, List<LiveChannel> visibleChannels) {
     final selectedSource = state.selectedLiveSource;
-    final screenW = MediaQuery.sizeOf(context).width;
+    final mqSize = MediaQuery.sizeOf(context);
+    final screenW = mqSize.width;
+    final screenH = mqSize.height;
+    final isShortBar = screenH < 560;
+    final isPhoneLandscape =
+        !state.tvMode &&
+        !state.isHardwareTv &&
+        mqSize.shortestSide < 600 &&
+        screenW > screenH &&
+        (Platform.isAndroid || Platform.isIOS || screenH < 500);
     final isMobile = screenW < 680 || (screenW < 860 && !state.tvMode);
 
     if (isMobile) {
       return Container(
-        height: 48,
+        height: isShortBar ? 38 : 48,
         padding: const EdgeInsets.symmetric(horizontal: 10),
         decoration: BoxDecoration(
           color: VideoPlatformTheme.bgElevated,
@@ -2110,9 +2127,30 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
         ),
         child: Row(
           children: [
-            Icon(
-              Icons.live_tv_rounded,
-              size: 18,
+            if (isPhoneLandscape)
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                tooltip: _isSidebarCollapsed ? '展开频道列表' : '收起频道列表',
+                onPressed: () {
+                  setState(() => _isSidebarCollapsed = !_isSidebarCollapsed);
+                },
+                icon: Icon(
+                  _isSidebarCollapsed
+                      ? Icons.menu_open_rounded
+                      : Icons.view_sidebar_outlined,
+                  size: 18,
+                  color:
+                      _isSidebarCollapsed
+                          ? VideoPlatformTheme.accent
+                          : VideoPlatformTheme.textSecondary,
+                ),
+              )
+            else
+              Icon(
+                Icons.live_tv_rounded,
+                size: 18,
               color: VideoPlatformTheme.accent,
             ),
             const SizedBox(width: 6),
@@ -2379,7 +2417,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
       );
     }
     return Container(
-      height: 50,
+      height: isShortBar ? 42 : 50,
       padding: const EdgeInsets.symmetric(horizontal: 10),
       decoration: BoxDecoration(
         color: VideoPlatformTheme.bgElevated,

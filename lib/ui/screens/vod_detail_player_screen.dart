@@ -3958,9 +3958,10 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         ? _detail!.vodName
         : (widget.initialTitle.isNotEmpty ? widget.initialTitle : '视频播放');
     final mqSize = MediaQuery.sizeOf(context);
-    final isPhoneDevice = (Platform.isAndroid || Platform.isIOS) &&
-        !widget.appState.tvMode &&
-        mqSize.shortestSide < 600;
+    final isPhoneDevice = !widget.appState.tvMode &&
+        !widget.appState.isHardwareTv &&
+        mqSize.shortestSide < 600 &&
+        (Platform.isAndroid || Platform.isIOS || mqSize.height < 500);
     final isPhoneLandscape = isPhoneDevice && mqSize.width > mqSize.height;
     final effectiveFullscreen = _isFullscreenMode || isPhoneLandscape;
 
@@ -4011,7 +4012,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
           appBar: effectiveFullscreen
               ? null
               : AppBar(
-                  toolbarHeight: isPhoneDevice ? 44 : 50,
+                  toolbarHeight: (isPhoneDevice || mqSize.height < 580) ? 42 : 50,
                   titleSpacing: 4,
                   title: Row(
                     children: [
@@ -4285,7 +4286,8 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
               : LayoutBuilder(
                   builder: (context, constraints) {
                     if (widget.appState.tvMode &&
-                        constraints.maxWidth >= 680) {
+                        (widget.appState.isHardwareTv ||
+                            constraints.maxWidth >= 560)) {
                       return _buildTvLeanbackDetailLayout(constraints);
                     }
                     final isDesktopWide =
@@ -4470,23 +4472,33 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         ? _getFilteredAndSortedEpisodes(currentGroup.episodes)
         : const <Episode>[];
 
+    final isCompactTv = constraints.maxHeight < 560;
+
     return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 14, 24, 18),
+      padding: EdgeInsets.fromLTRB(
+        isCompactTv ? 16 : 24,
+        isCompactTv ? 8 : 14,
+        isCompactTv ? 16 : 24,
+        isCompactTv ? 10 : 18,
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           // 1. Top Hero Row: 16:9 Live Preview Player (left) + TV Metadata & Big D-Pad Action Bar (right)
           SizedBox(
-            height: (constraints.maxHeight * 0.42).clamp(256.0, 400.0),
+            height: (constraints.maxHeight * (isCompactTv ? 0.37 : 0.42)).clamp(
+              152.0,
+              340.0,
+            ),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // 16:9 Preview Player Box
+                // 16:9 Preview Player Box (ExcludeFocus so D-Pad uses the dedicated Big TV Action Bar on the right)
                 AspectRatio(
                   aspectRatio: 16 / 9,
-                  child: _buildVideoPlayerStage(),
+                  child: ExcludeFocus(child: _buildVideoPlayerStage()),
                 ),
-                const SizedBox(width: 22),
+                SizedBox(width: isCompactTv ? 14 : 22),
                 // Right: Movie Title, Tags, Synopsis, and Big TV Action Buttons
                 Expanded(
                   child: Column(
@@ -4500,7 +4512,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 22,
+                                fontSize: isCompactTv ? 18 : 22,
                                 fontWeight: FontWeight.w800,
                                 color: VideoPlatformTheme.textPrimary,
                               ),
@@ -4509,9 +4521,9 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                           if (_currentEpisode != null) ...[
                             const SizedBox(width: 10),
                             Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 3,
+                              padding: EdgeInsets.symmetric(
+                                horizontal: isCompactTv ? 8 : 10,
+                                vertical: isCompactTv ? 2 : 3,
                               ),
                               decoration: BoxDecoration(
                                 color: VideoPlatformTheme.accent
@@ -4524,7 +4536,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               child: Text(
                                 '正在播放: ${_currentEpisode!.title}',
                                 style: TextStyle(
-                                  fontSize: 12.5,
+                                  fontSize: isCompactTv ? 11.5 : 12.5,
                                   fontWeight: FontWeight.w700,
                                   color: VideoPlatformTheme.accent,
                                 ),
@@ -4534,16 +4546,17 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                           const Spacer(),
                         ],
                       ),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
-                        children: tags
-                            .map(
-                              (t) => Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 9,
-                                  vertical: 3,
+                      SizedBox(height: isCompactTv ? 4 : 8),
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            for (int i = 0; i < tags.length; i++) ...[
+                              if (i > 0) const SizedBox(width: 6),
+                              Container(
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: isCompactTv ? 7 : 9,
+                                  vertical: isCompactTv ? 2 : 3,
                                 ),
                                 decoration: BoxDecoration(
                                   color: VideoPlatformTheme.bgCard,
@@ -4553,17 +4566,18 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                   ),
                                 ),
                                 child: Text(
-                                  t,
+                                  tags[i],
                                   style: TextStyle(
-                                    fontSize: 12,
+                                    fontSize: isCompactTv ? 11 : 12,
                                     color: VideoPlatformTheme.textSecondary,
                                   ),
                                 ),
                               ),
-                            )
-                            .toList(),
+                            ],
+                          ],
+                        ),
                       ),
-                      const SizedBox(height: 8),
+                      SizedBox(height: isCompactTv ? 4 : 8),
                       Expanded(
                         child: Text(
                           (detail != null && detail.vodContent.isNotEmpty)
@@ -4573,16 +4587,16 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               : (detail?.vodActor.isNotEmpty == true
                                   ? '主演：${detail!.vodActor}'
                                   : '按“全屏观看”即可进入沉浸全屏，全屏下按遥控器左右键快进/快退，上下键唤出控制栏，返回键退出全屏。'),
-                          maxLines: 3,
+                          maxLines: isCompactTv ? 2 : 3,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 13,
-                            height: 1.45,
+                            fontSize: isCompactTv ? 12 : 13,
+                            height: isCompactTv ? 1.35 : 1.45,
                             color: VideoPlatformTheme.textSecondary,
                           ),
                         ),
                       ),
-                      const SizedBox(height: 10),
+                      SizedBox(height: isCompactTv ? 6 : 10),
                       // Big TV Remote Action Bar
                       SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
@@ -4717,11 +4731,14 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
               ],
             ),
           ),
-          const SizedBox(height: 16),
+          SizedBox(height: isCompactTv ? 8 : 16),
           // 2. Play Line Bar + Episode Chunk Controls
           if (detail != null && detail.playGroups.isNotEmpty) ...[
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              padding: EdgeInsets.symmetric(
+                horizontal: isCompactTv ? 10 : 14,
+                vertical: isCompactTv ? 5 : 8,
+              ),
               decoration: BoxDecoration(
                 color: VideoPlatformTheme.bgElevated,
                 borderRadius:

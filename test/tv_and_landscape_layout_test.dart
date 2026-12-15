@@ -1,0 +1,446 @@
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:m3u8_client/main.dart';
+import 'package:m3u8_client/models/models.dart';
+import 'package:m3u8_client/services/api_client.dart';
+import 'package:m3u8_client/services/open_music_sources_service.dart';
+import 'package:m3u8_client/state/app_state.dart';
+import 'package:m3u8_client/ui/widgets/cloud_music_player.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _StubApiClient extends ApiClient {
+  _StubApiClient() : super(const ServerConfig());
+
+  @override
+  Future<bool> verifyConnection() async => true;
+
+  @override
+  Future<List<VodSource>> fetchAllVodSources() async => const [
+    VodSource(
+      id: 'test_vod',
+      name: '测试影院',
+      api: 'https://example.test/api.php/provide/vod',
+    ),
+  ];
+
+  @override
+  Future<VodListResponse> fetchVodList(
+    VodSource source, {
+    String typeId = '',
+    int page = 1,
+    bool forceRefresh = false,
+  }) async {
+    return VodListResponse(
+      categories: const [
+        VodCategory(typeId: '1', typeName: '电影'),
+        VodCategory(typeId: '2', typeName: '剧集'),
+      ],
+      items: List<VodItem>.generate(
+        12,
+        (i) => VodItem(
+          vodId: 'vod_${i + 1}',
+          vodName: '测试大片 ${i + 1}',
+          vodPic: '',
+          vodRemarks: '4K HDR',
+          typeName: '电影',
+          vodYear: '2026',
+          source: source,
+        ),
+      ),
+      page: 1,
+      pageCount: 1,
+      total: 12,
+    );
+  }
+
+  @override
+  Future<({List<LibraryItem> favorites, List<LibraryItem> history})>
+  fetchLibrary() async => (
+    favorites: const <LibraryItem>[],
+    history: const <LibraryItem>[],
+  );
+
+  @override
+  Future<List<DownloadTask>> fetchDownloadTasks() async => const [];
+
+  @override
+  Future<List<LiveSource>> fetchLiveSources() async => const [];
+
+  @override
+  Future<({String activeId, List<TelegramAccount> accounts})>
+  fetchTelegramAccounts() async =>
+      (activeId: '', accounts: const <TelegramAccount>[]);
+
+  @override
+  Future<TelegramAuthStatus> fetchTelegramStatus([String? accountId]) async =>
+      const TelegramAuthStatus(configured: false, authorized: false);
+
+  @override
+  Future<List<TelegramFolder>> fetchTelegramFolders([
+    String? accountId,
+  ]) async => const [];
+}
+
+List<FileEntry> _buildSampleTracks(int count) {
+  return List<FileEntry>.generate(count, (idx) {
+    final numStr = '${idx + 1}'.padLeft(2, '0');
+    return FileEntry(
+      name: '周杰伦 - 测试无损金曲$numStr.flac',
+      path: '/music/周杰伦 - 测试无损金曲$numStr.flac',
+      size: 28 * 1024 * 1024,
+      modTime: '',
+      isDir: false,
+      isMp4: false,
+      ext: '.flac',
+    );
+  });
+}
+
+int _countOnScreenSongRows(
+  WidgetTester tester,
+  Size viewportSize, {
+  required int totalSongs,
+}) {
+  int visibleCount = 0;
+  for (int i = 1; i <= totalSongs; i++) {
+    final numStr = '$i'.padLeft(2, '0');
+    final finder = find.text('测试无损金曲$numStr');
+    for (final element in finder.evaluate()) {
+      final renderBox = element.renderObject;
+      if (renderBox is! RenderBox || !renderBox.hasSize) continue;
+      final topLeft = renderBox.localToGlobal(Offset.zero);
+      final bottomRight = renderBox.localToGlobal(
+        Offset(renderBox.size.width, renderBox.size.height),
+      );
+      // Verify the row is genuinely visible inside the viewport (not clipped off-screen)
+      if (bottomRight.dy <= viewportSize.height - 4 &&
+          topLeft.dy >= 0 &&
+          bottomRight.dx > 0 &&
+          topLeft.dx < viewportSize.width) {
+        // Distinguish song queue rows (on the right half) from the left turntable title
+        if (topLeft.dx > viewportSize.width * 0.30) {
+          visibleCount++;
+          break;
+        }
+      }
+    }
+  }
+  return visibleCount;
+}
+
+void main() {
+  testWidgets(
+    'Android TV 960x540 Music Hall shows >= 5 songs simultaneously and supports spatial D-Pad remote navigation without corner-jumping or nested delete focus',
+    (tester) async {
+      const tvViewport = Size(960, 540);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = tvViewport;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final tracks = _buildSampleTracks(12);
+      SharedPreferences.setMockInitialValues({
+        'm3u8_tv_mode_v1': true,
+        'm3u8_default_music_queue_v1': jsonEncode(
+          tracks.map((t) => t.toJson()).toList(),
+        ),
+      });
+
+      final appState = AppState(customApi: _StubApiClient());
+      await appState.proxyService.initialize();
+      await appState.setTvMode(true);
+      await appState.updateServerConfig(
+        const ServerConfig(
+          baseUrl: 'https://127.0.0.1:59999',
+          authMode: AuthMode.none,
+        ),
+      );
+      await appState.telegramNotifications.setSystemNotificationsEnabled(false);
+      await appState.telegramNotifications.setSoundEnabled(false);
+      await appState.telegramNotifications.setInAppNotificationsEnabled(false);
+      addTearDown(appState.dispose);
+
+      final musicCtrl = CloudMusicController(appState: appState);
+      musicCtrl.customPlayUrlForTesting = (_, __, ___) async {};
+      addTearDown(() async {
+        musicCtrl.customPlayUrlForTesting = null;
+        await musicCtrl.stopAndClose(clearPersistedQueue: true);
+      });
+
+      await tester.pumpWidget(M3u8VideoClientApp(appState: appState));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tester.takeException(), isNull);
+
+      // Start playing the 12-track playlist and navigate to Music Hall tab ('流光音乐') via D-Pad!
+      await tester.runAsync(
+        () => musicCtrl.playSearchResults(
+          tracks: tracks,
+          startIndex: 0,
+          shuffle: false,
+        ),
+      );
+      // Focus '媒体库' tab in TV header, press D-Pad Right 4 times (媒体库 -> 电视直播 -> 我的片单 -> 本地视频 -> 流光音乐), then press Enter!
+      Focus.of(tester.element(find.text('媒体库'))).requestFocus();
+      await tester.pump(const Duration(milliseconds: 60));
+      for (int step = 0; step < 4; step++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pump(const Duration(milliseconds: 80));
+      }
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tester.takeException(), isNull);
+
+      // 1. Default view must show Playlist Queue with >= 5 songs visible simultaneously on 960x540 TV!
+      expect(find.text('队列 (12)'), findsOneWidget);
+      final visibleSongsOnTv = _countOnScreenSongRows(
+        tester,
+        tvViewport,
+        totalSongs: 12,
+      );
+      expect(
+        visibleSongsOnTv,
+        greaterThanOrEqualTo(5),
+        reason:
+            'Expected at least 5 song rows visible on 960x540 TV, got $visibleSongsOnTv',
+      );
+
+      // 2. Focus Song 01's play InkWell and press D-Pad Down repeatedly:
+      //    - Must move row-by-row (01 -> 02 -> 03 -> ... -> 08)
+      //    - Must NEVER focus the nested/sibling '从队列移除' IconButton on vertical D-Pad Down/Up
+      //    - Must scroll down smoothly to reveal Song 08, then scroll back UP to Song 01 on D-Pad Up!
+      // Focus row 02 first
+      final row02Focus = Focus.of(tester.element(find.text('02')));
+      row02Focus.requestFocus();
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(row02Focus.hasPrimaryFocus, isTrue);
+
+      // Step Down through songs 02 -> 03 -> 04 -> 05 -> 06 -> 07 -> 08 -> 09 -> 10
+      for (int expectedSong = 3; expectedSong <= 10; expectedSong++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+        final primary = FocusManager.instance.primaryFocus;
+        expect(primary, isNotNull);
+        final focusedCtx = primary!.context;
+        expect(focusedCtx, isNotNull);
+        final numStr = '$expectedSong'.padLeft(2, '0');
+        expect(
+          find.descendant(
+            of: find.byWidget(focusedCtx!.widget),
+            matching: find.text('测试无损金曲$numStr'),
+          ),
+          findsOneWidget,
+          reason:
+              'D-Pad Down should step sequentially to 测试无损金曲$numStr without skipping or focusing delete button',
+        );
+      }
+
+      // Now press D-Pad Right on Song 10 -> moves horizontally to sibling '从队列移除' button
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      final rightFocusCtx = FocusManager.instance.primaryFocus?.context;
+      expect(rightFocusCtx, isNotNull);
+      expect(
+        find.descendant(
+          of: find.byWidget(rightFocusCtx!.widget),
+          matching: find.byIcon(Icons.close_rounded),
+        ),
+        findsOneWidget,
+      );
+
+      // Press D-Pad Left -> moves back to Song 10 row
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(
+        find.descendant(
+          of: find.byWidget(FocusManager.instance.primaryFocus!.context!.widget),
+          matching: find.text('测试无损金曲10'),
+        ),
+        findsOneWidget,
+      );
+
+      // Step Up all the way back from Song 10 -> Song 01 (bidirectional auto-scroll UP!)
+      for (int expectedSong = 9; expectedSong >= 1; expectedSong--) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 150));
+        final numStr = '$expectedSong'.padLeft(2, '0');
+        expect(
+          find.descendant(
+            of: find.byWidget(
+              FocusManager.instance.primaryFocus!.context!.widget,
+            ),
+            matching: find.text('测试无损金曲$numStr'),
+          ),
+          findsOneWidget,
+          reason:
+              'D-Pad Up should scroll back up and focus 测试无损金曲$numStr sequentially',
+        );
+      }
+
+      // 3. Verify pressing D-Pad Up from left/center top toolbar ('选择目录 / 压缩包')
+      //    returns to the nearest center/left TV navigation tab and NEVER jumps to far-right 'TV' exit button!
+      final pickerBtn = find.text('选择目录 / 压缩包');
+      expect(pickerBtn, findsOneWidget);
+      final pickerFocus = Focus.of(tester.element(pickerBtn));
+      pickerFocus.requestFocus();
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(pickerFocus.hasPrimaryFocus, isTrue);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump(const Duration(milliseconds: 100));
+      final headerFocusedRect = FocusManager.instance.primaryFocus!.rect;
+      // Must be in the top header (y < 60) and horizontally near the left/center tabs (x < 680), NOT far-right TV exit (> 850)!
+      expect(headerFocusedRect.top, lessThan(56.0));
+      expect(
+        headerFocusedRect.center.dx,
+        lessThan(680.0),
+        reason:
+            'D-Pad Up from left/center content must focus nearest top nav tab, not far-right [TV模式] corner button',
+      );
+      expect(tester.takeException(), isNull);
+      await musicCtrl.stopAndClose(clearPersistedQueue: true);
+      await tester.pump(const Duration(milliseconds: 500));
+    },
+  );
+
+  testWidgets(
+    'Phone Landscape (844x390 and 915x412) uses slim left navigation rail, avoids PC desktop chrome, and displays >= 5 songs in Music Hall & dialogs without overflow',
+    (tester) async {
+      const phoneLandscape = Size(915, 412);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = phoneLandscape;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final tracks = _buildSampleTracks(12);
+      SharedPreferences.setMockInitialValues({
+        'm3u8_tv_mode_v1': false,
+        'm3u8_default_music_queue_v1': jsonEncode(
+          tracks.map((t) => t.toJson()).toList(),
+        ),
+      });
+
+      final svc = OpenMusicSourcesService.instance;
+      svc.resetForTesting();
+      addTearDown(svc.resetForTesting);
+      svc.customHttpGetText = (uri, {headers}) async {
+        if (uri.host == 'search.kuwo.cn') {
+          return "{'HIT':'10','abslist':["
+              "{'DC_TARGETID':'3001','SONGNAME':'横屏在线曲目1','ARTIST':'林俊杰','DURATION':'210','MINFO':'format:flac'},"
+              "{'DC_TARGETID':'3002','SONGNAME':'横屏在线曲目2','ARTIST':'林俊杰','DURATION':'215','MINFO':'format:flac'}"
+              "]}";
+        }
+        return '[]';
+      };
+
+      final appState = AppState(customApi: _StubApiClient());
+      await appState.proxyService.initialize();
+      await appState.setTvMode(false);
+      await appState.updateServerConfig(
+        const ServerConfig(
+          baseUrl: 'https://127.0.0.1:59999',
+          authMode: AuthMode.none,
+        ),
+      );
+      await appState.telegramNotifications.setSystemNotificationsEnabled(false);
+      await appState.telegramNotifications.setSoundEnabled(false);
+      await appState.telegramNotifications.setInAppNotificationsEnabled(false);
+      addTearDown(appState.dispose);
+
+      final musicCtrl = CloudMusicController(appState: appState);
+      musicCtrl.customPlayUrlForTesting = (_, __, ___) async {};
+      addTearDown(() async {
+        musicCtrl.customPlayUrlForTesting = null;
+        await musicCtrl.stopAndClose(clearPersistedQueue: true);
+      });
+
+      await tester.pumpWidget(M3u8VideoClientApp(appState: appState));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tester.takeException(), isNull);
+
+      // 1. At 915x412 (width >= 860, shortestSide == 412 < 600), MainShell MUST render
+      //    the 60dp phone landscape left nav rail and MUST NOT render PC Desktop '命令面板 ⌘K'!
+      expect(
+        find.byKey(const ValueKey('phone_landscape_nav_rail')),
+        findsOneWidget,
+      );
+      expect(find.text('命令面板 ⌘K'), findsNothing);
+
+      // 2. Also test on tighter 844x390 Phone Landscape viewport:
+      tester.view.physicalSize = const Size(844, 390);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(tester.takeException(), isNull);
+      expect(
+        find.byKey(const ValueKey('phone_landscape_nav_rail')),
+        findsOneWidget,
+      );
+
+      // 3. Switch to Music Hall via left nav rail '音乐' item while playing 12 tracks
+      await tester.runAsync(
+        () => musicCtrl.playSearchResults(
+          tracks: tracks,
+          startIndex: 0,
+          shuffle: false,
+        ),
+      );
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('phone_landscape_nav_rail')),
+          matching: find.text('音乐'),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tester.takeException(), isNull);
+
+      final visibleSongsOnPhoneLandscape = _countOnScreenSongRows(
+        tester,
+        const Size(844, 390),
+        totalSongs: 12,
+      );
+      expect(
+        visibleSongsOnPhoneLandscape,
+        greaterThanOrEqualTo(5),
+        reason:
+            'Expected at least 5 song rows visible on 844x390 Phone Landscape, got $visibleSongsOnPhoneLandscape',
+      );
+
+      // 4. Open Music Dialogs on 844x390 Phone Landscape and verify zero RenderFlex overflow!
+      await tester.tap(find.text('开源在线音源'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byType(CloudOnlineMusicBrowserDialog), findsOneWidget);
+      expect(find.text('横屏在线曲目1'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      await tester.tap(find.text('选择目录 / 压缩包'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(CloudMusicFolderPickerDialog), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // 5. Switch back to VOD Home ('媒体库') via left nav rail in Phone Landscape -> compact dock + multi-column poster wall without overflow!
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('phone_landscape_nav_rail')),
+          matching: find.text('媒体库'),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byType(CloudMusicBottomDockBar), findsOneWidget);
+      expect(find.text('测试大片 1'), findsWidgets);
+      expect(tester.takeException(), isNull);
+      await musicCtrl.stopAndClose(clearPersistedQueue: true);
+      await tester.pump(const Duration(milliseconds: 500));
+    },
+  );
+}
