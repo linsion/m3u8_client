@@ -48,6 +48,13 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
       GlobalKey(debugLabel: 'LiveMainVideoWidget');
   final GlobalKey _livePlayerPanelKey =
       GlobalKey(debugLabel: 'LivePlayerPanel');
+  final GlobalKey _topBarZoneKey = GlobalKey(debugLabel: 'LiveTv_TopBarZone');
+  final GlobalKey _channelSidebarZoneKey = GlobalKey(
+    debugLabel: 'LiveTv_ChannelSidebarZone',
+  );
+  final GlobalKey _playerPanelZoneKey = GlobalKey(
+    debugLabel: 'LiveTv_PlayerPanelZone',
+  );
   int _liveVideoWidth = 0;
   int _liveVideoHeight = 0;
   String _liveAspectMode = 'fit'; // 'fit', 'cover', '16:9'
@@ -902,9 +909,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
   @override
   void dispose() {
     FocusManager.instance.removeListener(_onLiveFocusManagerChanged);
-    if (widget.appState.activeChildBackHandler == _handleBackPress) {
-      widget.appState.activeChildBackHandler = null;
-    }
+    widget.appState.unregisterTabBackHandler(1, _handleBackPress);
     if (_isLiveFullscreen && (Platform.isAndroid || Platform.isIOS)) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
       if (!widget.appState.tvMode) {
@@ -975,6 +980,37 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
     if (_channelSearch.isNotEmpty) {
       setState(() => _channelSearch = '');
       return true;
+    }
+    if (widget.appState.tvMode) {
+      if (TvFocusZoneHelper.isFocusInside(_playerPanelZoneKey)) {
+        if (_isSidebarCollapsed) {
+          setState(() => _isSidebarCollapsed = false);
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              TvFocusZoneHelper.stepFocusToZone(_channelSidebarZoneKey);
+            }
+          });
+          return true;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(_channelSidebarZoneKey)) {
+          return true;
+        }
+      }
+      if (TvFocusZoneHelper.isFocusInside(_channelSidebarZoneKey)) {
+        if (TvFocusZoneHelper.scrollToTopIfScrolled(
+          threshold: 100.0,
+          zoneKeyToFocusTop: _channelSidebarZoneKey,
+        )) {
+          return true;
+        }
+        if (_selectedGroup != '全部') {
+          setState(() => _selectedGroup = '全部');
+          return true;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(_topBarZoneKey)) {
+          return true;
+        }
+      }
     }
     return false;
   }
@@ -1650,6 +1686,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
       _liveOsdVisible = false;
       _showFullscreenChannelDrawer = false;
     }
+    state.registerTabBackHandler(1, _handleBackPress);
     state.activeChildBackHandler = _handleBackPress;
 
     return CallbackShortcuts(
@@ -1669,7 +1706,10 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
           children: [
             if (!_isLiveFullscreen)
               FocusTraversalGroup(
-                child: _buildTopBar(state, filteredChannels),
+                child: TvFocusZone(
+                  zoneKey: _topBarZoneKey,
+                  child: _buildTopBar(state, filteredChannels),
+                ),
               ),
             Expanded(
               key: const ValueKey('live_tv_body_expanded'),
@@ -1714,10 +1754,13 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                           child: hideSidebar
                               ? const SizedBox.shrink()
                               : FocusTraversalGroup(
-                                  child: _buildChannelSidebar(
-                                    state,
-                                    groups.toList(),
-                                    filteredChannels,
+                                  child: TvFocusZone(
+                                    zoneKey: _channelSidebarZoneKey,
+                                    child: _buildChannelSidebar(
+                                      state,
+                                      groups.toList(),
+                                      filteredChannels,
+                                    ),
                                   ),
                                 ),
                         ),
@@ -1771,11 +1814,14 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                           child: Stack(
                             fit: StackFit.expand,
                             children: [
-                              KeyedSubtree(
-                                key: _livePlayerPanelKey,
-                                child: _buildPlayerPanel(
-                                  groups: groups.toList(),
-                                  visibleChannels: filteredChannels,
+                              TvFocusZone(
+                                zoneKey: _playerPanelZoneKey,
+                                child: KeyedSubtree(
+                                  key: _livePlayerPanelKey,
+                                  child: _buildPlayerPanel(
+                                    groups: groups.toList(),
+                                    visibleChannels: filteredChannels,
+                                  ),
                                 ),
                               ),
                               // Edge toggle handle to collapse/expand channel list (hidden in fullscreen unless OSD is awake)

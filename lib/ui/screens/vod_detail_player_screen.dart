@@ -170,7 +170,22 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
   DateTime _lastUserSeekAt = DateTime.fromMillisecondsSinceEpoch(0);
   int _prematureEofRecoveryCount = 0;
   DateTime _lastHistorySync = DateTime.fromMillisecondsSinceEpoch(0);
-  DateTime? _lastBackHandledAt;
+  Timer? _backDedupTimer;
+  final GlobalKey _tvHeroActionZoneKey = GlobalKey(
+    debugLabel: 'VodDetail_TvHeroActionZone',
+  );
+  final GlobalKey _tvLineBarZoneKey = GlobalKey(
+    debugLabel: 'VodDetail_TvLineBarZone',
+  );
+  final GlobalKey _tvEpisodeGridZoneKey = GlobalKey(
+    debugLabel: 'VodDetail_TvEpisodeGridZone',
+  );
+  final GlobalKey _desktopPlayerTopZoneKey = GlobalKey(
+    debugLabel: 'VodDetail_DesktopPlayerTopZone',
+  );
+  final GlobalKey _desktopEpisodeSidebarZoneKey = GlobalKey(
+    debugLabel: 'VodDetail_DesktopEpisodeSidebarZone',
+  );
   bool _isVerticalVolumeDragging = false;
   bool _isVerticalBrightness = false;
   double _volumePercent = GlobalVideoVolumeController.instance.effectiveVolume;
@@ -399,17 +414,15 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
 
   void _handleBackPress() {
     if (!mounted) return;
-    final now = DateTime.now();
-    if (_lastBackHandledAt != null &&
-        now.difference(_lastBackHandledAt!) <
-            const Duration(milliseconds: 280)) {
+    if (_backDedupTimer?.isActive == true) {
       return;
     }
-    _lastBackHandledAt = now;
+    _backDedupTimer = Timer(const Duration(milliseconds: 110), () {});
 
     if (_isFullscreenMode) {
       if (widget.appState.tvMode && _fullscreenControlsVisible) {
-        _fullscreenControlsTimer?.cancel();
+        _backDedupTimer?.cancel();
+    _fullscreenControlsTimer?.cancel();
         setState(() => _fullscreenControlsVisible = false);
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && _isFullscreenMode && !_fullscreenControlsVisible) {
@@ -421,6 +434,52 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       _toggleFullscreenMode(forceValue: false);
       return;
     }
+
+    if (widget.appState.tvMode) {
+      if (_episodeSearchQuery.isNotEmpty) {
+        _episodeSearchCtrl.clear();
+        setState(() => _episodeSearchQuery = '');
+        return;
+      }
+      if (TvFocusZoneHelper.isFocusInside(_tvEpisodeGridZoneKey)) {
+        if (TvFocusZoneHelper.scrollToTopIfScrolled(
+          threshold: 90.0,
+          zoneKeyToFocusTop: _tvEpisodeGridZoneKey,
+        )) {
+          return;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(_tvLineBarZoneKey)) {
+          return;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(_tvHeroActionZoneKey)) {
+          return;
+        }
+      }
+      if (TvFocusZoneHelper.isFocusInside(_tvLineBarZoneKey)) {
+        if (_episodeChunkIndex != -1) {
+          setState(() => _episodeChunkIndex = -1);
+          return;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(_tvHeroActionZoneKey)) {
+          return;
+        }
+      }
+      if (TvFocusZoneHelper.isFocusInside(_desktopEpisodeSidebarZoneKey)) {
+        if (TvFocusZoneHelper.scrollToTopIfScrolled(
+          threshold: 90.0,
+          zoneKeyToFocusTop: _desktopEpisodeSidebarZoneKey,
+        )) {
+          return;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(_desktopPlayerTopZoneKey)) {
+          return;
+        }
+      }
+      if (TvFocusZoneHelper.scrollToTopIfScrolled(threshold: 120.0)) {
+        return;
+      }
+    }
+
     final mq = MediaQuery.maybeSizeOf(context);
     final isPhoneLandscape = (Platform.isAndroid || Platform.isIOS) &&
         !widget.appState.tvMode &&
@@ -1594,6 +1653,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
   }
 
   void _pokeFullscreenControls({bool focusBar = false}) {
+    _backDedupTimer?.cancel();
     _fullscreenControlsTimer?.cancel();
     final wasHidden = !_fullscreenControlsVisible;
     if (wasHidden && mounted) {
@@ -1627,6 +1687,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
   void _toggleFullscreenMode({bool? forceValue}) {
     final next = forceValue ?? !_isFullscreenMode;
     if (next == _isFullscreenMode) return;
+    _backDedupTimer?.cancel();
     _fullscreenControlsTimer?.cancel();
     setState(() {
       _isFullscreenMode = next;
@@ -1714,6 +1775,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         SystemChrome.setPreferredOrientations(const []);
       }
     }
+    _backDedupTimer?.cancel();
     _fullscreenControlsTimer?.cancel();
     _mobileStageOsdTimer?.cancel();
     _fullscreenStageFocusNode.dispose();
@@ -4294,7 +4356,8 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                         behavior: HitTestBehavior.translucent,
                         onTap: () {
                           if (_fullscreenControlsVisible) {
-                            _fullscreenControlsTimer?.cancel();
+                            _backDedupTimer?.cancel();
+    _fullscreenControlsTimer?.cancel();
                             setState(() => _fullscreenControlsVisible = false);
                             _fullscreenStageFocusNode.requestFocus();
                           } else {
@@ -4359,9 +4422,18 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                     crossAxisAlignment:
                                         CrossAxisAlignment.start,
                                     children: [
-                                      _buildVideoPlayerStage(),
-                                      const SizedBox(height: 12),
-                                      _buildPlayerToolbar(),
+                                      TvFocusZone(
+                                        zoneKey: _desktopPlayerTopZoneKey,
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            _buildVideoPlayerStage(),
+                                            const SizedBox(height: 12),
+                                            _buildPlayerToolbar(),
+                                          ],
+                                        ),
+                                      ),
                                       const SizedBox(height: 16),
                                       _buildMetadataPanel(),
                                     ],
@@ -4370,20 +4442,23 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               ),
                               if (!_isEpisodeSidebarCollapsed)
                                 FocusTraversalGroup(
-                                  child: Container(
-                                    width:
-                                        constraints.maxWidth < 1050 ? 290 : 340,
-                                    height: constraints.maxHeight,
-                                    decoration: BoxDecoration(
-                                      color: VideoPlatformTheme.bgElevated,
-                                      border: Border(
-                                        left: BorderSide(
-                                          color:
-                                              VideoPlatformTheme.borderSubtle,
+                                  child: TvFocusZone(
+                                    zoneKey: _desktopEpisodeSidebarZoneKey,
+                                    child: Container(
+                                      width:
+                                          constraints.maxWidth < 1050 ? 290 : 340,
+                                      height: constraints.maxHeight,
+                                      decoration: BoxDecoration(
+                                        color: VideoPlatformTheme.bgElevated,
+                                        border: Border(
+                                          left: BorderSide(
+                                            color:
+                                                VideoPlatformTheme.borderSubtle,
+                                          ),
                                         ),
                                       ),
+                                      child: _buildRightSideEpisodePanel(),
                                     ),
-                                    child: _buildRightSideEpisodePanel(),
                                   ),
                                 ),
                             ],
@@ -4533,11 +4608,11 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           // 1. Top Hero Row: 16:9 Live Preview Player (left) + TV Metadata & Big D-Pad Action Bar (right)
-          SizedBox(
-            height: (constraints.maxHeight * (isCompactTv ? 0.37 : 0.42)).clamp(
-              152.0,
-              340.0,
-            ),
+          TvFocusZone(
+            zoneKey: _tvHeroActionZoneKey,
+            child: SizedBox(
+              height: (constraints.maxHeight * (isCompactTv ? 0.37 : 0.42))
+                  .clamp(152.0, 340.0),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -4779,14 +4854,17 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
               ],
             ),
           ),
+          ),
           SizedBox(height: isCompactTv ? 8 : 16),
           // 2. Play Line Bar + Episode Chunk Controls
           if (detail != null && detail.playGroups.isNotEmpty) ...[
-            Container(
-              padding: EdgeInsets.symmetric(
-                horizontal: isCompactTv ? 10 : 14,
-                vertical: isCompactTv ? 5 : 8,
-              ),
+            TvFocusZone(
+              zoneKey: _tvLineBarZoneKey,
+              child: Container(
+                padding: EdgeInsets.symmetric(
+                  horizontal: isCompactTv ? 10 : 14,
+                  vertical: isCompactTv ? 5 : 8,
+                ),
               decoration: BoxDecoration(
                 color: VideoPlatformTheme.bgElevated,
                 borderRadius:
@@ -4901,36 +4979,41 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                 ],
               ),
             ),
+            ),
             // 3. Full-Width Large TV Episode Grid
             Expanded(
-              child: Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: VideoPlatformTheme.bgElevated,
-                  borderRadius:
-                      const BorderRadius.vertical(bottom: Radius.circular(10)),
-                  border: Border(
-                    left: BorderSide(color: VideoPlatformTheme.borderSubtle),
-                    right: BorderSide(color: VideoPlatformTheme.borderSubtle),
-                    bottom: BorderSide(color: VideoPlatformTheme.borderSubtle),
+              child: TvFocusZone(
+                zoneKey: _tvEpisodeGridZoneKey,
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: VideoPlatformTheme.bgElevated,
+                    borderRadius:
+                        const BorderRadius.vertical(bottom: Radius.circular(10)),
+                    border: Border(
+                      left: BorderSide(color: VideoPlatformTheme.borderSubtle),
+                      right: BorderSide(color: VideoPlatformTheme.borderSubtle),
+                      bottom: BorderSide(color: VideoPlatformTheme.borderSubtle),
+                    ),
                   ),
-                ),
-                child: GridView.builder(
-                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                    maxCrossAxisExtent: 150,
-                    mainAxisSpacing: 10,
-                    crossAxisSpacing: 10,
-                    childAspectRatio: 2.75,
+                  child: GridView.builder(
+                    gridDelegate:
+                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                      maxCrossAxisExtent: 150,
+                      mainAxisSpacing: 10,
+                      crossAxisSpacing: 10,
+                      childAspectRatio: 2.75,
+                    ),
+                    itemCount: displayEpisodes.length,
+                    itemBuilder: (_, idx) {
+                      final ep = displayEpisodes[idx];
+                      final isPlaying =
+                          _currentEpisode?.groupName == ep.groupName &&
+                              _currentEpisode?.index == ep.index;
+                      return _buildEpisodeButton(ep, isPlaying);
+                    },
                   ),
-                  itemCount: displayEpisodes.length,
-                  itemBuilder: (_, idx) {
-                    final ep = displayEpisodes[idx];
-                    final isPlaying =
-                        _currentEpisode?.groupName == ep.groupName &&
-                            _currentEpisode?.index == ep.index;
-                    return _buildEpisodeButton(ep, isPlaying);
-                  },
                 ),
               ),
             ),
@@ -5539,7 +5622,8 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                       max: maxSec,
                                       onChangeStart: (val) {
                                         if (isFullscreen) {
-                                          _fullscreenControlsTimer?.cancel();
+                                          _backDedupTimer?.cancel();
+    _fullscreenControlsTimer?.cancel();
                                         } else {
                                           _mobileStageOsdTimer?.cancel();
                                         }
@@ -5942,7 +6026,8 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
         onTap: isFullscreen
             ? () {
                 if (_fullscreenControlsVisible) {
-                  _fullscreenControlsTimer?.cancel();
+                  _backDedupTimer?.cancel();
+    _fullscreenControlsTimer?.cancel();
                   setState(() => _fullscreenControlsVisible = false);
                   _fullscreenStageFocusNode.requestFocus();
                 } else {

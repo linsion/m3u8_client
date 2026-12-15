@@ -524,6 +524,15 @@ class _TelegramScreenState extends State<TelegramScreen> {
   final ScrollController _messageScrollController = ScrollController();
   final FocusNode _composeFocusNode = FocusNode();
   final GlobalKey _captureBoundaryKey = GlobalKey();
+  final GlobalKey _folderRailZoneKey = GlobalKey(
+    debugLabel: 'Telegram_FolderRailZone',
+  );
+  final GlobalKey _dialogsListZoneKey = GlobalKey(
+    debugLabel: 'Telegram_DialogsListZone',
+  );
+  final GlobalKey _conversationPaneZoneKey = GlobalKey(
+    debugLabel: 'Telegram_ConversationPaneZone',
+  );
   final GlobalKey _chatListContainerKey = GlobalKey();
   final GlobalKey _messageListContainerKey = GlobalKey();
   final GlobalKey _conversationHeaderContainerKey = GlobalKey();
@@ -735,6 +744,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final isNowActive = widget.appState.isTelegramViewActive;
     final isNowForeground = widget.appState.isAppForeground;
     if (isNowActive) {
+      widget.appState.registerTabBackHandler(5, _handleBackPress);
       widget.appState.activeChildBackHandler = _handleBackPress;
       if (isNowForeground &&
           (!_wasTelegramViewActive || !_wasAppForeground) &&
@@ -3486,9 +3496,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     CloudMusicController.unregisterExternalAudioStopper(
       _stopAndCloseAudioPlayer,
     );
-    if (widget.appState.activeChildBackHandler == _handleBackPress) {
-      widget.appState.activeChildBackHandler = null;
-    }
+    widget.appState.unregisterTabBackHandler(5, _handleBackPress);
     widget.appState.removeListener(_onAppStateChanged);
     widget.appState.telegramNotifications.removeListener(
       _onTelegramNotificationsChanged,
@@ -3954,7 +3962,49 @@ class _TelegramScreenState extends State<TelegramScreen> {
     if (!_isMobileLayout && _isDialogsSidebarCollapsed) {
       setState(() => _isDialogsSidebarCollapsed = false);
       _restoreChatListScrollOffsetIfNeeded();
+      if (widget.appState.tvMode) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            TvFocusZoneHelper.stepFocusToZone(_dialogsListZoneKey);
+          }
+        });
+      }
       return true;
+    }
+    if (!_isMobileLayout && widget.appState.tvMode) {
+      if (TvFocusZoneHelper.isFocusInside(_conversationPaneZoneKey)) {
+        if (TvFocusZoneHelper.stepFocusToZone(_dialogsListZoneKey)) {
+          return true;
+        }
+      }
+      if (TvFocusZoneHelper.isFocusInside(_dialogsListZoneKey)) {
+        if (_chatFilter.isNotEmpty) {
+          setState(() {
+            _isMobileChatSearchOpen = false;
+            _chatFilter = '';
+            _chatSearchCtrl.clear();
+          });
+          return true;
+        }
+        if (TvFocusZoneHelper.scrollToTopIfScrolled(
+          threshold: 100.0,
+          zoneKeyToFocusTop: _dialogsListZoneKey,
+        )) {
+          return true;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(_folderRailZoneKey)) {
+          return true;
+        }
+      }
+      if (_chatFilter.isNotEmpty) {
+        setState(() {
+          _isMobileChatSearchOpen = false;
+          _chatFilter = '';
+          _chatSearchCtrl.clear();
+        });
+        return true;
+      }
+      return false;
     }
     if (_selectedChat != null) {
       _exitCurrentChatOnMobile();
@@ -8961,6 +9011,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
   @override
   Widget build(BuildContext context) {
+    widget.appState.registerTabBackHandler(5, _handleBackPress);
     if (widget.appState.isTelegramViewActive) {
       widget.appState.activeChildBackHandler = _handleBackPress;
     } else if (widget.appState.activeChildBackHandler == _handleBackPress) {
@@ -9006,11 +9057,17 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           // 1. Official Telegram Desktop Far-Left Folder Rail (72px)
-                          _buildTelegramFolderRail(tg),
+                          TvFocusZone(
+                            zoneKey: _folderRailZoneKey,
+                            child: _buildTelegramFolderRail(tg),
+                          ),
                           // 2. Official Telegram Dialogs List Column
                           SizedBox(
                             width: dialogsWidth,
-                            child: _buildDialogsSidebar(tg, isMobile: false),
+                            child: TvFocusZone(
+                              zoneKey: _dialogsListZoneKey,
+                              child: _buildDialogsSidebar(tg, isMobile: false),
+                            ),
                           ),
                           Container(width: 1, color: tg.borderLine),
                         ],
@@ -9020,7 +9077,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 ),
                 // 3. Official Telegram Main Chat Window
                 Expanded(
-                  child: _buildConversationPane(tg, isMobile: false),
+                  child: TvFocusZone(
+                    zoneKey: _conversationPaneZoneKey,
+                    child: _buildConversationPane(tg, isMobile: false),
+                  ),
                 ),
                 // 4. Optional Right Shared Media / Chat Info Drawer (290px)
                 if (showInfoDrawer) ...[

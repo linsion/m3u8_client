@@ -7865,7 +7865,11 @@ class CloudMusicStandaloneScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final controller = CloudMusicController(appState: appState);
-    return CloudMusicHallBody(controller: controller, isStandalonePage: true);
+    return CloudMusicHallBody(
+      controller: controller,
+      appState: appState,
+      isStandalonePage: true,
+    );
   }
 }
 
@@ -8834,11 +8838,13 @@ class CloudMusicFullscreenModal extends StatelessWidget {
 
 class CloudMusicHallBody extends StatefulWidget {
   final CloudMusicController controller;
+  final AppState? appState;
   final bool isStandalonePage;
 
   const CloudMusicHallBody({
     super.key,
     required this.controller,
+    this.appState,
     this.isStandalonePage = false,
   });
 
@@ -8854,6 +8860,18 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
   final FocusNode _keyboardFocusNode = FocusNode();
   final FocusNode _playPauseBtnFocusNode = FocusNode();
   final FocusNode _topPickerBtnFocusNode = FocusNode();
+  final GlobalKey _topHeaderZoneKey = GlobalKey(
+    debugLabel: 'MusicHall_TopHeaderZone',
+  );
+  final GlobalKey _bottomDeckZoneKey = GlobalKey(
+    debugLabel: 'MusicHall_BottomDeckZone',
+  );
+  final GlobalKey _rightHeaderZoneKey = GlobalKey(
+    debugLabel: 'MusicHall_RightHeaderZone',
+  );
+  final GlobalKey _rightListZoneKey = GlobalKey(
+    debugLabel: 'MusicHall_RightListZone',
+  );
 
   int _rightTabIndex = 1; // Desktop/TV/Landscape right pane: 0 = 实时同步歌词, 1 = 播放队列 (default to playlist!)
   int _mobileViewIndex =
@@ -8925,6 +8943,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
 
   @override
   void dispose() {
+    if (widget.isStandalonePage) {
+      widget.appState?.unregisterTabBackHandler(9, _handleStandaloneBackPress);
+    }
     _gestureVolumeHudTimer?.cancel();
     _ctrl.removeListener(_onControllerUpdated);
     _vinylController.dispose();
@@ -8934,6 +8955,68 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
     _playPauseBtnFocusNode.dispose();
     _topPickerBtnFocusNode.dispose();
     super.dispose();
+  }
+
+  bool _handleStandaloneBackPress() {
+    if (!mounted) return false;
+    if (_queueSearch.trim().isNotEmpty) {
+      _queueFilterCtrl.clear();
+      setState(() {
+        _queueSearch = '';
+        _queuePageIndex =
+            _ctrl.currentIndex >= 0
+                ? _ctrl.currentIndex ~/ _queuePageSize
+                : 0;
+      });
+      return true;
+    }
+    final isTv = widget.appState?.tvMode ?? VideoPlatformTheme.isTvMode;
+    if (isTv) {
+      if (TvFocusZoneHelper.isFocusInside(_rightListZoneKey)) {
+        if (TvFocusZoneHelper.scrollToTopIfScrolled(
+          threshold: 90.0,
+          zoneKeyToFocusTop: _rightListZoneKey,
+        )) {
+          return true;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(_rightHeaderZoneKey)) {
+          return true;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(
+          _topHeaderZoneKey,
+          preferredNode: _topPickerBtnFocusNode,
+        )) {
+          return true;
+        }
+      }
+      if (TvFocusZoneHelper.isFocusInside(_rightHeaderZoneKey)) {
+        if (_rightTabIndex != 1) {
+          setState(() => _rightTabIndex = 1);
+          return true;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(
+          _bottomDeckZoneKey,
+          preferredNode: _playPauseBtnFocusNode,
+        )) {
+          return true;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(
+          _topHeaderZoneKey,
+          preferredNode: _topPickerBtnFocusNode,
+        )) {
+          return true;
+        }
+      }
+      if (TvFocusZoneHelper.isFocusInside(_bottomDeckZoneKey)) {
+        if (TvFocusZoneHelper.stepFocusToZone(
+          _topHeaderZoneKey,
+          preferredNode: _topPickerBtnFocusNode,
+        )) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   Future<T?> _showHallOverlayDialog<T>({required WidgetBuilder builder}) async {
@@ -9424,6 +9507,9 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
 
   @override
   Widget build(BuildContext context) {
+    if (widget.isStandalonePage) {
+      widget.appState?.registerTabBackHandler(9, _handleStandaloneBackPress);
+    }
     return Focus(
       focusNode: _keyboardFocusNode,
       canRequestFocus: false,
@@ -9547,17 +9633,25 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                     children: [
                       Column(
                         children: [
-                          _buildHeaderBar(
-                            track,
-                            meta,
-                            isWide: isWide,
-                            compact: isShortHall,
-                          ),
-                          if (showSavedStrip)
-                            _buildSavedMusicFoldersStrip(
-                              isWide: isWide,
-                              compact: isShortHall,
+                          TvFocusZone(
+                            zoneKey: _topHeaderZoneKey,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                _buildHeaderBar(
+                                  track,
+                                  meta,
+                                  isWide: isWide,
+                                  compact: isShortHall,
+                                ),
+                                if (showSavedStrip)
+                                  _buildSavedMusicFoldersStrip(
+                                    isWide: isWide,
+                                    compact: isShortHall,
+                                  ),
+                              ],
                             ),
+                          ),
                           if (!isWide &&
                               track != null &&
                               !_ctrl.isScanningFolders)
@@ -9574,10 +9668,13 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
                               height: 1,
                               color: VideoPlatformTheme.borderSubtle,
                             ),
-                            _buildBottomControlDeck(
-                              progress,
-                              isWide: isWide,
-                              compactHeight: isShortHall,
+                            TvFocusZone(
+                              zoneKey: _bottomDeckZoneKey,
+                              child: _buildBottomControlDeck(
+                                progress,
+                                isWide: isWide,
+                                compactHeight: isShortHall,
+                              ),
                             ),
                           ],
                         ],
@@ -11677,11 +11774,13 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
   }) {
     return Column(
       children: [
-        Padding(
-          padding:
-              compact
-                  ? const EdgeInsets.fromLTRB(12, 4, 12, 4)
-                  : const EdgeInsets.fromLTRB(18, 12, 18, 10),
+        TvFocusZone(
+          zoneKey: _rightHeaderZoneKey,
+          child: Padding(
+            padding:
+                compact
+                    ? const EdgeInsets.fromLTRB(12, 4, 12, 4)
+                    : const EdgeInsets.fromLTRB(18, 12, 18, 10),
           child: Row(
             children: [
               _buildTabPill(
@@ -11832,12 +11931,16 @@ class _CloudMusicHallBodyState extends State<CloudMusicHallBody>
             ],
           ),
         ),
+        ),
         Divider(height: 1, color: VideoPlatformTheme.borderSubtle),
         Expanded(
-          child:
-              _rightTabIndex == 0
-                  ? _buildSynchronizedLyricsView()
-                  : _buildPlaylistQueueView(compact: compact),
+          child: TvFocusZone(
+            zoneKey: _rightListZoneKey,
+            child:
+                _rightTabIndex == 0
+                    ? _buildSynchronizedLyricsView()
+                    : _buildPlaylistQueueView(compact: compact),
+          ),
         ),
       ],
     );

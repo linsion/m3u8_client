@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import '../../models/models.dart';
@@ -134,6 +135,17 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
   String _localSaveDirPath = '';
   bool _isDraggingFiles = false;
   int _lastHandledDropGeneration = 0;
+  bool _isDropPeerPickerShowing = false;
+  final GlobalKey _topIdentityZoneKey = GlobalKey(
+    debugLabel: 'PeerMesh_TopIdentityZone',
+  );
+  final GlobalKey _peersZoneKey = GlobalKey(debugLabel: 'PeerMesh_PeersZone');
+  final GlobalKey _workspaceTabsZoneKey = GlobalKey(
+    debugLabel: 'PeerMesh_WorkspaceTabsZone',
+  );
+  final GlobalKey _workspaceBodyZoneKey = GlobalKey(
+    debugLabel: 'PeerMesh_WorkspaceBodyZone',
+  );
 
   // Native OS permissions state (macOS / Android)
   bool _osHasScreenCapture = true;
@@ -228,6 +240,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     _zoomController.removeListener(_onZoomMatrixChanged);
     _zoomController.dispose();
     _desktopCanvasFocusNode.dispose();
+    widget.appState.unregisterTabBackHandler(10, _handleBackPress);
     _mesh.setPeerScreenActive(false);
     _mesh.removeListener(_onMeshChanged);
     _remoteInputController.dispose();
@@ -396,6 +409,66 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     }
   }
 
+  bool _handleBackPress() {
+    if (!mounted) return false;
+    if (_showFloatingKeyboardBar) {
+      setState(() => _showFloatingKeyboardBar = false);
+      return true;
+    }
+    if (_isDesktopFullscreen) {
+      unawaited(_exitFullscreenDesktop());
+      return true;
+    }
+    if (_isImmersiveWorkspace) {
+      setState(() => _isImmersiveWorkspace = false);
+      return true;
+    }
+    if (widget.appState.tvMode) {
+      if (TvFocusZoneHelper.isFocusInside(_workspaceBodyZoneKey)) {
+        if (TvFocusZoneHelper.scrollToTopIfScrolled(
+          threshold: 100.0,
+          zoneKeyToFocusTop: _workspaceBodyZoneKey,
+        )) {
+          return true;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(_workspaceTabsZoneKey)) {
+          return true;
+        }
+      }
+      if (TvFocusZoneHelper.isFocusInside(_workspaceTabsZoneKey)) {
+        if (_isDesktopSidebarCollapsed && MediaQuery.sizeOf(context).width >= 900) {
+          setState(() => _isDesktopSidebarCollapsed = false);
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              TvFocusZoneHelper.stepFocusToZone(_peersZoneKey);
+            }
+          });
+          return true;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(_peersZoneKey)) {
+          return true;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(_topIdentityZoneKey)) {
+          return true;
+        }
+      }
+      if (TvFocusZoneHelper.isFocusInside(_peersZoneKey)) {
+        if (TvFocusZoneHelper.stepFocusToZone(_topIdentityZoneKey)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  List<PeerDeviceNode> _resolveOnlineOrAvailablePeersForDrop() {
+    final online = _mesh.peers.where((p) => p.isOnline).toList();
+    if (online.isNotEmpty) {
+      return online;
+    }
+    return List<PeerDeviceNode>.from(_mesh.peers);
+  }
+
   void _syncRequestedWorkspaceAndDroppedFiles() {
     if (!mounted) return;
     bool stateChanged = false;
@@ -421,9 +494,12 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         _workspaceTabIndex = 2;
         stateChanged = true;
       }
-      final peer = selectedPeer;
-      if (peer != null) {
-        _sendStagedDroppedFilesToPeer(peer);
+      final candidates = _resolveOnlineOrAvailablePeersForDrop();
+      if (candidates.length > 1) {
+        // Multiple devices are online -> let the user choose target device(s)
+        _scheduleDroppedFilesPeerPickerDialog();
+      } else if (candidates.length == 1) {
+        _sendStagedDroppedFilesToPeers([candidates.first]);
       } else {
         unawaited(_mesh.refreshDiscoveryNow());
       }
@@ -434,20 +510,469 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     }
   }
 
+  void _scheduleDroppedFilesPeerPickerDialog() {
+    if (_isDropPeerPickerShowing) return;
+    Future<void>.microtask(() {
+      if (!mounted ||
+          _isDropPeerPickerShowing ||
+          _mesh.pendingDroppedFiles.isEmpty) {
+        return;
+      }
+      final phase = WidgetsBinding.instance.schedulerPhase;
+      if (phase == SchedulerPhase.persistentCallbacks ||
+          phase == SchedulerPhase.midFrameMicrotasks) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              !_isDropPeerPickerShowing &&
+              _mesh.pendingDroppedFiles.isNotEmpty) {
+            unawaited(_showDroppedFilesPeerPickerDialog());
+          }
+        });
+        WidgetsBinding.instance.scheduleFrame();
+      } else {
+        unawaited(_showDroppedFilesPeerPickerDialog());
+      }
+    });
+  }
+
+  Future<void> _showDroppedFilesPeerPickerDialog() async {
+    if (!mounted ||
+        _isDropPeerPickerShowing ||
+        _mesh.pendingDroppedFiles.isEmpty) {
+      return;
+    }
+    _isDropPeerPickerShowing = true;
+    final initialCandidates = _resolveOnlineOrAvailablePeersForDrop();
+    final checkedIds = <String>{
+      if (_selectedPeerId != null &&
+          initialCandidates.any((p) => p.deviceId == _selectedPeerId))
+        _selectedPeerId!
+      else if (initialCandidates.isNotEmpty)
+        initialCandidates.first.deviceId,
+    };
+
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (dialogCtx) {
+          return StatefulBuilder(
+            builder: (ctx, setDialogState) {
+              return ListenableBuilder(
+                listenable: _mesh,
+                builder: (ctx, _) {
+                  final files = _mesh.pendingDroppedFiles;
+                  final candidates = _resolveOnlineOrAvailablePeersForDrop();
+                  checkedIds.removeWhere(
+                    (id) => !candidates.any((p) => p.deviceId == id),
+                  );
+                  if (checkedIds.isEmpty && candidates.isNotEmpty) {
+                    checkedIds.add(candidates.first.deviceId);
+                  }
+                  final totalBytes = files.fold<int>(
+                    0,
+                    (sum, f) => sum + (f.size > 0 ? f.size : 0),
+                  );
+                  final filePreview =
+                      files.take(3).map((e) => e.name).join('、') +
+                      (files.length > 3 ? ' 等 ${files.length} 个文件' : '');
+
+                  return AlertDialog(
+                    key: const ValueKey('drop_multi_peer_picker_dialog'),
+                    backgroundColor: VideoPlatformTheme.bgElevated,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                      side: BorderSide(color: VideoPlatformTheme.borderStrong),
+                    ),
+                    titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
+                    contentPadding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+                    actionsPadding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
+                    title: Row(
+                      children: [
+                        Icon(
+                          Icons.devices_rounded,
+                          size: 22,
+                          color: VideoPlatformTheme.accent,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '选择接收设备',
+                            style: TextStyle(
+                              fontSize: 16.5,
+                              fontWeight: FontWeight.w800,
+                              color: VideoPlatformTheme.textPrimary,
+                            ),
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(
+                              0xFF22C55E,
+                            ).withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: const Color(
+                                0xFF22C55E,
+                              ).withValues(alpha: 0.55),
+                            ),
+                          ),
+                          child: Text(
+                            '${candidates.length} 台在线',
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF22C55E),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    content: SizedBox(
+                      width: 480,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 9,
+                            ),
+                            decoration: BoxDecoration(
+                              color: VideoPlatformTheme.accent.withValues(
+                                alpha: 0.10,
+                              ),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: VideoPlatformTheme.accent.withValues(
+                                  alpha: 0.4,
+                                ),
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.insert_drive_file_rounded,
+                                  size: 18,
+                                  color: VideoPlatformTheme.accent,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    files.isEmpty
+                                        ? '暂无待发送文件'
+                                        : '待发 ${files.length} 个文件（${_formatBytes(totalBytes)}）：$filePreview',
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: VideoPlatformTheme.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Row(
+                            children: [
+                              Text(
+                                '可点击单台设备右侧「发送」，或勾选多台同时群发：',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: VideoPlatformTheme.textSecondary,
+                                ),
+                              ),
+                              const Spacer(),
+                              if (candidates.length > 1)
+                                TextButton(
+                                  key: const ValueKey(
+                                    'drop_peer_picker_toggle_all_btn',
+                                  ),
+                                  style: TextButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 2,
+                                    ),
+                                  ),
+                                  onPressed: () {
+                                    setDialogState(() {
+                                      if (checkedIds.length ==
+                                          candidates.length) {
+                                        checkedIds
+                                          ..clear()
+                                          ..add(candidates.first.deviceId);
+                                      } else {
+                                        checkedIds.addAll(
+                                          candidates.map((p) => p.deviceId),
+                                        );
+                                      }
+                                    });
+                                  },
+                                  child: Text(
+                                    checkedIds.length == candidates.length
+                                        ? '仅选首台'
+                                        : '全选 (${candidates.length})',
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          if (candidates.isEmpty)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 20),
+                              child: Center(
+                                child: Text(
+                                  '正在搜索在线设备...',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    color: VideoPlatformTheme.textSecondary,
+                                  ),
+                                ),
+                              ),
+                            )
+                          else
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxHeight: 300),
+                              child: ListView.separated(
+                                shrinkWrap: true,
+                                itemCount: candidates.length,
+                                separatorBuilder:
+                                    (_, __) => const SizedBox(height: 8),
+                                itemBuilder: (_, idx) {
+                                  final p = candidates[idx];
+                                  final isChecked = checkedIds.contains(
+                                    p.deviceId,
+                                  );
+                                  return TvInkWell(
+                                    key: ValueKey(
+                                      'drop_peer_option_${p.deviceId}',
+                                    ),
+                                    borderRadius: BorderRadius.circular(11),
+                                    onTap: () {
+                                      setDialogState(() {
+                                        if (isChecked) {
+                                          checkedIds.remove(p.deviceId);
+                                        } else {
+                                          checkedIds.add(p.deviceId);
+                                        }
+                                      });
+                                    },
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 9,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color:
+                                            isChecked
+                                                ? VideoPlatformTheme.accent
+                                                    .withValues(alpha: 0.14)
+                                                : VideoPlatformTheme.bgCard,
+                                        borderRadius: BorderRadius.circular(11),
+                                        border: Border.all(
+                                          color:
+                                              isChecked
+                                                  ? VideoPlatformTheme.accent
+                                                  : VideoPlatformTheme
+                                                      .borderSubtle,
+                                          width: isChecked ? 1.5 : 1.0,
+                                        ),
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Checkbox(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            activeColor:
+                                                VideoPlatformTheme.accent,
+                                            value: isChecked,
+                                            onChanged: (val) {
+                                              setDialogState(() {
+                                                if (val == true) {
+                                                  checkedIds.add(p.deviceId);
+                                                } else {
+                                                  checkedIds.remove(p.deviceId);
+                                                }
+                                              });
+                                            },
+                                          ),
+                                          Icon(
+                                            _platformIcon(
+                                              p.platform,
+                                              isTv: p.isTv,
+                                            ),
+                                            size: 20,
+                                            color: VideoPlatformTheme.accent,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  p.deviceName,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    fontSize: 13.5,
+                                                    fontWeight: FontWeight.w700,
+                                                    color:
+                                                        VideoPlatformTheme
+                                                            .textPrimary,
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 2),
+                                                Text(
+                                                  '${p.isOnline ? "在线" : "已配对"} · ${p.connectionModeLabel} · ${p.formattedHost}',
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    fontSize: 11.5,
+                                                    color:
+                                                        VideoPlatformTheme
+                                                            .textSecondary,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          OutlinedButton.icon(
+                                            key: ValueKey(
+                                              'drop_send_single_${p.deviceId}',
+                                            ),
+                                            style: OutlinedButton.styleFrom(
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 10,
+                                                    vertical: 5,
+                                                  ),
+                                            ),
+                                            onPressed:
+                                                files.isEmpty
+                                                    ? null
+                                                    : () {
+                                                      Navigator.of(
+                                                        dialogCtx,
+                                                      ).pop();
+                                                      _sendStagedDroppedFilesToPeers([
+                                                        p,
+                                                      ]);
+                                                    },
+                                            icon: const Icon(
+                                              Icons.send_rounded,
+                                              size: 13,
+                                            ),
+                                            label: const Text(
+                                              '发送',
+                                              style: TextStyle(fontSize: 12),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () {
+                          _mesh.clearPendingDroppedFiles();
+                          Navigator.of(dialogCtx).pop();
+                        },
+                        child: Text(
+                          '取消发送',
+                          style: TextStyle(color: VideoPlatformTheme.danger),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => Navigator.of(dialogCtx).pop(),
+                        child: const Text('稍后选择'),
+                      ),
+                      FilledButton.icon(
+                        key: const ValueKey(
+                          'confirm_drop_send_selected_peers_btn',
+                        ),
+                        onPressed:
+                            (files.isEmpty || checkedIds.isEmpty)
+                                ? null
+                                : () {
+                                  final targets =
+                                      candidates
+                                          .where(
+                                            (p) =>
+                                                checkedIds.contains(p.deviceId),
+                                          )
+                                          .toList();
+                                  Navigator.of(dialogCtx).pop();
+                                  if (targets.isNotEmpty) {
+                                    _sendStagedDroppedFilesToPeers(targets);
+                                  }
+                                },
+                        icon: const Icon(Icons.send_rounded, size: 15),
+                        label: Text(
+                          checkedIds.length > 1
+                              ? '同时发送给 ${checkedIds.length} 台设备'
+                              : '发送给所选设备',
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              );
+            },
+          );
+        },
+      );
+    } finally {
+      _isDropPeerPickerShowing = false;
+    }
+  }
+
   void _sendStagedDroppedFilesToPeer(PeerDeviceNode peer) {
+    _sendStagedDroppedFilesToPeers([peer]);
+  }
+
+  void _sendStagedDroppedFilesToPeers(List<PeerDeviceNode> targets) {
+    if (targets.isEmpty) return;
     final files = _mesh.takePendingDroppedFiles();
     if (files.isEmpty) return;
-    if (_selectedPeerId != peer.deviceId) {
-      _selectedPeerId = peer.deviceId;
+    final validFiles =
+        files
+            .where(
+              (item) =>
+                  (item.localFilePath != null &&
+                      item.localFilePath!.isNotEmpty) ||
+                  (item.rawBytes != null && item.rawBytes!.isNotEmpty),
+            )
+            .toList();
+    if (validFiles.isEmpty) return;
+    if (_selectedPeerId != targets.first.deviceId) {
+      _selectedPeerId = targets.first.deviceId;
     }
-    int sentCount = 0;
-    for (final item in files) {
-      if ((item.localFilePath != null && item.localFilePath!.isNotEmpty) ||
-          (item.rawBytes != null && item.rawBytes!.isNotEmpty)) {
-        sentCount++;
+    for (final target in targets) {
+      for (final item in validFiles) {
         unawaited(
           _mesh.sendFileToPeer(
-            peer: peer,
+            peer: target,
             fileName: item.name,
             localFilePath: item.localFilePath,
             rawBytes: item.rawBytes,
@@ -456,7 +981,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         );
       }
     }
-    if (sentCount > 0 && mounted) {
+    if (mounted) {
       if (_transfersScrollController.hasClients) {
         _transfersScrollController.animateTo(
           0,
@@ -465,9 +990,13 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         );
       }
       final messenger = ScaffoldMessenger.maybeOf(context);
+      final targetSummary =
+          targets.length == 1
+              ? '「${targets.first.deviceName}」'
+              : '${targets.length} 台设备（${targets.map((e) => e.deviceName).join("、")}）';
       messenger?.showSnackBar(
         SnackBar(
-          content: Text('已向「${peer.deviceName}」开始发送 $sentCount 个拖拽文件'),
+          content: Text('已向$targetSummary开始发送 ${validFiles.length} 个拖拽文件'),
         ),
       );
       setState(() {});
@@ -1806,6 +2335,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
 
   @override
   Widget build(BuildContext context) {
+    widget.appState.registerTabBackHandler(10, _handleBackPress);
     if (_isDesktopFullscreen) {
       return _buildFullscreenDesktopOverlay();
     }
@@ -1823,19 +2353,41 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
       backgroundColor: VideoPlatformTheme.bgPrimary,
       body: Column(
         children: [
-          if (!hideTopBars) _buildTopIdentityBar(isWide: isWide),
-          if (!isWide && !hideTopBars) _buildMobilePeerHorizontalStrip(),
+          if (!hideTopBars)
+            TvFocusZone(
+              zoneKey: _topIdentityZoneKey,
+              child: _buildTopIdentityBar(isWide: isWide),
+            ),
+          if (!isWide && !hideTopBars)
+            TvFocusZone(
+              zoneKey: _peersZoneKey,
+              child: _buildMobilePeerHorizontalStrip(),
+            ),
           Expanded(
             child: Row(
               children: [
                 if (showDesktopSidebar)
-                  SizedBox(width: 280, child: _buildDesktopPeersSidebar()),
+                  SizedBox(
+                    width: 280,
+                    child: TvFocusZone(
+                      zoneKey: _peersZoneKey,
+                      child: _buildDesktopPeersSidebar(),
+                    ),
+                  ),
                 Expanded(
                   child: Column(
                     children: [
                       if (!isImmersiveRdp)
-                        _buildWorkspaceTabBar(isWide: isWide),
-                      Expanded(child: _buildActiveWorkspacePane()),
+                        TvFocusZone(
+                          zoneKey: _workspaceTabsZoneKey,
+                          child: _buildWorkspaceTabBar(isWide: isWide),
+                        ),
+                      Expanded(
+                        child: TvFocusZone(
+                          zoneKey: _workspaceBodyZoneKey,
+                          child: _buildActiveWorkspacePane(),
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -5853,7 +6405,19 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  if (peer != null)
+                  if (_resolveOnlineOrAvailablePeersForDrop().length > 1)
+                    FilledButton.icon(
+                      key: const ValueKey('open_drop_peer_picker_btn'),
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: _showDroppedFilesPeerPickerDialog,
+                      icon: const Icon(Icons.devices_rounded, size: 15),
+                      label: Text(
+                        '选择接收设备 (${_resolveOnlineOrAvailablePeersForDrop().length} 台在线)',
+                      ),
+                    )
+                  else if (peer != null)
                     FilledButton.icon(
                       key: const ValueKey('send_staged_dropped_files_btn'),
                       style: FilledButton.styleFrom(

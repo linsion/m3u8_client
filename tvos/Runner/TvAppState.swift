@@ -1111,16 +1111,12 @@ final class TvAppState: ObservableObject {
           Task { await loadFiles(path: fileListing.parent) }
           return
         }
-      case .proxy, .settings:
-        if lastPrimarySection != selectedSection {
-          selectedSection = lastPrimarySection
-          return
-        }
       default:
         break
       }
 
       // Step 6c: Already at the top of the page -> Move focus to the Top Navigation Bar (`继续按返回导航栏`)!
+      // Note: Proxy & Settings also step up to the Top Navigation Bar first, and return to `lastPrimarySection` on the next Back press (Step 7a).
       isTopNavBarFocused = true
       topBarFocusTrigger &+= 1
       return
@@ -10183,7 +10179,7 @@ final class TvAppState: ObservableObject {
         platform: (map["platform"] as? String) ?? "Unknown",
         host: host,
         port: port,
-        version: (map["version"] as? String) ?? "1.5.2",
+        version: (map["version"] as? String) ?? "1.5.3",
         activeRoute: (map["activeRoute"] as? String) ?? (map["activeTabName"] as? String) ?? "",
         nowPlaying: (map["nowPlaying"] as? String) ?? (map["nowPlayingTitle"] as? String) ?? "",
         isManual: existing?.isManual ?? false,
@@ -10297,7 +10293,7 @@ final class TvAppState: ObservableObject {
           platform: nodeMap["platform"] as? String ?? "Unknown",
           host: host,
           port: (nodeMap["port"] as? NSNumber)?.intValue ?? 18190,
-          version: nodeMap["version"] as? String ?? "1.5.2",
+          version: nodeMap["version"] as? String ?? "1.5.3",
           activeRoute: (nodeMap["activeRoute"] as? String) ?? (nodeMap["activeTabName"] as? String) ?? "",
           nowPlaying: (nodeMap["nowPlaying"] as? String) ?? (nodeMap["nowPlayingTitle"] as? String) ?? "",
           isManual: false,
@@ -11062,7 +11058,7 @@ final class TvAppState: ObservableObject {
       let clean = Self.normalizeSemanticVersion(raw)
       if !clean.isEmpty { return clean }
     }
-    return "1.5.2"
+    return "1.5.3"
   }
 
   static func normalizeSemanticVersion(_ raw: String) -> String {

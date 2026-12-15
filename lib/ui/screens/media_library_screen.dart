@@ -117,6 +117,16 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
     ];
   }
 
+  final GlobalKey _mountsBarZoneKey = GlobalKey(
+    debugLabel: 'MediaLib_MountsBarZone',
+  );
+  final GlobalKey _toolbarZoneKey = GlobalKey(
+    debugLabel: 'MediaLib_ToolbarZone',
+  );
+  final GlobalKey _filesBodyZoneKey = GlobalKey(
+    debugLabel: 'MediaLib_FilesBodyZone',
+  );
+
   @override
   void initState() {
     super.initState();
@@ -133,9 +143,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
     PeerMeshService.instance.removeListener(_onPeerMeshDirChanged);
     NativeUtilsChannelHub.removeListener(_handleNativeDropMethodCall);
     _searchController.dispose();
-    if (widget.appState.activeChildBackHandler == _handleBackPress) {
-      widget.appState.activeChildBackHandler = null;
-    }
+    widget.appState.unregisterTabBackHandler(3, _handleBackPress);
     super.dispose();
   }
 
@@ -445,7 +453,37 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
       _navigateUp();
       return true;
     }
+    if (widget.appState.tvMode) {
+      if (TvFocusZoneHelper.isFocusInside(_filesBodyZoneKey)) {
+        if (TvFocusZoneHelper.scrollToTopIfScrolled(
+          threshold: 100.0,
+          zoneKeyToFocusTop: _filesBodyZoneKey,
+        )) {
+          return true;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(_toolbarZoneKey)) {
+          return true;
+        }
+        if (TvFocusZoneHelper.stepFocusToZone(_mountsBarZoneKey)) {
+          return true;
+        }
+      }
+      if (TvFocusZoneHelper.isFocusInside(_toolbarZoneKey)) {
+        if (TvFocusZoneHelper.stepFocusToZone(_mountsBarZoneKey)) {
+          return true;
+        }
+      }
+    }
     return false;
+  }
+
+  static String _normalizeLocalDirPath(String raw) {
+    var clean = raw.trim();
+    while (clean.length > 1 &&
+        (clean.endsWith('/') || clean.endsWith('\\'))) {
+      clean = clean.substring(0, clean.length - 1);
+    }
+    return clean;
   }
 
   bool get _canNavigateUp {
@@ -456,8 +494,14 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
     }
     if (mount.kind == StorageSourceKind.localCache) {
       if (curPath.isEmpty) return false;
+      final curNorm = _normalizeLocalDirPath(curPath);
+      final rootNorm = _normalizeLocalDirPath(mount.rootPath);
+      if (rootNorm.isNotEmpty &&
+          (curNorm == rootNorm || !curNorm.startsWith('$rootNorm/'))) {
+        if (curNorm == rootNorm) return false;
+      }
       final dir = Directory(curPath);
-      return dir.parent.path != dir.path;
+      return dir.parent.path != dir.path && curNorm != rootNorm;
     }
     final root = _listing?.root ?? '/';
     return curPath.isNotEmpty && curPath != root && curPath != '/';
@@ -3628,6 +3672,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
   @override
   Widget build(BuildContext context) {
     final state = widget.appState;
+    state.registerTabBackHandler(3, _handleBackPress);
     state.activeChildBackHandler = _handleBackPress;
     final entries =
         _getFilteredAndSortedEntries(_listing?.entries ?? const <FileEntry>[]);
@@ -3638,14 +3683,19 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
         Column(
           children: [
             // 1. Multi-Storage Source Mounts Bar
-            _buildStorageMountsBar(),
+            TvFocusZone(
+              zoneKey: _mountsBarZoneKey,
+              child: _buildStorageMountsBar(),
+            ),
 
             // 2. Real-Time Upload & Download Progress Banner
             if (_transferTasks.isNotEmpty) _buildLiveTransferProgressBanner(),
 
             // 3. Breadcrumb Path & File Upload/Download Action Toolbar
-            Builder(
-              builder: (context) {
+            TvFocusZone(
+              zoneKey: _toolbarZoneKey,
+              child: Builder(
+                builder: (context) {
                 final isCompactToolbar =
                     MediaQuery.sizeOf(context).width < 720;
                 return Container(
@@ -4282,6 +4332,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
             );
           },
         ),
+        ),
 
             // 4. Folder Bookmarks Strip
             if (_bookmarkedRecords.isNotEmpty)
@@ -4435,7 +4486,10 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
 
             // 5. Main File & Folder Browser Body (Direct Click to Open/Play, No cluttered row buttons!)
             Expanded(
-              child: _buildMainFileBrowserBody(entries),
+              child: TvFocusZone(
+                zoneKey: _filesBodyZoneKey,
+                child: _buildMainFileBrowserBody(entries),
+              ),
             ),
 
             // 6. Persistent Cloud Hi-Fi Music Dock Bar (supports 115 / AList / WebDAV / Server / Local audio)

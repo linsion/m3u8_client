@@ -58,7 +58,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   bool _isMobileSidebarOpen = false;
   final TextEditingController _searchController = TextEditingController();
   String? _lastSniffedClipboardUrl;
-  DateTime? _lastBackHandledAt;
+  Timer? _backDedupTimer;
   bool _isExitDialogShowing = false;
   Offset? _tgNotifManualPosition;
   Offset? _peerNotifManualPosition;
@@ -295,11 +295,19 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   }
 
   Widget _buildGlobalFileDragOverlay() {
-    final peers = PeerMeshService.instance.peers;
-    final targetHint =
-        peers.isNotEmpty
-            ? '松开后立即跳转至「发送文件」窗口并向「${peers.first.deviceName}」等设备发送'
-            : '松开后立即跳转至「设备互联 · 发送文件」窗口准备传输';
+    final mesh = PeerMeshService.instance;
+    final onlinePeers = mesh.peers.where((p) => p.isOnline).toList();
+    final candidatePeers = onlinePeers.isNotEmpty ? onlinePeers : mesh.peers;
+    final String targetHint;
+    if (candidatePeers.length > 1) {
+      targetHint =
+          '检测到 ${candidatePeers.length} 台设备在线，松开鼠标后可选择接收设备';
+    } else if (candidatePeers.length == 1) {
+      targetHint =
+          '松开后立即跳转至「发送文件」窗口并向「${candidatePeers.first.deviceName}」发送';
+    } else {
+      targetHint = '松开后立即跳转至「设备互联 · 发送文件」窗口准备传输';
+    }
     return Positioned.fill(
       key: const ValueKey('global_file_drag_overlay'),
       child: IgnorePointer(
@@ -365,6 +373,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _backDedupTimer?.cancel();
     _startupUpdateCheckTimer?.cancel();
     NativeUtilsChannelHub.removeListener(_handleGlobalNativeDropCall);
     AppUpdateService.instance.removeListener(_onAppUpdateChanged);
@@ -737,23 +746,21 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       stayFocusNode.dispose();
       exitFocusNode.dispose();
       _isExitDialogShowing = false;
-      _lastBackHandledAt = DateTime.now();
+      _backDedupTimer?.cancel();
+      _backDedupTimer = Timer(const Duration(milliseconds: 160), () {});
     }
   }
 
   void _handleRootPop(AppState state, {bool fromEdgeSwipe = false}) {
     if (_isExitDialogShowing) return;
-    final now = DateTime.now();
-    if (_lastBackHandledAt != null &&
-        now.difference(_lastBackHandledAt!) <
-            const Duration(milliseconds: 320)) {
+    if (_backDedupTimer?.isActive == true) {
       return;
     }
-    _lastBackHandledAt = now;
+    _backDedupTimer = Timer(const Duration(milliseconds: 110), () {});
 
-    // Step 1: Let the active child screen handle its own sub-states first
-    // (e.g. exiting Live TV fullscreen, closing channel drawer, exiting Telegram chat/selection, stepping up folders/categories)
-    if (state.activeChildBackHandler?.call() == true) {
+    // Step 1: Let the active tab screen handle its own sub-states and intra-page TV focus zones first
+    // (e.g. exiting fullscreen/OSD/drawers, clearing search/filters, stepping up folders, or stepping focus up to parent zone)
+    if (state.invokeBackHandlerForTab(_selectedIndex)) {
       return;
     }
 
@@ -769,7 +776,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       return;
     }
 
-    // Step 4: Clear VOD search or Alist directory breadcrumbs if on VOD Home
+    // Step 4: Clear VOD search or Alist directory breadcrumbs fallback if on VOD Home
     if (_selectedIndex == 0 && state.searchKeyword.isNotEmpty) {
       _searchController.clear();
       state.clearSearch();
@@ -783,17 +790,27 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       return;
     }
 
-    // Step 4.5: If on Proxy (6) or Settings (8), pressing Back / Escape returns directly to the previous screen
-    if (_isUtilityTab(_selectedIndex)) {
+    final mqSize = MediaQuery.maybeSizeOf(context) ?? const Size(1024, 768);
+    final effectiveTv = _isEffectiveTv(state, mqSize);
+    final isPhone = _isPhoneViewport(state, mqSize);
+    final isDesktopOrTv = (!isPhone && mqSize.width >= 860) || effectiveTv;
+
+    // Step 4.2: Generic TV vertical scroll-to-top step before jumping focus out of content area to Main Nav Bar
+    if (effectiveTv && !fromEdgeSwipe && !_isFocusInsideSidebar()) {
+      if (TvFocusZoneHelper.scrollToTopIfScrolled(threshold: 120.0)) {
+        return;
+      }
+    }
+
+    // Step 4.5: On non-TV layouts, Proxy (6) or Settings (8) returns directly to the previous screen.
+    // On TV mode, Proxy and Settings are top Main Navigation Bar tabs, so pressing Back inside page content
+    // must step focus up to the Main Navigation Bar first (Step 5), and only return to the previous tab on the next Back press!
+    if (_isUtilityTab(_selectedIndex) && (!effectiveTv || fromEdgeSwipe)) {
       _navigateBackToPreviousTab();
       return;
     }
 
     // Step 5: On TV / Desktop layout, step focus back from Content Area -> Main Navigation Bar/Sidebar -> Previous Tab / Tab 0 Focus
-    final mqSize = MediaQuery.maybeSizeOf(context) ?? const Size(1024, 768);
-    final effectiveTv = _isEffectiveTv(state, mqSize);
-    final isPhone = _isPhoneViewport(state, mqSize);
-    final isDesktopOrTv = (!isPhone && mqSize.width >= 860) || effectiveTv;
     if (isDesktopOrTv && !fromEdgeSwipe) {
       if ((!effectiveTv && _isSidebarCollapsed) || !_isFocusInsideSidebar()) {
         _focusSidebarTab(_selectedIndex);
@@ -1644,7 +1661,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       onKeyEvent: (node, event) {
         if (event is KeyDownEvent &&
             event.logicalKey == LogicalKeyboardKey.arrowDown) {
-          if (state.activeChildDownFromHeaderHandler?.call() == true) {
+          if (state.invokeDownFromHeaderForTab(_selectedIndex)) {
             return KeyEventResult.handled;
           }
         }
@@ -3564,11 +3581,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         badgeCount: unreadCount,
         badgeColor: accentColor,
         onTap: () {
-          if (_selectedIndex == 5 && state.activeChildBackHandler != null) {
-            state.activeChildBackHandler!();
-          } else {
-            _selectTab(5);
+          if (_selectedIndex == 5 && state.invokeBackHandlerForTab(5)) {
+            return;
           }
+          _selectTab(5);
         },
       ),
       (

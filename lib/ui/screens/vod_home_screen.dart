@@ -31,6 +31,13 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
   final ScrollController _categoryScrollController = ScrollController();
   final TextEditingController _categoryFilterCtrl = TextEditingController();
   final PageController _heroPageController = PageController();
+  final GlobalKey _categoryBarZoneKey = GlobalKey(
+    debugLabel: 'VodHome_CategoryBarZone',
+  );
+  final GlobalKey _breadcrumbsZoneKey = GlobalKey(
+    debugLabel: 'VodHome_BreadcrumbsZone',
+  );
+  final GlobalKey _bodyZoneKey = GlobalKey(debugLabel: 'VodHome_BodyZone');
   bool _categoriesExpanded = false;
   String _categoryFilterQuery = '';
   String _selectedCategoryGroupTab = '全部';
@@ -89,9 +96,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
 
   @override
   void dispose() {
-    if (widget.appState.activeChildBackHandler == _handleBackPress) {
-      widget.appState.activeChildBackHandler = null;
-    }
+    widget.appState.unregisterTabBackHandler(0, _handleBackPress);
     widget.appState.removeListener(_onAppStateChanged);
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
@@ -106,16 +111,24 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
     final state = widget.appState;
     if (_categoriesExpanded) {
       setState(() => _categoriesExpanded = false);
+      if (state.tvMode) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            TvFocusZoneHelper.stepFocusToZone(_categoryBarZoneKey);
+          }
+        });
+      }
       return true;
     }
-    if (_scrollController.hasClients && _scrollController.offset > 160.0) {
+    if (_scrollController.hasClients && _scrollController.offset > 140.0) {
       _savedScrollOffsets[_viewCacheKey()] = 0.0;
-      _scrollController.animateTo(
-        0.0,
-        duration: const Duration(milliseconds: 280),
-        curve: Curves.easeOutCubic,
-      );
-      return true;
+      if (TvFocusZoneHelper.scrollToTopIfScrolled(
+        controller: _scrollController,
+        threshold: 140.0,
+        zoneKeyToFocusTop: _bodyZoneKey,
+      )) {
+        return true;
+      }
     }
     if (state.directoryBreadcrumbs.isNotEmpty) {
       state.navigateToDirectoryBreadcrumb(
@@ -123,12 +136,37 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
       );
       return true;
     }
+    // On TV mode, step focus up from Poster Grid / Hero Body -> Category / Search Bar first
+    // before resetting active sub-category or jumping to the Main Navigation Bar.
+    if (state.tvMode && TvFocusZoneHelper.isFocusInside(_bodyZoneKey)) {
+      if (state.directoryBreadcrumbs.isNotEmpty &&
+          TvFocusZoneHelper.stepFocusToZone(_breadcrumbsZoneKey)) {
+        return true;
+      }
+      if (TvFocusZoneHelper.stepFocusToZone(_categoryBarZoneKey)) {
+        return true;
+      }
+    }
     if (state.searchKeyword.isNotEmpty) {
       state.clearSearch();
+      if (state.tvMode) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            TvFocusZoneHelper.focusFirstInZone(_categoryBarZoneKey);
+          }
+        });
+      }
       return true;
     }
     if (state.selectedTypeId.isNotEmpty) {
       _selectCategoryAndSync(state, '', 0);
+      if (state.tvMode) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            TvFocusZoneHelper.focusFirstInZone(_categoryBarZoneKey);
+          }
+        });
+      }
       return true;
     }
     return false;
@@ -211,44 +249,64 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
     final src = item.source ?? widget.appState.selectedSource;
     if (src == null) return;
 
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => VodDetailPlayerScreen(
-          appState: widget.appState,
-          source: src,
-          vodId: item.vodId,
-          initialTitle: item.vodName,
-          initialPoster: item.vodPic,
-        ),
-      ),
-    );
+    final originFocus = FocusManager.instance.primaryFocus;
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute<void>(
+            builder: (_) => VodDetailPlayerScreen(
+              appState: widget.appState,
+              source: src,
+              vodId: item.vodId,
+              initialTitle: item.vodName,
+              initialPoster: item.vodPic,
+            ),
+          ),
+        )
+        .whenComplete(() {
+          if (!mounted) return;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            if (TvFocusZoneHelper.isNodeFocusable(originFocus)) {
+              originFocus!.requestFocus();
+            }
+          });
+        });
   }
 
   @override
   Widget build(BuildContext context) {
     final state = widget.appState;
+    state.registerTabBackHandler(0, _handleBackPress);
     state.activeChildBackHandler = _handleBackPress;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         // Top category filter bar or search status banner
-        if (state.searchKeyword.isNotEmpty)
-          _buildSearchStatusBar(state)
-        else
-          _buildCategoryFilterBar(state),
+        TvFocusZone(
+          zoneKey: _categoryBarZoneKey,
+          child: state.searchKeyword.isNotEmpty
+              ? _buildSearchStatusBar(state)
+              : _buildCategoryFilterBar(state),
+        ),
 
         // Alist directory breadcrumbs if inside a folder
         if (state.directoryBreadcrumbs.isNotEmpty &&
             state.searchKeyword.isEmpty)
-          _buildDirectoryBreadcrumbs(state),
+          TvFocusZone(
+            zoneKey: _breadcrumbsZoneKey,
+            child: _buildDirectoryBreadcrumbs(state),
+          ),
 
         // Main content area + Floating All-Categories Overlay Drawer
         Expanded(
           child: Stack(
             children: [
               Positioned.fill(
-                child: _buildBodyContent(state),
+                child: TvFocusZone(
+                  zoneKey: _bodyZoneKey,
+                  child: _buildBodyContent(state),
+                ),
               ),
               if (_categoriesExpanded && state.searchKeyword.isEmpty) ...[
                 Positioned.fill(

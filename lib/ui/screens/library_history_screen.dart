@@ -28,6 +28,15 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
   String _searchQuery = '';
   String _sourceFilterKey = '';
   final TextEditingController _searchCtrl = TextEditingController();
+  final GlobalKey _headerZoneKey = GlobalKey(
+    debugLabel: 'LibraryHistory_HeaderZone',
+  );
+  final GlobalKey _sourceFilterZoneKey = GlobalKey(
+    debugLabel: 'LibraryHistory_SourceFilterZone',
+  );
+  final GlobalKey _gridZoneKey = GlobalKey(
+    debugLabel: 'LibraryHistory_GridZone',
+  );
 
   bool _isBatchMode = false;
   final Set<String> _selectedKeys = {};
@@ -38,8 +47,58 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
 
   @override
   void dispose() {
+    widget.appState.unregisterTabBackHandler(4, _handleBackPress);
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  bool _handleBackPress() {
+    if (!mounted) return false;
+    if (_isBatchMode) {
+      setState(() {
+        _isBatchMode = false;
+        _selectedKeys.clear();
+      });
+      return true;
+    }
+    if (_searchQuery.trim().isNotEmpty) {
+      _searchCtrl.clear();
+      setState(() => _searchQuery = '');
+      return true;
+    }
+    if (widget.appState.tvMode && TvFocusZoneHelper.isFocusInside(_gridZoneKey)) {
+      if (TvFocusZoneHelper.scrollToTopIfScrolled(
+        threshold: 100.0,
+        zoneKeyToFocusTop: _gridZoneKey,
+      )) {
+        return true;
+      }
+      if (TvFocusZoneHelper.stepFocusToZone(_sourceFilterZoneKey)) {
+        return true;
+      }
+      if (TvFocusZoneHelper.stepFocusToZone(_headerZoneKey)) {
+        return true;
+      }
+    }
+    if (widget.appState.tvMode &&
+        TvFocusZoneHelper.isFocusInside(_sourceFilterZoneKey)) {
+      if (_sourceFilterKey.isNotEmpty) {
+        setState(() => _sourceFilterKey = '');
+        return true;
+      }
+      if (TvFocusZoneHelper.stepFocusToZone(_headerZoneKey)) {
+        return true;
+      }
+    }
+    if (_sourceFilterKey.isNotEmpty) {
+      setState(() => _sourceFilterKey = '');
+      return true;
+    }
+    if (_tabIndex != 0) {
+      setState(() => _tabIndex = 0);
+      return true;
+    }
+    return false;
   }
 
   String _itemKey(LibraryItem item) => '${item.source}|${item.vodId}';
@@ -65,20 +124,32 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
       return;
     }
 
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => VodDetailPlayerScreen(
-          appState: widget.appState,
-          source: src,
-          vodId: item.vodId,
-          initialTitle: item.title,
-          initialPoster: item.poster,
-          preferredLine: item.line.isNotEmpty ? item.line : null,
-          preferredEpisodeTitle: item.episode.isNotEmpty ? item.episode : null,
-          initialResumeSeconds: item.position,
-        ),
-      ),
-    );
+    final originFocus = FocusManager.instance.primaryFocus;
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute<void>(
+            builder: (_) => VodDetailPlayerScreen(
+              appState: widget.appState,
+              source: src,
+              vodId: item.vodId,
+              initialTitle: item.title,
+              initialPoster: item.poster,
+              preferredLine: item.line.isNotEmpty ? item.line : null,
+              preferredEpisodeTitle:
+                  item.episode.isNotEmpty ? item.episode : null,
+              initialResumeSeconds: item.position,
+            ),
+          ),
+        )
+        .whenComplete(() {
+          if (!mounted) return;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            if (TvFocusZoneHelper.isNodeFocusable(originFocus)) {
+              originFocus!.requestFocus();
+            }
+          });
+        });
   }
 
   Future<void> _checkFavoritesUpdates() async {
@@ -285,6 +356,7 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
 
   Widget _buildContent(BuildContext context) {
     final state = widget.appState;
+    state.registerTabBackHandler(4, _handleBackPress);
     final rawItems = _tabIndex == 0 ? state.history : state.favorites;
     final kind = _tabIndex == 0 ? 'history' : 'favorites';
 
@@ -312,8 +384,10 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
 
     return Column(
       children: [
-        Container(
-          height: 50,
+        TvFocusZone(
+          zoneKey: _headerZoneKey,
+          child: Container(
+            height: 50,
           width: double.infinity,
           padding: const EdgeInsets.symmetric(horizontal: 12),
           decoration: BoxDecoration(
@@ -620,6 +694,7 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
             ),
           ),
         ),
+        ),
         if (_tabIndex == 0 && !state.watchHistoryEnabled)
           Container(
             width: double.infinity,
@@ -657,29 +732,34 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
             ),
           ),
         if (sourceCounts.length > 1)
-          Container(
-            height: 38,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            decoration: BoxDecoration(
-              color: VideoPlatformTheme.bgElevated,
-              border: Border(
-                bottom: BorderSide(color: VideoPlatformTheme.borderSubtle),
+          TvFocusZone(
+            zoneKey: _sourceFilterZoneKey,
+            child: Container(
+              height: 38,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              decoration: BoxDecoration(
+                color: VideoPlatformTheme.bgElevated,
+                border: Border(
+                  bottom: BorderSide(color: VideoPlatformTheme.borderSubtle),
+                ),
               ),
-            ),
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              children: [
-                _buildSourceChip('', '全部站点 (${rawItems.length})'),
-                ...sourceCounts.entries.map((e) {
-                  final srcName =
-                      state.findSourceByLibraryKey(e.key)?.name ?? e.key;
-                  return _buildSourceChip(e.key, '$srcName (${e.value})');
-                }),
-              ],
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                children: [
+                  _buildSourceChip('', '全部站点 (${rawItems.length})'),
+                  ...sourceCounts.entries.map((e) {
+                    final srcName =
+                        state.findSourceByLibraryKey(e.key)?.name ?? e.key;
+                    return _buildSourceChip(e.key, '$srcName (${e.value})');
+                  }),
+                ],
+              ),
             ),
           ),
         Expanded(
-          child: items.isEmpty
+          child: TvFocusZone(
+            zoneKey: _gridZoneKey,
+            child: items.isEmpty
               ? Center(
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -716,6 +796,7 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
                     return _buildHistoryCard(item, kind);
                   },
                 ),
+          ),
         ),
       ],
     );

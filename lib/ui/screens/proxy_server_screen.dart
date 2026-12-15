@@ -106,6 +106,13 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
   // Top-level sub-navigation tab:
   // 0 = 订阅与代理节点, 1 = 分场景路由策略, 2 = 服务端代理监听 (/api/proxy)
   int _activeTab = 0;
+  final GlobalKey _masterHeaderZoneKey = GlobalKey(
+    debugLabel: 'Proxy_MasterHeaderZone',
+  );
+  final GlobalKey _subNavZoneKey = GlobalKey(
+    debugLabel: 'Proxy_SubNavZone',
+  );
+  final GlobalKey _bodyZoneKey = GlobalKey(debugLabel: 'Proxy_BodyZone');
 
   // Node filtering & sorting state
   final TextEditingController _nodeSearchCtrl = TextEditingController();
@@ -166,6 +173,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
 
   @override
   void dispose() {
+    widget.appState.unregisterTabBackHandler(6, _handleBackPress);
     _nodeSearchCtrl.dispose();
     _nameCtrl.dispose();
     _listenHostCtrl.dispose();
@@ -175,6 +183,52 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
     _certFileCtrl.dispose();
     _keyFileCtrl.dispose();
     super.dispose();
+  }
+
+  bool _handleBackPress() {
+    if (!mounted) return false;
+    if (_nodeSearchQuery.trim().isNotEmpty) {
+      _nodeSearchCtrl.clear();
+      setState(() => _nodeSearchQuery = '');
+      return true;
+    }
+    if (widget.appState.tvMode && TvFocusZoneHelper.isFocusInside(_bodyZoneKey)) {
+      if (TvFocusZoneHelper.scrollToTopIfScrolled(
+        threshold: 100.0,
+        zoneKeyToFocusTop: _bodyZoneKey,
+      )) {
+        return true;
+      }
+      if (_protocolFilter != 'all') {
+        setState(() => _protocolFilter = 'all');
+        return true;
+      }
+      if (TvFocusZoneHelper.stepFocusToZone(_subNavZoneKey)) {
+        return true;
+      }
+      if (TvFocusZoneHelper.stepFocusToZone(_masterHeaderZoneKey)) {
+        return true;
+      }
+    }
+    if (widget.appState.tvMode &&
+        TvFocusZoneHelper.isFocusInside(_subNavZoneKey)) {
+      if (_activeTab != 0) {
+        setState(() => _activeTab = 0);
+        return true;
+      }
+      if (TvFocusZoneHelper.stepFocusToZone(_masterHeaderZoneKey)) {
+        return true;
+      }
+    }
+    if (_protocolFilter != 'all') {
+      setState(() => _protocolFilter = 'all');
+      return true;
+    }
+    if (widget.appState.tvMode && _activeTab != 0) {
+      setState(() => _activeTab = 0);
+      return true;
+    }
+    return false;
   }
 
   // ---------------------------------------------------------------------------
@@ -518,15 +572,25 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
 
   @override
   Widget build(BuildContext context) {
+    widget.appState.registerTabBackHandler(6, _handleBackPress);
     return ListenableBuilder(
       listenable: _proxySvc,
       builder: (context, _) {
         return Column(
           children: [
-            _buildTopMasterControlHeader(),
-            _buildSubNavigationBar(),
+            TvFocusZone(
+              zoneKey: _masterHeaderZoneKey,
+              child: _buildTopMasterControlHeader(),
+            ),
+            TvFocusZone(
+              zoneKey: _subNavZoneKey,
+              child: _buildSubNavigationBar(),
+            ),
             Expanded(
-              child: _buildActiveTabBody(),
+              child: TvFocusZone(
+                zoneKey: _bodyZoneKey,
+                child: _buildActiveTabBody(),
+              ),
             ),
           ],
         );

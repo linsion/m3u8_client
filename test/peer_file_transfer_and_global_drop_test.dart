@@ -36,12 +36,28 @@ class _StubApiClient extends ApiClient {
     int page = 1,
     bool forceRefresh = false,
   }) async {
-    return const VodListResponse(
-      categories: [VodCategory(typeId: '1', typeName: '电影')],
-      items: [],
+    return VodListResponse(
+      categories: const [
+        VodCategory(typeId: '1', typeName: '电影'),
+        VodCategory(typeId: '2', typeName: '电视剧'),
+      ],
+      items: const [
+        VodItem(
+          vodId: 'm1',
+          vodName: '测试电影 1',
+          typeName: '电影',
+          vodRemarks: '4K HDR',
+        ),
+        VodItem(
+          vodId: 'm2',
+          vodName: '测试电影 2',
+          typeName: '电影',
+          vodRemarks: '1080P',
+        ),
+      ],
       page: 1,
       pageCount: 1,
-      total: 0,
+      total: 2,
     );
   }
 
@@ -482,6 +498,299 @@ void main() {
       expect(find.text('已完成'), findsOneWidget);
       // Verify '重新发送' button is rendered on completed upload too!
       expect(find.text('重新发送'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 25));
+    },
+  );
+
+  testWidgets(
+    'When multiple devices are online, dropping files opens device picker dialog instead of blindly auto-sending, supporting single-device and multi-device selection',
+    (tester) async {
+      const desktopViewport = Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = desktopViewport;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      SharedPreferences.setMockInitialValues({'m3u8_tv_mode_v1': false});
+
+      final appState = AppState(customApi: _StubApiClient());
+      await appState.proxyService.initialize();
+      await appState.setTvMode(false);
+      await appState.updateServerConfig(
+        const ServerConfig(
+          baseUrl: 'https://127.0.0.1:59999',
+          authMode: AuthMode.none,
+        ),
+      );
+      await appState.telegramNotifications.setSystemNotificationsEnabled(false);
+      await appState.telegramNotifications.setSoundEnabled(false);
+      await appState.telegramNotifications.setInAppNotificationsEnabled(false);
+      addTearDown(appState.dispose);
+
+      // Register 2 online devices!
+      PeerMeshService.instance.debugUpsertPeerForTest(
+        PeerDeviceNode(
+          deviceId: 'phone_peer_1',
+          deviceName: '流光手机 (Android)',
+          platform: 'android',
+          host: '127.0.0.1',
+          port: 59101,
+          lastSeenAt: DateTime.now(),
+          isLanReachable: true,
+        ),
+      );
+      PeerMeshService.instance.debugUpsertPeerForTest(
+        PeerDeviceNode(
+          deviceId: 'tv_peer_2',
+          deviceName: '客厅电视 (Android TV)',
+          platform: 'android',
+          host: '127.0.0.1',
+          port: 59102,
+          isTv: true,
+          lastSeenAt: DateTime.now(),
+          isLanReachable: true,
+        ),
+      );
+
+      await tester.pumpWidget(M3u8VideoClientApp(appState: appState));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tester.takeException(), isNull);
+
+      // 1. Drag over app -> overlay clearly hints multiple devices are online & selectable
+      await NativeUtilsChannelHub.dispatchTestMethodCall(
+        const MethodCall('onFileDragUpdated', {'active': true}),
+      );
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('global_file_drag_overlay')),
+        findsOneWidget,
+      );
+      expect(
+        find.text('检测到 2 台设备在线，松开鼠标后可选择接收设备'),
+        findsOneWidget,
+      );
+
+      // 2. Drop file -> jumps to Device File Transfer, does NOT auto-send yet, and pops up picker dialog!
+      final sampleBytes = Uint8List.fromList(utf8.encode('MULTI_PEER_PAYLOAD'));
+      await NativeUtilsChannelHub.dispatchTestMethodCall(
+        MethodCall('onFilesDropped', [
+          {
+            'name': 'demo_clip.mp4',
+            'size': sampleBytes.length,
+            'bytes': sampleBytes,
+          },
+        ]),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(
+        find.byKey(const ValueKey('drop_multi_peer_picker_dialog')),
+        findsOneWidget,
+      );
+      expect(
+        PeerMeshService.instance.transfers,
+        isEmpty,
+        reason: 'Must wait for user device choice when 2+ devices are online',
+      );
+      expect(PeerMeshService.instance.pendingDroppedFiles, hasLength(1));
+      expect(
+        find.byKey(const ValueKey('drop_peer_option_phone_peer_1')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('drop_peer_option_tv_peer_2')),
+        findsOneWidget,
+      );
+
+      // 3. Click '发送' specifically on the 2nd device ('客厅电视 (Android TV)')
+      await tester.tap(
+        find.byKey(const ValueKey('drop_send_single_tv_peer_2')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+
+      expect(
+        find.byKey(const ValueKey('drop_multi_peer_picker_dialog')),
+        findsNothing,
+      );
+      expect(PeerMeshService.instance.transfers, hasLength(1));
+      expect(
+        PeerMeshService.instance.transfers.first.peerId,
+        'tv_peer_2',
+      );
+      expect(
+        PeerMeshService.instance.transfers.first.peerName,
+        '客厅电视 (Android TV)',
+      );
+
+      // 4. Drop another file, select ALL 2 devices, and confirm simultaneous multi-device send!
+      await NativeUtilsChannelHub.dispatchTestMethodCall(
+        MethodCall('onFilesDropped', [
+          {
+            'name': 'broadcast_apk.apk',
+            'size': sampleBytes.length,
+            'bytes': sampleBytes,
+          },
+        ]),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(
+        find.byKey(const ValueKey('drop_multi_peer_picker_dialog')),
+        findsOneWidget,
+      );
+
+      await tester.tap(
+        find.byKey(const ValueKey('drop_peer_picker_toggle_all_btn')),
+      );
+      await tester.pump();
+      expect(find.text('同时发送给 2 台设备'), findsOneWidget);
+
+      await tester.tap(
+        find.byKey(const ValueKey('confirm_drop_send_selected_peers_btn')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+
+      final broadcastTasks =
+          PeerMeshService.instance.transfers
+              .where((t) => t.fileName == 'broadcast_apk.apk')
+              .toList();
+      expect(broadcastTasks, hasLength(2));
+      expect(
+        broadcastTasks.map((t) => t.peerId).toSet(),
+        equals({'phone_peer_1', 'tv_peer_2'}),
+      );
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 25));
+    },
+  );
+
+  testWidgets(
+    'TV remote Back button navigates level-by-level (content -> category/top -> main nav bar -> previous tab / exit dialog) instead of jumping straight to main nav bar',
+    (tester) async {
+      const tvViewport = Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = tvViewport;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      SharedPreferences.setMockInitialValues({'m3u8_tv_mode_v1': true});
+
+      final appState = AppState(customApi: _StubApiClient());
+      await appState.proxyService.initialize();
+      await appState.setTvMode(true);
+      await appState.updateServerConfig(
+        const ServerConfig(
+          baseUrl: 'https://127.0.0.1:59999',
+          authMode: AuthMode.none,
+        ),
+      );
+      await appState.telegramNotifications.setSystemNotificationsEnabled(false);
+      await appState.telegramNotifications.setSoundEnabled(false);
+      await appState.telegramNotifications.setInAppNotificationsEnabled(false);
+      addTearDown(appState.dispose);
+
+      await tester.pumpWidget(M3u8VideoClientApp(appState: appState));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(tester.takeException(), isNull);
+
+      bool isMainNavFocused() {
+        final label = FocusManager.instance.primaryFocus?.debugLabel ?? '';
+        return label.startsWith('SidebarTab_');
+      }
+
+      // 1. Select sub-category '电影' (typeId == '1') and move focus down into a poster card ('测试电影 1')
+      await tester.tap(find.text('电影').first);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(appState.selectedTypeId, '1');
+
+      final posterFocusNode = Focus.of(
+        tester.element(find.text('测试电影 1').first),
+      );
+      posterFocusNode.requestFocus();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(posterFocusNode.hasPrimaryFocus, isTrue);
+      expect(isMainNavFocused(), isFalse);
+
+      // Press Back #1 from Poster Grid -> must step focus UP to Category Filter Bar FIRST
+      // (NOT jump to Main Navigation Bar, and NOT wipe selectedTypeId '1' yet!)
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(
+        isMainNavFocused(),
+        isFalse,
+        reason: 'Back #1 from Poster Grid must step to Category Bar, not Main Nav Bar',
+      );
+      expect(
+        appState.selectedTypeId,
+        '1',
+        reason: 'Back #1 steps focus to Category Bar before resetting sub-category',
+      );
+
+      // Press Back #2 from Category Filter Bar (while on '电影') -> resets sub-category to '首页推荐' (''), still not Main Nav Bar!
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(appState.selectedTypeId, isEmpty);
+      expect(
+        isMainNavFocused(),
+        isFalse,
+        reason: 'Back #2 resets sub-category to Home Recommendation while staying in Category Bar',
+      );
+
+      // Press Back #3 from Category Filter Bar (at root '首页推荐') -> NOW steps up to TV Main Navigation Bar!
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'SidebarTab_0',
+        reason: 'Back #3 from root Category Bar must step up to Main Navigation Bar Tab 0',
+      );
+
+      // 2. Switch to Settings Tab (Tab 8), scroll down into lower settings cards, and test 3-step Back!
+      appState.selectTab(8);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('客户端连接与认证'), findsOneWidget);
+
+      final settingsScroll = tester.widget<SingleChildScrollView>(
+        find.ancestor(
+          of: find.text('客户端连接与认证'),
+          matching: find.byType(SingleChildScrollView),
+        ),
+      );
+      settingsScroll.controller!.jumpTo(420);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(settingsScroll.controller!.offset, greaterThan(200));
+
+      // Back #1 inside scrolled Settings -> scrolls back to 0 and focuses top of Settings (still on Settings, NOT Main Nav Bar!)
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(settingsScroll.controller!.offset, 0.0);
+      expect(isMainNavFocused(), isFalse);
+      expect(find.text('客户端连接与认证'), findsOneWidget);
+
+      // Back #2 at top of Settings -> steps focus up to TV Main Navigation Bar ('SidebarTab_8'), still on Settings!
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'SidebarTab_8',
+        reason: 'Back #2 from top of Settings on TV must focus Settings pill on Main Nav Bar first',
+      );
+      expect(find.text('客户端连接与认证'), findsOneWidget);
+
+      // Back #3 from TV Main Navigation Bar ('SidebarTab_8') -> returns to previous tab (Tab 0 '媒体库')!
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('客户端连接与认证'), findsNothing);
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'SidebarTab_0',
+      );
+
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 25));
     },

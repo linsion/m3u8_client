@@ -283,6 +283,57 @@ class AppState extends ChangeNotifier {
   ValueChanged<int>? onNavigateToTab;
   bool Function()? activeChildBackHandler;
   bool Function()? activeChildDownFromHeaderHandler;
+  final Map<int, bool Function()> _tabBackHandlers = <int, bool Function()>{};
+  final Map<int, bool Function()> _tabDownFromHeaderHandlers =
+      <int, bool Function()>{};
+
+  void registerTabBackHandler(int tabIndex, bool Function() handler) {
+    _tabBackHandlers[tabIndex] = handler;
+  }
+
+  void unregisterTabBackHandler(int tabIndex, [bool Function()? handler]) {
+    if (handler == null || _tabBackHandlers[tabIndex] == handler) {
+      _tabBackHandlers.remove(tabIndex);
+    }
+    if (handler != null && activeChildBackHandler == handler) {
+      activeChildBackHandler = null;
+    }
+  }
+
+  bool invokeBackHandlerForTab(int tabIndex) {
+    final perTab = _tabBackHandlers[tabIndex];
+    if (perTab != null) {
+      return perTab() == true;
+    }
+    return activeChildBackHandler?.call() == true;
+  }
+
+  void registerTabDownFromHeaderHandler(
+    int tabIndex,
+    bool Function() handler,
+  ) {
+    _tabDownFromHeaderHandlers[tabIndex] = handler;
+  }
+
+  void unregisterTabDownFromHeaderHandler(
+    int tabIndex, [
+    bool Function()? handler,
+  ]) {
+    if (handler == null || _tabDownFromHeaderHandlers[tabIndex] == handler) {
+      _tabDownFromHeaderHandlers.remove(tabIndex);
+    }
+    if (handler != null && activeChildDownFromHeaderHandler == handler) {
+      activeChildDownFromHeaderHandler = null;
+    }
+  }
+
+  bool invokeDownFromHeaderForTab(int tabIndex) {
+    final perTab = _tabDownFromHeaderHandlers[tabIndex];
+    if (perTab != null) {
+      return perTab() == true;
+    }
+    return activeChildDownFromHeaderHandler?.call() == true;
+  }
 
   void selectTab(int index) {
     onNavigateToTab?.call(index);

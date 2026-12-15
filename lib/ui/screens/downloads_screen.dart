@@ -35,6 +35,10 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
   String _taskSearchQuery = '';
   String _taskSortMode = 'default'; // default, progress_desc, speed_desc, name_asc
   final TextEditingController _taskSearchCtrl = TextEditingController();
+  final GlobalKey _headerZoneKey = GlobalKey(
+    debugLabel: 'Downloads_HeaderZone',
+  );
+  final GlobalKey _listZoneKey = GlobalKey(debugLabel: 'Downloads_ListZone');
   final Map<String, String> _localOfflinePathByTaskId = {};
   final Map<String, double> _localSaveProgressByTaskId = {};
   String? _sniffedClipboardUrl;
@@ -52,8 +56,34 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
 
   @override
   void dispose() {
+    widget.appState.unregisterTabBackHandler(2, _handleBackPress);
     _taskSearchCtrl.dispose();
     super.dispose();
+  }
+
+  bool _handleBackPress() {
+    if (!mounted) return false;
+    if (_taskSearchQuery.trim().isNotEmpty) {
+      _taskSearchCtrl.clear();
+      setState(() => _taskSearchQuery = '');
+      return true;
+    }
+    if (widget.appState.tvMode && TvFocusZoneHelper.isFocusInside(_listZoneKey)) {
+      if (TvFocusZoneHelper.scrollToTopIfScrolled(
+        threshold: 100.0,
+        zoneKeyToFocusTop: _listZoneKey,
+      )) {
+        return true;
+      }
+      if (TvFocusZoneHelper.stepFocusToZone(_headerZoneKey)) {
+        return true;
+      }
+    }
+    if (_statusFilter != 'all') {
+      setState(() => _statusFilter = 'all');
+      return true;
+    }
+    return false;
   }
 
   Future<void> _checkClipboardForVideoLink() async {
@@ -1012,6 +1042,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
   @override
   Widget build(BuildContext context) {
     final state = widget.appState;
+    state.registerTabBackHandler(2, _handleBackPress);
     final allTasks = state.tasks;
     final filtered = _filterTasks(allTasks);
 
@@ -1028,8 +1059,10 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     return Column(
       children: [
         // 1. Dashboard Summary Header + Action Bar
-        Container(
-          padding: EdgeInsets.fromLTRB(
+        TvFocusZone(
+          zoneKey: _headerZoneKey,
+          child: Container(
+            padding: EdgeInsets.fromLTRB(
             isCompact ? 12 : 18,
             isShortHeight ? 6 : 12,
             isCompact ? 12 : 18,
@@ -1315,6 +1348,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
             ],
           ),
         ),
+        ),
 
         // 2. Smart Clipboard Sniffer Banner
         if (_sniffedClipboardUrl != null)
@@ -1482,17 +1516,20 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
 
         // 3. Task Cards List or Empty State
         Expanded(
-          child: filtered.isEmpty
-              ? _buildEmptyState(allTasks.isEmpty)
-              : ListView.separated(
-                  padding: const EdgeInsets.all(16),
-                  itemCount: filtered.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 10),
-                  itemBuilder: (context, index) {
-                    final task = filtered[index];
-                    return _buildTaskCard(task);
-                  },
-                ),
+          child: TvFocusZone(
+            zoneKey: _listZoneKey,
+            child: filtered.isEmpty
+                ? _buildEmptyState(allTasks.isEmpty)
+                : ListView.separated(
+                    padding: const EdgeInsets.all(16),
+                    itemCount: filtered.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 10),
+                    itemBuilder: (context, index) {
+                      final task = filtered[index];
+                      return _buildTaskCard(task);
+                    },
+                  ),
+          ),
         ),
       ],
     );

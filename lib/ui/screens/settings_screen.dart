@@ -67,6 +67,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _obscureAiKey = true;
 
   final ScrollController _settingsScrollController = ScrollController();
+  final GlobalKey _topThemeZoneKey = GlobalKey(
+    debugLabel: 'Settings_TopThemeZone',
+  );
+  final GlobalKey _lowerSectionsZoneKey = GlobalKey(
+    debugLabel: 'Settings_LowerSectionsZone',
+  );
   final Map<String, FocusNode> _themeCardFocusNodes = {
     for (final p in VideoPlatformTheme.presets)
       p.id: FocusNode(debugLabel: 'ThemeCard_${p.id}'),
@@ -84,6 +90,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _aiApiKeyCtrl = TextEditingController(text: widget.appState.aiApiKey);
     _aiBaseUrlCtrl = TextEditingController(text: widget.appState.aiBaseUrl);
     _aiModelCtrl = TextEditingController(text: widget.appState.aiModel);
+    widget.appState.registerTabDownFromHeaderHandler(8, _focusActiveThemeCard);
     widget.appState.activeChildDownFromHeaderHandler = _focusActiveThemeCard;
     final updater = widget.updateService ?? AppUpdateService.instance;
     updater.proxyService = widget.appState.proxyService;
@@ -95,11 +102,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _focusActiveThemeCard() {
     if (!mounted) return false;
     if (_settingsScrollController.hasClients) {
-      _settingsScrollController.animateTo(
-        0,
-        duration: const Duration(milliseconds: 160),
-        curve: Curves.easeOutCubic,
-      );
+      if (widget.appState.tvMode) {
+        _settingsScrollController.jumpTo(0);
+      } else {
+        _settingsScrollController.animateTo(
+          0,
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+        );
+      }
     }
     final activeId = widget.appState.themeId;
     final targetNode =
@@ -108,12 +119,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return true;
   }
 
+  bool _scrollToTopAndFocusSettingsHeader() {
+    if (!mounted) return false;
+    if (_settingsScrollController.hasClients) {
+      if (widget.appState.tvMode) {
+        _settingsScrollController.jumpTo(0);
+      } else {
+        _settingsScrollController.animateTo(
+          0,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    }
+    if (widget.appState.tvMode) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          TvFocusZoneHelper.focusFirstInZone(_topThemeZoneKey);
+        }
+      });
+    }
+    return true;
+  }
+
+  bool _handleBackPress() {
+    if (!mounted) return false;
+    if (widget.appState.tvMode &&
+        TvFocusZoneHelper.isFocusInside(_lowerSectionsZoneKey)) {
+      return _scrollToTopAndFocusSettingsHeader();
+    }
+    if (_settingsScrollController.hasClients &&
+        _settingsScrollController.offset > 60.0) {
+      return _scrollToTopAndFocusSettingsHeader();
+    }
+    return false;
+  }
+
   @override
   void dispose() {
-    if (widget.appState.activeChildDownFromHeaderHandler ==
-        _focusActiveThemeCard) {
-      widget.appState.activeChildDownFromHeaderHandler = null;
-    }
+    widget.appState.unregisterTabBackHandler(8, _handleBackPress);
+    widget.appState.unregisterTabDownFromHeaderHandler(
+      8,
+      _focusActiveThemeCard,
+    );
     for (final node in _themeCardFocusNodes.values) {
       node.dispose();
     }
@@ -448,6 +496,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    widget.appState.registerTabBackHandler(8, _handleBackPress);
     return ListenableBuilder(
       listenable: widget.appState,
       builder: (context, _) {
@@ -468,6 +517,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  TvFocusZone(
+                    zoneKey: _topThemeZoneKey,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                   // Version & Runtime Info Banner
                   Builder(
                     builder: (context) {
@@ -708,8 +762,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       },
                     ),
                   ),
+                      ],
+                    ),
+                  ),
                   const SizedBox(height: 16),
 
+                  TvFocusZone(
+                    zoneKey: _lowerSectionsZoneKey,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
               // 1. Client Connection Settings
               _buildSectionCard(
                 title: '客户端连接与认证',
@@ -1555,6 +1617,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ],
                 ),
               ),
+                      ],
+                    ),
+                  ),
             ],
           ),
         ),
