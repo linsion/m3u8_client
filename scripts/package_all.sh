@@ -107,14 +107,48 @@ fi
 
 # 3. Android & Android TV Release (.apk Universal + Split ABI + .aab)
 echo "▶ [3/5] 正在打包 Android 手机 / 平板 / Android TV 通用版 (Release APK & AAB)..."
+APKSIGNER_BIN="$(find "${ANDROID_HOME:-$HOME/Library/Android/sdk}/build-tools" /opt/homebrew/share/android-commandlinetools/build-tools -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+ZIPALIGN_BIN="$(find "${ANDROID_HOME:-$HOME/Library/Android/sdk}/build-tools" /opt/homebrew/share/android-commandlinetools/build-tools -name zipalign 2>/dev/null | sort -V | tail -n 1 || true)"
+
+resign_and_verify_apk() {
+  local apk_file="$1"
+  if [[ ! -f "$apk_file" ]]; then
+    return 0
+  fi
+  if [[ -n "$ZIPALIGN_BIN" && -n "$APKSIGNER_BIN" ]]; then
+    local aligned_tmp="${apk_file}.aligned.tmp"
+    rm -f "$aligned_tmp"
+    if "$ZIPALIGN_BIN" -p -f 4 "$apk_file" "$aligned_tmp"; then
+      mv -f "$aligned_tmp" "$apk_file"
+    else
+      rm -f "$aligned_tmp"
+    fi
+    "$APKSIGNER_BIN" sign \
+      --min-sdk-version 21 \
+      --ks "$ROOT_DIR/android/app/release-keystore.jks" \
+      --ks-key-alias "${KEY_ALIAS:-liuguang_release}" \
+      --ks-pass "pass:${KEYSTORE_PASSWORD:-liuguang2026}" \
+      --key-pass "pass:${KEY_PASSWORD:-liuguang2026}" \
+      --v1-signing-enabled true \
+      --v2-signing-enabled true \
+      --v3-signing-enabled true \
+      "$apk_file"
+    rm -f "${apk_file}.idsig"
+  fi
+  if [[ -n "$APKSIGNER_BIN" ]]; then
+    "$APKSIGNER_BIN" verify --min-sdk-version 21 --verbose "$apk_file" >/dev/null
+  fi
+}
+
 flutter build apk --release
 if [[ -f "build/app/outputs/flutter-apk/app-release.apk" ]]; then
   cp "build/app/outputs/flutter-apk/app-release.apk" \
      "${DIST_DIR}/${APP_SLUG}-Android-Universal-v${VERSION}.apk"
-  cp "build/app/outputs/flutter-apk/app-release.apk" \
+  resign_and_verify_apk "${DIST_DIR}/${APP_SLUG}-Android-Universal-v${VERSION}.apk"
+  cp "${DIST_DIR}/${APP_SLUG}-Android-Universal-v${VERSION}.apk" \
      "${DIST_DIR}/${APP_SLUG}-AndroidTV-Universal-v${VERSION}.apk"
-  echo "  ✓ Android Universal APK: ${DIST_DIR}/${APP_SLUG}-Android-Universal-v${VERSION}.apk"
-  echo "  ✓ Android TV Universal APK: ${DIST_DIR}/${APP_SLUG}-AndroidTV-Universal-v${VERSION}.apk"
+  echo "  ✓ Android Universal APK (v1+v2+v3 verified): ${DIST_DIR}/${APP_SLUG}-Android-Universal-v${VERSION}.apk"
+  echo "  ✓ Android TV Universal APK (v1+v2+v3 verified): ${DIST_DIR}/${APP_SLUG}-AndroidTV-Universal-v${VERSION}.apk"
 fi
 
 (cd android && ./gradlew --stop >/dev/null 2>&1 || true)
@@ -123,7 +157,8 @@ for abi in arm64-v8a armeabi-v7a x86_64; do
   ABI_APK="build/app/outputs/flutter-apk/app-${abi}-release.apk"
   if [[ -f "$ABI_APK" ]]; then
     cp "$ABI_APK" "${DIST_DIR}/${APP_SLUG}-Android-${abi}-v${VERSION}.apk"
-    echo "  ✓ Android ${abi} APK: ${DIST_DIR}/${APP_SLUG}-Android-${abi}-v${VERSION}.apk"
+    resign_and_verify_apk "${DIST_DIR}/${APP_SLUG}-Android-${abi}-v${VERSION}.apk"
+    echo "  ✓ Android ${abi} APK (v1+v2+v3 verified): ${DIST_DIR}/${APP_SLUG}-Android-${abi}-v${VERSION}.apk"
   fi
 done
 

@@ -346,18 +346,27 @@ class AppState extends ChangeNotifier {
     AppHttpOverrides.installFor(() => api);
     telegramNotifications = TelegramNotificationService(
       apiProvider: () => api,
-      isReadingPeer: (accountId, peer) =>
-          _isAppForeground &&
-          _isTelegramViewActive &&
-          _activeReadingAtBottom &&
-          _activeReadingTelegramAccountId == accountId &&
-          _activeReadingTelegramPeer == peer,
+      isReadingPeer: (accountId, peer) {
+        if (!_isAppForeground ||
+            !_isTelegramViewActive ||
+            !_activeReadingAtBottom) {
+          return false;
+        }
+        final readingAcc = _activeReadingTelegramAccountId.trim().isEmpty
+            ? 'default'
+            : _activeReadingTelegramAccountId.trim();
+        final targetAcc =
+            accountId.trim().isEmpty ? 'default' : accountId.trim();
+        return readingAcc == targetAcc &&
+            TelegramChat.normalizePeerIdentifier(_activeReadingTelegramPeer) ==
+                TelegramChat.normalizePeerIdentifier(peer);
+      },
       resolveChatTitle: (accountId, peer) =>
           resolveTelegramChatTitle(accountId, peer),
       onOpenNotification: (accountId, peer, messageId) {
         _pendingTelegramJumpTarget = (
           accountId: accountId,
-          peer: peer,
+          peer: TelegramChat.normalizePeerIdentifier(peer),
           messageId: messageId,
         );
         onNavigateToTelegramTab?.call();
@@ -398,10 +407,20 @@ class AppState extends ChangeNotifier {
 
   /// Reverse-resolves a known `user:xxx` peer identifier from a display [title],
   /// enabling click-to-private-chat on group members whose peer was learned earlier.
+  /// Never returns a `user:` peer when [title] matches a known `channel:` or `chat:`.
   String resolveTelegramUserPeerByTitle(String accountId, String title) {
     final clean = title.trim();
     if (clean.isEmpty || TelegramChat.isRawPeerIdentifier(clean)) return '';
     final acc = accountId.trim().isNotEmpty ? accountId.trim() : 'default';
+    for (final entry in _knownTelegramChatTitles.entries) {
+      if ((entry.key.startsWith('$acc|channel:') ||
+              entry.key.startsWith('$acc|chat:') ||
+              entry.key.startsWith('*|channel:') ||
+              entry.key.startsWith('*|chat:')) &&
+          entry.value == clean) {
+        return '';
+      }
+    }
     final prefix = '$acc|user:';
     for (final entry in _knownTelegramChatTitles.entries) {
       if (entry.key.startsWith(prefix) && entry.value == clean) {
@@ -429,6 +448,22 @@ class AppState extends ChangeNotifier {
       return;
     }
     final acc = accountId.trim().isNotEmpty ? accountId.trim() : 'default';
+    if (normPeer.startsWith('channel:') || normPeer.startsWith('chat:')) {
+      final numId = TelegramChat.extractNumericPeerId(normPeer);
+      if (numId.isNotEmpty) {
+        _knownTelegramChatTitles.remove('$acc|user:$numId');
+        _knownTelegramChatTitles.remove('*|user:$numId');
+      }
+    } else if (normPeer.startsWith('user:')) {
+      final numId = TelegramChat.extractNumericPeerId(normPeer);
+      if (numId.isNotEmpty &&
+          (_knownTelegramChatTitles.containsKey('$acc|channel:$numId') ||
+              _knownTelegramChatTitles.containsKey('*|channel:$numId') ||
+              _knownTelegramChatTitles.containsKey('$acc|chat:$numId') ||
+              _knownTelegramChatTitles.containsKey('*|chat:$numId'))) {
+        return;
+      }
+    }
     final prevExact = _knownTelegramChatTitles['$acc|$normPeer'];
     final prevGlobal = _knownTelegramChatTitles['*|$normPeer'];
     if (prevExact == clean && prevGlobal == clean) return;

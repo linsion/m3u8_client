@@ -409,6 +409,7 @@ final class TvAppState: ObservableObject {
   @Published var telegramReplyingTo: TvTelegramMessage? = nil
   @Published var telegramDrafts: [String: String] = [:]
   @Published var telegramMutedPeers: Set<String> = []
+  @Published var telegramUnmutedPeers: Set<String> = []
   var knownPeerSharpAvatars: [String: (photoId: String, dcId: Int, hdUrl: String)] = [:]
   var knownTitleHdAvatarUrls: [String: String] = [:]
   var knownPeerPreviewAvatars: [String: String] = [:]
@@ -606,6 +607,9 @@ final class TvAppState: ObservableObject {
     self.localProgress = (UserDefaults.standard.dictionary(forKey: "tv_watch_progress") as? [String: Double]) ?? [:]
     if let mutedArr = UserDefaults.standard.stringArray(forKey: "tv_tg_muted_peers") {
       self.telegramMutedPeers = Set(mutedArr)
+    }
+    if let unmutedArr = UserDefaults.standard.stringArray(forKey: "tv_tg_unmuted_peers") {
+      self.telegramUnmutedPeers = Set(unmutedArr)
     }
     if let savedTitles = UserDefaults.standard.dictionary(forKey: "tv_tg_known_chat_titles_v1") as? [String: String] {
       self.knownTelegramChatTitles = savedTitles
@@ -2359,19 +2363,27 @@ final class TvAppState: ObservableObject {
   }
 
   func isPeerMuted(_ chat: TvTelegramChat) -> Bool {
-    chat.muted || telegramMutedPeers.contains("\(activeTelegramAccountId)|\(chat.peer)")
+    let key = "\(activeTelegramAccountId)|\(chat.effectivePeer)"
+    if telegramUnmutedPeers.contains(key) {
+      return false
+    }
+    return chat.muted || telegramMutedPeers.contains(key)
   }
 
   func togglePeerMute(_ chat: TvTelegramChat) {
-    let key = "\(activeTelegramAccountId)|\(chat.peer)"
-    if telegramMutedPeers.contains(key) {
+    let key = "\(activeTelegramAccountId)|\(chat.effectivePeer)"
+    let currentlyMuted = isPeerMuted(chat)
+    if currentlyMuted {
       telegramMutedPeers.remove(key)
-      showToast("已恢复「\(chat.title)」的新消息通知")
+      telegramUnmutedPeers.insert(key)
+      showToast("已开启「\(chat.title)」的新消息通知")
     } else {
+      telegramUnmutedPeers.remove(key)
       telegramMutedPeers.insert(key)
       showToast("已将「\(chat.title)」设为免打扰")
     }
     defaults.set(Array(telegramMutedPeers), forKey: "tv_tg_muted_peers")
+    defaults.set(Array(telegramUnmutedPeers), forKey: "tv_tg_unmuted_peers")
   }
 
   func draftKey(for chat: TvTelegramChat) -> String {
@@ -3336,14 +3348,15 @@ final class TvAppState: ObservableObject {
     let action = chat.conversationActionType
     let label = chat.conversationActionLabel
     guard !action.isEmpty else { return }
+    let targetPeer = chat.effectivePeer
     do {
       try await api.performTelegramConversationAction(
         accountId: activeTelegramAccountId,
-        peer: chat.peer,
+        peer: targetPeer,
         action: action
       )
-      telegramChats.removeAll { $0.peer == chat.peer }
-      if selectedTelegramChat?.peer == chat.peer {
+      telegramChats.removeAll { $0.peer == chat.peer || $0.effectivePeer == targetPeer }
+      if selectedTelegramChat?.peer == chat.peer || selectedTelegramChat?.effectivePeer == targetPeer {
         selectedTelegramChat = telegramChats.first
         if let next = selectedTelegramChat {
           await selectTelegramChat(next)
@@ -10170,7 +10183,7 @@ final class TvAppState: ObservableObject {
         platform: (map["platform"] as? String) ?? "Unknown",
         host: host,
         port: port,
-        version: (map["version"] as? String) ?? "1.5.1",
+        version: (map["version"] as? String) ?? "1.5.2",
         activeRoute: (map["activeRoute"] as? String) ?? (map["activeTabName"] as? String) ?? "",
         nowPlaying: (map["nowPlaying"] as? String) ?? (map["nowPlayingTitle"] as? String) ?? "",
         isManual: existing?.isManual ?? false,
@@ -10284,7 +10297,7 @@ final class TvAppState: ObservableObject {
           platform: nodeMap["platform"] as? String ?? "Unknown",
           host: host,
           port: (nodeMap["port"] as? NSNumber)?.intValue ?? 18190,
-          version: nodeMap["version"] as? String ?? "1.5.1",
+          version: nodeMap["version"] as? String ?? "1.5.2",
           activeRoute: (nodeMap["activeRoute"] as? String) ?? (nodeMap["activeTabName"] as? String) ?? "",
           nowPlaying: (nodeMap["nowPlaying"] as? String) ?? (nodeMap["nowPlayingTitle"] as? String) ?? "",
           isManual: false,
@@ -11049,7 +11062,7 @@ final class TvAppState: ObservableObject {
       let clean = Self.normalizeSemanticVersion(raw)
       if !clean.isEmpty { return clean }
     }
-    return "1.5.1"
+    return "1.5.2"
   }
 
   static func normalizeSemanticVersion(_ raw: String) -> String {

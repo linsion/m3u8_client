@@ -609,8 +609,8 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
     }
     let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path)
     let fileSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-    guard fileSize > 0 else { return nil }
-    if fileSize <= 8 * 1024 * 1024, let data = try? Data(contentsOf: resolved), !data.isEmpty {
+    guard fileSize >= 0 else { return nil }
+    if fileSize > 0, fileSize <= 8 * 1024 * 1024, let data = try? Data(contentsOf: resolved), !data.isEmpty {
       return [
         "name": resolved.lastPathComponent,
         "path": resolved.path,
@@ -755,8 +755,8 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
     var items: [[String: Any]] = []
     let urls = Self.extractFileURLs(from: pb)
     for url in urls {
-      if items.count >= 10 { break }
-      let extracted = Self.buildFilePayloadItems(for: url, limit: 10 - items.count)
+      if items.count >= 50 { break }
+      let extracted = Self.buildFilePayloadItems(for: url, limit: 50 - items.count)
       items.append(contentsOf: extracted)
     }
     if items.isEmpty,

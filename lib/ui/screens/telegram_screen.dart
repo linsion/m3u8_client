@@ -722,87 +722,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
       }
       return null;
     }
-    if (!widget.appState.isTelegramViewActive) {
-      if (_isDraggingFilesOverChat) {
-        setState(() => _isDraggingFilesOverChat = false);
-      }
-      return null;
-    }
-    if (call.method == 'onFileDragUpdated') {
-      final args = call.arguments;
-      final active =
-          (args is Map && args['active'] == true) && _selectedChat != null;
-      if (_isDraggingFilesOverChat != active) {
-        setState(() => _isDraggingFilesOverChat = active);
-      }
-      return null;
-    }
-    if (call.method == 'onFilesDropped') {
-      if (_isDraggingFilesOverChat) {
-        setState(() => _isDraggingFilesOverChat = false);
-      }
-      final chat = _selectedChat;
-      if (chat == null || chat.readOnly) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('请先打开一个可发言的 Telegram 会话再拖拽发送文件')),
-        );
-        return null;
-      }
-      final rawList = call.arguments;
-      if (rawList is List) {
-        final droppedFiles = <TelegramOutgoingFile>[];
-        for (final item in rawList) {
-          if (item is Map) {
-            final name = (item['name'] ?? '附件').toString();
-            final mime = _guessMimeType(name);
-            Uint8List bytes = item['bytes'] is Uint8List
-                ? item['bytes'] as Uint8List
-                : Uint8List(0);
-            final path = item['path']?.toString();
-            int size = (item['size'] as num?)?.toInt() ?? bytes.length;
-            if (path != null && path.isNotEmpty) {
-              try {
-                final fileObj = File(path);
-                if (await fileObj.exists()) {
-                  if (size <= 0) {
-                    size = await fileObj.length();
-                  }
-                  if (bytes.isEmpty &&
-                      mime.startsWith('image/') &&
-                      size > 0 &&
-                      size <= 8 * 1024 * 1024) {
-                    bytes = await fileObj.readAsBytes();
-                  }
-                }
-              } catch (_) {}
-            }
-            if (size > 0 &&
-                (bytes.isNotEmpty || (path != null && path.isNotEmpty))) {
-              droppedFiles.add(
-                TelegramOutgoingFile(
-                  name: name,
-                  bytes: bytes,
-                  mimeType: mime,
-                  filePath: path,
-                  fileSize: size,
-                ),
-              );
-            }
-          }
-        }
-        if (droppedFiles.isNotEmpty && mounted) {
-          final allImages = droppedFiles.every((f) => f.isImage);
-          _stageOrPreviewOutgoingFiles(
-            droppedFiles,
-            asFile: !allImages,
-            openPreviewDialog: true,
-            dialogTitle: allImages
-                ? '拖拽发送图片 (${droppedFiles.length})'
-                : '拖拽发送文件 (${droppedFiles.length})',
-          );
-        }
-      }
-      return null;
+    // Global file drag-and-drop (`onFileDragUpdated` / `onFilesDropped`) is routed
+    // app-wide by MainShell to jump directly to the Device File Transfer window.
+    if (_isDraggingFilesOverChat) {
+      setState(() => _isDraggingFilesOverChat = false);
     }
     return null;
   }
@@ -852,9 +775,16 @@ class _TelegramScreenState extends State<TelegramScreen> {
       if (!mounted) return;
     }
 
-    final existingChat = _chats.where((c) => c.peer == target.peer).toList();
+    final normTargetPeer = TelegramChat.normalizePeerIdentifier(target.peer);
+    final existingChat = _chats
+        .where(
+          (c) =>
+              c.effectivePeer == normTargetPeer ||
+              TelegramChat.normalizePeerIdentifier(c.peer) == normTargetPeer,
+        )
+        .toList();
     if (existingChat.isNotEmpty) {
-      final chat = existingChat.first;
+      final chat = _reconcileChannelChatIdentity(existingChat.first);
       await _selectChat(chat);
       if (target.messageId > 0) {
         await _jumpToMessageInChat(chat, target.messageId);
@@ -864,13 +794,15 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
     final knownTitle = widget.appState.resolveTelegramChatTitle(
       _activeAccountId,
-      target.peer,
+      normTargetPeer,
     );
-    final fallbackChat = TelegramChat(
-      peer: target.peer,
-      title: knownTitle.isNotEmpty
-          ? knownTitle
-          : TelegramChat.friendlyFallbackTitleForPeer(target.peer),
+    final fallbackChat = _reconcileChannelChatIdentity(
+      TelegramChat(
+        peer: normTargetPeer,
+        title: knownTitle.isNotEmpty
+            ? knownTitle
+            : TelegramChat.friendlyFallbackTitleForPeer(normTargetPeer),
+      ),
     );
     await _selectChat(fallbackChat);
     if (target.messageId > 0) {
@@ -885,9 +817,78 @@ class _TelegramScreenState extends State<TelegramScreen> {
     setState(() {});
   }
 
+  /// Reconciles [chat] against canonical channel/group metadata and learned server chat info
+  /// so a subscribed channel is never misidentified as a `user:<id>` friend.
+  TelegramChat _reconcileChannelChatIdentity(TelegramChat chat) {
+    var result = chat;
+    final canonicalPeer = result.effectivePeer;
+    if (canonicalPeer.isNotEmpty && canonicalPeer != result.peer) {
+      result = result.copyWith(
+        peer: canonicalPeer,
+        broadcast: result.broadcast || result.isBroadcastChannel,
+      );
+    }
+    final numId = TelegramChat.extractNumericPeerId(result.peer);
+    final learnedExact = widget.appState.api
+        .learnedTelegramChatMeta['$_activeAccountId|${result.peer}'];
+    final learnedChannel = numId.isNotEmpty
+        ? widget.appState.api
+            .learnedTelegramChatMeta['$_activeAccountId|channel:$numId']
+        : null;
+    final learned = (learnedChannel != null &&
+            (result.peer.startsWith('user:') ||
+                result.isBroadcastChannel ||
+                learnedChannel.isBroadcastChannel ||
+                learnedChannel.isSupergroup))
+        ? learnedChannel
+        : learnedExact;
+    if (learned != null &&
+        (learned.isBroadcastChannel ||
+            learned.isSupergroup ||
+            learned.isBasicGroup)) {
+      result = result.copyWith(
+        peer: learned.effectivePeer.isNotEmpty
+            ? learned.effectivePeer
+            : result.peer,
+        kind: result.kind.isNotEmpty && result.kind != '联系人'
+            ? result.kind
+            : learned.kind,
+        broadcast: result.broadcast || learned.broadcast,
+        readOnly: result.readOnly || learned.readOnly,
+        memberCount: result.memberCount > 0
+            ? result.memberCount
+            : learned.memberCount,
+      );
+    }
+    if (result.peer.startsWith('user:') && numId.isNotEmpty) {
+      for (final c in _chats) {
+        final cEff = c.effectivePeer;
+        if (cEff == 'channel:$numId' || cEff == 'chat:$numId') {
+          result = result.copyWith(
+            peer: cEff,
+            kind: c.kind.isNotEmpty ? c.kind : result.kind,
+            broadcast: c.broadcast || result.broadcast,
+            readOnly: c.readOnly || result.readOnly,
+            memberCount: c.memberCount > 0 ? c.memberCount : result.memberCount,
+          );
+          break;
+        }
+      }
+    }
+    return result;
+  }
+
   bool _isChatMuted(TelegramChat chat) {
+    final normPeer = chat.effectivePeer.isNotEmpty
+        ? chat.effectivePeer
+        : TelegramChat.normalizePeerIdentifier(chat.peer);
+    if (widget.appState.telegramNotifications.isPeerLocallyUnmuted(
+      _activeAccountId,
+      normPeer,
+    )) {
+      return false;
+    }
     if (_selectedFolderKey == '1') return true;
-    final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
     if (widget.appState.telegramNotifications.isPeerMuted(
       _activeAccountId,
       normPeer,
@@ -900,6 +901,71 @@ class _TelegramScreenState extends State<TelegramScreen> {
       return true;
     }
     return chat.muted;
+  }
+
+  Future<void> _toggleChatMuteWithFeedback(
+    TelegramChat chat, {
+    bool isChannelBanner = false,
+  }) async {
+    final resolved = _reconcileChannelChatIdentity(chat);
+    final normPeer = resolved.effectivePeer.isNotEmpty
+        ? resolved.effectivePeer
+        : TelegramChat.normalizePeerIdentifier(resolved.peer);
+    final wasMuted = _isChatMuted(resolved);
+    final nextMuted = !wasMuted;
+    int baselineTopId = resolved.topMessageId;
+    if (_selectedChat != null &&
+        TelegramChat.normalizePeerIdentifier(_selectedChat!.peer) == normPeer &&
+        _messages.isNotEmpty &&
+        _messages.last.id > baselineTopId) {
+      baselineTopId = _messages.last.id;
+    }
+    await widget.appState.telegramNotifications.setLocalPeerMuted(
+      _activeAccountId,
+      normPeer,
+      muted: nextMuted,
+      baselineTopMessageId: baselineTopId,
+    );
+    if (!mounted) return;
+    setState(() {
+      for (var i = 0; i < _chats.length; i++) {
+        if (_chats[i].effectivePeer == normPeer ||
+            TelegramChat.normalizePeerIdentifier(_chats[i].peer) == normPeer) {
+          _chats[i] = _chats[i].copyWith(muted: nextMuted);
+        }
+      }
+      if (_selectedChat != null &&
+          (_selectedChat!.effectivePeer == normPeer ||
+              TelegramChat.normalizePeerIdentifier(_selectedChat!.peer) ==
+                  normPeer)) {
+        _selectedChat = _selectedChat!.copyWith(muted: nextMuted);
+      }
+    });
+    _cachedChatsByAccountFolder.updateAll((key, value) {
+      if (!key.startsWith('$_activeAccountId|')) return value;
+      return (
+        chats: value.chats
+            .map(
+              (c) => (c.effectivePeer == normPeer ||
+                      TelegramChat.normalizePeerIdentifier(c.peer) == normPeer)
+                  ? c.copyWith(muted: nextMuted)
+                  : c,
+            )
+            .toList(),
+        nextCursor: value.nextCursor,
+      );
+    });
+    final displayTitle = _resolveDisplayChatTitle(resolved);
+    _showDownloadHud(
+      isChannelBanner
+          ? (nextMuted
+              ? '已将频道「$displayTitle」设为免打扰'
+              : '已开启频道「$displayTitle」的新消息通知')
+          : (nextMuted
+              ? '已将「$displayTitle」设为静默免打扰，不再推送通知'
+              : '已开启「$displayTitle」的新消息通知'),
+      state: 'success',
+    );
   }
 
   Future<void> _syncArchivedFolderMutesInBackground(String accountId) async {
@@ -963,7 +1029,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final activeChat = _selectedChat;
     final normEventPeer = TelegramChat.normalizePeerIdentifier(event.peer);
 
-    // 0a. Sync official Telegram per-peer mute state from SSE event without clobbering existing mute state
+    // 0a. Sync official Telegram per-peer mute state from SSE event without clobbering local unmute override
     if (normEventPeer.isNotEmpty &&
         (event.notificationSettingsChanged || event.notificationMuted)) {
       widget.appState.telegramNotifications.recordServerChatMuteState(
@@ -972,8 +1038,11 @@ class _TelegramScreenState extends State<TelegramScreen> {
         event.notificationSettingsChanged ? event.notificationMuted : true,
         explicitChange: event.notificationSettingsChanged,
       );
-      final targetMuted =
-          event.notificationSettingsChanged ? event.notificationMuted : true;
+      final locallyUnmuted = widget.appState.telegramNotifications
+          .isPeerLocallyUnmuted(_activeAccountId, normEventPeer);
+      final targetMuted = event.notificationSettingsChanged
+          ? event.notificationMuted
+          : !locallyUnmuted;
       final mIdx = _chats.indexWhere(
         (c) => TelegramChat.normalizePeerIdentifier(c.peer) == normEventPeer,
       );
@@ -1097,11 +1166,15 @@ class _TelegramScreenState extends State<TelegramScreen> {
           final isStrictlyNewTopMessage =
               event.newMessage &&
               (existing.topMessageId <= 0 || msg.id > existing.topMessageId);
+          final locallyUnmutedNow = widget.appState.telegramNotifications
+              .isPeerLocallyUnmuted(_activeAccountId, normEventPeer);
           final effectiveMuted = event.notificationSettingsChanged
               ? event.notificationMuted
-              : (existing.muted ||
-                  event.notificationMuted ||
-                  _isChatMuted(existing));
+              : (locallyUnmutedNow
+                  ? false
+                  : (existing.muted ||
+                      event.notificationMuted ||
+                      _isChatMuted(existing)));
           final updatedChat = existing.copyWith(
             title: resolvedChatTitle,
             topMessageId: msg.id > existing.topMessageId
@@ -1710,7 +1783,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
   /// Returns `true` when [chat] is a Telegram Group or Supergroup (not a 1-on-1 user chat
   /// and not a broadcast-only channel).
   bool _isGroupConversation(TelegramChat chat) {
-    final norm = TelegramChat.normalizePeerIdentifier(chat.peer);
+    if (chat.isBroadcastChannel) return false;
+    final norm = chat.effectivePeer;
     if (norm.startsWith('chat:')) return true;
     if (norm.startsWith('channel:') && !chat.broadcast) return true;
     final kind = chat.kind.trim();
@@ -1896,6 +1970,20 @@ class _TelegramScreenState extends State<TelegramScreen> {
     var resolvedAvatar = avatar.trim();
     final nameLower = cleanName.toLowerCase();
 
+    // Never treat a known broadcast channel or group as a user member
+    final candidateNumId = TelegramChat.extractNumericPeerId(resolvedPeer);
+    for (final c in _chats) {
+      final cEff = c.effectivePeer;
+      if (cEff.startsWith('channel:') || cEff.startsWith('chat:')) {
+        if ((candidateNumId.isNotEmpty &&
+                TelegramChat.extractNumericPeerId(cEff) == candidateNumId) ||
+            (resolvedPeer.isEmpty &&
+                _resolveDisplayChatTitle(c).toLowerCase() == nameLower)) {
+          return;
+        }
+      }
+    }
+
     if (resolvedPeer.isEmpty) {
       resolvedPeer = TelegramChat.normalizePeerIdentifier(
         widget.appState.resolveTelegramUserPeerByTitle(accId, cleanName),
@@ -1907,8 +1995,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
     if (resolvedPeer.isEmpty || resolvedAvatar.isEmpty) {
       for (final c in _chats) {
-        if (c.peer.startsWith('user:')) {
-          final cPeerNorm = TelegramChat.normalizePeerIdentifier(c.peer);
+        if (c.effectivePeer.startsWith('user:')) {
+          final cPeerNorm = c.effectivePeer;
           if ((resolvedPeer.isNotEmpty && cPeerNorm == resolvedPeer) ||
               _resolveDisplayChatTitle(c).toLowerCase() == nameLower) {
             if (resolvedPeer.isEmpty) {
@@ -2648,12 +2736,23 @@ class _TelegramScreenState extends State<TelegramScreen> {
         : (_cachedAuthoritativeGroupMembersByPeer[peerKey] ??
             <String, _TelegramGroupMember>{});
     for (final p in participants) {
-      if (p.peer.isNotEmpty &&
+      final pNormPeer = TelegramChat.normalizePeerIdentifier(p.peer);
+      final pNumId = TelegramChat.extractNumericPeerId(pNormPeer);
+      final matchesKnownChannel = pNumId.isNotEmpty &&
+          _chats.any(
+            (c) =>
+                (c.effectivePeer == 'channel:$pNumId' ||
+                    c.effectivePeer == 'chat:$pNumId'),
+          );
+      if (matchesKnownChannel) {
+        continue;
+      }
+      if (pNormPeer.isNotEmpty &&
           p.name.isNotEmpty &&
           !TelegramChat.isRawPeerIdentifier(p.name)) {
         widget.appState.registerTelegramChatTitle(
           accountId,
-          p.peer,
+          pNormPeer,
           p.name,
         );
       }
@@ -3021,7 +3120,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     String? activeSelectedPeer,
   }) {
     return rawChats.map((rawChat) {
-      var chat = rawChat;
+      var chat = _reconcileChannelChatIdentity(rawChat);
       final peerKey = _peerReadKey(chat.peer);
       final cachedOutboxMax = _outboxReadMaxIdByPeer[peerKey] ?? 0;
       if (chat.readOutboxMaxId > cachedOutboxMax) {
@@ -4056,10 +4155,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
               for (final incomingMsg in newlyArrivedIncoming) {
                 widget.appState.telegramNotifications.notifyFromPolledMessage(
                   accountId: pollAccountId,
-                  peer: activeChat.peer,
+                  peer: activeChat.effectivePeer,
                   chatTitle: _resolveDisplayChatTitle(activeChat),
                   message: incomingMsg,
-                  notificationMuted: activeChat.muted,
+                  notificationMuted: _isChatMuted(activeChat),
                 );
               }
             }
@@ -4937,7 +5036,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
   }
 
-  Future<void> _selectChat(TelegramChat chat) async {
+  Future<void> _selectChat(TelegramChat rawChat) async {
+    final chat = _reconcileChannelChatIdentity(rawChat);
     if (_selectedChat?.peer != chat.peer) {
       _inlinePlaybackOwner.value = null;
       _isHeaderDangerActionExpanded = false;
@@ -5121,7 +5221,36 @@ class _TelegramScreenState extends State<TelegramScreen> {
         }
         if (_messages.isNotEmpty) {
           final lastMsg = _messages.last;
-          final normChatPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
+          var reconciledChat = _reconcileChannelChatIdentity(chat);
+          final chatNumId =
+              TelegramChat.extractNumericPeerId(reconciledChat.peer);
+          if (reconciledChat.peer.startsWith('user:') && chatNumId.isNotEmpty) {
+            final hasChannelSenderMatch = res.messages.any(
+              (m) =>
+                  TelegramChat.normalizePeerIdentifier(m.sender) ==
+                  'channel:$chatNumId',
+            );
+            if (hasChannelSenderMatch) {
+              reconciledChat = reconciledChat.copyWith(
+                peer: 'channel:$chatNumId',
+                broadcast: true,
+                kind: reconciledChat.kind.isEmpty ||
+                        reconciledChat.kind == '联系人'
+                    ? '频道'
+                    : reconciledChat.kind,
+              );
+            }
+          }
+          if (_selectedChat?.peer == chat.peer &&
+              (reconciledChat.peer != _selectedChat!.peer ||
+                  reconciledChat.broadcast != _selectedChat!.broadcast ||
+                  reconciledChat.readOnly != _selectedChat!.readOnly ||
+                  reconciledChat.kind != _selectedChat!.kind)) {
+            _selectedChat = reconciledChat.copyWith(
+              muted: _isChatMuted(reconciledChat),
+            );
+          }
+          final normChatPeer = reconciledChat.effectivePeer;
           if (widget.appState.api.learnedTelegramChatMuted.contains(
             '$reqAccountId|$normChatPeer',
           )) {
@@ -5134,15 +5263,27 @@ class _TelegramScreenState extends State<TelegramScreen> {
           final fallbackPreview = lastMsg.resolvedPreviewText(
             isPrivateUserChat: normChatPeer.startsWith('user:'),
           );
-          final chatIdx = _chats.indexWhere((c) => c.peer == chat.peer);
+          final chatIdx = _chats.indexWhere(
+            (c) =>
+                c.peer == chat.peer ||
+                c.effectivePeer == reconciledChat.effectivePeer,
+          );
           if (chatIdx >= 0 &&
               (_chats[chatIdx].preview.trim().isEmpty ||
-                  lastMsg.id >= _chats[chatIdx].topMessageId)) {
-            _chats[chatIdx] = _chats[chatIdx].copyWith(
+                  lastMsg.id >= _chats[chatIdx].topMessageId ||
+                  _chats[chatIdx].peer != reconciledChat.peer)) {
+            final baseRow = _reconcileChannelChatIdentity(_chats[chatIdx]);
+            _chats[chatIdx] = baseRow.copyWith(
+              peer: reconciledChat.peer,
+              broadcast: baseRow.broadcast || reconciledChat.broadcast,
+              readOnly: baseRow.readOnly || reconciledChat.readOnly,
+              kind: baseRow.kind.isNotEmpty && baseRow.kind != '联系人'
+                  ? baseRow.kind
+                  : reconciledChat.kind,
               preview: fallbackPreview.isNotEmpty
                   ? fallbackPreview.characters.take(120).toString()
-                  : _chats[chatIdx].preview,
-              muted: _isChatMuted(_chats[chatIdx]),
+                  : baseRow.preview,
+              muted: _isChatMuted(baseRow),
             );
           }
         }
@@ -6460,7 +6601,6 @@ class _TelegramScreenState extends State<TelegramScreen> {
   Future<bool> _saveAttachmentToLocalDownloads(
     TelegramChat chat,
     TelegramMessage msg, {
-    bool showToast = false,
     bool forceRedownload = false,
   }) async {
     final att = msg.attachment;
@@ -7518,16 +7658,33 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 '$_activeAccountId|${resolved.chat.peer}|${m.id}'] = m;
           }
         }
-        final cleanResolvedChat = resolved.chat.copyWith(unread: 0);
+        var cleanResolvedChat =
+            _reconcileChannelChatIdentity(resolved.chat).copyWith(unread: 0);
         setState(() {
           final existingIdx = _chats.indexWhere(
-            (c) => c.peer == cleanResolvedChat.peer,
+            (c) =>
+                c.peer == cleanResolvedChat.peer ||
+                c.effectivePeer == cleanResolvedChat.effectivePeer,
           );
           if (existingIdx >= 0) {
-            _chats[existingIdx] = cleanResolvedChat.copyWith(
-              pinned: _chats[existingIdx].pinned,
+            final prev = _chats[existingIdx];
+            cleanResolvedChat = cleanResolvedChat.copyWith(
+              peer: cleanResolvedChat.effectivePeer.isNotEmpty
+                  ? cleanResolvedChat.effectivePeer
+                  : prev.effectivePeer,
+              pinned: prev.pinned,
+              broadcast: cleanResolvedChat.broadcast || prev.broadcast,
+              readOnly: cleanResolvedChat.readOnly || prev.readOnly,
+              kind: cleanResolvedChat.kind.isNotEmpty
+                  ? cleanResolvedChat.kind
+                  : prev.kind,
+              muted: _isChatMuted(prev),
             );
+            _chats[existingIdx] = cleanResolvedChat;
           } else {
+            cleanResolvedChat = cleanResolvedChat.copyWith(
+              muted: _isChatMuted(cleanResolvedChat),
+            );
             final firstUnpinned = _chats.indexWhere((c) => !c.pinned);
             if (firstUnpinned >= 0) {
               _chats.insert(firstUnpinned, cleanResolvedChat);
@@ -9640,13 +9797,15 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
   Future<void> _confirmAndPerformConversationAction(
     _TgPalette tg,
-    TelegramChat chat,
+    TelegramChat rawChat,
   ) async {
+    final chat = _reconcileChannelChatIdentity(rawChat);
     final action = chat.conversationActionType;
     final label = chat.conversationActionLabel;
     if (action.isEmpty || label.isEmpty) return;
 
     final isDeleteContact = action == 'delete_contact';
+    final displayTitle = _resolveDisplayChatTitle(chat);
     final cancelFocusNode = FocusNode(debugLabel: 'TgConfirmCancel');
     final confirmFocusNode = FocusNode(debugLabel: 'TgConfirmOk');
     final confirmed = await showDialog<bool>(
@@ -9678,8 +9837,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
         ),
         content: Text(
           isDeleteContact
-              ? '确定删除好友「${chat.title}」？\n删除后将从您的联系人列表中移除（历史聊天记录仍会保留）。'
-              : '确定$label「${chat.title}」？\n退出后将从会话列表中移除，且无法继续接收新消息（重新加入可能需要邀请链接）。',
+              ? '确定删除好友「$displayTitle」？\n删除后将从您的联系人列表中移除（历史聊天记录仍会保留）。'
+              : '确定$label「$displayTitle」？\n退出后将从会话列表中移除，且无法继续接收新消息（重新加入可能需要邀请链接）。',
           style: TextStyle(
             fontSize: 13.5,
             height: 1.5,
@@ -9716,18 +9875,43 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
     if (confirmed != true || !mounted) return;
 
-    _showDownloadHud('正在执行$label「${chat.title}」...', state: 'loading');
+    final targetPeer = chat.effectivePeer.isNotEmpty
+        ? chat.effectivePeer
+        : TelegramChat.normalizePeerIdentifier(chat.peer);
+    final targetNumId = TelegramChat.extractNumericPeerId(targetPeer);
+    bool matchesRemovedChat(TelegramChat candidate) {
+      if (candidate.peer == rawChat.peer ||
+          candidate.peer == chat.peer ||
+          candidate.effectivePeer == targetPeer) {
+        return true;
+      }
+      if (action == 'leave' &&
+          targetNumId.isNotEmpty &&
+          TelegramChat.extractNumericPeerId(candidate.peer) == targetNumId &&
+          (candidate.isBroadcastChannel ||
+              candidate.isSupergroup ||
+              candidate.isBasicGroup)) {
+        return true;
+      }
+      return false;
+    }
+
+    _showDownloadHud('正在执行$label「$displayTitle」...', state: 'loading');
     try {
       await widget.appState.api.performTelegramConversationAction(
         accountId: _activeAccountId,
-        peer: chat.peer,
+        peer: targetPeer,
         action: action,
       );
       if (!mounted) return;
 
+      widget.appState.telegramNotifications.dismissByPeer(
+        _activeAccountId,
+        targetPeer,
+      );
       setState(() {
-        _chats.removeWhere((c) => c.peer == chat.peer);
-        if (_selectedChat?.peer == chat.peer) {
+        _chats.removeWhere(matchesRemovedChat);
+        if (_selectedChat != null && matchesRemovedChat(_selectedChat!)) {
           _selectedChat = _chats.isNotEmpty && !_isMobileLayout
               ? _chats.first
               : null;
@@ -9739,15 +9923,23 @@ class _TelegramScreenState extends State<TelegramScreen> {
           }
         }
       });
+      _cachedChatsByAccountFolder.updateAll((key, value) {
+        if (!key.startsWith('$_activeAccountId|')) return value;
+        return (
+          chats: value.chats.where((c) => !matchesRemovedChat(c)).toList(),
+          nextCursor: value.nextCursor,
+        );
+      });
       _cachedChatsByAccountFolder['$_activeAccountId|$_selectedFolderKey'] = (
         chats: List<TelegramChat>.from(_chats),
         nextCursor: _nextChatCursor,
       );
-      _cachedMessagesByPeer.remove(_peerReadKey(chat.peer));
+      _cachedMessagesByPeer.remove(_peerReadKey(rawChat.peer));
+      _cachedMessagesByPeer.remove(_peerReadKey(targetPeer));
       if (_selectedChat != null) {
         _loadMessages(loadOlder: false);
       }
-      _showDownloadHud('已成功$label：${chat.title}', state: 'success');
+      _showDownloadHud('已成功$label：$displayTitle', state: 'success');
     } catch (e) {
       if (!mounted) return;
       _showDownloadHud('$label失败：$e', state: 'error');
@@ -9756,12 +9948,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
   Future<void> _showDesktopChatRowContextMenu(
     _TgPalette tg,
-    TelegramChat chat,
+    TelegramChat rawChat,
     Offset globalPosition,
   ) async {
     final overlay =
         Overlay.of(context).context.findRenderObject() as RenderBox?;
     if (overlay == null) return;
+    final chat = _reconcileChannelChatIdentity(rawChat);
     final isMuted = _isChatMuted(chat);
     final actionLabel = chat.conversationActionLabel;
     final isDeleteContact = chat.conversationActionType == 'delete_contact';
@@ -9859,11 +10052,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         _markChatAsRead(chat);
         break;
       case 'mute':
-        await widget.appState.telegramNotifications.toggleLocalPeerMute(
-          _activeAccountId,
-          chat.peer,
-        );
-        if (mounted) setState(() {});
+        await _toggleChatMuteWithFeedback(chat);
         break;
       case 'info':
         await _selectChat(chat);
@@ -9880,7 +10069,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
   }
 
-  void _showMobileChatRowContextSheet(_TgPalette tg, TelegramChat chat) {
+  void _showMobileChatRowContextSheet(_TgPalette tg, TelegramChat rawChat) {
+    final chat = _reconcileChannelChatIdentity(rawChat);
     final isMuted = _isChatMuted(chat);
     final actionLabel = chat.conversationActionLabel;
     final isDeleteContact = chat.conversationActionType == 'delete_contact';
@@ -9957,9 +10147,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   ),
                   onTap: () async {
                     Navigator.of(sheetCtx).pop();
-                    await widget.appState.telegramNotifications
-                        .toggleLocalPeerMute(_activeAccountId, chat.peer);
-                    if (mounted) setState(() {});
+                    await _toggleChatMuteWithFeedback(chat);
                   },
                 ),
                 ListTile(
@@ -11085,22 +11273,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 });
                                 break;
                               case 'mute':
-                                await widget.appState.telegramNotifications
-                                    .toggleLocalPeerMute(
-                                  _activeAccountId,
-                                  chat.peer,
-                                );
-                                if (!mounted) return;
-                                final nowMuted = widget
-                                    .appState.telegramNotifications
-                                    .isPeerMuted(_activeAccountId, chat.peer);
-                                setState(() {});
-                                _showDownloadHud(
-                                  nowMuted
-                                      ? '已将「${chat.title}」设为免打扰'
-                                      : '已恢复「${chat.title}」的新消息通知',
-                                  state: 'success',
-                                );
+                                await _toggleChatMuteWithFeedback(chat);
                                 break;
                               case 'select':
                                 setState(() {
@@ -11375,7 +11548,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                           ),
                         ],
                         const SizedBox(width: 6),
-                        if (!chat.broadcast)
+                        if (!chat.isBroadcastChannel)
                           IconButton(
                             key: const ValueKey('tg_voice_call_btn'),
                             visualDensity: VisualDensity.compact,
@@ -11399,6 +11572,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                             final isMuted = _isChatMuted(chat);
                             return IconButton(
                               visualDensity: VisualDensity.compact,
+                              tooltip: isMuted ? '开启此会话新消息通知' : '静音此会话通知',
                               icon: Icon(
                                 isMuted
                                     ? Icons.notifications_off_outlined
@@ -11406,24 +11580,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 size: 19,
                                 color: isMuted ? tg.textMuted : tg.tgBlueBright,
                               ),
-                              onPressed: () async {
-                                await widget.appState.telegramNotifications
-                                    .toggleLocalPeerMute(
-                                  _activeAccountId,
-                                  chat.peer,
-                                );
-                                if (!mounted) return;
-                                final nowMuted = widget
-                                    .appState.telegramNotifications
-                                    .isPeerMuted(_activeAccountId, chat.peer);
-                                setState(() {});
-                                _showDownloadHud(
-                                  nowMuted
-                                      ? '已将「${chat.title}」设为静默免打扰，不再推送通知'
-                                      : '已恢复「${chat.title}」的新消息通知',
-                                  state: 'success',
-                                );
-                              },
+                              onPressed: () =>
+                                  _toggleChatMuteWithFeedback(chat),
                             );
                           },
                         ),
@@ -17688,11 +17846,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
     // 2. Read-only broadcast channel footer (official Telegram style + TV remote focusable actions)
     if (chat.readOnly) {
-      final isMuted = chat.muted ||
-          widget.appState.telegramNotifications.isPeerMuted(
-            _activeAccountId,
-            chat.peer,
-          );
+      final isMuted = _isChatMuted(chat);
       return Container(
         key: _conversationBottomBarKey,
         height: 48,
@@ -17715,23 +17869,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 textColor: tg.tgBlueBright,
                 bgColor: tg.searchFill,
                 compact: true,
-                onTap: () async {
-                  await widget.appState.telegramNotifications
-                      .toggleLocalPeerMute(
-                    _activeAccountId,
-                    chat.peer,
-                  );
-                  if (!mounted) return;
-                  final nowMuted = widget.appState.telegramNotifications
-                      .isPeerMuted(_activeAccountId, chat.peer);
-                  setState(() {});
-                  _showDownloadHud(
-                    nowMuted
-                        ? '已将频道「${chat.title}」设为免打扰'
-                        : '已开启频道「${chat.title}」的新消息通知',
-                    state: 'success',
-                  );
-                },
+                onTap: () => _toggleChatMuteWithFeedback(
+                  chat,
+                  isChannelBanner: true,
+                ),
               ),
               const SizedBox(width: 8),
               _buildTvFocusableActionChip(
@@ -21865,27 +22006,53 @@ class _TelegramScreenState extends State<TelegramScreen> {
     TelegramChat groupChat,
     _TelegramGroupMember member,
   ) async {
+    final normMemberPeer = TelegramChat.normalizePeerIdentifier(member.peer);
+    final memberNumId = TelegramChat.extractNumericPeerId(normMemberPeer);
+    TelegramChat? matchedChannelOrGroup;
     TelegramChat? directUserChat;
     for (final c in _chats) {
-      if (member.peer.isNotEmpty &&
-          TelegramChat.normalizePeerIdentifier(c.peer) == member.peer) {
-        directUserChat = c;
-        break;
-      }
-      if (c.peer.startsWith('user:') &&
-          _resolveDisplayChatTitle(c).toLowerCase() ==
-              member.name.toLowerCase()) {
-        directUserChat = c;
-        break;
+      final cEff = c.effectivePeer;
+      if (cEff.startsWith('channel:') || cEff.startsWith('chat:')) {
+        if ((memberNumId.isNotEmpty &&
+                TelegramChat.extractNumericPeerId(cEff) == memberNumId) ||
+            (normMemberPeer.isEmpty &&
+                _resolveDisplayChatTitle(c).toLowerCase() ==
+                    member.name.toLowerCase())) {
+          matchedChannelOrGroup = _reconcileChannelChatIdentity(c);
+          break;
+        }
       }
     }
-    if (directUserChat == null && member.peer.startsWith('user:')) {
-      directUserChat = TelegramChat(
-        peer: member.peer,
-        title: member.name,
-        kind: '联系人',
-        avatar: member.avatar,
-      );
+    if (matchedChannelOrGroup == null &&
+        !normMemberPeer.startsWith('channel:') &&
+        !normMemberPeer.startsWith('chat:')) {
+      for (final c in _chats) {
+        final cEff = c.effectivePeer;
+        if (!cEff.startsWith('user:')) continue;
+        if ((normMemberPeer.isNotEmpty && cEff == normMemberPeer) ||
+            _resolveDisplayChatTitle(c).toLowerCase() ==
+                member.name.toLowerCase()) {
+          directUserChat = c;
+          break;
+        }
+      }
+      if (directUserChat == null && normMemberPeer.startsWith('user:')) {
+        final learnedCh = memberNumId.isNotEmpty
+            ? widget.appState.api
+                .learnedTelegramChatMeta['$_activeAccountId|channel:$memberNumId']
+            : null;
+        if (learnedCh != null &&
+            (learnedCh.isBroadcastChannel || learnedCh.isSupergroup)) {
+          matchedChannelOrGroup = learnedCh;
+        } else {
+          directUserChat = TelegramChat(
+            peer: normMemberPeer,
+            title: member.name,
+            kind: '联系人',
+            avatar: member.avatar,
+          );
+        }
+      }
     }
 
     await showModalBottomSheet<void>(
@@ -22000,7 +22167,24 @@ class _TelegramScreenState extends State<TelegramScreen> {
                       _composeFocusNode.requestFocus();
                     },
                   ),
-                if (directUserChat != null && !member.isSelf)
+                if (matchedChannelOrGroup != null && !member.isSelf)
+                  ListTile(
+                    leading: Icon(
+                      Icons.campaign_rounded,
+                      color: tg.tgBlueBright,
+                      size: 20,
+                    ),
+                    title: Text(
+                      '打开频道「${_resolveDisplayChatTitle(matchedChannelOrGroup)}」',
+                      style: TextStyle(fontSize: 13.5, color: tg.textPrimary),
+                    ),
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      setState(() => _showRightInfoPanel = false);
+                      _selectChat(matchedChannelOrGroup!);
+                    },
+                  )
+                else if (directUserChat != null && !member.isSelf)
                   ListTile(
                     leading: Icon(
                       Icons.send_rounded,

@@ -321,10 +321,82 @@ class PeerChatMessage {
   }
 }
 
+class PeerDroppedFileItem {
+  final String name;
+  final String? localFilePath;
+  final Uint8List? rawBytes;
+  final int size;
+
+  const PeerDroppedFileItem({
+    required this.name,
+    this.localFilePath,
+    this.rawBytes,
+    this.size = 0,
+  });
+
+  static List<PeerDroppedFileItem> parseFromNativeDropArguments(
+    dynamic rawArgs,
+  ) {
+    if (rawArgs is! List) return const [];
+    final out = <PeerDroppedFileItem>[];
+    for (final item in rawArgs) {
+      if (item is Map) {
+        final rawPath = item['path']?.toString().trim() ?? '';
+        final path = rawPath.isEmpty ? null : rawPath;
+        var name = (item['name'] ?? '').toString().trim();
+        if (name.isEmpty && path != null) {
+          name = path.split(RegExp(r'[/\\]')).last;
+        }
+        if (name.isEmpty) name = '传输文件';
+        final rawB = item['bytes'];
+        final bytes = (rawB is Uint8List && rawB.isNotEmpty) ? rawB : null;
+        var size = (item['size'] as num?)?.toInt() ?? (bytes?.length ?? 0);
+        if (size <= 0 && path != null) {
+          try {
+            final f = File(path);
+            if (f.existsSync()) {
+              size = f.lengthSync();
+            }
+          } catch (_) {}
+        }
+        if (path != null || bytes != null) {
+          out.add(
+            PeerDroppedFileItem(
+              name: name,
+              localFilePath: path,
+              rawBytes: bytes,
+              size: size,
+            ),
+          );
+        }
+      } else if (item is String && item.trim().isNotEmpty) {
+        final path = item.trim();
+        final name = path.split(RegExp(r'[/\\]')).last;
+        int size = 0;
+        try {
+          final f = File(path);
+          if (f.existsSync()) {
+            size = f.lengthSync();
+          }
+        } catch (_) {}
+        out.add(
+          PeerDroppedFileItem(
+            name: name.isEmpty ? '传输文件' : name,
+            localFilePath: path,
+            size: size,
+          ),
+        );
+      }
+    }
+    return out;
+  }
+}
+
 class PeerFileTransferTask {
   final String id;
-  final String peerId;
-  final String peerName;
+  String activeWireId;
+  String peerId;
+  String peerName;
   final String fileName;
   int totalBytes;
   int transferredBytes;
@@ -336,8 +408,19 @@ class PeerFileTransferTask {
   final DateTime createdAt;
   bool isCancelled;
 
+  // Source retention for resending failed, cancelled, or completed transfers
+  PeerDeviceNode? targetPeerSnapshot;
+  String? sourceLocalFilePath;
+  Uint8List? sourceRawBytes;
+  String? sourceRemoteStreamUrl;
+  Map<String, String>? sourceRemoteStreamHeaders;
+  int? sourceExpectedBytes;
+  PeerSharedFileItem? sourceRemoteSharedItem;
+  String? customSaveDirPath;
+
   PeerFileTransferTask({
     required this.id,
+    String? activeWireId,
     required this.peerId,
     required this.peerName,
     required this.fileName,
@@ -350,11 +433,37 @@ class PeerFileTransferTask {
     this.error,
     required this.createdAt,
     this.isCancelled = false,
-  });
+    this.targetPeerSnapshot,
+    this.sourceLocalFilePath,
+    this.sourceRawBytes,
+    this.sourceRemoteStreamUrl,
+    this.sourceRemoteStreamHeaders,
+    this.sourceExpectedBytes,
+    this.sourceRemoteSharedItem,
+    this.customSaveDirPath,
+  }) : activeWireId = activeWireId ?? id;
 
   double get progress {
-    if (totalBytes <= 0) return status == 'completed' ? 1.0 : 0.0;
+    if (status == 'completed') return 1.0;
+    if (totalBytes <= 0) return 0.0;
     return (transferredBytes / totalBytes).clamp(0.0, 1.0);
+  }
+
+  bool get canResend {
+    if (!isUpload) return false;
+    if (status != 'failed' &&
+        status != 'cancelled' &&
+        status != 'completed') {
+      return false;
+    }
+    final localPath = (sourceLocalFilePath ?? savedPath).trim();
+    if (localPath.isNotEmpty) return true;
+    if (sourceRawBytes != null && sourceRawBytes!.isNotEmpty) return true;
+    if (sourceRemoteStreamUrl != null &&
+        sourceRemoteStreamUrl!.trim().isNotEmpty) {
+      return true;
+    }
+    return false;
   }
 }
 
@@ -432,12 +541,55 @@ class _IncomingWanChunkedFile {
   final IOSink sink;
   final int startedAtMs;
   int lastNotifyMs = 0;
+  int nextExpectedSeq = 0;
+  final Map<int, Uint8List> outOfOrderChunks = {};
+  bool pullingViaHttp = false;
+  bool finalized = false;
 
   _IncomingWanChunkedFile({
     required this.task,
     required this.targetFile,
     required this.sink,
     required this.startedAtMs,
+  });
+}
+
+class _OutgoingWanTransferSync {
+  final String wireId;
+  final PeerFileTransferTask task;
+  bool readyReceived = false;
+  bool remotePullingHttp = false;
+  bool remotePullCompleted = false;
+  bool remoteCompleteConfirmed = false;
+  int remoteNextExpectedSeq = 0;
+  Set<int> remoteMissingSeqs = <int>{};
+  Completer<void>? signalCompleter;
+
+  _OutgoingWanTransferSync({required this.wireId, required this.task});
+
+  void notifySignal() {
+    final c = signalCompleter;
+    if (c != null && !c.isCompleted) {
+      c.complete();
+    }
+  }
+}
+
+class _OutgoingDirectPullEntry {
+  final String token;
+  final String fileName;
+  final int totalBytes;
+  final File? fileObj;
+  final Uint8List? rawBytes;
+  final void Function(int deltaBytes) onChunkSent;
+
+  const _OutgoingDirectPullEntry({
+    required this.token,
+    required this.fileName,
+    required this.totalBytes,
+    this.fileObj,
+    this.rawBytes,
+    required this.onChunkSent,
   });
 }
 
@@ -667,15 +819,29 @@ class PeerMeshService extends ChangeNotifier {
   bool _shareLocalMediaLibrary =
       !kIsWeb && (Platform.isIOS || Platform.isAndroid);
 
+  /// Creates an `HttpClient` dedicated to direct peer-to-peer LAN / IPv6 communication,
+  /// explicitly bypassing global `HttpOverrides` / proxy routing so LAN requests
+  /// are never hijacked by external proxy servers.
+  static HttpClient createDirectPeerHttpClient({
+    Duration connectionTimeout = const Duration(seconds: 5),
+    Duration idleTimeout = const Duration(seconds: 20),
+  }) {
+    return HttpClient()
+      ..connectionTimeout = connectionTimeout
+      ..idleTimeout = idleTimeout
+      ..findProxy = ((_) => 'DIRECT')
+      ..badCertificateCallback = (_, __, ___) => true;
+  }
+
   HttpServer? _httpServer;
   HttpServer? _httpServerV6;
   RawDatagramSocket? _udpSocket;
   Timer? _announceTimer;
   Timer? _healthCheckTimer;
-  final HttpClient _httpClient =
-      HttpClient()
-        ..connectionTimeout = const Duration(seconds: 5)
-        ..idleTimeout = const Duration(seconds: 15);
+  final HttpClient _httpClient = createDirectPeerHttpClient(
+    connectionTimeout: const Duration(seconds: 5),
+    idleTimeout: const Duration(seconds: 15),
+  );
 
   final Map<String, PeerDeviceNode> _peers = {};
   final List<String> _peerDiscoveryOrder = [];
@@ -683,6 +849,17 @@ class PeerMeshService extends ChangeNotifier {
   final List<PeerChatMessage> _messages = [];
   final List<PeerFileTransferTask> _transfers = [];
   final List<PeerChatMessage> _pendingToastMessages = [];
+  final Map<String, VoidCallback> _activeTransferAborters = {};
+  final Set<String> _cancelledIncomingWireIds = {};
+  final Map<String, _OutgoingWanTransferSync> _outgoingWanSyncs = {};
+  final Map<String, _OutgoingDirectPullEntry> _outgoingDirectPullEntries = {};
+  final List<Completer<bool>> _wanConnectWaiters = [];
+
+  // Global app-wide drag-and-drop & send-file window jump state
+  bool _isGlobalFileDragHovering = false;
+  int? _pendingRequestedWorkspaceTab;
+  final List<PeerDroppedFileItem> _pendingDroppedFiles = [];
+  int _dropBatchGeneration = 0;
 
   // Callbacks wired from AppState / MainShell
   ApiClient? Function()? getServerApi;
@@ -966,6 +1143,78 @@ class PeerMeshService extends ChangeNotifier {
   List<PeerFileTransferTask> get transfers => List.unmodifiable(_transfers);
   List<PeerChatMessage> get pendingToastMessages =>
       List.unmodifiable(_pendingToastMessages);
+  bool get isGlobalFileDragHovering => _isGlobalFileDragHovering;
+  List<PeerDroppedFileItem> get pendingDroppedFiles =>
+      List.unmodifiable(_pendingDroppedFiles);
+  int get dropBatchGeneration => _dropBatchGeneration;
+
+  void setGlobalFileDragHovering(bool active) {
+    if (_isGlobalFileDragHovering == active) return;
+    _isGlobalFileDragHovering = active;
+    notifyListeners();
+  }
+
+  /// Requests switching to `设备互联 -> 文件互传` (`workspaceTab == 2`) and stages
+  /// any globally dropped files for immediate sending or peer selection.
+  void requestOpenFileTransferWindow({
+    List<PeerDroppedFileItem> droppedFiles = const [],
+  }) {
+    _isGlobalFileDragHovering = false;
+    _pendingRequestedWorkspaceTab = 2;
+    if (droppedFiles.isNotEmpty) {
+      _pendingDroppedFiles.addAll(droppedFiles);
+      _dropBatchGeneration++;
+    }
+    notifyListeners();
+  }
+
+  int? consumeRequestedWorkspaceTab() {
+    final tab = _pendingRequestedWorkspaceTab;
+    _pendingRequestedWorkspaceTab = null;
+    return tab;
+  }
+
+  List<PeerDroppedFileItem> takePendingDroppedFiles() {
+    if (_pendingDroppedFiles.isEmpty) return const [];
+    final copy = List<PeerDroppedFileItem>.from(_pendingDroppedFiles);
+    _pendingDroppedFiles.clear();
+    notifyListeners();
+    return copy;
+  }
+
+  void clearPendingDroppedFiles() {
+    if (_pendingDroppedFiles.isEmpty) return;
+    _pendingDroppedFiles.clear();
+    notifyListeners();
+  }
+
+  void removePendingDroppedFileAt(int index) {
+    if (index < 0 || index >= _pendingDroppedFiles.length) return;
+    _pendingDroppedFiles.removeAt(index);
+    notifyListeners();
+  }
+
+  @visibleForTesting
+  void debugUpsertPeerForTest(PeerDeviceNode node) {
+    _upsertPeerNode(node, forceNotify: true);
+  }
+
+  @visibleForTesting
+  void debugResetTransfersAndDropsForTest() {
+    for (final aborter in _activeTransferAborters.values.toList()) {
+      try {
+        aborter();
+      } catch (_) {}
+    }
+    _activeTransferAborters.clear();
+    _transfers.clear();
+    _peers.clear();
+    _peerDiscoveryOrder.clear();
+    _pendingDroppedFiles.clear();
+    _pendingRequestedWorkspaceTab = null;
+    _isGlobalFileDragHovering = false;
+    notifyListeners();
+  }
 
   String get currentPlatformName {
     if (kIsWeb) return 'web';
@@ -1688,6 +1937,12 @@ class PeerMeshService extends ChangeNotifier {
       if (packetType == 2) {
         // CONNACK
         _isWanConnected = true;
+        if (_wanConnectWaiters.isNotEmpty) {
+          for (final w in _wanConnectWaiters) {
+            if (!w.isCompleted) w.complete(true);
+          }
+          _wanConnectWaiters.clear();
+        }
         notifyListeners();
         final ws = _wanWs;
         if (ws != null) {
@@ -2021,7 +2276,12 @@ class PeerMeshService extends ChangeNotifier {
         allowMalformed: true,
       );
       final state = _incomingWanFiles[tfId];
-      if (state == null) return;
+      if (state == null ||
+          state.finalized ||
+          state.pullingViaHttp ||
+          state.task.isCancelled) {
+        return;
+      }
       final chunk = Uint8List.sublistView(plainBytes, 1 + tfIdLen);
       state.sink.add(chunk);
       state.task.transferredBytes += chunk.length;
@@ -2034,6 +2294,66 @@ class PeerMeshService extends ChangeNotifier {
         );
         state.task.speedBytesPerSec = state.task.transferredBytes / elapsedSec;
         notifyListeners();
+      }
+      return;
+    }
+
+    if (kind == 0x05) {
+      // Sequenced Zero-Base64 Binary File Chunk (`[tfIdLen][tfId][seqU32BE][rawFileSlice]`)
+      if (plainBytes.length < 7) return;
+      final tfIdLen = plainBytes[0];
+      if (tfIdLen <= 0 || 1 + tfIdLen + 4 > plainBytes.length) return;
+      final tfId = utf8.decode(
+        Uint8List.sublistView(plainBytes, 1, 1 + tfIdLen),
+        allowMalformed: true,
+      );
+      final state = _incomingWanFiles[tfId];
+      if (state == null ||
+          state.finalized ||
+          state.pullingViaHttp ||
+          state.task.isCancelled) {
+        return;
+      }
+      final seqOffset = 1 + tfIdLen;
+      final seq =
+          ((plainBytes[seqOffset] << 24) |
+              (plainBytes[seqOffset + 1] << 16) |
+              (plainBytes[seqOffset + 2] << 8) |
+              plainBytes[seqOffset + 3]) &
+          0x7FFFFFFF;
+      if (seq < state.nextExpectedSeq) {
+        // Duplicate retransmitted chunk; ignore
+        return;
+      }
+      final chunk = Uint8List.sublistView(plainBytes, seqOffset + 4);
+      if (seq == state.nextExpectedSeq) {
+        state.sink.add(chunk);
+        state.task.transferredBytes += chunk.length;
+        state.nextExpectedSeq++;
+        while (state.outOfOrderChunks.containsKey(state.nextExpectedSeq)) {
+          final buffered = state.outOfOrderChunks.remove(
+            state.nextExpectedSeq,
+          )!;
+          state.sink.add(buffered);
+          state.task.transferredBytes += buffered.length;
+          state.nextExpectedSeq++;
+        }
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (nowMs - state.lastNotifyMs >= 120 ||
+            (state.task.totalBytes > 0 &&
+                state.task.transferredBytes >= state.task.totalBytes)) {
+          state.lastNotifyMs = nowMs;
+          final elapsedSec = ((nowMs - state.startedAtMs) / 1000.0).clamp(
+            0.05,
+            86400.0,
+          );
+          state.task.speedBytesPerSec =
+              state.task.transferredBytes / elapsedSec;
+          notifyListeners();
+        }
+      } else if (seq - state.nextExpectedSeq <= 128 &&
+          !state.outOfOrderChunks.containsKey(seq)) {
+        state.outOfOrderChunks[seq] = Uint8List.fromList(chunk);
       }
       return;
     }
@@ -2531,6 +2851,24 @@ class PeerMeshService extends ChangeNotifier {
       final senderName = (map['senderName'] ?? '跨网设备').toString();
       if (tfId.isEmpty) return;
 
+      if (_cancelledIncomingWireIds.contains(tfId)) {
+        _publishWanJson(_wanPeerInboxTopic(senderId), {
+          'wanKind': 'file_wan_cancel',
+          'senderId': _deviceId,
+          'transferId': tfId,
+        });
+        return;
+      }
+
+      if (_incomingWanFiles.containsKey(tfId)) {
+        _publishWanJson(_wanPeerInboxTopic(senderId), {
+          'wanKind': 'file_wan_ready',
+          'senderId': _deviceId,
+          'transferId': tfId,
+        });
+        return;
+      }
+
       final customWanDir = _pendingWanSaveDirs.remove(tfId);
       Directory saveDir;
       if (customWanDir != null && customWanDir.trim().isNotEmpty) {
@@ -2542,11 +2880,15 @@ class PeerMeshService extends ChangeNotifier {
         saveDir = await getPeerDownloadsDirectory();
       }
       final targetFile = await _resolveUniqueSaveFile(saveDir, fileName);
-      final existingTask = _transfers.where((t) => t.id == tfId).firstOrNull;
+      final existingTask =
+          _transfers
+              .where((t) => t.id == tfId || t.activeWireId == tfId)
+              .firstOrNull;
       final task =
           existingTask ??
           PeerFileTransferTask(
             id: tfId,
+            activeWireId: tfId,
             peerId: senderId,
             peerName: senderName,
             fileName: targetFile.uri.pathSegments.last,
@@ -2559,21 +2901,184 @@ class PeerMeshService extends ChangeNotifier {
         _transfers.insert(0, task);
       } else {
         task.savedPath = targetFile.path;
+        task.totalBytes = totalBytes > 0 ? totalBytes : task.totalBytes;
       }
-      _incomingWanFiles[tfId] = _IncomingWanChunkedFile(
+      final sink = targetFile.openWrite();
+      final incomingState = _IncomingWanChunkedFile(
         task: task,
         targetFile: targetFile,
-        sink: targetFile.openWrite(),
+        sink: sink,
         startedAtMs: DateTime.now().millisecondsSinceEpoch,
       );
+      _incomingWanFiles[tfId] = incomingState;
+      _activeTransferAborters[tfId] = () {
+        _cancelledIncomingWireIds.add(tfId);
+        final removed = _incomingWanFiles.remove(tfId);
+        if (removed != null && !removed.finalized) {
+          removed.finalized = true;
+          unawaited(() async {
+            try {
+              await removed.sink.close();
+            } catch (_) {}
+            try {
+              if (await removed.targetFile.exists()) {
+                await removed.targetFile.delete();
+              }
+            } catch (_) {}
+          }());
+        }
+        _publishWanJson(_wanPeerInboxTopic(senderId), {
+          'wanKind': 'file_wan_cancel',
+          'senderId': _deviceId,
+          'transferId': tfId,
+        });
+      };
       notifyListeners();
+
+      _publishWanJson(_wanPeerInboxTopic(senderId), {
+        'wanKind': 'file_wan_ready',
+        'senderId': _deviceId,
+        'transferId': tfId,
+      });
+
+      final rawPullUrls = map['senderPullUrls'];
+      if (rawPullUrls is List && rawPullUrls.isNotEmpty) {
+        final pullUrls =
+            rawPullUrls
+                .map((e) => e.toString().trim())
+                .where((e) => e.isNotEmpty)
+                .toList();
+        if (pullUrls.isNotEmpty) {
+          unawaited(
+            _tryDirectPullIncomingWanFile(
+              tfId: tfId,
+              senderId: senderId,
+              pullUrls: pullUrls,
+            ),
+          );
+        }
+      }
+      return;
+    }
+
+    if (kind == 'file_wan_ready') {
+      final tfId = (map['transferId'] ?? '').toString();
+      final sync = _outgoingWanSyncs[tfId];
+      if (sync != null) {
+        sync.readyReceived = true;
+        sync.notifySignal();
+      }
+      return;
+    }
+
+    if (kind == 'file_wan_pulling') {
+      final tfId = (map['transferId'] ?? '').toString();
+      final sync = _outgoingWanSyncs[tfId];
+      if (sync != null) {
+        sync.readyReceived = true;
+        sync.remotePullingHttp = true;
+        sync.notifySignal();
+      }
+      return;
+    }
+
+    if (kind == 'file_wan_pull_done' || kind == 'file_wan_complete') {
+      final tfId = (map['transferId'] ?? '').toString();
+      final sync = _outgoingWanSyncs[tfId];
+      if (sync != null) {
+        sync.readyReceived = true;
+        if (kind == 'file_wan_pull_done') {
+          sync.remotePullCompleted = true;
+        }
+        sync.remoteCompleteConfirmed = true;
+        sync.notifySignal();
+      }
+      return;
+    }
+
+    if (kind == 'file_wan_ack') {
+      final tfId = (map['transferId'] ?? '').toString();
+      final sync = _outgoingWanSyncs[tfId];
+      if (sync != null) {
+        sync.readyReceived = true;
+        sync.remoteNextExpectedSeq =
+            int.tryParse((map['nextSeq'] ?? 0).toString()) ??
+            sync.remoteNextExpectedSeq;
+        final rawMissing = map['missing'];
+        sync.remoteMissingSeqs =
+            rawMissing is List
+                ? rawMissing
+                    .map((e) => int.tryParse(e.toString()))
+                    .whereType<int>()
+                    .toSet()
+                : <int>{};
+        sync.notifySignal();
+      }
+      return;
+    }
+
+    if (kind == 'file_wan_win_check') {
+      final tfId = (map['transferId'] ?? '').toString();
+      final upToSeq = int.tryParse((map['upToSeq'] ?? 0).toString()) ?? 0;
+      final state = _incomingWanFiles[tfId];
+      if (state == null || state.finalized || state.pullingViaHttp) return;
+      final missing = <int>[];
+      for (
+        int s = state.nextExpectedSeq;
+        s < upToSeq && missing.length < 64;
+        s++
+      ) {
+        if (!state.outOfOrderChunks.containsKey(s)) {
+          missing.add(s);
+        }
+      }
+      _publishWanJson(_wanPeerInboxTopic(senderId), {
+        'wanKind': 'file_wan_ack',
+        'senderId': _deviceId,
+        'transferId': tfId,
+        'nextSeq': state.nextExpectedSeq,
+        'receivedBytes': state.task.transferredBytes,
+        if (missing.isNotEmpty) 'missing': missing,
+      });
+      return;
+    }
+
+    if (kind == 'file_wan_cancel') {
+      final tfId = (map['transferId'] ?? '').toString();
+      if (tfId.isEmpty) return;
+      _cancelledIncomingWireIds.add(tfId);
+      _activeTransferAborters.remove(tfId);
+      final incoming = _incomingWanFiles.remove(tfId);
+      if (incoming != null && !incoming.finalized) {
+        incoming.finalized = true;
+        incoming.task.isCancelled = true;
+        incoming.task.status = 'cancelled';
+        incoming.task.speedBytesPerSec = 0;
+        try {
+          await incoming.sink.close();
+        } catch (_) {}
+        try {
+          if (await incoming.targetFile.exists()) {
+            await incoming.targetFile.delete();
+          }
+        } catch (_) {}
+        notifyListeners();
+      }
+      final outgoingSync = _outgoingWanSyncs[tfId];
+      if (outgoingSync != null) {
+        outgoingSync.task.isCancelled = true;
+        outgoingSync.task.status = 'cancelled';
+        outgoingSync.task.speedBytesPerSec = 0;
+        outgoingSync.notifySignal();
+        notifyListeners();
+      }
       return;
     }
 
     if (kind == 'file_wan_chunk') {
       final tfId = (map['transferId'] ?? '').toString();
       final state = _incomingWanFiles[tfId];
-      if (state == null) return;
+      if (state == null || state.finalized || state.pullingViaHttp) return;
       final b64 = (map['dataB64'] ?? '').toString();
       if (b64.isNotEmpty) {
         final chunk = base64Decode(b64);
@@ -2596,12 +3101,52 @@ class PeerMeshService extends ChangeNotifier {
 
     if (kind == 'file_wan_end') {
       final tfId = (map['transferId'] ?? '').toString();
-      final state = _incomingWanFiles.remove(tfId);
-      if (state == null) return;
+      final state = _incomingWanFiles[tfId];
+      if (state == null || state.finalized || state.pullingViaHttp) return;
+      final expectedTotalChunks =
+          int.tryParse((map['totalChunks'] ?? 0).toString()) ?? 0;
+      if (expectedTotalChunks > 0 &&
+          state.nextExpectedSeq < expectedTotalChunks) {
+        final missing = <int>[];
+        for (
+          int s = state.nextExpectedSeq;
+          s < expectedTotalChunks && missing.length < 64;
+          s++
+        ) {
+          if (!state.outOfOrderChunks.containsKey(s)) {
+            missing.add(s);
+          }
+        }
+        _publishWanJson(_wanPeerInboxTopic(senderId), {
+          'wanKind': 'file_wan_ack',
+          'senderId': _deviceId,
+          'transferId': tfId,
+          'nextSeq': state.nextExpectedSeq,
+          'receivedBytes': state.task.transferredBytes,
+          'missing': missing,
+        });
+        return;
+      }
+      _incomingWanFiles.remove(tfId);
+      _activeTransferAborters.remove(tfId);
+      state.finalized = true;
       try {
         await state.sink.flush();
         await state.sink.close();
       } catch (_) {}
+      if (state.task.totalBytes > 0 &&
+          state.task.transferredBytes < state.task.totalBytes) {
+        state.task.status = 'failed';
+        state.task.error =
+            '接收字节不完整 (${state.task.transferredBytes}/${state.task.totalBytes})';
+        try {
+          if (await state.targetFile.exists()) {
+            await state.targetFile.delete();
+          }
+        } catch (_) {}
+        notifyListeners();
+        return;
+      }
       state.task.status = 'completed';
       final savedName = state.targetFile.uri.pathSegments.last;
       _appendChatMessage(
@@ -2620,6 +3165,12 @@ class PeerMeshService extends ChangeNotifier {
         ),
         isIncoming: true,
       );
+      _publishWanJson(_wanPeerInboxTopic(senderId), {
+        'wanKind': 'file_wan_complete',
+        'senderId': _deviceId,
+        'transferId': tfId,
+        'receivedBytes': state.task.transferredBytes,
+      });
       notifyListeners();
       return;
     }
@@ -5332,8 +5883,354 @@ switch ('$type') {
     notifyListeners();
   }
 
+  Future<bool> _ensureWanConnected({
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    if (_isWanConnected &&
+        _wanWs != null &&
+        _wanWs!.readyState == WebSocket.open) {
+      return true;
+    }
+    if (!_wanEnabled) return false;
+    final waiter = Completer<bool>();
+    _wanConnectWaiters.add(waiter);
+    unawaited(_connectWanBus());
+    try {
+      return await waiter.future.timeout(timeout, onTimeout: () => false);
+    } finally {
+      _wanConnectWaiters.remove(waiter);
+    }
+  }
+
+  List<String> _buildLocalDirectHttpBaseUrls() {
+    final urls = <String>[];
+    final seen = <String>{};
+    for (final ip in <String>[..._allLocalIps, ..._globalIpv6Ips]) {
+      final clean = ip.trim();
+      if (clean.isEmpty ||
+          clean == '127.0.0.1' ||
+          clean == '0.0.0.0' ||
+          clean == '::1' ||
+          clean.startsWith('198.18.') ||
+          clean.startsWith('198.19.')) {
+        continue;
+      }
+      final u = 'http://${formatHostForUri(clean)}:$_listenPort';
+      if (seen.add(u)) {
+        urls.add(u);
+      }
+    }
+    return urls;
+  }
+
+  List<({String baseUrl, String host, int port, String scheme})>
+  _buildCandidateDirectTargets(PeerDeviceNode peer) {
+    final targets = <({String baseUrl, String host, int port, String scheme})>[];
+    final seen = <String>{};
+
+    bool isValidDirectHost(String h) {
+      final clean = h.trim().replaceAll('[', '').replaceAll(']', '');
+      if (clean.isEmpty ||
+          clean == '0.0.0.0' ||
+          clean == 'remote' ||
+          clean == '跨网云端' ||
+          clean.startsWith('198.18.') ||
+          clean.startsWith('198.19.')) {
+        return false;
+      }
+      // Allow 127.0.0.1 / localhost when testing or local port-forwarded peer
+      if ((clean == '127.0.0.1' || clean == 'localhost' || clean == '::1') &&
+          peer.port == _listenPort &&
+          !Platform.environment.containsKey('FLUTTER_TEST')) {
+        return false;
+      }
+      return true;
+    }
+
+    void addCandidate(String scheme, String rawHost, int port) {
+      final cleanHost = rawHost.trim().replaceAll('[', '').replaceAll(']', '');
+      if (!isValidDirectHost(cleanHost)) return;
+      final formatted = formatHostForUri(cleanHost);
+      final omitPort =
+          (scheme == 'https' && port == 443) ||
+          (scheme == 'http' && port == 80);
+      final base =
+          omitPort ? '$scheme://$formatted' : '$scheme://$formatted:$port';
+      if (seen.add(base)) {
+        targets.add((
+          baseUrl: base,
+          host: cleanHost,
+          port: port,
+          scheme: scheme,
+        ));
+      }
+    }
+
+    // 1. Same-subnet LAN IPv4s first if primary host isn't already one
+    final localSubnets = <String>{};
+    for (final lip in _allLocalIps) {
+      final parts = lip.split('.');
+      if (parts.length == 4 && parts[0] != '127') {
+        localSubnets.add('${parts[0]}.${parts[1]}.${parts[2]}.');
+      }
+    }
+
+    if (peer.isLanReachable) {
+      addCandidate(peer.scheme, peer.host, peer.port);
+    }
+
+    for (final cand in peer.candidateIps) {
+      final clean = cand.trim().replaceAll('[', '').replaceAll(']', '');
+      if (!clean.contains(':') &&
+          localSubnets.any((prefix) => clean.startsWith(prefix))) {
+        addCandidate('http', clean, peer.port);
+      }
+    }
+
+    if (!peer.isLanReachable) {
+      addCandidate(peer.scheme, peer.host, peer.port);
+    }
+
+    // 2. Remaining private LAN IPv4s and Tailscale 100.x
+    for (final cand in peer.candidateIps) {
+      final clean = cand.trim().replaceAll('[', '').replaceAll(']', '');
+      if (!clean.contains(':')) {
+        addCandidate('http', clean, peer.port);
+      }
+    }
+
+    // 3. Global IPv6 direct addresses
+    for (final cand in peer.candidateIps) {
+      final clean = cand.trim().replaceAll('[', '').replaceAll(']', '');
+      if (clean.contains(':')) {
+        addCandidate('http', clean, peer.port);
+      }
+    }
+
+    return targets;
+  }
+
+  Future<void> _tryDirectPullIncomingWanFile({
+    required String tfId,
+    required String senderId,
+    required List<String> pullUrls,
+  }) async {
+    final state = _incomingWanFiles[tfId];
+    if (state == null || state.finalized || state.task.isCancelled) return;
+
+    for (final rawUrl in pullUrls) {
+      if (state.finalized ||
+          state.task.isCancelled ||
+          state.nextExpectedSeq > 2) {
+        return;
+      }
+      final pullClient = createDirectPeerHttpClient(
+        connectionTimeout: const Duration(milliseconds: 2200),
+        idleTimeout: const Duration(minutes: 10),
+      );
+      try {
+        final req = await pullClient
+            .getUrl(Uri.parse(rawUrl))
+            .timeout(const Duration(milliseconds: 2200));
+        final resp = await req.close().timeout(
+          const Duration(milliseconds: 2500),
+        );
+        if (resp.statusCode != HttpStatus.ok) {
+          await resp.drain<void>();
+          pullClient.close(force: true);
+          continue;
+        }
+        if (state.finalized ||
+            state.task.isCancelled ||
+            state.nextExpectedSeq > 0) {
+          pullClient.close(force: true);
+          return;
+        }
+        state.pullingViaHttp = true;
+        final prevAborter = _activeTransferAborters[tfId];
+        _activeTransferAborters[tfId] = () {
+          pullClient.close(force: true);
+          prevAborter?.call();
+        };
+        _publishWanJson(_wanPeerInboxTopic(senderId), {
+          'wanKind': 'file_wan_pulling',
+          'senderId': _deviceId,
+          'transferId': tfId,
+        });
+
+        await for (final chunk in resp) {
+          if (state.task.isCancelled || state.finalized) {
+            throw Exception('已取消文件传输');
+          }
+          state.sink.add(chunk);
+          state.task.transferredBytes += chunk.length;
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (nowMs - state.lastNotifyMs >= 120) {
+            state.lastNotifyMs = nowMs;
+            final elapsedSec = ((nowMs - state.startedAtMs) / 1000.0).clamp(
+              0.05,
+              86400.0,
+            );
+            state.task.speedBytesPerSec =
+                state.task.transferredBytes / elapsedSec;
+            notifyListeners();
+          }
+        }
+        if (state.task.totalBytes > 0 &&
+            state.task.transferredBytes != state.task.totalBytes) {
+          throw Exception(
+            '直连拉取字节不完整 (${state.task.transferredBytes}/${state.task.totalBytes})',
+          );
+        }
+
+        _incomingWanFiles.remove(tfId);
+        _activeTransferAborters.remove(tfId);
+        state.finalized = true;
+        await state.sink.flush();
+        await state.sink.close();
+        state.task.status = 'completed';
+        final savedName = state.targetFile.uri.pathSegments.last;
+        _appendChatMessage(
+          PeerChatMessage(
+            id: tfId,
+            senderId: senderId,
+            senderName: state.task.peerName,
+            targetId: _deviceId,
+            text: '收到文件：$savedName',
+            type: 'file',
+            fileName: savedName,
+            fileSize: state.task.transferredBytes,
+            localFilePath: state.targetFile.path,
+            timestamp: DateTime.now(),
+            isOutgoing: false,
+          ),
+          isIncoming: true,
+        );
+        _publishWanJson(_wanPeerInboxTopic(senderId), {
+          'wanKind': 'file_wan_pull_done',
+          'senderId': _deviceId,
+          'transferId': tfId,
+          'receivedBytes': state.task.transferredBytes,
+        });
+        notifyListeners();
+        pullClient.close();
+        return;
+      } catch (_) {
+        pullClient.close(force: true);
+        if (state.pullingViaHttp && !state.finalized) {
+          _incomingWanFiles.remove(tfId);
+          _activeTransferAborters.remove(tfId);
+          state.finalized = true;
+          try {
+            await state.sink.close();
+          } catch (_) {}
+          try {
+            if (await state.targetFile.exists()) {
+              await state.targetFile.delete();
+            }
+          } catch (_) {}
+          state.task.status = state.task.isCancelled ? 'cancelled' : 'failed';
+          notifyListeners();
+          return;
+        }
+      }
+    }
+  }
+
+  /// Immediately cancels an active outgoing or incoming file transfer, aborting
+  /// underlying HTTP sockets / streams and notifying the remote peer to clean up.
+  void cancelTransfer(String transferId) {
+    final task =
+        _transfers
+            .where((t) => t.id == transferId || t.activeWireId == transferId)
+            .firstOrNull;
+    if (task != null) {
+      task.isCancelled = true;
+      if (task.status == 'transferring') {
+        task.status = 'cancelled';
+      }
+      task.speedBytesPerSec = 0;
+    }
+    final aborterById = _activeTransferAborters.remove(transferId);
+    aborterById?.call();
+    if (task != null && task.activeWireId != transferId) {
+      final aborterByWire = _activeTransferAborters.remove(task.activeWireId);
+      aborterByWire?.call();
+    }
+    notifyListeners();
+  }
+
+  void removeTransferTask(String transferId) {
+    final task = _transfers.where((t) => t.id == transferId).firstOrNull;
+    if (task != null && task.status == 'transferring') {
+      cancelTransfer(transferId);
+    }
+    _transfers.removeWhere((t) => t.id == transferId);
+    notifyListeners();
+  }
+
+  void clearFinishedTransfers() {
+    _transfers.removeWhere((t) => t.status != 'transferring');
+    notifyListeners();
+  }
+
+  /// Resends a `failed`, `cancelled`, or `completed` outgoing file transfer task.
+  /// - For `failed` / `cancelled`: resets and re-runs the task at the top of the queue.
+  /// - For `completed`: creates a fresh transfer task at the top of the queue while preserving the completed record.
+  Future<PeerFileTransferTask?> resendTransfer(
+    PeerFileTransferTask task, {
+    PeerDeviceNode? fallbackPeer,
+  }) async {
+    if (!task.isUpload) return null;
+    if (task.status == 'transferring') return task;
+
+    final targetPeer =
+        _peers[task.peerId] ?? fallbackPeer ?? task.targetPeerSnapshot;
+    if (targetPeer == null) {
+      task.status = 'failed';
+      task.error = '未找到可用的目标客户端设备，请先连接或选择一台在线设备';
+      notifyListeners();
+      return task;
+    }
+
+    final localPath = (task.sourceLocalFilePath ?? task.savedPath).trim();
+    final effectiveLocalPath = localPath.isEmpty ? null : localPath;
+
+    if (task.status == 'completed') {
+      return sendFileToPeer(
+        peer: targetPeer,
+        fileName: task.fileName,
+        localFilePath: effectiveLocalPath,
+        rawBytes: task.sourceRawBytes,
+        remoteStreamUrl: task.sourceRemoteStreamUrl,
+        remoteStreamHeaders: task.sourceRemoteStreamHeaders,
+        expectedBytes:
+            task.sourceExpectedBytes ??
+            (task.totalBytes > 0 ? task.totalBytes : null),
+      );
+    }
+
+    // Re-queue failed or cancelled task in-place at top of queue
+    _transfers.remove(task);
+    task.activeWireId =
+        'tf_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(9999)}';
+    task.peerId = targetPeer.deviceId;
+    task.peerName = targetPeer.deviceName;
+    task.targetPeerSnapshot = targetPeer;
+    task.transferredBytes = 0;
+    task.speedBytesPerSec = 0;
+    task.error = null;
+    task.isCancelled = false;
+    task.status = 'transferring';
+    _transfers.insert(0, task);
+    notifyListeners();
+
+    return _executeOutgoingFileTransfer(task: task, initialPeer: targetPeer);
+  }
+
   /// Sends a local file, byte buffer, or remote media library stream to [peer]
-  /// via LAN Direct HTTP or Cross-Network WAN Encrypted Tunnel.
+  /// via LAN/IPv6 Direct HTTP (with multi-IP failover & proxy bypass) or
+  /// Cross-Network WAN Encrypted Tunnel (with reverse HTTP pull & windowed ACK).
   Future<PeerFileTransferTask> sendFileToPeer({
     required PeerDeviceNode peer,
     required String fileName,
@@ -5343,148 +6240,358 @@ switch ('$type') {
     Map<String, String>? remoteStreamHeaders,
     int? expectedBytes,
   }) async {
-    File? fileObj;
+    final cleanLocalPath =
+        (localFilePath != null && localFilePath.trim().isNotEmpty)
+            ? localFilePath.trim()
+            : null;
     int totalBytes = expectedBytes ?? (rawBytes?.length ?? 0);
-    if (localFilePath != null && localFilePath.isNotEmpty) {
-      fileObj = File(localFilePath);
+    if (cleanLocalPath != null) {
+      final fileObj = File(cleanLocalPath);
       if (await fileObj.exists()) {
         totalBytes = await fileObj.length();
       }
     }
-    final hasRemoteStream =
-        remoteStreamUrl != null && remoteStreamUrl.trim().isNotEmpty;
     final cleanName = fileName.trim().isEmpty ? '传输文件.bin' : fileName.trim();
+    final tfId =
+        'tf_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(9999)}';
     final task = PeerFileTransferTask(
-      id: 'tf_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(9999)}',
+      id: tfId,
+      activeWireId: tfId,
       peerId: peer.deviceId,
       peerName: peer.deviceName,
       fileName: cleanName,
       totalBytes: totalBytes,
       isUpload: true,
-      savedPath: localFilePath ?? '',
+      savedPath: cleanLocalPath ?? '',
       createdAt: DateTime.now(),
+      targetPeerSnapshot: peer,
+      sourceLocalFilePath: cleanLocalPath,
+      sourceRawBytes: rawBytes,
+      sourceRemoteStreamUrl: remoteStreamUrl,
+      sourceRemoteStreamHeaders:
+          remoteStreamHeaders != null
+              ? Map<String, String>.from(remoteStreamHeaders)
+              : null,
+      sourceExpectedBytes: expectedBytes,
     );
     _transfers.insert(0, task);
     notifyListeners();
 
+    return _executeOutgoingFileTransfer(task: task, initialPeer: peer);
+  }
+
+  Future<PeerFileTransferTask> _executeOutgoingFileTransfer({
+    required PeerFileTransferTask task,
+    required PeerDeviceNode initialPeer,
+  }) async {
+    final peer = _peers[initialPeer.deviceId] ?? initialPeer;
+    final wireId = task.activeWireId;
+    final cleanName = task.fileName;
+    final localPath = (task.sourceLocalFilePath ?? task.savedPath).trim();
+    final rawBytes = task.sourceRawBytes;
+    final remoteStreamUrl = task.sourceRemoteStreamUrl;
+    final remoteStreamHeaders = task.sourceRemoteStreamHeaders;
+
+    File? fileObj;
+    int totalBytes =
+        task.sourceExpectedBytes ??
+        (rawBytes?.length ?? (task.totalBytes > 0 ? task.totalBytes : 0));
+    if (localPath.isNotEmpty) {
+      fileObj = File(localPath);
+      if (await fileObj.exists()) {
+        totalBytes = await fileObj.length();
+        task.totalBytes = totalBytes;
+      } else {
+        task.status = 'failed';
+        task.error = '待发送本地文件不存在：$localPath';
+        notifyListeners();
+        return task;
+      }
+    }
+
+    final hasRemoteStream =
+        remoteStreamUrl != null && remoteStreamUrl.trim().isNotEmpty;
+    if (fileObj == null &&
+        (rawBytes == null || rawBytes.isEmpty) &&
+        !hasRemoteStream) {
+      task.status = 'failed';
+      task.error = '待发送文件为空或不存在';
+      notifyListeners();
+      return task;
+    }
+
+    if (task.isCancelled) {
+      task.status = 'cancelled';
+      notifyListeners();
+      return task;
+    }
+
     final startedAtMs = DateTime.now().millisecondsSinceEpoch;
-    HttpClient? remoteFetchClient;
+    HttpClient? activeUploadClient;
+    HttpClient? activeRemoteFetchClient;
+    String? connectedDirectBaseUrl;
+
+    void sendRemoteHttpCancel(String? baseUrl) {
+      if (baseUrl == null || baseUrl.isEmpty) return;
+      unawaited(() async {
+        final cancelClient = createDirectPeerHttpClient(
+          connectionTimeout: const Duration(milliseconds: 1500),
+          idleTimeout: const Duration(seconds: 3),
+        );
+        try {
+          final req = await cancelClient
+              .postUrl(Uri.parse('$baseUrl/api/peer/file-cancel'))
+              .timeout(const Duration(milliseconds: 1500));
+          req.headers.contentType = ContentType.json;
+          req.write(jsonEncode({'transferId': wireId, 'senderId': _deviceId}));
+          final resp = await req.close().timeout(
+            const Duration(milliseconds: 1500),
+          );
+          await resp.drain<void>();
+        } catch (_) {
+        } finally {
+          cancelClient.close(force: true);
+        }
+      }());
+    }
+
+    void registerAborter() {
+      void abortNow() {
+        task.isCancelled = true;
+        task.status = 'cancelled';
+        task.speedBytesPerSec = 0;
+        activeUploadClient?.close(force: true);
+        activeRemoteFetchClient?.close(force: true);
+        sendRemoteHttpCancel(connectedDirectBaseUrl);
+        final wanSync = _outgoingWanSyncs[wireId];
+        if (wanSync != null) {
+          wanSync.notifySignal();
+        }
+        if (_isWanConnected) {
+          _publishWanJson(_wanPeerInboxTopic(peer.deviceId), {
+            'wanKind': 'file_wan_cancel',
+            'senderId': _deviceId,
+            'transferId': wireId,
+          });
+        }
+      }
+
+      _activeTransferAborters[task.id] = abortNow;
+      _activeTransferAborters[wireId] = abortNow;
+    }
+
+    registerAborter();
+
+    Future<Stream<List<int>>> openFreshSourceStream() async {
+      if (fileObj != null) {
+        return fileObj.openRead();
+      }
+      if (rawBytes != null && rawBytes.isNotEmpty) {
+        return Stream<List<int>>.fromIterable([rawBytes]);
+      }
+      activeRemoteFetchClient?.close(force: true);
+      final fetchClient =
+          HttpClient()
+            ..connectionTimeout = const Duration(seconds: 15)
+            ..badCertificateCallback = (_, __, ___) => true;
+      activeRemoteFetchClient = fetchClient;
+      final getReq = await fetchClient.getUrl(
+        Uri.parse(remoteStreamUrl!.trim()),
+      );
+      remoteStreamHeaders?.forEach(getReq.headers.set);
+      final getResp = await getReq.close();
+      if (getResp.statusCode < 200 || getResp.statusCode >= 300) {
+        await getResp.drain<void>();
+        throw Exception('资料库读取 HTTP ${getResp.statusCode}');
+      }
+      if (getResp.contentLength > 0) {
+        totalBytes = getResp.contentLength;
+        task.totalBytes = totalBytes;
+        notifyListeners();
+      }
+      return getResp;
+    }
+
     try {
-      Stream<List<int>>? remoteSourceStream;
-      if (fileObj == null &&
-          (rawBytes == null || rawBytes.isEmpty) &&
-          hasRemoteStream) {
-        remoteFetchClient =
-            HttpClient()
-              ..connectionTimeout = const Duration(seconds: 15)
-              ..badCertificateCallback = (_, __, ___) => true;
-        final getReq = await remoteFetchClient.getUrl(
-          Uri.parse(remoteStreamUrl.trim()),
+      // 1. Try Direct HTTP Upload across all candidate LAN / Tailscale / IPv6 endpoints
+      //    (explicitly bypassing global HttpOverrides proxy so LAN transfers never route via proxy!)
+      final directCandidates = _buildCandidateDirectTargets(peer);
+      Object? lastDirectError;
+      bool sentDirectly = false;
+      String activeRouteLabel = peer.connectionModeLabel;
+
+      for (final target in directCandidates) {
+        if (task.isCancelled) {
+          throw Exception('已取消文件传输');
+        }
+        final connectTimeout =
+            peer.isLanReachable
+                ? const Duration(milliseconds: 4500)
+                : const Duration(milliseconds: 2200);
+        final uploadClient = createDirectPeerHttpClient(
+          connectionTimeout: connectTimeout,
+          idleTimeout: const Duration(minutes: 10),
         );
-        remoteStreamHeaders?.forEach(getReq.headers.set);
-        final getResp = await getReq.close();
-        if (getResp.statusCode < 200 || getResp.statusCode >= 300) {
-          await getResp.drain<void>();
-          throw Exception('资料库读取 HTTP ${getResp.statusCode}');
-        }
-        if (getResp.contentLength > 0) {
-          totalBytes = getResp.contentLength;
-          task.totalBytes = totalBytes;
-          notifyListeners();
-        }
-        remoteSourceStream = getResp;
-      }
+        activeUploadClient = uploadClient;
 
-      if (fileObj == null &&
-          (rawBytes == null || rawBytes.isEmpty) &&
-          remoteSourceStream == null) {
-        throw Exception('待发送文件为空或不存在');
-      }
-      if (fileObj != null && totalBytes <= 0 && !await fileObj.exists()) {
-        throw Exception('待发送文件不存在');
-      }
-
-      if (peer.isLanReachable) {
-        final uri = Uri.parse('${peer.baseUrl}/api/peer/file-upload');
-        final req = await _httpClient
-            .postUrl(uri)
-            .timeout(const Duration(seconds: 10));
-        req.bufferOutput = false;
-        req.headers.set(
-          HttpHeaders.contentTypeHeader,
-          'application/octet-stream',
-        );
-        req.headers.set('X-File-Name', Uri.encodeComponent(cleanName));
-        req.headers.set('X-File-Size', totalBytes.toString());
-        req.headers.set('X-Sender-Id', _deviceId);
-        req.headers.set('X-Sender-Name', Uri.encodeComponent(_deviceName));
-        req.headers.set('X-Sender-Platform', currentPlatformName);
-        req.headers.set('X-Transfer-Id', task.id);
-        if (totalBytes > 0) {
-          req.contentLength = totalBytes;
+        HttpClientRequest? req;
+        try {
+          final uri = Uri.parse('${target.baseUrl}/api/peer/file-upload');
+          req = await uploadClient.postUrl(uri).timeout(connectTimeout);
+        } catch (connectErr) {
+          lastDirectError = connectErr;
+          uploadClient.close(force: true);
+          activeUploadClient = null;
+          continue;
         }
 
-        Stream<List<int>> sourceStream;
-        if (fileObj != null) {
-          sourceStream = fileObj.openRead();
-        } else if (remoteSourceStream != null) {
-          sourceStream = remoteSourceStream;
-        } else {
-          sourceStream = Stream<List<int>>.fromIterable([rawBytes!]);
-        }
+        // TCP connection succeeded to this direct candidate!
+        connectedDirectBaseUrl = target.baseUrl;
+        try {
+          final sourceStream = await openFreshSourceStream();
+          req.bufferOutput = false;
+          req.headers.set(
+            HttpHeaders.contentTypeHeader,
+            'application/octet-stream',
+          );
+          req.headers.set('X-File-Name', Uri.encodeComponent(cleanName));
+          req.headers.set('X-File-Size', totalBytes.toString());
+          req.headers.set('X-Sender-Id', _deviceId);
+          req.headers.set('X-Sender-Name', Uri.encodeComponent(_deviceName));
+          req.headers.set('X-Sender-Platform', currentPlatformName);
+          req.headers.set('X-Transfer-Id', wireId);
+          if (totalBytes > 0) {
+            req.contentLength = totalBytes;
+          }
 
-        int lastNotifyMs = 0;
-        final trackedStream = sourceStream.transform<List<int>>(
-          StreamTransformer<List<int>, List<int>>.fromHandlers(
-            handleData: (chunk, sink) {
+          task.transferredBytes = 0;
+          int lastNotifyMs = 0;
+          int bytesSinceFlush = 0;
+
+          await for (final chunk in sourceStream) {
+            if (task.isCancelled) {
+              throw Exception('已取消文件传输');
+            }
+            req.add(chunk);
+            task.transferredBytes += chunk.length;
+            bytesSinceFlush += chunk.length;
+            if (task.totalBytes <= 0 ||
+                task.transferredBytes > task.totalBytes) {
+              task.totalBytes = task.transferredBytes;
+            }
+            if (bytesSinceFlush >= 262144) {
+              bytesSinceFlush = 0;
+              await req.flush();
               if (task.isCancelled) {
-                sink.addError(Exception('已取消文件传输'));
-                return;
+                throw Exception('已取消文件传输');
               }
-              sink.add(chunk);
-              task.transferredBytes += chunk.length;
-              if (task.totalBytes <= 0 ||
-                  task.transferredBytes > task.totalBytes) {
-                task.totalBytes = task.transferredBytes;
-              }
-              final nowMs = DateTime.now().millisecondsSinceEpoch;
-              if (nowMs - lastNotifyMs >= 120 ||
-                  (totalBytes > 0 && task.transferredBytes >= totalBytes)) {
-                lastNotifyMs = nowMs;
-                final elapsedSec = ((nowMs - startedAtMs) / 1000.0).clamp(
-                  0.05,
-                  86400.0,
-                );
-                task.speedBytesPerSec = task.transferredBytes / elapsedSec;
-                notifyListeners();
-              }
-            },
-          ),
-        );
+            }
+            final nowMs = DateTime.now().millisecondsSinceEpoch;
+            if (nowMs - lastNotifyMs >= 100 ||
+                (totalBytes > 0 && task.transferredBytes >= totalBytes)) {
+              lastNotifyMs = nowMs;
+              final elapsedSec = ((nowMs - startedAtMs) / 1000.0).clamp(
+                0.05,
+                86400.0,
+              );
+              task.speedBytesPerSec = task.transferredBytes / elapsedSec;
+              notifyListeners();
+            }
+          }
 
-        await req.addStream(trackedStream);
-        final resp = await req.close();
-        final respBody = await utf8.decoder.bind(resp).join();
-        if (resp.statusCode != HttpStatus.ok) {
-          throw Exception('HTTP ${resp.statusCode}: $respBody');
+          if (task.isCancelled) {
+            throw Exception('已取消文件传输');
+          }
+          await req.flush();
+          final resp = await req.close().timeout(const Duration(seconds: 25));
+          final respBody = await utf8.decoder.bind(resp).join();
+          if (resp.statusCode != HttpStatus.ok) {
+            throw Exception('HTTP ${resp.statusCode}: $respBody');
+          }
+
+          // Upgrade peer node in-memory to this verified direct endpoint
+          final existingNode = _peers[peer.deviceId];
+          if (existingNode != null) {
+            final directType =
+                target.host.contains(':')
+                    ? 'ipv6'
+                    : (target.scheme == 'https' ||
+                            !_isPrivateLanIpv4(target.host)
+                        ? 'domain'
+                        : 'lan');
+            final upgraded = existingNode.copyWith(
+              host: target.host,
+              port: target.port,
+              scheme: target.scheme,
+              directPathType: directType,
+              isLanReachable: true,
+              lastSeenAt: DateTime.now(),
+            );
+            _upsertPeerNode(upgraded);
+            activeRouteLabel = upgraded.connectionModeLabel;
+          }
+          sentDirectly = true;
+          uploadClient.close();
+          activeUploadClient = null;
+          break;
+        } catch (streamErr) {
+          uploadClient.close(force: true);
+          activeUploadClient = null;
+          if (task.isCancelled) {
+            rethrow;
+          }
+          lastDirectError = streamErr;
+          // If connection dropped before sending anything, try remaining candidates / WAN fallback
+          if (task.transferredBytes == 0) {
+            connectedDirectBaseUrl = null;
+            continue;
+          }
+          // Reset progress before attempting WAN fallback
+          task.transferredBytes = 0;
+          task.speedBytesPerSec = 0;
+          connectedDirectBaseUrl = null;
         }
-      } else if (_isWanConnected) {
-        // Cross-Network Encrypted WAN Chunked File Transfer
+      }
+
+      // 2. Fallback to Cross-Network Encrypted WAN / P2P Tunnel if Direct HTTP could not deliver
+      if (!sentDirectly) {
+        if (task.isCancelled) {
+          throw Exception('已取消文件传输');
+        }
+        final wanReady = await _ensureWanConnected(
+          timeout: const Duration(seconds: 5),
+        );
+        if (!wanReady) {
+          final directDetail =
+              lastDirectError != null
+                  ? '（直连失败：${lastDirectError.toString().replaceFirst('Exception: ', '')}）'
+                  : '';
+          throw Exception('无法连接目标设备，且跨网云端通道未就绪$directDetail');
+        }
+        final wanStream =
+            (fileObj == null && (rawBytes == null || rawBytes.isEmpty))
+                ? await openFreshSourceStream()
+                : null;
         await _sendFileOverWanTunnel(
           peer: peer,
           task: task,
+          wireId: wireId,
           cleanName: cleanName,
           totalBytes: totalBytes,
           fileObj: fileObj,
           rawBytes: rawBytes,
-          externalStream: remoteSourceStream,
+          externalStream: wanStream,
           startedAtMs: startedAtMs,
         );
-      } else {
-        throw Exception('当前与对方处于不同网络且跨网云端通道未连接');
+        activeRouteLabel = '跨网云端互通';
+      }
+
+      if (task.isCancelled) {
+        throw Exception('已取消文件传输');
       }
 
       task.status = 'completed';
+      task.error = null;
       if (task.totalBytes <= 0) {
         task.totalBytes = task.transferredBytes;
       } else {
@@ -5492,16 +6599,16 @@ switch ('$type') {
       }
       _appendChatMessage(
         PeerChatMessage(
-          id: task.id,
+          id: wireId,
           senderId: _deviceId,
           senderName: _deviceName,
           senderPlatform: currentPlatformName,
           targetId: peer.deviceId,
-          text: '已发送文件：$cleanName (${peer.connectionModeLabel})',
+          text: '已发送文件：$cleanName ($activeRouteLabel)',
           type: 'file',
           fileName: cleanName,
           fileSize: task.totalBytes,
-          localFilePath: localFilePath ?? '',
+          localFilePath: localPath,
           timestamp: DateTime.now(),
           isOutgoing: true,
         ),
@@ -5510,18 +6617,28 @@ switch ('$type') {
       notifyListeners();
       return task;
     } catch (e) {
-      task.status = task.isCancelled ? 'cancelled' : 'failed';
-      task.error = e.toString();
+      if (task.isCancelled) {
+        task.status = 'cancelled';
+        task.error = null;
+      } else {
+        task.status = 'failed';
+        task.error = e.toString().replaceFirst('Exception: ', '');
+      }
+      task.speedBytesPerSec = 0;
       notifyListeners();
       return task;
     } finally {
-      remoteFetchClient?.close(force: true);
+      _activeTransferAborters.remove(task.id);
+      _activeTransferAborters.remove(wireId);
+      activeUploadClient?.close(force: true);
+      activeRemoteFetchClient?.close(force: true);
     }
   }
 
   Future<void> _sendFileOverWanTunnel({
     required PeerDeviceNode peer,
     required PeerFileTransferTask task,
+    String? wireId,
     required String cleanName,
     required int totalBytes,
     required File? fileObj,
@@ -5529,84 +6646,322 @@ switch ('$type') {
     Stream<List<int>>? externalStream,
     required int startedAtMs,
   }) async {
+    final effectiveWireId = wireId ?? task.activeWireId;
     final topic = _wanPeerInboxTopic(peer.deviceId);
-    _publishWanJson(topic, {
-      'wanKind': 'file_wan_start',
-      'senderId': _deviceId,
-      'senderName': _deviceName,
-      'transferId': task.id,
-      'fileName': cleanName,
-      'totalBytes': totalBytes,
-    });
+    final sync = _OutgoingWanTransferSync(wireId: effectiveWireId, task: task);
+    _outgoingWanSyncs[effectiveWireId] = sync;
 
-    const chunkSize =
-        20480; // 20 KB raw binary ChaCha20 LGW2 frame (zero Base64!)
-    final tfIdBytes = utf8.encode(task.id);
-    final tfIdLen = min(255, tfIdBytes.length);
-    final buffer = BytesBuilder(copy: false);
-    int lastNotifyMs = 0;
+    final pullToken =
+        '${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(999999)}';
+    final localBases = _buildLocalDirectHttpBaseUrls();
+    final senderPullUrls = <String>[];
+    if ((fileObj != null || (rawBytes != null && rawBytes.isNotEmpty)) &&
+        localBases.isNotEmpty) {
+      int lastPullNotifyMs = 0;
+      _outgoingDirectPullEntries[effectiveWireId] = _OutgoingDirectPullEntry(
+        token: pullToken,
+        fileName: cleanName,
+        totalBytes: totalBytes,
+        fileObj: fileObj,
+        rawBytes: rawBytes,
+        onChunkSent: (delta) {
+          task.transferredBytes = min(
+            totalBytes > 0 ? totalBytes : (task.transferredBytes + delta),
+            task.transferredBytes + delta,
+          );
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (nowMs - lastPullNotifyMs >= 100) {
+            lastPullNotifyMs = nowMs;
+            final elapsedSec = ((nowMs - startedAtMs) / 1000.0).clamp(
+              0.05,
+              86400.0,
+            );
+            task.speedBytesPerSec = task.transferredBytes / elapsedSec;
+            notifyListeners();
+          }
+        },
+      );
+      for (final b in localBases) {
+        senderPullUrls.add(
+          '$b/api/peer/outgoing-file?id=${Uri.encodeQueryComponent(effectiveWireId)}&token=${Uri.encodeQueryComponent(pullToken)}',
+        );
+      }
+    }
 
-    Future<void> flushSlice(Uint8List slice) async {
+    Future<void> waitForSyncCondition(
+      bool Function() predicate, {
+      required Duration timeout,
+    }) async {
+      final deadline = DateTime.now().add(timeout);
+      while (!predicate()) {
+        if (task.isCancelled) {
+          throw Exception('已取消文件传输');
+        }
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) break;
+        final c = Completer<void>();
+        sync.signalCompleter = c;
+        if (predicate() || task.isCancelled) break;
+        await c.future.timeout(remaining, onTimeout: () {});
+      }
       if (task.isCancelled) {
         throw Exception('已取消文件传输');
       }
-      final binPayload = Uint8List(1 + tfIdLen + slice.length);
-      binPayload[0] = tfIdLen;
-      binPayload.setRange(1, 1 + tfIdLen, tfIdBytes);
-      binPayload.setRange(1 + tfIdLen, binPayload.length, slice);
-      _publishWanBinary(
-        topic,
-        binPayload,
-        payloadKind: 0x04,
-        maxChunkBytes: 22000,
-      );
-      task.transferredBytes += slice.length;
-      if (task.totalBytes <= 0 || task.transferredBytes > task.totalBytes) {
-        task.totalBytes = task.transferredBytes;
-      }
-      final nowMs = DateTime.now().millisecondsSinceEpoch;
-      if (nowMs - lastNotifyMs >= 120 ||
-          (totalBytes > 0 && task.transferredBytes >= totalBytes)) {
-        lastNotifyMs = nowMs;
-        final elapsedSec = ((nowMs - startedAtMs) / 1000.0).clamp(
-          0.05,
-          86400.0,
-        );
-        task.speedBytesPerSec = task.transferredBytes / elapsedSec;
-        notifyListeners();
-      }
-      await Future<void>.delayed(const Duration(milliseconds: 6));
     }
 
-    final chunkedSource = fileObj?.openRead() ?? externalStream;
-    if (chunkedSource != null) {
-      await for (final chunk in chunkedSource) {
-        buffer.add(chunk);
-        while (buffer.length >= chunkSize) {
-          final current = buffer.takeBytes();
-          await flushSlice(Uint8List.sublistView(current, 0, chunkSize));
-          if (current.length > chunkSize) {
-            buffer.add(Uint8List.sublistView(current, chunkSize));
+    try {
+      // 1. Handshake: announce file_wan_start and wait up to 5s (with retry) for receiver ready ACK
+      for (int hsAttempt = 0; hsAttempt < 3 && !sync.readyReceived; hsAttempt++) {
+        if (task.isCancelled) throw Exception('已取消文件传输');
+        if (!_isWanConnected) {
+          await _ensureWanConnected(timeout: const Duration(seconds: 3));
+        }
+        _publishWanJson(topic, {
+          'wanKind': 'file_wan_start',
+          'senderId': _deviceId,
+          'senderName': _deviceName,
+          'transferId': effectiveWireId,
+          'fileName': cleanName,
+          'totalBytes': totalBytes,
+          if (senderPullUrls.isNotEmpty) 'senderPullUrls': senderPullUrls,
+        });
+        await waitForSyncCondition(
+          () => sync.readyReceived,
+          timeout: const Duration(milliseconds: 1800),
+        );
+      }
+
+      if (!sync.readyReceived) {
+        throw Exception('目标设备「${peer.deviceName}」未响应文件接收请求，请确认对方应用在线');
+      }
+
+      // Give direct HTTP pull a brief 220ms head-start if senderPullUrls were offered
+      if (senderPullUrls.isNotEmpty && !sync.remotePullingHttp) {
+        await waitForSyncCondition(
+          () => sync.remotePullingHttp || sync.remotePullCompleted,
+          timeout: const Duration(milliseconds: 220),
+        );
+      }
+
+      if (sync.remotePullingHttp || sync.remotePullCompleted) {
+        // Receiver is pulling directly over HTTP at full LAN/IPv6 speed!
+        while (!sync.remotePullCompleted) {
+          await waitForSyncCondition(
+            () => sync.remotePullCompleted,
+            timeout: const Duration(seconds: 5),
+          );
+        }
+        task.transferredBytes =
+            totalBytes > 0 ? totalBytes : task.transferredBytes;
+        return;
+      }
+
+      // 2. Reliable Windowed-ACK Encrypted Binary Chunk Transfer (16 KB chunks, 8-chunk window = 128 KB)
+      const int chunkSize = 16384;
+      const int windowChunks = 8;
+      final tfIdBytes = utf8.encode(effectiveWireId);
+      final tfIdLen = min(255, tfIdBytes.length);
+      final windowCache = <int, Uint8List>{};
+      int nextSeqToAssign = 0;
+      int lastNotifyMs = 0;
+
+      Future<void> publishSequencedSlice(int seq, Uint8List slice) async {
+        if (task.isCancelled) throw Exception('已取消文件传输');
+        if (!_isWanConnected) {
+          final reconnected = await _ensureWanConnected(
+            timeout: const Duration(seconds: 4),
+          );
+          if (!reconnected) {
+            throw Exception('跨网云端通道连接中断，请点击「重新发送」');
+          }
+        }
+        final binPayload = Uint8List(1 + tfIdLen + 4 + slice.length);
+        binPayload[0] = tfIdLen;
+        binPayload.setRange(1, 1 + tfIdLen, tfIdBytes);
+        final seqOff = 1 + tfIdLen;
+        binPayload[seqOff] = (seq >> 24) & 0x7F;
+        binPayload[seqOff + 1] = (seq >> 16) & 0xFF;
+        binPayload[seqOff + 2] = (seq >> 8) & 0xFF;
+        binPayload[seqOff + 3] = seq & 0xFF;
+        binPayload.setRange(seqOff + 4, binPayload.length, slice);
+
+        final p2p = _p2pUdpSessions[peer.deviceId];
+        if (p2p != null && p2p.isFresh && p2p.consecutiveUdpFrameDrops < 3) {
+          _sendP2pUdpBinary(p2p, binPayload, payloadKind: 0x05);
+        } else {
+          _publishWanBinary(
+            topic,
+            binPayload,
+            payloadKind: 0x05,
+            maxChunkBytes: 18000,
+          );
+        }
+      }
+
+      Future<void> awaitWindowAckUpTo(int targetNextSeq) async {
+        if (sync.remotePullingHttp || sync.remotePullCompleted) return;
+        for (int attempt = 0; attempt < 6; attempt++) {
+          if (task.isCancelled) throw Exception('已取消文件传输');
+          if (sync.remoteNextExpectedSeq >= targetNextSeq ||
+              sync.remoteCompleteConfirmed ||
+              sync.remotePullCompleted) {
+            windowCache.removeWhere((k, _) => k < sync.remoteNextExpectedSeq);
+            return;
+          }
+          _publishWanJson(topic, {
+            'wanKind': 'file_wan_win_check',
+            'senderId': _deviceId,
+            'transferId': effectiveWireId,
+            'upToSeq': targetNextSeq,
+          });
+          final prevAck = sync.remoteNextExpectedSeq;
+          sync.remoteMissingSeqs = <int>{};
+          await waitForSyncCondition(
+            () =>
+                sync.remoteNextExpectedSeq >= targetNextSeq ||
+                sync.remoteMissingSeqs.isNotEmpty ||
+                sync.remoteNextExpectedSeq > prevAck ||
+                sync.remotePullingHttp ||
+                sync.remotePullCompleted ||
+                sync.remoteCompleteConfirmed,
+            timeout: const Duration(milliseconds: 1600),
+          );
+          if (sync.remotePullingHttp ||
+              sync.remotePullCompleted ||
+              sync.remoteCompleteConfirmed ||
+              sync.remoteNextExpectedSeq >= targetNextSeq) {
+            windowCache.removeWhere((k, _) => k < sync.remoteNextExpectedSeq);
+            return;
+          }
+          // Retransmit missing or unacknowledged chunks in current window
+          final toResend =
+              sync.remoteMissingSeqs.isNotEmpty
+                  ? sync.remoteMissingSeqs.toList()
+                  : <int>[
+                    for (
+                      int s = sync.remoteNextExpectedSeq;
+                      s < targetNextSeq;
+                      s++
+                    )
+                      s,
+                  ];
+          toResend.sort();
+          for (final s in toResend) {
+            final cached = windowCache[s];
+            if (cached != null) {
+              await publishSequencedSlice(s, cached);
+              await Future<void>.delayed(const Duration(milliseconds: 8));
+            }
+          }
+        }
+        if (sync.remoteNextExpectedSeq < targetNextSeq &&
+            !sync.remotePullingHttp &&
+            !sync.remotePullCompleted) {
+          throw Exception('跨网传输超时，部分数据块未收到对方确认');
+        }
+      }
+
+      Future<void> enqueueSlice(Uint8List rawSlice) async {
+        if (sync.remotePullingHttp || sync.remotePullCompleted) return;
+        final ownedSlice = Uint8List.fromList(rawSlice);
+        final seq = nextSeqToAssign++;
+        windowCache[seq] = ownedSlice;
+        await publishSequencedSlice(seq, ownedSlice);
+
+        task.transferredBytes += ownedSlice.length;
+        if (task.totalBytes <= 0 || task.transferredBytes > task.totalBytes) {
+          task.totalBytes = task.transferredBytes;
+        }
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (nowMs - lastNotifyMs >= 110 ||
+            (totalBytes > 0 && task.transferredBytes >= totalBytes)) {
+          lastNotifyMs = nowMs;
+          final elapsedSec = ((nowMs - startedAtMs) / 1000.0).clamp(
+            0.05,
+            86400.0,
+          );
+          task.speedBytesPerSec = task.transferredBytes / elapsedSec;
+          notifyListeners();
+        }
+
+        if (nextSeqToAssign % windowChunks == 0) {
+          await awaitWindowAckUpTo(nextSeqToAssign);
+        } else {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+      }
+
+      final buffer = BytesBuilder(copy: false);
+      final chunkedSource = fileObj?.openRead() ?? externalStream;
+      if (chunkedSource != null) {
+        await for (final chunk in chunkedSource) {
+          if (task.isCancelled) throw Exception('已取消文件传输');
+          if (sync.remotePullingHttp || sync.remotePullCompleted) break;
+          buffer.add(chunk);
+          while (buffer.length >= chunkSize) {
+            if (sync.remotePullingHttp || sync.remotePullCompleted) break;
+            final current = buffer.takeBytes();
+            await enqueueSlice(Uint8List.sublistView(current, 0, chunkSize));
+            if (current.length > chunkSize) {
+              buffer.add(Uint8List.sublistView(current, chunkSize));
+            }
+          }
+        }
+      } else if (rawBytes != null) {
+        buffer.add(rawBytes);
+      }
+
+      if (!sync.remotePullingHttp && !sync.remotePullCompleted) {
+        final remaining = buffer.takeBytes();
+        int offset = 0;
+        while (offset < remaining.length) {
+          if (sync.remotePullingHttp || sync.remotePullCompleted) break;
+          final end = min(offset + chunkSize, remaining.length);
+          await enqueueSlice(Uint8List.sublistView(remaining, offset, end));
+          offset = end;
+        }
+      }
+
+      if (sync.remotePullingHttp || sync.remotePullCompleted) {
+        while (!sync.remotePullCompleted) {
+          await waitForSyncCondition(
+            () => sync.remotePullCompleted,
+            timeout: const Duration(seconds: 5),
+          );
+        }
+        return;
+      }
+
+      if (nextSeqToAssign > 0) {
+        await awaitWindowAckUpTo(nextSeqToAssign);
+      }
+
+      // 3. Finalize and wait for receiver disk flush confirmation
+      for (int endTry = 0; endTry < 4 && !sync.remoteCompleteConfirmed; endTry++) {
+        _publishWanJson(topic, {
+          'wanKind': 'file_wan_end',
+          'senderId': _deviceId,
+          'transferId': effectiveWireId,
+          'totalChunks': nextSeqToAssign,
+          'totalBytes': task.transferredBytes,
+        });
+        await waitForSyncCondition(
+          () => sync.remoteCompleteConfirmed,
+          timeout: const Duration(milliseconds: 1800),
+        );
+        if (!sync.remoteCompleteConfirmed && sync.remoteMissingSeqs.isNotEmpty) {
+          for (final s in sync.remoteMissingSeqs) {
+            final cached = windowCache[s];
+            if (cached != null) {
+              await publishSequencedSlice(s, cached);
+            }
           }
         }
       }
-    } else if (rawBytes != null) {
-      buffer.add(rawBytes);
+    } finally {
+      _outgoingWanSyncs.remove(effectiveWireId);
+      _outgoingDirectPullEntries.remove(effectiveWireId);
     }
-
-    final remaining = buffer.takeBytes();
-    int offset = 0;
-    while (offset < remaining.length) {
-      final end = min(offset + chunkSize, remaining.length);
-      await flushSlice(Uint8List.sublistView(remaining, offset, end));
-      offset = end;
-    }
-
-    _publishWanJson(topic, {
-      'wanKind': 'file_wan_end',
-      'senderId': _deviceId,
-      'transferId': task.id,
-    });
   }
 
   Future<void> _streamLocalSharedFileOverWanToPeer({
@@ -5630,6 +6985,7 @@ switch ('$type') {
     );
     final dummyTask = PeerFileTransferTask(
       id: transferId,
+      activeWireId: transferId,
       peerId: targetPeerId,
       peerName: targetPeerName,
       fileName: cleanFileName,
@@ -5641,6 +6997,7 @@ switch ('$type') {
     await _sendFileOverWanTunnel(
       peer: dummyPeer,
       task: dummyTask,
+      wireId: transferId,
       cleanName: cleanFileName,
       totalBytes: totalBytes,
       fileObj: file,
@@ -5653,13 +7010,15 @@ switch ('$type') {
   Future<List<PeerSharedFileItem>> fetchRemoteSharedFiles(
     PeerDeviceNode peer,
   ) async {
-    if (peer.isLanReachable) {
+    for (final target in _buildCandidateDirectTargets(peer)) {
       try {
-        final uri = Uri.parse('${peer.baseUrl}/api/peer/files');
+        final uri = Uri.parse('${target.baseUrl}/api/peer/files');
         final req = await _httpClient
             .getUrl(uri)
-            .timeout(const Duration(seconds: 4));
-        final resp = await req.close().timeout(const Duration(seconds: 4));
+            .timeout(const Duration(milliseconds: 2800));
+        final resp = await req.close().timeout(
+          const Duration(milliseconds: 3000),
+        );
         if (resp.statusCode == HttpStatus.ok) {
           final body = await utf8.decoder.bind(resp).join();
           final decoded = jsonDecode(body);
@@ -5677,7 +7036,8 @@ switch ('$type') {
         }
       } catch (_) {}
     }
-    if (_isWanConnected) {
+    if (_isWanConnected ||
+        await _ensureWanConnected(timeout: const Duration(seconds: 3))) {
       final wanResp = await _sendWanRpcRequest(peer.deviceId, {
         'rpc': 'list_files',
       });
@@ -5707,91 +7067,146 @@ switch ('$type') {
     String? customSaveDirPath,
   }) async {
     final cleanFileName = item.name.replaceFirst(RegExp(r'^\[资料库\]\s*'), '');
+    final dlId =
+        'dl_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(9999)}';
     final task = PeerFileTransferTask(
-      id: 'dl_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(9999)}',
+      id: dlId,
+      activeWireId: dlId,
       peerId: peer.deviceId,
       peerName: peer.deviceName,
       fileName: cleanFileName.isEmpty ? item.name : cleanFileName,
       totalBytes: item.size,
       isUpload: false,
       createdAt: DateTime.now(),
+      targetPeerSnapshot: peer,
+      sourceRemoteSharedItem: item,
+      customSaveDirPath: customSaveDirPath,
     );
     _transfers.insert(0, task);
     notifyListeners();
 
-    if (!peer.isLanReachable && _isWanConnected) {
+    final directTargets = _buildCandidateDirectTargets(peer);
+    final startedAtMs = DateTime.now().millisecondsSinceEpoch;
+
+    for (final target in directTargets) {
+      if (task.isCancelled) break;
+      final dlClient = createDirectPeerHttpClient(
+        connectionTimeout:
+            peer.isLanReachable
+                ? const Duration(seconds: 5)
+                : const Duration(milliseconds: 2200),
+        idleTimeout: const Duration(minutes: 10),
+      );
+      IOSink? sink;
+      File? targetFile;
+      _activeTransferAborters[task.id] = () {
+        task.isCancelled = true;
+        task.status = 'cancelled';
+        dlClient.close(force: true);
+      };
+      try {
+        final uri = Uri.parse(
+          '${target.baseUrl}/api/peer/file-download?path=${Uri.encodeQueryComponent(item.relativePath)}',
+        );
+        final req = await dlClient
+            .getUrl(uri)
+            .timeout(const Duration(seconds: 6));
+        final resp = await req.close().timeout(const Duration(seconds: 8));
+        if (resp.statusCode != HttpStatus.ok &&
+            resp.statusCode != HttpStatus.partialContent) {
+          await resp.drain<void>();
+          dlClient.close(force: true);
+          continue;
+        }
+
+        Directory saveDir;
+        if (customSaveDirPath != null && customSaveDirPath.trim().isNotEmpty) {
+          saveDir = Directory(customSaveDirPath.trim());
+          if (!await saveDir.exists()) {
+            await saveDir.create(recursive: true);
+          }
+        } else {
+          saveDir = await getPeerDownloadsDirectory();
+        }
+        targetFile = await _resolveUniqueSaveFile(saveDir, task.fileName);
+        sink = targetFile.openWrite();
+
+        int lastNotifyMs = 0;
+        await for (final chunk in resp) {
+          if (task.isCancelled) {
+            throw Exception('已取消下载');
+          }
+          sink.add(chunk);
+          task.transferredBytes += chunk.length;
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (nowMs - lastNotifyMs >= 120) {
+            lastNotifyMs = nowMs;
+            final elapsedSec = ((nowMs - startedAtMs) / 1000.0).clamp(
+              0.05,
+              86400.0,
+            );
+            task.speedBytesPerSec = task.transferredBytes / elapsedSec;
+            notifyListeners();
+          }
+        }
+        await sink.flush();
+        await sink.close();
+        sink = null;
+
+        task.savedPath = targetFile.path;
+        task.status = 'completed';
+        _activeTransferAborters.remove(task.id);
+        dlClient.close();
+        notifyListeners();
+        return task;
+      } catch (e) {
+        dlClient.close(force: true);
+        try {
+          await sink?.close();
+        } catch (_) {}
+        if (targetFile != null) {
+          try {
+            if (await targetFile.exists()) {
+              await targetFile.delete();
+            }
+          } catch (_) {}
+        }
+        if (task.isCancelled) {
+          task.status = 'cancelled';
+          _activeTransferAborters.remove(task.id);
+          notifyListeners();
+          return task;
+        }
+        task.transferredBytes = 0;
+      }
+    }
+
+    _activeTransferAborters.remove(task.id);
+    if (task.isCancelled) {
+      task.status = 'cancelled';
+      notifyListeners();
+      return task;
+    }
+
+    if (_isWanConnected ||
+        await _ensureWanConnected(timeout: const Duration(seconds: 4))) {
       if (customSaveDirPath != null && customSaveDirPath.trim().isNotEmpty) {
         _pendingWanSaveDirs[task.id] = customSaveDirPath.trim();
       }
-      await _sendWanRpcRequest(peer.deviceId, {
+      final rpcRes = await _sendWanRpcRequest(peer.deviceId, {
         'rpc': 'pull_file_request',
         'relativePath': item.relativePath,
         'transferId': task.id,
       });
-      return task;
+      if (rpcRes != null && rpcRes['ok'] == true) {
+        return task;
+      }
     }
 
-    final startedAtMs = DateTime.now().millisecondsSinceEpoch;
-    IOSink? sink;
-    try {
-      final uri = Uri.parse(buildRemoteFileStreamUrl(peer, item));
-      final req = await _httpClient
-          .getUrl(uri)
-          .timeout(const Duration(seconds: 12));
-      final resp = await req.close().timeout(const Duration(seconds: 12));
-      if (resp.statusCode != HttpStatus.ok &&
-          resp.statusCode != HttpStatus.partialContent) {
-        await resp.drain<void>();
-        throw Exception('HTTP ${resp.statusCode}');
-      }
-
-      Directory saveDir;
-      if (customSaveDirPath != null && customSaveDirPath.trim().isNotEmpty) {
-        saveDir = Directory(customSaveDirPath.trim());
-        if (!await saveDir.exists()) {
-          await saveDir.create(recursive: true);
-        }
-      } else {
-        saveDir = await getPeerDownloadsDirectory();
-      }
-      final targetFile = await _resolveUniqueSaveFile(saveDir, task.fileName);
-      sink = targetFile.openWrite();
-
-      int lastNotifyMs = 0;
-      await for (final chunk in resp) {
-        if (task.isCancelled) {
-          throw Exception('已取消下载');
-        }
-        sink.add(chunk);
-        task.transferredBytes += chunk.length;
-        final nowMs = DateTime.now().millisecondsSinceEpoch;
-        if (nowMs - lastNotifyMs >= 120) {
-          lastNotifyMs = nowMs;
-          final elapsedSec = ((nowMs - startedAtMs) / 1000.0).clamp(
-            0.05,
-            86400.0,
-          );
-          task.speedBytesPerSec = task.transferredBytes / elapsedSec;
-          notifyListeners();
-        }
-      }
-      await sink.flush();
-      await sink.close();
-      sink = null;
-
-      task.savedPath = targetFile.path;
-      task.status = 'completed';
-      notifyListeners();
-      return task;
-    } catch (e) {
-      try {
-        await sink?.close();
-      } catch (_) {}
-      task.status = task.isCancelled ? 'cancelled' : 'failed';
-      task.error = e.toString();
-      notifyListeners();
-      return task;
-    }
+    task.status = 'failed';
+    task.error = '无法连接目标设备下载该文件';
+    notifyListeners();
+    return task;
   }
 
   Future<File> _resolveUniqueSaveFile(Directory dir, String rawName) async {
@@ -5923,6 +7338,57 @@ switch ('$type') {
 
       if (req.method == 'POST' && path == '/api/peer/file-upload') {
         await _handleIncomingFileUploadRequest(req);
+        return;
+      }
+
+      if (req.method == 'POST' && path == '/api/peer/file-cancel') {
+        final rawBody = await utf8.decoder.bind(req).join();
+        final decoded =
+            rawBody.trim().isNotEmpty
+                ? (jsonDecode(rawBody) as Map<String, dynamic>)
+                : const <String, dynamic>{};
+        final tfId = (decoded['transferId'] ?? '').toString().trim();
+        if (tfId.isNotEmpty) {
+          _cancelledIncomingWireIds.add(tfId);
+          cancelTransfer(tfId);
+        }
+        req.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({'ok': true}));
+        await req.response.close();
+        return;
+      }
+
+      if (req.method == 'GET' && path == '/api/peer/outgoing-file') {
+        final tfId = (req.uri.queryParameters['id'] ?? '').trim();
+        final token = (req.uri.queryParameters['token'] ?? '').trim();
+        final entry = _outgoingDirectPullEntries[tfId];
+        if (entry == null || entry.token != token) {
+          req.response.statusCode = HttpStatus.notFound;
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = HttpStatus.ok;
+        req.response.bufferOutput = false;
+        req.response.headers.set(
+          HttpHeaders.contentTypeHeader,
+          'application/octet-stream',
+        );
+        if (entry.totalBytes > 0) {
+          req.response.contentLength = entry.totalBytes;
+        }
+        if (entry.fileObj != null) {
+          await for (final chunk in entry.fileObj!.openRead()) {
+            req.response.add(chunk);
+            entry.onChunkSent(chunk.length);
+          }
+        } else if (entry.rawBytes != null) {
+          req.response.add(entry.rawBytes!);
+          entry.onChunkSent(entry.rawBytes!.length);
+        }
+        await req.response.flush();
+        await req.response.close();
         return;
       }
 
@@ -6232,11 +7698,20 @@ switch ('$type') {
         req.headers.value('x-transfer-id') ??
         'in_${DateTime.now().millisecondsSinceEpoch}';
 
+    if (_cancelledIncomingWireIds.contains(transferId)) {
+      req.response
+        ..statusCode = 499
+        ..write(jsonEncode({'ok': false, 'cancelled': true}));
+      await req.response.close();
+      return;
+    }
+
     final saveDir = await getPeerDownloadsDirectory();
     final targetFile = await _resolveUniqueSaveFile(saveDir, fileName);
 
     final task = PeerFileTransferTask(
       id: transferId,
+      activeWireId: transferId,
       peerId: senderId,
       peerName: senderName,
       fileName: targetFile.uri.pathSegments.last,
@@ -6246,6 +7721,17 @@ switch ('$type') {
       createdAt: DateTime.now(),
     );
     _transfers.insert(0, task);
+    _activeTransferAborters[transferId] = () {
+      task.isCancelled = true;
+      task.status = 'cancelled';
+      task.speedBytesPerSec = 0;
+      _cancelledIncomingWireIds.add(transferId);
+      try {
+        req.response.detachSocket(writeHeaders: false).then((s) {
+          s.destroy();
+        }).catchError((_) {});
+      } catch (_) {}
+    };
     notifyListeners();
 
     final startedAtMs = DateTime.now().millisecondsSinceEpoch;
@@ -6253,6 +7739,9 @@ switch ('$type') {
     int lastNotifyMs = 0;
     try {
       await for (final chunk in req) {
+        if (task.isCancelled || _cancelledIncomingWireIds.contains(transferId)) {
+          throw Exception('已取消文件传输');
+        }
         sink.add(chunk);
         task.transferredBytes += chunk.length;
         final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -6268,6 +7757,15 @@ switch ('$type') {
       }
       await sink.flush();
       await sink.close();
+
+      if (task.isCancelled || _cancelledIncomingWireIds.contains(transferId)) {
+        throw Exception('已取消文件传输');
+      }
+      if (totalBytes > 0 && task.transferredBytes != totalBytes) {
+        throw Exception(
+          '文件接收中断或不完整 (${task.transferredBytes} / $totalBytes 字节)',
+        );
+      }
 
       task.status = 'completed';
       final savedName = targetFile.uri.pathSegments.last;
@@ -6305,13 +7803,25 @@ switch ('$type') {
       try {
         await sink.close();
       } catch (_) {}
-      task.status = 'failed';
-      task.error = e.toString();
+      try {
+        if (await targetFile.exists()) {
+          await targetFile.delete();
+        }
+      } catch (_) {}
+      final cancelled =
+          task.isCancelled || _cancelledIncomingWireIds.contains(transferId);
+      task.status = cancelled ? 'cancelled' : 'failed';
+      task.error = cancelled ? null : e.toString().replaceFirst('Exception: ', '');
+      task.speedBytesPerSec = 0;
       notifyListeners();
-      req.response
-        ..statusCode = HttpStatus.internalServerError
-        ..write(jsonEncode({'ok': false, 'error': e.toString()}));
-      await req.response.close();
+      try {
+        req.response
+          ..statusCode = cancelled ? 499 : HttpStatus.internalServerError
+          ..write(jsonEncode({'ok': false, 'error': e.toString()}));
+        await req.response.close();
+      } catch (_) {}
+    } finally {
+      _activeTransferAborters.remove(transferId);
     }
   }
 
@@ -6564,7 +8074,15 @@ switch ('$type') {
             name.contains('vbox') ||
             name.contains('docker') ||
             name.contains('npcap') ||
-            name.contains('loopback');
+            name.contains('loopback') ||
+            name.startsWith('utun') ||
+            name.startsWith('tun') ||
+            name.startsWith('tap') ||
+            name.startsWith('ppp') ||
+            name.startsWith('ipsec') ||
+            name.startsWith('ccmni') ||
+            name.startsWith('rmnet') ||
+            name.startsWith('pdp_ip');
         final isPhysicalLan =
             !isVirtual &&
             (name.startsWith('en') ||
@@ -6577,7 +8095,10 @@ switch ('$type') {
         for (final addr in iface.addresses) {
           if (addr.type == InternetAddressType.IPv4) {
             final ip = addr.address;
-            if (!ip.startsWith('169.254.') && ip != '127.0.0.1') {
+            if (!ip.startsWith('169.254.') &&
+                !ip.startsWith('198.18.') &&
+                !ip.startsWith('198.19.') &&
+                ip != '127.0.0.1') {
               if (isPhysicalLan) {
                 if (!primaryV4.contains(ip)) primaryV4.add(ip);
               } else if (isVirtual) {

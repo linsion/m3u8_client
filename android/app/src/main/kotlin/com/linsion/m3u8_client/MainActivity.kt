@@ -297,8 +297,8 @@ class MainActivity : FlutterActivity() {
                     result.success(mapOf("ok" to false, "reason" to "empty_path"))
                     return
                 }
-                val apkFile = java.io.File(rawPath)
-                if (!apkFile.exists() || apkFile.length() <= 0L) {
+                val sourceApk = java.io.File(rawPath)
+                if (!sourceApk.exists() || sourceApk.length() <= 0L) {
                     result.success(mapOf("ok" to false, "reason" to "file_not_found"))
                     return
                 }
@@ -309,16 +309,61 @@ class MainActivity : FlutterActivity() {
                     return
                 }
                 try {
+                    val archiveFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        PackageManager.GET_SIGNING_CERTIFICATES
+                    } else {
+                        @Suppress("DEPRECATION")
+                        PackageManager.GET_SIGNATURES
+                    }
+                    val archiveInfo = packageManager.getPackageArchiveInfo(
+                        sourceApk.absolutePath,
+                        archiveFlags
+                    )
+                    if (archiveInfo == null) {
+                        result.success(mapOf("ok" to false, "reason" to "invalid_apk_archive"))
+                        return
+                    }
+                    var targetApk = sourceApk
+                    val extCache = externalCacheDir
+                    if (extCache != null &&
+                        !sourceApk.absolutePath.startsWith(extCache.absolutePath)
+                    ) {
+                        try {
+                            val stageDir = java.io.File(extCache, "liuguang_apk_stage")
+                            if (!stageDir.exists()) stageDir.mkdirs()
+                            val staged = java.io.File(stageDir, sourceApk.name)
+                            if (!staged.exists() || staged.length() != sourceApk.length()) {
+                                sourceApk.copyTo(staged, overwrite = true)
+                            }
+                            if (staged.exists() && staged.length() == sourceApk.length()) {
+                                targetApk = staged
+                            }
+                        } catch (_: Exception) {}
+                    }
                     val apkUri = FileProvider.getUriForFile(
                         this,
                         "${packageName}.fileprovider",
-                        apkFile
+                        targetApk
                     )
                     val installIntent = Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(apkUri, "application/vnd.android.package-archive")
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+                    }
+                    val resolvedList = packageManager.queryIntentActivities(
+                        installIntent,
+                        PackageManager.MATCH_DEFAULT_ONLY
+                    )
+                    for (resolveInfo in resolvedList) {
+                        val pkg = resolveInfo.activityInfo?.packageName
+                        if (!pkg.isNullOrEmpty()) {
+                            grantUriPermission(
+                                pkg,
+                                apkUri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            )
+                        }
                     }
                     startActivity(installIntent)
                     result.success(mapOf("ok" to true))

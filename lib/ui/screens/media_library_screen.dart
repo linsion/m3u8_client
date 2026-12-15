@@ -414,52 +414,9 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
   }
 
   Future<dynamic> _handleNativeDropMethodCall(MethodCall call) async {
-    if (!mounted) return null;
-    if (widget.appState.isTelegramViewActive) {
-      if (_isDraggingFilesOverManager) {
-        setState(() => _isDraggingFilesOverManager = false);
-      }
-      return null;
-    }
-    if (call.method == 'onFileDragUpdated') {
-      final args = call.arguments;
-      final active = args is Map && args['active'] == true;
-      if (_isDraggingFilesOverManager != active) {
-        setState(() => _isDraggingFilesOverManager = active);
-      }
-      return null;
-    }
-    if (call.method == 'onFilesDropped') {
-      if (_isDraggingFilesOverManager) {
-        setState(() => _isDraggingFilesOverManager = false);
-      }
-      final rawList = call.arguments;
-      if (rawList is List) {
-        for (final item in rawList) {
-          if (item is Map) {
-            final name = (item['name'] ?? '上传文件').toString();
-            final path = item['path']?.toString();
-            final rawB = item['bytes'];
-            final bytes =
-                (rawB is Uint8List && rawB.isNotEmpty) ? rawB : null;
-            final size =
-                (item['size'] as num?)?.toInt() ?? (bytes?.length ?? 0);
-            if ((path != null && path.isNotEmpty) ||
-                (bytes != null && bytes.isNotEmpty)) {
-              unawaited(
-                _startUploadFileWithProgress(
-                  fileName: name,
-                  localFilePath: path,
-                  rawBytes: bytes,
-                  expectedSize: size,
-                  sourceLabel: '桌面拖拽上传',
-                ),
-              );
-            }
-          }
-        }
-      }
-      return null;
+    // Global file drag-and-drop is handled app-wide by MainShell to jump to the Send File window.
+    if (_isDraggingFilesOverManager && mounted) {
+      setState(() => _isDraggingFilesOverManager = false);
     }
     return null;
   }

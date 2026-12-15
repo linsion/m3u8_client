@@ -417,6 +417,10 @@ class NativeUtilsChannelHub {
     return null;
   }
 
+  @visibleForTesting
+  static Future<dynamic> dispatchTestMethodCall(MethodCall call) =>
+      _dispatch(call);
+
   /// Opens the native OS system file picker dialog (macOS `NSOpenPanel`, Windows `IFileOpenDialog` /
   /// `OpenFileDialog`, Linux `zenity` / `kdialog`).
   /// Returns:

@@ -4030,7 +4030,14 @@ class ApiClient {
               parsed = parsed.copyWith(muted: true);
             }
             chats.add(parsed);
-            final norm = TelegramChat.normalizePeerIdentifier(parsed.peer);
+            final norm = parsed.effectivePeer;
+            if (norm.isNotEmpty) {
+              learnedTelegramChatMeta['$accountId|$norm'] = parsed;
+              final numId = TelegramChat.extractNumericPeerId(norm);
+              if (numId.isNotEmpty && norm.startsWith('channel:')) {
+                learnedTelegramChatMeta['$accountId|channel:$numId'] = parsed;
+              }
+            }
             if (parsed.muted && norm.isNotEmpty) {
               learnedTelegramChatMuted.add('$accountId|$norm');
             }
@@ -4046,6 +4053,10 @@ class ApiClient {
     }
     return (chats: chats, nextCursor: nextCursor);
   }
+
+  /// Cached authoritative `TelegramChat` metadata learned from `/api/telegram/chats`,
+  /// `/api/telegram/messages`, or `/api/telegram/resolve-link`.
+  final Map<String, TelegramChat> learnedTelegramChatMeta = {};
 
   /// Cached authoritative `(memberCount, onlineCount)` learned from `/api/telegram/chats`,
   /// `/api/telegram/messages`, or `/api/telegram/members` responses (`$accountId|$normPeer`).
@@ -4090,6 +4101,18 @@ class ApiClient {
       bool isMutedMeta = TelegramChat.parseMutedFromMap(data);
       final chatObj = data['chat'];
       if (chatObj is Map<String, dynamic>) {
+        final mergedChatMap = <String, dynamic>{
+          if ((chatObj['peer'] ?? '').toString().trim().isEmpty) 'peer': peer,
+          ...chatObj,
+        };
+        final parsedMeta = TelegramChat.fromJson(mergedChatMap);
+        final effPeer = parsedMeta.effectivePeer;
+        if (normPeer.isNotEmpty) {
+          learnedTelegramChatMeta[countKey] = parsedMeta;
+        }
+        if (effPeer.isNotEmpty) {
+          learnedTelegramChatMeta['$accountId|$effPeer'] = parsedMeta;
+        }
         if (mCount <= 0) {
           mCount = TelegramChat.parseMemberCountFromMap(chatObj);
         }
@@ -4098,6 +4121,23 @@ class ApiClient {
         }
         if (!isMutedMeta && TelegramChat.parseMutedFromMap(chatObj)) {
           isMutedMeta = true;
+        }
+      } else if (data['broadcast'] == true ||
+          data['read_only'] == true ||
+          (data['kind'] ?? '').toString().trim().isNotEmpty) {
+        final parsedMeta = TelegramChat.fromJson(<String, dynamic>{
+          'peer': (data['peer'] ?? peer).toString(),
+          'title': (data['title'] ?? data['chat_title'] ?? '').toString(),
+          'kind': (data['kind'] ?? '').toString(),
+          'broadcast': data['broadcast'] == true,
+          'read_only': data['read_only'] == true,
+        });
+        if (normPeer.isNotEmpty) {
+          learnedTelegramChatMeta[countKey] = parsedMeta;
+        }
+        if (parsedMeta.effectivePeer.isNotEmpty) {
+          learnedTelegramChatMeta['$accountId|${parsedMeta.effectivePeer}'] =
+              parsedMeta;
         }
       }
       if (isMutedMeta && normPeer.isNotEmpty) {
@@ -4796,9 +4836,24 @@ class ApiClient {
       throw const ApiException('无法解析 Telegram 链接');
     }
     final chatJson = data['chat'];
-    final chat = chatJson is Map<String, dynamic>
-        ? TelegramChat.fromJson(chatJson)
-        : const TelegramChat(peer: '', title: '会话');
+    TelegramChat chat;
+    if (chatJson is Map<String, dynamic>) {
+      final merged = <String, dynamic>{
+        if ((data['peer'] ?? '').toString().trim().isNotEmpty)
+          'peer': data['peer'],
+        if ((data['kind'] ?? '').toString().trim().isNotEmpty)
+          'kind': data['kind'],
+        if (data['broadcast'] == true) 'broadcast': true,
+        if (data['read_only'] == true) 'read_only': true,
+        ...chatJson,
+      };
+      chat = TelegramChat.fromJson(merged);
+    } else {
+      chat = TelegramChat.fromJson(data);
+    }
+    if (chat.effectivePeer.isNotEmpty) {
+      learnedTelegramChatMeta['$accountId|${chat.effectivePeer}'] = chat;
+    }
     final messageId = int.tryParse((data['message_id'] ?? 0).toString()) ?? 0;
     final messages = <TelegramMessage>[];
     int nextOffset = 0;
@@ -4864,15 +4919,59 @@ class ApiClient {
     required String peer,
     required String action,
   }) async {
-    await _postJson(
-      '/api/telegram/conversation-action',
-      query: {'account_id': accountId},
-      body: {
-        'peer': peer,
-        'action': action,
-      },
-      timeout: const Duration(seconds: 30),
-    );
+    final normPeer = TelegramChat.normalizePeerIdentifier(peer);
+    final numId = TelegramChat.extractNumericPeerId(normPeer);
+    var primaryPeer = normPeer.isNotEmpty ? normPeer : peer.trim();
+    if (action == 'leave' &&
+        numId.isNotEmpty &&
+        primaryPeer.startsWith('user:')) {
+      primaryPeer = 'channel:$numId';
+    }
+    try {
+      await _postJson(
+        '/api/telegram/conversation-action',
+        query: {'account_id': accountId},
+        body: {
+          'peer': primaryPeer,
+          'action': action,
+        },
+        timeout: const Duration(seconds: 30),
+      );
+      return;
+    } catch (primaryErr) {
+      if (numId.isEmpty) rethrow;
+      final fallbackAttempts = <({String peer, String action})>[];
+      if (action == 'leave') {
+        if (primaryPeer != 'channel:$numId') {
+          fallbackAttempts.add((peer: 'channel:$numId', action: 'leave'));
+        }
+        if (primaryPeer != 'chat:$numId') {
+          fallbackAttempts.add((peer: 'chat:$numId', action: 'leave'));
+        }
+        if (normPeer.startsWith('user:') && primaryPeer != normPeer) {
+          fallbackAttempts.add((peer: normPeer, action: 'leave'));
+        }
+      } else if (action == 'delete_contact') {
+        // Fallback when a subscribed channel was mis-tagged with `user:<id>`
+        fallbackAttempts.add((peer: 'channel:$numId', action: 'leave'));
+        fallbackAttempts.add((peer: 'chat:$numId', action: 'leave'));
+      }
+      for (final attempt in fallbackAttempts) {
+        try {
+          await _postJson(
+            '/api/telegram/conversation-action',
+            query: {'account_id': accountId},
+            body: {
+              'peer': attempt.peer,
+              'action': attempt.action,
+            },
+            timeout: const Duration(seconds: 30),
+          );
+          return;
+        } catch (_) {}
+      }
+      Error.throwWithStackTrace(primaryErr, StackTrace.current);
+    }
   }
 
   String buildTelegramVideoStreamUrl({

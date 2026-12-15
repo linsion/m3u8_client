@@ -12665,20 +12665,36 @@ final class TvApiClient {
     }
     let nextCursor = Self.stringValue(dict["next_cursor"])
     let rawChats = (dict["chats"] as? [[String: Any]]) ?? []
-    let chats = rawChats.map { item in
-      TvTelegramChat(
-        peer: Self.stringValue(item["peer"], fallback: Self.stringValue(item["id"])),
+    let chats = rawChats.map { item -> TvTelegramChat in
+      let rawPeer = Self.stringValue(item["peer"], fallback: Self.stringValue(item["id"]))
+      let kindStr = Self.stringValue(item["kind"])
+      let typeHint = Self.stringValue(item["type"], fallback: Self.stringValue(item["peer_type"]))
+      let readOnly = (item["read_only"] as? Bool) == true
+      let isSelf = (item["self"] as? Bool) == true
+      let isBroadcast = (item["broadcast"] as? Bool) == true
+        || (item["is_broadcast"] as? Bool) == true
+        || kindStr.contains("频道")
+      let canonicalPeer = TvTelegramChat.resolveCanonicalPeer(
+        rawPeer: rawPeer,
+        kind: kindStr,
+        typeHint: typeHint,
+        broadcast: isBroadcast,
+        readOnly: readOnly,
+        isSelf: isSelf
+      )
+      return TvTelegramChat(
+        peer: canonicalPeer,
         title: Self.stringValue(item["title"], fallback: "对话"),
-        kind: Self.stringValue(item["kind"]),
+        kind: kindStr,
         preview: Self.stringValue(item["preview"], fallback: Self.stringValue(item["last_message"])),
         avatar: Self.stringValue(item["avatar"], fallback: Self.stringValue(item["photo"])),
         avatarPhotoId: Self.stringValue(item["avatar_photo_id"]),
         avatarDcId: Self.intValue(item["avatar_dc_id"], fallback: 0),
         date: Self.intValue(item["date"], fallback: 0),
         unread: Self.intValue(item["unread"], fallback: Self.intValue(item["unread_count"], fallback: 0)),
-        readOnly: (item["read_only"] as? Bool) == true,
-        broadcast: (item["broadcast"] as? Bool) == true,
-        isSelf: (item["self"] as? Bool) == true,
+        readOnly: readOnly,
+        broadcast: isBroadcast || (readOnly && !isSelf && canonicalPeer.hasPrefix("channel:") && !kindStr.contains("群")),
+        isSelf: isSelf,
         isContact: (item["contact"] as? Bool) == true,
         muted: folder == "1"
           || (item["muted"] as? Bool) == true
@@ -12800,12 +12816,42 @@ final class TvApiClient {
 
   func performTelegramConversationAction(accountId: String, peer: String, action: String) async throws {
     guard let url = makeEndpointUrl("/api/telegram/conversation-action", queryItems: [URLQueryItem(name: "account_id", value: accountId)]) else { return }
-    _ = try await requestJson(
-      url: url,
-      method: "POST",
-      body: ["peer": peer, "action": action],
-      timeout: 30
-    )
+    let normPeer = TvTelegramChat.normalizePeerIdentifier(peer)
+    let numId = TvTelegramChat.extractNumericPeerId(normPeer)
+    var primaryPeer = normPeer.isEmpty ? peer : normPeer
+    if action == "leave" && !numId.isEmpty && primaryPeer.hasPrefix("user:") {
+      primaryPeer = "channel:\(numId)"
+    }
+    do {
+      _ = try await requestJson(
+        url: url,
+        method: "POST",
+        body: ["peer": primaryPeer, "action": action],
+        timeout: 30
+      )
+      return
+    } catch {
+      guard !numId.isEmpty else { throw error }
+      var fallbacks: [(String, String)] = []
+      if action == "leave" {
+        if primaryPeer != "channel:\(numId)" { fallbacks.append(("channel:\(numId)", "leave")) }
+        if primaryPeer != "chat:\(numId)" { fallbacks.append(("chat:\(numId)", "leave")) }
+      } else if action == "delete_contact" {
+        fallbacks.append(("channel:\(numId)", "leave"))
+        fallbacks.append(("chat:\(numId)", "leave"))
+      }
+      for (fbPeer, fbAction) in fallbacks {
+        if let _ = try? await requestJson(
+          url: url,
+          method: "POST",
+          body: ["peer": fbPeer, "action": fbAction],
+          timeout: 30
+        ) {
+          return
+        }
+      }
+      throw error
+    }
   }
 
   func telegramAvatarUrl(accountId: String, peer: String, photoId: String, dcId: Int) -> String {

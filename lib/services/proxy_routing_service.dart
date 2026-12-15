@@ -9207,10 +9207,42 @@ class ProxyRoutingService extends ChangeNotifier {
     return '';
   }
 
+  static bool _isDirectLocalOrPeerUri(Uri uri) {
+    if (uri.path.startsWith('/api/peer/')) return true;
+    final rawHost = uri.host.trim().toLowerCase().replaceAll('[', '').replaceAll(']', '');
+    if (rawHost.isEmpty ||
+        rawHost == '127.0.0.1' ||
+        rawHost == 'localhost' ||
+        rawHost == '::1' ||
+        rawHost.endsWith('.local')) {
+      return true;
+    }
+    if (rawHost.startsWith('10.') ||
+        rawHost.startsWith('192.168.') ||
+        rawHost.startsWith('169.254.') ||
+        rawHost.startsWith('127.')) {
+      return true;
+    }
+    if (rawHost.startsWith('172.')) {
+      final second = int.tryParse(rawHost.split('.').elementAtOrNull(1) ?? '');
+      if (second != null && second >= 16 && second <= 31) return true;
+    }
+    if (rawHost.startsWith('100.')) {
+      final second = int.tryParse(rawHost.split('.').elementAtOrNull(1) ?? '');
+      if (second != null && second >= 64 && second <= 127) return true;
+    }
+    if (rawHost.startsWith('fe80:') ||
+        rawHost.startsWith('fc') ||
+        rawHost.startsWith('fd')) {
+      return true;
+    }
+    return false;
+  }
+
   /// Returns the `HttpClient.findProxy` string (`PROXY host:port` or `DIRECT`)
   /// for a given [RequestScenario] and [uri].
   String resolveFindProxyDirective(RequestScenario scenario, Uri uri) {
-    if (uri.host == '127.0.0.1' || uri.host == 'localhost') {
+    if (_isDirectLocalOrPeerUri(uri)) {
       return 'DIRECT';
     }
     final effective = resolveEffectiveRoute(scenario, targetUri: uri);

@@ -316,5 +316,39 @@ b4e6d9f2e0c1357924680ce013579bdf24680ce013579bdf24680ce013579bdf *dist/LiuguangV
       expect(updater.skippedVersion, '1.6.0');
       expect(updater.shouldShowBadge, isFalse);
     });
+
+    test('validateApkStructure rejects HTML mirror pages and truncated APKs while accepting signed APKs', () async {
+      final tmp = Directory.systemTemp.createTempSync('liuguang_apk_struct_');
+      addTearDown(() {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      });
+
+      final htmlFile = File('${tmp.path}/mirror_err.apk')
+        ..writeAsStringSync('<!DOCTYPE html><html><body>502 Bad Gateway</body></html>' * 40);
+      expect(await AppUpdateService.validateApkStructure(htmlFile), isNotNull);
+
+      final truncatedZip = File('${tmp.path}/truncated.apk')
+        ..writeAsBytesSync(<int>[0x50, 0x4B, 0x03, 0x04, ...List<int>.filled(2048, 0x41)]);
+      expect(await AppUpdateService.validateApkStructure(truncatedZip), isNotNull);
+
+      // Construct minimal valid ZIP + APK Sig Block 42 + Central Directory + EOCD
+      final payload = <int>[
+        0x50, 0x4B, 0x03, 0x04,
+        ...List<int>.filled(1200, 0x00),
+        ...'APK Sig Block 42'.codeUnits,
+      ];
+      final cdOffset = payload.length;
+      final cd = <int>[0x50, 0x4B, 0x01, 0x02, ...List<int>.filled(42, 0x00)];
+      final eocd = <int>[
+        0x50, 0x4B, 0x05, 0x06,
+        0, 0, 0, 0, 1, 0, 1, 0,
+        cd.length & 0xFF, (cd.length >> 8) & 0xFF, 0, 0,
+        cdOffset & 0xFF, (cdOffset >> 8) & 0xFF, (cdOffset >> 16) & 0xFF, (cdOffset >> 24) & 0xFF,
+        0, 0,
+      ];
+      final validApk = File('${tmp.path}/valid_signed.apk')
+        ..writeAsBytesSync(<int>[...payload, ...cd, ...eocd]);
+      expect(await AppUpdateService.validateApkStructure(validApk), isNull);
+    });
   });
 }

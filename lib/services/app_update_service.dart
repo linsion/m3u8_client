@@ -1019,6 +1019,78 @@ class AppUpdateService extends ChangeNotifier {
     return dir;
   }
 
+  /// Verifies that an `.apk` file is a complete, non-truncated ZIP archive containing
+  /// a valid End-of-Central-Directory (`PK\x05\x06`) and APK Signing Block (`APK Sig Block 42`)
+  /// or JAR `META-INF/` signature, preventing truncated downloads or HTML error pages from
+  /// triggering Android `INSTALL_PARSE_FAILED_NO_CERTIFICATES`.
+  static Future<String?> validateApkStructure(File file) async {
+    try {
+      if (!await file.exists()) return 'APK 文件不存在';
+      final len = await file.length();
+      if (len < 1024) {
+        return 'APK 文件体积异常 ($len B)，可能下载到了镜像错误页';
+      }
+      final raf = await file.open(mode: FileMode.read);
+      try {
+        final head = await raf.read(4);
+        if (head.length < 4 ||
+            head[0] != 0x50 ||
+            head[1] != 0x4B ||
+            head[2] != 0x03 ||
+            head[3] != 0x04) {
+          return '安装包头部非有效 APK/ZIP 格式（可能为镜像网关错误页）';
+        }
+        final tailReadLen = len < 65558 ? len : 65558;
+        await raf.setPosition(len - tailReadLen);
+        final tail = await raf.read(tailReadLen);
+        int eocdPos = -1;
+        for (int i = tail.length - 22; i >= 0; i--) {
+          if (tail[i] == 0x50 &&
+              tail[i + 1] == 0x4B &&
+              tail[i + 2] == 0x05 &&
+              tail[i + 3] == 0x06) {
+            eocdPos = i;
+            break;
+          }
+        }
+        if (eocdPos < 0) {
+          return 'APK 尾部目录结构不完整（下载被截断）';
+        }
+        final cdOffset = tail[eocdPos + 16] |
+            (tail[eocdPos + 17] << 8) |
+            (tail[eocdPos + 18] << 16) |
+            (tail[eocdPos + 19] << 24);
+        if (cdOffset <= 0 || cdOffset >= len) {
+          return 'APK 中央目录偏移异常';
+        }
+        bool hasV2SigMagic = false;
+        if (cdOffset >= 32) {
+          await raf.setPosition(cdOffset - 16);
+          final sigMagic = await raf.read(16);
+          if (sigMagic.length == 16 &&
+              String.fromCharCodes(sigMagic) == 'APK Sig Block 42') {
+            hasV2SigMagic = true;
+          }
+        }
+        if (!hasV2SigMagic) {
+          // Check Central Directory for v1 META-INF/ signature entry fallback
+          final cdInspectLen = (len - cdOffset) < 65536 ? (len - cdOffset) : 65536;
+          await raf.setPosition(cdOffset);
+          final cdBytes = await raf.read(cdInspectLen);
+          final cdLatin = latin1.decode(cdBytes, allowInvalid: true);
+          if (!cdLatin.contains('META-INF/')) {
+            return 'APK 缺少有效签名块 (NO_CERTIFICATES)';
+          }
+        }
+      } finally {
+        await raf.close();
+      }
+      return null;
+    } catch (e) {
+      return '校验 APK 结构失败: $e';
+    }
+  }
+
   Future<String?> _findExistingVerifiedDownload(AppReleaseInfo release) async {
     final asset = release.matchedAsset;
     if (asset == null) return null;
@@ -1029,13 +1101,32 @@ class AppUpdateService extends ChangeNotifier {
       if (!file.existsSync()) return null;
       final len = file.lengthSync();
       if (len <= 0) return null;
-      if (asset.sizeBytes > 0 && len != asset.sizeBytes) return null;
+      if (asset.sizeBytes > 0 && len != asset.sizeBytes) {
+        try {
+          file.deleteSync();
+        } catch (_) {}
+        return null;
+      }
       if (release.expectedSha256 != null &&
           release.expectedSha256!.isNotEmpty) {
-        final bytes = file.readAsBytesSync();
-        final digest = sha256.convert(bytes);
+        final digest = await sha256.bind(file.openRead()).first;
         if (digest.toString().toLowerCase() !=
             release.expectedSha256!.toLowerCase()) {
+          try {
+            file.deleteSync();
+          } catch (_) {}
+          return null;
+        }
+      } else if (asset.sizeBytes <= 0 && !asset.name.toLowerCase().endsWith('.apk')) {
+        // Without expectedSha256 or authoritative sizeBytes, never blindly reuse an unverified archive
+        return null;
+      }
+      if (asset.name.toLowerCase().endsWith('.apk')) {
+        final structErr = await validateApkStructure(file);
+        if (structErr != null) {
+          try {
+            file.deleteSync();
+          } catch (_) {}
           return null;
         }
       }
@@ -1201,8 +1292,9 @@ class AppUpdateService extends ChangeNotifier {
               .timeout(const Duration(seconds: 15));
           req.followRedirects = true;
           req.maxRedirects = 8;
+          req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
           final resp =
-              await req.close().timeout(const Duration(seconds: 20));
+              await req.close().timeout(const Duration(seconds: 25));
           if (resp.statusCode < 200 || resp.statusCode >= 300) {
             throw HttpException('HTTP ${resp.statusCode}', uri: uri);
           }
@@ -1245,6 +1337,14 @@ class AppUpdateService extends ChangeNotifier {
           if (_downloadedBytes <= 0) {
             throw Exception('下载的数据包为空');
           }
+          if (contentLen > 0 && _downloadedBytes != contentLen) {
+            try {
+              await partFile.delete();
+            } catch (_) {}
+            throw Exception(
+              '下载连接被提前中断（已接收 $_downloadedBytes / $contentLen 字节）',
+            );
+          }
 
           // Verify SHA-256 integrity if SHA256SUMS.txt provided an expected digest
           _status = AppUpdateStatus.verifying;
@@ -1267,6 +1367,23 @@ class AppUpdateService extends ChangeNotifier {
               );
             }
             _sha256Verified = true;
+          } else if (asset.sizeBytes > 0 && _downloadedBytes != asset.sizeBytes) {
+            try {
+              await partFile.delete();
+            } catch (_) {}
+            throw Exception(
+              '下载文件长度不完整（已接收 $_downloadedBytes / ${asset.sizeBytes} 字节）',
+            );
+          }
+
+          if (asset.name.toLowerCase().endsWith('.apk')) {
+            final apkStructErr = await validateApkStructure(partFile);
+            if (apkStructErr != null) {
+              try {
+                await partFile.delete();
+              } catch (_) {}
+              throw Exception(apkStructErr);
+            }
           }
 
           final finalFile = File(targetPath);
@@ -1437,6 +1554,15 @@ class AppUpdateService extends ChangeNotifier {
         await _androidUpdaterChannel
             .invokeMethod<bool>('openUnknownSourcesSettings');
         return false;
+      }
+      if (reason.startsWith('invalid_apk')) {
+        try {
+          final badFile = File(apkPath);
+          if (await badFile.exists()) await badFile.delete();
+        } catch (_) {}
+        _downloadedFilePath = null;
+        _sha256Verified = false;
+        throw Exception('安装包校验未通过 ($reason)，已清理损坏缓存，请重新点击下载');
       }
       throw Exception(reason);
     } catch (e) {

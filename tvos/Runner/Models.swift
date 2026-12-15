@@ -1021,17 +1021,99 @@ struct TvTelegramChat: Identifiable, Hashable {
     let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !clean.isEmpty else { return false }
     return clean.range(
-      of: #"^:?(user|chat|channel):\d+$"#,
+      of: #"^:?(user|chat|channel|supergroup|megagroup|broadcast):\d+$"#,
       options: [.regularExpression, .caseInsensitive]
     ) != nil
   }
 
   static func normalizePeerIdentifier(_ value: String) -> String {
-    let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    var clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !clean.isEmpty else { return "" }
     if clean.hasPrefix(":") && isRawPeerIdentifier(clean) {
-      return String(clean.dropFirst())
+      clean = String(clean.dropFirst())
+    }
+    if let colonIdx = clean.firstIndex(of: ":") {
+      let prefix = clean[..<colonIdx].lowercased()
+      let suffix = String(clean[clean.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+      if !suffix.isEmpty && suffix.allSatisfy(\.isNumber) {
+        if prefix == "supergroup" || prefix == "megagroup" || prefix == "broadcast" || prefix == "channel" {
+          return "channel:\(suffix)"
+        }
+        if prefix == "chat" || prefix == "user" {
+          return "\(prefix):\(suffix)"
+        }
+      }
+    }
+    if clean.hasPrefix("-100") {
+      let digits = String(clean.dropFirst(4))
+      if !digits.isEmpty && digits.allSatisfy(\.isNumber) {
+        return "channel:\(digits)"
+      }
+    } else if clean.hasPrefix("-") {
+      let digits = String(clean.dropFirst())
+      if !digits.isEmpty && digits.allSatisfy(\.isNumber) {
+        return "chat:\(digits)"
+      }
     }
     return clean
+  }
+
+  static func extractNumericPeerId(_ peer: String) -> String {
+    let norm = normalizePeerIdentifier(peer)
+    let candidate: String
+    if let colonIdx = norm.firstIndex(of: ":") {
+      candidate = String(norm[norm.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    } else {
+      candidate = norm
+    }
+    return (!candidate.isEmpty && candidate != "0" && candidate.allSatisfy(\.isNumber)) ? candidate : ""
+  }
+
+  static func resolveCanonicalPeer(
+    rawPeer: String,
+    kind: String = "",
+    typeHint: String = "",
+    broadcast: Bool = false,
+    readOnly: Bool = false,
+    isSelf: Bool = false
+  ) -> String {
+    let norm = normalizePeerIdentifier(rawPeer)
+    if isSelf || norm == "self" || norm.hasPrefix("self:") {
+      return norm
+    }
+    let kindLower = kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let typeLower = typeHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let isBot = kindLower.contains("机器人") || kindLower == "bot" || typeLower == "bot"
+    let isChannelMeta = broadcast
+      || kindLower.contains("频道")
+      || kindLower.contains("channel")
+      || kindLower.contains("broadcast")
+      || typeLower == "channel"
+      || typeLower == "broadcast"
+    let isSupergroupMeta = kindLower.contains("超级群")
+      || kindLower.contains("supergroup")
+      || kindLower.contains("megagroup")
+      || kindLower.contains("论坛")
+      || typeLower == "supergroup"
+      || typeLower == "megagroup"
+    let isBasicGroupMeta = !isChannelMeta && !isSupergroupMeta && (
+      kindLower.contains("群") || kindLower == "group" || kindLower == "chat" || typeLower == "group" || typeLower == "chat"
+    )
+    let isReadOnlyChannel = readOnly && !isSelf && !isBot && !isBasicGroupMeta
+    let numId = extractNumericPeerId(norm)
+    if isChannelMeta || isSupergroupMeta || isReadOnlyChannel {
+      if !numId.isEmpty && !norm.hasPrefix("channel:") {
+        return "channel:\(numId)"
+      }
+      return norm
+    }
+    if isBasicGroupMeta {
+      if !numId.isEmpty && !norm.hasPrefix("chat:") && !norm.hasPrefix("channel:") {
+        return "chat:\(numId)"
+      }
+      return norm
+    }
+    return norm
   }
 
   static func friendlyFallbackTitle(forPeer peer: String, kind: String = "") -> String {
@@ -1076,24 +1158,54 @@ struct TvTelegramChat: Identifiable, Hashable {
     return peer.hasPrefix("user:") || peer.hasPrefix("chat:") || peer.hasPrefix("channel:")
   }
 
+  var effectivePeer: String {
+    Self.resolveCanonicalPeer(
+      rawPeer: peer,
+      kind: kind,
+      broadcast: broadcast,
+      readOnly: readOnly,
+      isSelf: isSelf
+    )
+  }
+
+  var isBroadcastChannel: Bool {
+    if isSelf { return false }
+    let k = kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if k.contains("机器人") || k == "bot" { return false }
+    if broadcast || k.contains("频道") || k.contains("channel") || k.contains("broadcast") {
+      return true
+    }
+    let isSuper = k.contains("超级群") || k.contains("supergroup") || k.contains("megagroup")
+    let isBasic = !effectivePeer.hasPrefix("channel:") && (k.contains("群") || k == "group" || k == "chat")
+    if readOnly && !isSuper && !isBasic {
+      return true
+    }
+    return false
+  }
+
   var conversationActionType: String {
-    if peer.hasPrefix("channel:") || peer.hasPrefix("chat:") {
+    let eff = effectivePeer
+    if isBroadcastChannel || eff.hasPrefix("channel:") || eff.hasPrefix("chat:") {
       return "leave"
     }
-    if peer.hasPrefix("user:") && !isSelf {
+    if eff.hasPrefix("user:") && !isSelf {
       return "delete_contact"
     }
     return ""
   }
 
   var conversationActionLabel: String {
-    if peer.hasPrefix("channel:") {
+    let eff = effectivePeer
+    if isBroadcastChannel {
+      return "退出频道"
+    }
+    if eff.hasPrefix("channel:") {
       return (broadcast || kind.contains("频道")) ? "退出频道" : "退出超级群"
     }
-    if peer.hasPrefix("chat:") {
+    if eff.hasPrefix("chat:") {
       return "退出群组"
     }
-    if peer.hasPrefix("user:") && !isSelf {
+    if eff.hasPrefix("user:") && !isSelf {
       return "删除好友"
     }
     return ""

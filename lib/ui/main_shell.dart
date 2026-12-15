@@ -16,6 +16,7 @@ import '../services/app_update_service.dart';
 import '../services/local_115_direct_service.dart';
 import '../services/peer_mesh_service.dart';
 import '../services/proxy_routing_service.dart';
+import '../services/tv_platform_service.dart';
 import '../state/app_state.dart';
 import 'screens/downloads_screen.dart';
 import 'screens/library_history_screen.dart';
@@ -132,6 +133,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     };
     final mesh = PeerMeshService.instance;
     mesh.addListener(_onPeerMeshUpdated);
+    NativeUtilsChannelHub.addListener(_handleGlobalNativeDropCall);
     mesh.getServerApi = () => widget.appState.api;
     mesh.getActiveTabIndex = () => _selectedIndex;
     mesh.getActiveTabName = () => _tabDisplayName(_selectedIndex);
@@ -262,9 +264,109 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     );
   }
 
+  Future<dynamic> _handleGlobalNativeDropCall(MethodCall call) async {
+    if (!mounted || !widget.appState.isAuthenticated) return null;
+    final mesh = PeerMeshService.instance;
+    if (call.method == 'onFileDragUpdated') {
+      final args = call.arguments;
+      final active = args is Map && args['active'] == true;
+      mesh.setGlobalFileDragHovering(active);
+      return null;
+    }
+    if (call.method == 'onFilesDropped') {
+      mesh.setGlobalFileDragHovering(false);
+      final dropped = PeerDroppedFileItem.parseFromNativeDropArguments(
+        call.arguments,
+      );
+      if (dropped.isEmpty) return null;
+      final nav = Navigator.maybeOf(context);
+      if (nav != null && nav.canPop()) {
+        nav.popUntil((route) => route.isFirst);
+      }
+      mesh.requestOpenFileTransferWindow(droppedFiles: dropped);
+      if (_selectedIndex != 10) {
+        _selectTab(10);
+      } else {
+        setState(() {});
+      }
+      return null;
+    }
+    return null;
+  }
+
+  Widget _buildGlobalFileDragOverlay() {
+    final peers = PeerMeshService.instance.peers;
+    final targetHint =
+        peers.isNotEmpty
+            ? '松开后立即跳转至「发送文件」窗口并向「${peers.first.deviceName}」等设备发送'
+            : '松开后立即跳转至「设备互联 · 发送文件」窗口准备传输';
+    return Positioned.fill(
+      key: const ValueKey('global_file_drag_overlay'),
+      child: IgnorePointer(
+        child: Container(
+          margin: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.46),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: VideoPlatformTheme.accent,
+              width: 2.5,
+            ),
+          ),
+          alignment: Alignment.center,
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 440),
+            padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 22),
+            decoration: BoxDecoration(
+              color: VideoPlatformTheme.bgElevated,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: VideoPlatformTheme.borderStrong),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.35),
+                  blurRadius: 24,
+                  offset: const Offset(0, 10),
+                ),
+              ],
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.send_and_archive_rounded,
+                  size: 42,
+                  color: VideoPlatformTheme.accent,
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  '松开鼠标发送文件',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800,
+                    color: VideoPlatformTheme.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  targetHint,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: VideoPlatformTheme.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     _startupUpdateCheckTimer?.cancel();
+    NativeUtilsChannelHub.removeListener(_handleGlobalNativeDropCall);
     AppUpdateService.instance.removeListener(_onAppUpdateChanged);
     PeerMeshService.instance.removeListener(_onPeerMeshUpdated);
     if (widget.appState.onNavigateToTab != null) {
@@ -1033,6 +1135,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                             hasMiniPlayer: miniSession != null,
                             viewportSize: mqSize,
                           ),
+                        if (PeerMeshService.instance.isGlobalFileDragHovering)
+                          _buildGlobalFileDragOverlay(),
                       ],
                     ),
                   ),

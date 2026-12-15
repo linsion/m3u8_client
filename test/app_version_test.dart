@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -590,6 +591,212 @@ void main() {
       await tester.pump();
     },
   );
+
+  testWidgets(
+    'Enabling notifications on a server-muted Telegram conversation overrides server mute & delivers notifications',
+    (tester) async {
+      TelegramScreen.resetSessionCacheForTest();
+      addTearDown(TelegramScreen.resetSessionCacheForTest);
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues({});
+      final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final fakeApi = _FakeSilentMembersAndMuteApi(nowSec: nowSec);
+      final state = AppState(customApi: fakeApi);
+      addTearDown(state.dispose);
+      await state.telegramNotifications.setSystemNotificationsEnabled(false);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: Scaffold(
+            body: TelegramScreen(appState: state),
+          ),
+        ),
+      );
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 80));
+      }
+
+      final row9902 = find.byKey(
+        const ValueKey('tg_chat_row_acc_mute_test_channel:9902'),
+      );
+      expect(row9902, findsOneWidget);
+
+      bool hasBlueUnreadPill(Finder rowFinder) {
+        final containers = tester.widgetList<Container>(
+          find.descendant(of: rowFinder, matching: find.byType(Container)),
+        );
+        for (final c in containers) {
+          final dec = c.decoration;
+          if (dec is BoxDecoration && dec.color == const Color(0xFF3E99EE)) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      // Initially muted on server -> gray unread badge
+      expect(hasBlueUnreadPill(row9902), isFalse);
+
+      // Right-click row9902 and click "开启此会话新消息通知"
+      await tester.tap(row9902, buttons: kSecondaryMouseButton);
+      await tester.pumpAndSettle();
+      expect(find.text('开启此会话新消息通知'), findsOneWidget);
+      await tester.tap(find.text('开启此会话新消息通知'));
+      await tester.pumpAndSettle();
+
+      expect(
+        state.telegramNotifications.isPeerLocallyUnmuted(
+          'acc_mute_test',
+          'channel:9902',
+        ),
+        isTrue,
+      );
+      expect(
+        state.telegramNotifications.isPeerMuted(
+          'acc_mute_test',
+          'channel:9902',
+        ),
+        isFalse,
+      );
+      // Unread badge immediately switches from gray to active blue!
+      expect(hasBlueUnreadPill(row9902), isTrue);
+
+      // Deliver a new SSE message for channel:9902 that STILL carries server `notification_muted: true` and `silent: true`:
+      // because the user enabled notifications for this conversation, it MUST notify and MUST NOT re-mute!
+      state.telegramNotifications.injectSseEventForTesting(
+        'update',
+        jsonEncode({
+          'account_id': 'acc_mute_test',
+          'peer': 'channel:9902',
+          'chat_title': '已忽略水群A',
+          'new_message': true,
+          'notification_muted': true,
+          'message': {
+            'id': 309,
+            'date': nowSec,
+            'sender': '频道推送',
+            'text': '开启此会话通知后的新消息',
+            'outgoing': false,
+            'silent': true,
+          },
+        }),
+      );
+      await tester.pump(const Duration(milliseconds: 120));
+
+      expect(
+        state.telegramNotifications.pendingNotifications.any(
+          (n) =>
+              TelegramChat.normalizePeerIdentifier(n.peer) == 'channel:9902' &&
+              n.preview.contains('开启此会话通知后的新消息'),
+        ),
+        isTrue,
+      );
+      expect(hasBlueUnreadPill(row9902), isTrue);
+    },
+  );
+
+  testWidgets(
+    'Subscribed Telegram channels mis-tagged with user/TDLib peers are recognized as channels and can be unsubscribed',
+    (tester) async {
+      // 1. Unit checks on TelegramChat & TelegramGroupParticipant canonical peer repair
+      final misTaggedChannel = TelegramChat.fromJson(const {
+        'peer': 'user:2616447968',
+        'title': '4K蓝光订阅频道',
+        'kind': '频道',
+        'broadcast': true,
+        'read_only': true,
+      });
+      expect(misTaggedChannel.peer, 'channel:2616447968');
+      expect(misTaggedChannel.effectivePeer, 'channel:2616447968');
+      expect(misTaggedChannel.conversationActionType, 'leave');
+      expect(misTaggedChannel.conversationActionLabel, '退出频道');
+
+      final readOnlyChannelWithUserPeer = TelegramChat.fromJson(const {
+        'peer': 'user:77889900',
+        'title': '只读资讯频道',
+        'read_only': true,
+      });
+      expect(readOnlyChannelWithUserPeer.effectivePeer, 'channel:77889900');
+      expect(readOnlyChannelWithUserPeer.conversationActionType, 'leave');
+      expect(readOnlyChannelWithUserPeer.conversationActionLabel, '退出频道');
+
+      final tdlibChannel = TelegramChat.fromJson(const {
+        'peer': '-100192837465',
+        'title': 'TDLib频道',
+        'broadcast': true,
+      });
+      expect(tdlibChannel.peer, 'channel:192837465');
+      expect(tdlibChannel.conversationActionType, 'leave');
+      expect(tdlibChannel.conversationActionLabel, '退出频道');
+
+      final channelParticipant = TelegramGroupParticipant.fromJson(const {
+        'id': 2616447968,
+        'title': '4K蓝光订阅频道',
+        'type': 'channel',
+        'broadcast': true,
+      });
+      expect(channelParticipant.peer, 'channel:2616447968');
+
+      // 2. End-to-end UI unsubscribe test in TelegramScreen
+      TelegramScreen.resetSessionCacheForTest();
+      addTearDown(TelegramScreen.resetSessionCacheForTest);
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues({});
+      final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final fakeApi = _FakeSilentMembersAndMuteApi(nowSec: nowSec);
+      final state = AppState(customApi: fakeApi);
+      addTearDown(state.dispose);
+
+      // Even if user:998877 was registered earlier, registering channel:998877 purges user:998877
+      state.registerTelegramChatTitle('acc_mute_test', 'user:998877', '误标好友的订阅频道');
+      state.registerTelegramChatTitle('acc_mute_test', 'channel:998877', '误标好友的订阅频道');
+      expect(
+        state.resolveTelegramUserPeerByTitle('acc_mute_test', '误标好友的订阅频道'),
+        isEmpty,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: Scaffold(
+            body: TelegramScreen(appState: state),
+          ),
+        ),
+      );
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 80));
+      }
+
+      final channelRow = find.byKey(
+        const ValueKey('tg_chat_row_acc_mute_test_channel:998877'),
+      );
+      expect(channelRow, findsOneWidget);
+
+      // Right-click the channel row -> must show "退出频道" (never "删除好友")
+      await tester.tap(channelRow, buttons: kSecondaryMouseButton);
+      await tester.pumpAndSettle();
+      expect(find.text('删除好友'), findsNothing);
+      expect(find.text('退出频道'), findsOneWidget);
+
+      await tester.tap(find.text('退出频道'));
+      await tester.pumpAndSettle();
+      expect(find.text('确认退出频道'), findsOneWidget);
+
+      await tester.tap(find.text('确认退出频道'));
+      await tester.pumpAndSettle();
+
+      expect(fakeApi.lastConversationActionPeer, 'channel:998877');
+      expect(fakeApi.lastConversationActionType, 'leave');
+      expect(channelRow, findsNothing);
+    },
+  );
 }
 
 class _FakeGroupMemberApi extends ApiClient {
@@ -778,6 +985,18 @@ class _FakeSilentMembersAndMuteApi extends ApiClient {
       : super(const ServerConfig());
 
   final int nowSec;
+  String lastConversationActionPeer = '';
+  String lastConversationActionType = '';
+
+  @override
+  Future<void> performTelegramConversationAction({
+    required String accountId,
+    required String peer,
+    required String action,
+  }) async {
+    lastConversationActionPeer = peer;
+    lastConversationActionType = action;
+  }
 
   @override
   Future<({String activeId, List<TelegramAccount> accounts})>
@@ -877,6 +1096,16 @@ class _FakeSilentMembersAndMuteApi extends ApiClient {
           'date': nowSec - 20,
           'unread': 15,
           'top_message_id': 401,
+        }),
+        TelegramChat.fromJson({
+          'peer': 'user:998877',
+          'title': '误标好友的订阅频道',
+          'kind': '频道',
+          'broadcast': true,
+          'read_only': true,
+          'date': nowSec - 30,
+          'unread': 2,
+          'top_message_id': 501,
         }),
       ],
       nextCursor: '',

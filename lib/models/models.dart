@@ -1788,19 +1788,84 @@ class TelegramGroupParticipant {
     final nestedUser = json['user'] is Map
         ? Map<String, dynamic>.from(json['user'] as Map)
         : const <String, dynamic>{};
+    final nestedChannel = json['channel'] is Map
+        ? Map<String, dynamic>.from(json['channel'] as Map)
+        : (json['chat'] is Map
+            ? Map<String, dynamic>.from(json['chat'] as Map)
+            : const <String, dynamic>{});
+    final typeHint = (json['type'] ??
+            json['peer_type'] ??
+            json['chat_type'] ??
+            json['kind'] ??
+            nestedChannel['type'] ??
+            nestedChannel['kind'] ??
+            '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    final isChannelEntity = json['broadcast'] == true ||
+        json['is_channel'] == true ||
+        json['megagroup'] == true ||
+        nestedChannel['broadcast'] == true ||
+        typeHint.contains('channel') ||
+        typeHint.contains('broadcast') ||
+        typeHint.contains('supergroup') ||
+        typeHint.contains('megagroup') ||
+        typeHint.contains('频道') ||
+        typeHint.contains('超级群') ||
+        json['channel_id'] != null ||
+        json['channelId'] != null;
+    final isChatEntity = !isChannelEntity &&
+        (typeHint == 'chat' ||
+            typeHint == 'group' ||
+            typeHint.contains('群') ||
+            json['chat_id'] != null ||
+            json['chatId'] != null);
+    final rawChannelId = json['channel_id'] ??
+        json['channelId'] ??
+        nestedChannel['channel_id'] ??
+        nestedChannel['id'];
+    final rawChatId = json['chat_id'] ?? json['chatId'];
     final rawUserId =
         json['user_id'] ??
         json['userId'] ??
         nestedUser['user_id'] ??
         nestedUser['id'] ??
         json['id'];
-    final rawPeer = (json['peer'] ??
+    final explicitPeer = (json['peer'] ??
             json['user_peer'] ??
             nestedUser['peer'] ??
-            (rawUserId != null ? 'user:$rawUserId' : ''))
+            nestedChannel['peer'] ??
+            '')
         .toString()
         .trim();
-    final normPeer = TelegramChat.normalizePeerIdentifier(rawPeer);
+    String rawPeer = explicitPeer;
+    if (rawPeer.isEmpty) {
+      if (isChannelEntity) {
+        final cid = (rawChannelId ?? rawUserId ?? '').toString().trim();
+        if (cid.isNotEmpty) {
+          rawPeer = cid.startsWith('-') ? cid : 'channel:$cid';
+        }
+      } else if (isChatEntity) {
+        final gid = (rawChatId ?? rawUserId ?? '').toString().trim();
+        if (gid.isNotEmpty) {
+          rawPeer = gid.startsWith('-') ? gid : 'chat:$gid';
+        }
+      } else if (rawUserId != null) {
+        final uidStr = rawUserId.toString().trim();
+        if (uidStr.startsWith('-')) {
+          rawPeer = uidStr;
+        } else if (uidStr.isNotEmpty) {
+          rawPeer = 'user:$uidStr';
+        }
+      }
+    }
+    var normPeer = TelegramChat.normalizePeerIdentifier(rawPeer);
+    if (isChannelEntity && normPeer.startsWith('user:')) {
+      normPeer = 'channel:${normPeer.substring(5)}';
+    } else if (isChatEntity && normPeer.startsWith('user:')) {
+      normPeer = 'chat:${normPeer.substring(5)}';
+    }
     final firstName = (json['first_name'] ??
             json['firstName'] ??
             nestedUser['first_name'] ??
@@ -1913,9 +1978,15 @@ class TelegramGroupParticipant {
 class TelegramChat {
   static final RegExp _positiveIntRegex = RegExp(r'^[1-9][0-9]*$');
   static final RegExp _rawPeerIdentifierRegex = RegExp(
-    r'^:?(user|chat|channel):\d+$',
+    r'^:?(user|chat|channel|supergroup|megagroup|broadcast):\d+$',
     caseSensitive: false,
   );
+  static final RegExp _prefixedPeerCaptureRegex = RegExp(
+    r'^:?(user|chat|channel|supergroup|megagroup|broadcast):([1-9]\d*)$',
+    caseSensitive: false,
+  );
+  static final RegExp _tdlibChannelIdRegex = RegExp(r'^-100([1-9]\d*)$');
+  static final RegExp _tdlibChatIdRegex = RegExp(r'^-([1-9]\d*)$');
 
   /// Returns true if [value] is a raw Telegram peer identifier such as `user:123456` or `:user:123456`.
   static bool isRawPeerIdentifier(String value) {
@@ -1923,13 +1994,108 @@ class TelegramChat {
     return clean.isNotEmpty && _rawPeerIdentifierRegex.hasMatch(clean);
   }
 
-  /// Strips any leading `:` from a raw peer identifier (e.g. `:user:123` -> `user:123`).
+  /// Normalizes raw peer identifiers (`:user:123` -> `user:123`, `CHANNEL:123` -> `channel:123`,
+  /// `supergroup:123` -> `channel:123`, `-100123` -> `channel:123`, `-123` -> `chat:123`).
   static String normalizePeerIdentifier(String value) {
     final clean = value.trim();
+    if (clean.isEmpty) return '';
+    final prefixed = _prefixedPeerCaptureRegex.firstMatch(clean);
+    if (prefixed != null) {
+      final rawKind = prefixed.group(1)!.toLowerCase();
+      final id = prefixed.group(2)!;
+      final canonicalKind = (rawKind == 'supergroup' ||
+              rawKind == 'megagroup' ||
+              rawKind == 'broadcast')
+          ? 'channel'
+          : rawKind;
+      return '$canonicalKind:$id';
+    }
+    final tdChannel = _tdlibChannelIdRegex.firstMatch(clean);
+    if (tdChannel != null) {
+      return 'channel:${tdChannel.group(1)!}';
+    }
+    final tdChat = _tdlibChatIdRegex.firstMatch(clean);
+    if (tdChat != null) {
+      return 'chat:${tdChat.group(1)!}';
+    }
     if (clean.startsWith(':') && _rawPeerIdentifierRegex.hasMatch(clean)) {
-      return clean.substring(1);
+      return clean.substring(1).toLowerCase();
     }
     return clean;
+  }
+
+  /// Extracts the positive numeric Telegram entity ID from any peer string (or empty string if none).
+  static String extractNumericPeerId(String peer) {
+    final norm = normalizePeerIdentifier(peer);
+    final colonIdx = norm.indexOf(':');
+    final candidate = colonIdx >= 0 ? norm.substring(colonIdx + 1).trim() : norm;
+    return _positiveIntRegex.hasMatch(candidate) ? candidate : '';
+  }
+
+  /// Repairs a peer identifier using authoritative chat/channel metadata so subscribed channels
+  /// or groups are never misclassified as `user:<id>` friends.
+  static String resolveCanonicalPeer({
+    required String rawPeer,
+    String kind = '',
+    String typeHint = '',
+    bool broadcast = false,
+    bool readOnly = false,
+    bool self = false,
+    int memberCount = 0,
+  }) {
+    final norm = normalizePeerIdentifier(rawPeer);
+    if (self || norm == 'self' || norm.startsWith('self:')) {
+      return norm;
+    }
+    final kindLower = kind.trim().toLowerCase();
+    final typeLower = typeHint.trim().toLowerCase();
+    final isBot = kindLower.contains('机器人') ||
+        kindLower == 'bot' ||
+        typeLower == 'bot';
+    final isChannelMeta = broadcast ||
+        kindLower.contains('频道') ||
+        kindLower.contains('channel') ||
+        kindLower.contains('broadcast') ||
+        typeLower == 'channel' ||
+        typeLower == 'broadcast';
+    final isSupergroupMeta = kindLower.contains('超级群') ||
+        kindLower.contains('supergroup') ||
+        kindLower.contains('megagroup') ||
+        kindLower.contains('论坛') ||
+        typeLower == 'supergroup' ||
+        typeLower == 'megagroup';
+    final isBasicGroupMeta = !isChannelMeta &&
+        !isSupergroupMeta &&
+        (kindLower.contains('群') ||
+            kindLower == 'group' ||
+            kindLower == 'chat' ||
+            typeLower == 'group' ||
+            typeLower == 'chat');
+    final isReadOnlyChannel =
+        readOnly && !self && !isBot && !isBasicGroupMeta;
+
+    final numId = extractNumericPeerId(norm);
+    if (isChannelMeta || isSupergroupMeta || isReadOnlyChannel) {
+      if (numId.isNotEmpty && !norm.startsWith('channel:')) {
+        return 'channel:$numId';
+      }
+      return norm;
+    }
+    if (isBasicGroupMeta) {
+      if (numId.isNotEmpty &&
+          !norm.startsWith('chat:') &&
+          !norm.startsWith('channel:')) {
+        return 'chat:$numId';
+      }
+      return norm;
+    }
+    if (memberCount > 0 &&
+        !isBot &&
+        numId.isNotEmpty &&
+        (norm.startsWith('user:') || _positiveIntRegex.hasMatch(norm))) {
+      return 'channel:$numId';
+    }
+    return norm;
   }
 
   /// Human-readable fallback title when only a raw `user:xxx` / `chat:xxx` / `channel:xxx` ID is known.
@@ -1994,12 +2160,64 @@ class TelegramChat {
       avatarDcId > 0 &&
       avatarDcId <= 10;
 
+  bool get isBot {
+    final k = kind.trim().toLowerCase();
+    return k.contains('机器人') || k == 'bot';
+  }
+
+  bool get isSupergroup {
+    final k = kind.trim().toLowerCase();
+    return k.contains('超级群') ||
+        k.contains('supergroup') ||
+        k.contains('megagroup') ||
+        k.contains('论坛');
+  }
+
+  bool get isBasicGroup {
+    if (broadcast || kind.contains('频道') || isSupergroup) return false;
+    final norm = normalizePeerIdentifier(peer);
+    if (norm.startsWith('chat:')) return true;
+    final k = kind.trim().toLowerCase();
+    return !norm.startsWith('channel:') &&
+        (k.contains('群') || k == 'group' || k == 'chat');
+  }
+
+  bool get isBroadcastChannel {
+    if (self || isBot) return false;
+    final k = kind.trim().toLowerCase();
+    if (broadcast ||
+        k.contains('频道') ||
+        k.contains('channel') ||
+        k.contains('broadcast')) {
+      return true;
+    }
+    if (readOnly && !isSupergroup && !isBasicGroup) {
+      return true;
+    }
+    return false;
+  }
+
+  /// Canonical peer identifier accounting for channel/group metadata (`channel:<id>`, `chat:<id>`, `user:<id>`).
+  String get effectivePeer => resolveCanonicalPeer(
+        rawPeer: peer,
+        kind: kind,
+        broadcast: broadcast,
+        readOnly: readOnly,
+        self: self,
+        memberCount: memberCount,
+      );
+
   /// Action type supported for `/api/telegram/conversation-action` (`'leave'` or `'delete_contact'`).
   String get conversationActionType {
-    if (peer.startsWith('channel:') || peer.startsWith('chat:')) {
+    final eff = effectivePeer;
+    if (isBroadcastChannel ||
+        isSupergroup ||
+        isBasicGroup ||
+        eff.startsWith('channel:') ||
+        eff.startsWith('chat:')) {
       return 'leave';
     }
-    if (peer.startsWith('user:') && !self) {
+    if (eff.startsWith('user:') && !self) {
       return 'delete_contact';
     }
     return '';
@@ -2007,13 +2225,17 @@ class TelegramChat {
 
   /// Human-readable label for the conversation action (`退出频道` / `退出超级群` / `退出群组` / `删除好友`).
   String get conversationActionLabel {
-    if (peer.startsWith('channel:')) {
+    final eff = effectivePeer;
+    if (isBroadcastChannel) {
+      return '退出频道';
+    }
+    if (eff.startsWith('channel:') || isSupergroup) {
       return (broadcast || kind.contains('频道')) ? '退出频道' : '退出超级群';
     }
-    if (peer.startsWith('chat:')) {
+    if (eff.startsWith('chat:') || isBasicGroup) {
       return '退出群组';
     }
-    if (peer.startsWith('user:') && !self) {
+    if (eff.startsWith('user:') && !self) {
       return '删除好友';
     }
     return '';
@@ -2150,10 +2372,59 @@ class TelegramChat {
   }
 
   factory TelegramChat.fromJson(Map<String, dynamic> json) {
+    final kindStr = (json['kind'] ?? '').toString();
+    final typeHint = (json['type'] ??
+            json['peer_type'] ??
+            json['chat_type'] ??
+            '')
+        .toString()
+        .trim();
+    final typeLower = typeHint.toLowerCase();
+    final kindLower = kindStr.trim().toLowerCase();
+    final isSelf = json['self'] == true || json['is_self'] == true;
+    final isReadOnly = json['read_only'] == true || json['readOnly'] == true;
+    final isSupergroup = json['megagroup'] == true ||
+        json['supergroup'] == true ||
+        typeLower == 'supergroup' ||
+        typeLower == 'megagroup' ||
+        kindLower.contains('超级群') ||
+        kindLower.contains('supergroup') ||
+        kindLower.contains('megagroup') ||
+        kindLower.contains('论坛');
+    final isBroadcast = json['broadcast'] == true ||
+        json['is_broadcast'] == true ||
+        (json['is_channel'] == true && !isSupergroup) ||
+        typeLower == 'channel' ||
+        typeLower == 'broadcast' ||
+        kindLower.contains('频道') ||
+        kindLower.contains('channel') ||
+        kindLower.contains('broadcast');
+    final parsedMemberCount = parseMemberCountFromMap(json);
+    String rawPeerStr = (json['peer'] ?? '').toString().trim();
+    if (rawPeerStr.isEmpty) {
+      if (json['channel_id'] != null) {
+        rawPeerStr = 'channel:${json['channel_id']}';
+      } else if (json['chat_id'] != null) {
+        rawPeerStr = 'chat:${json['chat_id']}';
+      } else if (json['user_id'] != null) {
+        rawPeerStr = 'user:${json['user_id']}';
+      } else if (json['id'] != null) {
+        rawPeerStr = json['id'].toString().trim();
+      }
+    }
+    final canonicalPeer = resolveCanonicalPeer(
+      rawPeer: rawPeerStr,
+      kind: kindStr,
+      typeHint: typeHint,
+      broadcast: isBroadcast,
+      readOnly: isReadOnly,
+      self: isSelf,
+      memberCount: parsedMemberCount,
+    );
     return TelegramChat(
-      peer: normalizePeerIdentifier((json['peer'] ?? '').toString()),
+      peer: canonicalPeer,
       title: (json['title'] ?? '未命名会话').toString(),
-      kind: (json['kind'] ?? '').toString(),
+      kind: kindStr,
       preview: (json['preview'] ?? '').toString(),
       avatar: (json['avatar'] ??
               json['photo'] ??
@@ -2166,16 +2437,20 @@ class TelegramChat {
       avatarDcId: int.tryParse((json['avatar_dc_id'] ?? 0).toString()) ?? 0,
       date: int.tryParse((json['date'] ?? 0).toString()) ?? 0,
       unread: int.tryParse((json['unread'] ?? 0).toString()) ?? 0,
-      readOnly: json['read_only'] == true,
-      broadcast: json['broadcast'] == true,
-      self: json['self'] == true,
+      readOnly: isReadOnly,
+      broadcast: isBroadcast ||
+          (isReadOnly &&
+              !isSelf &&
+              !isSupergroup &&
+              canonicalPeer.startsWith('channel:')),
+      self: isSelf,
       contact: json['contact'] == true,
       pinned: json['pinned'] == true || json['is_pinned'] == true,
       muted: parseMutedFromMap(json),
       topMessageId: int.tryParse((json['top_message_id'] ?? 0).toString()) ?? 0,
       readOutboxMaxId:
           int.tryParse((json['read_outbox_max_id'] ?? 0).toString()) ?? 0,
-      memberCount: parseMemberCountFromMap(json),
+      memberCount: parsedMemberCount,
       onlineCount: parseOnlineCountFromMap(json),
     );
   }

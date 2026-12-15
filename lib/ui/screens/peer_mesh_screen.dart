@@ -133,6 +133,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
   bool _loadingRemoteFiles = false;
   String _localSaveDirPath = '';
   bool _isDraggingFiles = false;
+  int _lastHandledDropGeneration = 0;
 
   // Native OS permissions state (macOS / Android)
   bool _osHasScreenCapture = true;
@@ -149,11 +150,25 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     if (_mesh.customReceiveDirPath.isNotEmpty) {
       _localSaveDirPath = _mesh.customReceiveDirPath;
     }
+    final initialRequestedTab = _mesh.consumeRequestedWorkspaceTab();
+    if (initialRequestedTab != null) {
+      _workspaceTabIndex = initialRequestedTab;
+    } else if (_mesh.pendingDroppedFiles.isNotEmpty) {
+      _workspaceTabIndex = 2;
+    }
+    _isDraggingFiles = _mesh.isGlobalFileDragHovering;
+    if (_selectedPeerId == null && _mesh.peers.isNotEmpty) {
+      _selectedPeerId = _mesh.peers.first.deviceId;
+    }
     _zoomController.addListener(_onZoomMatrixChanged);
     _mesh.setPeerScreenActive(true);
     _mesh.addListener(_onMeshChanged);
-    NativeUtilsChannelHub.addListener(_handleNativeDropCall);
     unawaited(_initAsync());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _syncRequestedWorkspaceAndDroppedFiles();
+      }
+    });
   }
 
   void _onZoomMatrixChanged() {
@@ -188,6 +203,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
       if (mounted) setState(() {});
     }
     if (!mounted) return;
+    _syncRequestedWorkspaceAndDroppedFiles();
     if (selectedPeer != null) {
       unawaited(_refreshRemoteSharedFiles());
     }
@@ -214,7 +230,6 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     _desktopCanvasFocusNode.dispose();
     _mesh.setPeerScreenActive(false);
     _mesh.removeListener(_onMeshChanged);
-    NativeUtilsChannelHub.removeListener(_handleNativeDropCall);
     _remoteInputController.dispose();
     _castUrlController.dispose();
     _castTitleController.dispose();
@@ -236,6 +251,8 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     if (_selectedPeerId == null && _mesh.peers.isNotEmpty) {
       _selectedPeerId = _mesh.peers.first.deviceId;
     }
+    _isDraggingFiles = _mesh.isGlobalFileDragHovering;
+    _syncRequestedWorkspaceAndDroppedFiles();
     // Hot-upgrade from WAN Cloud / P2P stream to Direct WebSocket if IPv6/Virtual LAN probe succeeded!
     final peer = selectedPeer;
     if (_isStreamingDesktop &&
@@ -379,50 +396,100 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     }
   }
 
-  Future<dynamic> _handleNativeDropCall(MethodCall call) async {
-    if (!mounted) return null;
-    if (call.method == 'onFileDragUpdated') {
-      final args = call.arguments;
-      final active = args is Map && args['active'] == true;
-      if (_isDraggingFiles != active) {
-        setState(() => _isDraggingFiles = active);
+  void _syncRequestedWorkspaceAndDroppedFiles() {
+    if (!mounted) return;
+    bool stateChanged = false;
+    final requestedTab = _mesh.consumeRequestedWorkspaceTab();
+    if (requestedTab != null) {
+      if (_isDesktopFullscreen) {
+        _isDesktopFullscreen = false;
+        if (_isLandscapeLocked) {
+          unawaited(_restoreDeviceOrientation());
+        }
+        stateChanged = true;
       }
-      return null;
+      if (_workspaceTabIndex != requestedTab) {
+        _workspaceTabIndex = requestedTab;
+        stateChanged = true;
+      }
     }
-    if (call.method == 'onFilesDropped') {
-      if (_isDraggingFiles) {
-        setState(() => _isDraggingFiles = false);
+
+    if (_mesh.pendingDroppedFiles.isNotEmpty &&
+        _lastHandledDropGeneration != _mesh.dropBatchGeneration) {
+      _lastHandledDropGeneration = _mesh.dropBatchGeneration;
+      if (_workspaceTabIndex != 2) {
+        _workspaceTabIndex = 2;
+        stateChanged = true;
       }
       final peer = selectedPeer;
-      if (peer == null) return null;
-      final rawList = call.arguments;
-      if (rawList is List) {
-        for (final item in rawList) {
-          if (item is Map) {
-            final name = (item['name'] ?? '传输文件').toString();
-            final path = item['path']?.toString();
-            final rawB = item['bytes'];
-            final bytes = (rawB is Uint8List && rawB.isNotEmpty) ? rawB : null;
-            if ((path != null && path.isNotEmpty) || bytes != null) {
-              unawaited(
-                _mesh.sendFileToPeer(
-                  peer: peer,
-                  fileName: name,
-                  localFilePath: path,
-                  rawBytes: bytes,
-                ),
-              );
-            }
-          }
-        }
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('已开始向「${peer.deviceName}」发送拖拽文件')),
-          );
-        }
+      if (peer != null) {
+        _sendStagedDroppedFilesToPeer(peer);
+      } else {
+        unawaited(_mesh.refreshDiscoveryNow());
       }
     }
-    return null;
+
+    if (stateChanged && mounted) {
+      setState(() {});
+    }
+  }
+
+  void _sendStagedDroppedFilesToPeer(PeerDeviceNode peer) {
+    final files = _mesh.takePendingDroppedFiles();
+    if (files.isEmpty) return;
+    if (_selectedPeerId != peer.deviceId) {
+      _selectedPeerId = peer.deviceId;
+    }
+    int sentCount = 0;
+    for (final item in files) {
+      if ((item.localFilePath != null && item.localFilePath!.isNotEmpty) ||
+          (item.rawBytes != null && item.rawBytes!.isNotEmpty)) {
+        sentCount++;
+        unawaited(
+          _mesh.sendFileToPeer(
+            peer: peer,
+            fileName: item.name,
+            localFilePath: item.localFilePath,
+            rawBytes: item.rawBytes,
+            expectedBytes: item.size > 0 ? item.size : null,
+          ),
+        );
+      }
+    }
+    if (sentCount > 0 && mounted) {
+      if (_transfersScrollController.hasClients) {
+        _transfersScrollController.animateTo(
+          0,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOut,
+        );
+      }
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      messenger?.showSnackBar(
+        SnackBar(
+          content: Text('已向「${peer.deviceName}」开始发送 $sentCount 个拖拽文件'),
+        ),
+      );
+      setState(() {});
+    }
+  }
+
+  Future<void> _handleResendTransferTask(PeerFileTransferTask task) async {
+    final peer = selectedPeer;
+    final res = await _mesh.resendTransfer(task, fallbackPeer: peer);
+    if (!mounted) return;
+    if (_transfersScrollController.hasClients) {
+      _transfersScrollController.animateTo(
+        0,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOut,
+      );
+    }
+    if (res != null && res.status == 'failed' && (res.error ?? '').isNotEmpty) {
+      ScaffoldMessenger.maybeOf(
+        context,
+      )?.showSnackBar(SnackBar(content: Text('重新发送失败：${res.error}')));
+    }
   }
 
   // ===========================================================================
@@ -542,6 +609,9 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     try {
       final ws = await WebSocket.connect(
         peer.wsUrl,
+        customClient: PeerMeshService.createDirectPeerHttpClient(
+          connectionTimeout: const Duration(seconds: 3),
+        ),
       ).timeout(const Duration(seconds: 3));
       if (!mounted || !_isStreamingDesktop) {
         await ws.close();
@@ -4959,8 +5029,11 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
   Widget _buildFileTransferPane() {
     final peer = selectedPeer;
     final transfers = _mesh.transfers;
+    final pendingDrops = _mesh.pendingDroppedFiles;
+    final hasFinishedRecords = transfers.any((t) => t.status != 'transferring');
 
     final transferQueueCard = Container(
+      key: const ValueKey('peer_file_transfer_queue_card'),
       decoration: BoxDecoration(
         color: VideoPlatformTheme.bgElevated,
         borderRadius: BorderRadius.circular(14),
@@ -4990,6 +5063,15 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                     ),
                   ),
                 ),
+                if (hasFinishedRecords)
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: _mesh.clearFinishedTransfers,
+                    icon: const Icon(Icons.cleaning_services_outlined, size: 14),
+                    label: const Text('清理记录', style: TextStyle(fontSize: 11.5)),
+                  ),
                 TextButton.icon(
                   style: TextButton.styleFrom(
                     visualDensity: VisualDensity.compact,
@@ -5021,7 +5103,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                       child: Padding(
                         padding: const EdgeInsets.all(12),
                         child: Text(
-                          '暂无文件传输记录\n可点击上方「选择文件发送」或「从视频资料库选择」互传视频与文件',
+                          '暂无文件传输记录\n支持在应用任意界面直接拖入文件，或点击上方「选择文件发送」互传视频与文件',
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             fontSize: 12.5,
@@ -5049,13 +5131,32 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                             lowerSaved.endsWith('.flac') ||
                             lowerSaved.endsWith('.m4a') ||
                             lowerSaved.endsWith('.wav');
+                        final Color statusColor = switch (t.status) {
+                          'completed' => const Color(0xFF22C55E),
+                          'failed' => const Color(0xFFEF4444),
+                          'cancelled' => const Color(0xFFF59E0B),
+                          _ => VideoPlatformTheme.accent,
+                        };
+                        final String statusLabel = switch (t.status) {
+                          'transferring' =>
+                            '$pct% · ${_formatBytes(t.speedBytesPerSec.round())}/s',
+                          'completed' => '已完成',
+                          'cancelled' => '已取消',
+                          _ => '失败',
+                        };
                         return Container(
+                          key: ValueKey('transfer_item_${t.id}'),
                           padding: const EdgeInsets.all(11),
                           decoration: BoxDecoration(
                             color: VideoPlatformTheme.bgCard,
                             borderRadius: BorderRadius.circular(10),
                             border: Border.all(
-                              color: VideoPlatformTheme.borderSubtle,
+                              color:
+                                  t.status == 'failed'
+                                      ? const Color(
+                                        0xFFEF4444,
+                                      ).withValues(alpha: 0.35)
+                                      : VideoPlatformTheme.borderSubtle,
                             ),
                           ),
                           child: Column(
@@ -5068,10 +5169,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                         ? Icons.arrow_upward_rounded
                                         : Icons.arrow_downward_rounded,
                                     size: 16,
-                                    color:
-                                        t.status == 'failed'
-                                            ? const Color(0xFFEF4444)
-                                            : VideoPlatformTheme.accent,
+                                    color: statusColor,
                                   ),
                                   const SizedBox(width: 6),
                                   Expanded(
@@ -5085,26 +5183,101 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                       ),
                                     ),
                                   ),
+                                  const SizedBox(width: 6),
                                   Text(
-                                    t.status == 'transferring'
-                                        ? '$pct% · ${_formatBytes(t.speedBytesPerSec.round())}/s'
-                                        : (t.status == 'completed'
-                                            ? '已完成'
-                                            : '失败'),
+                                    statusLabel,
                                     style: TextStyle(
                                       fontSize: 11.5,
                                       fontWeight: FontWeight.w700,
                                       fontFeatures: const [
                                         FontFeature.tabularFigures(),
                                       ],
-                                      color:
-                                          t.status == 'completed'
-                                              ? const Color(0xFF22C55E)
-                                              : (t.status == 'failed'
-                                                  ? const Color(0xFFEF4444)
-                                                  : VideoPlatformTheme.accent),
+                                      color: statusColor,
                                     ),
                                   ),
+                                  if (t.status == 'transferring') ...[
+                                    const SizedBox(width: 6),
+                                    TextButton.icon(
+                                      key: ValueKey(
+                                        'cancel_transfer_btn_${t.id}',
+                                      ),
+                                      style: TextButton.styleFrom(
+                                        visualDensity: VisualDensity.compact,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 4,
+                                        ),
+                                        foregroundColor: const Color(
+                                          0xFFEF4444,
+                                        ),
+                                      ),
+                                      onPressed: () {
+                                        _mesh.cancelTransfer(t.id);
+                                      },
+                                      icon: const Icon(
+                                        Icons.cancel_outlined,
+                                        size: 14,
+                                      ),
+                                      label: Text(
+                                        t.isUpload ? '取消发送' : '取消',
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                  ] else ...[
+                                    if (t.canResend) ...[
+                                      const SizedBox(width: 6),
+                                      TextButton.icon(
+                                        key: ValueKey(
+                                          'resend_transfer_btn_${t.id}',
+                                        ),
+                                        style: TextButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 4,
+                                          ),
+                                          foregroundColor:
+                                              VideoPlatformTheme.accent,
+                                        ),
+                                        onPressed:
+                                            () => _handleResendTransferTask(t),
+                                        icon: const Icon(
+                                          Icons.replay_rounded,
+                                          size: 14,
+                                        ),
+                                        label: const Text(
+                                          '重新发送',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                    IconButton(
+                                      key: ValueKey(
+                                        'remove_transfer_btn_${t.id}',
+                                      ),
+                                      visualDensity: VisualDensity.compact,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 26,
+                                        minHeight: 26,
+                                      ),
+                                      padding: EdgeInsets.zero,
+                                      tooltip: '移除此条记录',
+                                      onPressed: () {
+                                        _mesh.removeTransferTask(t.id);
+                                      },
+                                      icon: Icon(
+                                        Icons.close_rounded,
+                                        size: 15,
+                                        color: VideoPlatformTheme.textMuted,
+                                      ),
+                                    ),
+                                  ],
                                 ],
                               ),
                               const SizedBox(height: 6),
@@ -5112,6 +5285,11 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                 value: t.progress,
                                 minHeight: 5,
                                 borderRadius: BorderRadius.circular(4),
+                                backgroundColor: VideoPlatformTheme.borderSubtle
+                                    .withValues(alpha: 0.45),
+                                valueColor: AlwaysStoppedAnimation<Color>(
+                                  statusColor,
+                                ),
                               ),
                               const SizedBox(height: 6),
                               Wrap(
@@ -5131,21 +5309,6 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                       color: VideoPlatformTheme.textSecondary,
                                     ),
                                   ),
-                                  if (t.status == 'transferring')
-                                    TextButton(
-                                      style: TextButton.styleFrom(
-                                        visualDensity: VisualDensity.compact,
-                                      ),
-                                      onPressed: () {
-                                        setState(() {
-                                          t.isCancelled = true;
-                                        });
-                                      },
-                                      child: const Text(
-                                        '取消',
-                                        style: TextStyle(fontSize: 11),
-                                      ),
-                                    ),
                                   if (t.status == 'completed' &&
                                       t.savedPath.isNotEmpty) ...[
                                     if (isPlayableMedia)
@@ -5334,6 +5497,19 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                   ],
                                 ],
                               ),
+                              if (t.status == 'failed' &&
+                                  (t.error ?? '').trim().isNotEmpty) ...[
+                                const SizedBox(height: 4),
+                                Text(
+                                  '原因：${t.error!.trim()}',
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    color: Color(0xFFEF4444),
+                                  ),
+                                ),
+                              ],
                             ],
                           ),
                         );
@@ -5645,6 +5821,68 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (pendingDrops.isNotEmpty) ...[
+            Container(
+              key: const ValueKey('staged_dropped_files_banner'),
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: VideoPlatformTheme.accent.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: VideoPlatformTheme.accent),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.file_present_rounded,
+                    size: 20,
+                    color: VideoPlatformTheme.accent,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '已拖入 ${pendingDrops.length} 个待发送文件：${pendingDrops.take(3).map((e) => e.name).join('、')}${pendingDrops.length > 3 ? ' 等' : ''}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: VideoPlatformTheme.textPrimary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  if (peer != null)
+                    FilledButton.icon(
+                      key: const ValueKey('send_staged_dropped_files_btn'),
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: () => _sendStagedDroppedFilesToPeer(peer),
+                      icon: const Icon(Icons.send_rounded, size: 15),
+                      label: Text('发送给「${peer.deviceName}」'),
+                    )
+                  else
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: _showAddPeerDialog,
+                      icon: const Icon(Icons.add_link_rounded, size: 15),
+                      label: const Text('连接设备后发送'),
+                    ),
+                  const SizedBox(width: 4),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: '清空待发拖拽文件',
+                    onPressed: _mesh.clearPendingDroppedFiles,
+                    icon: const Icon(Icons.close_rounded, size: 16),
+                  ),
+                ],
+              ),
+            ),
+          ],
           Container(
             width: double.infinity,
             padding: const EdgeInsets.all(14),

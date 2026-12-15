@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag version (e.g. v1.5.1)'
+        description: 'Release tag version (e.g. v1.5.2)'
         required: false
-        default: 'v1.5.1'
+        default: 'v1.5.2'
 
 permissions:
   contents: write
 
 env:
-  VERSION_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v1.5.1' }}
+  VERSION_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v1.5.2' }}
 
 jobs:
   build-android:
@@ -35,7 +35,8 @@ jobs:
           GRADLE_OPTS: "-Dorg.gradle.internal.http.connectionTimeout=120000 -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.repository.max.tentatives=6 -Dorg.gradle.internal.repository.initial.backoff=2000"
         run: |
           BUILD_NAME="${VERSION_TAG#v}"
-          BUILD_NUM=$((100 + GITHUB_RUN_NUMBER))
+          PUBSPEC_BUILD="$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f2)"
+          BUILD_NUM=$(( ${PUBSPEC_BUILD:-2000} + GITHUB_RUN_NUMBER ))
           mkdir -p ~/.gradle/init.d
           cat << 'EOF' > ~/.gradle/init.d/maven-central.init.gradle.kts
           beforeSettings {
@@ -103,17 +104,42 @@ jobs:
             done
           }
           flutter pub get
+          mkdir -p dist
+          APKSIGNER_BIN="$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          ZIPALIGN_BIN="$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools" -name zipalign 2>/dev/null | sort -V | tail -n 1 || true)"
+          resign_and_verify_apk() {
+            local apk_file="$1"
+            if [ -n "$ZIPALIGN_BIN" ] && [ -n "$APKSIGNER_BIN" ]; then
+              "$ZIPALIGN_BIN" -p -f 4 "$apk_file" "${apk_file}.aligned"
+              mv -f "${apk_file}.aligned" "$apk_file"
+              "$APKSIGNER_BIN" sign \
+                --min-sdk-version 21 \
+                --ks android/app/release-keystore.jks \
+                --ks-key-alias liuguang_release \
+                --ks-pass pass:liuguang2026 \
+                --key-pass pass:liuguang2026 \
+                --v1-signing-enabled true \
+                --v2-signing-enabled true \
+                --v3-signing-enabled true \
+                "$apk_file"
+              rm -f "${apk_file}.idsig"
+            fi
+            if [ -n "$APKSIGNER_BIN" ]; then
+              "$APKSIGNER_BIN" verify --min-sdk-version 21 --verbose "$apk_file"
+            fi
+          }
           run_with_gradle_retry flutter build apk --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/LiuguangVideo-Android-Universal-${VERSION_TAG}.apk"
+          resign_and_verify_apk "dist/LiuguangVideo-Android-Universal-${VERSION_TAG}.apk"
+          cp "dist/LiuguangVideo-Android-Universal-${VERSION_TAG}.apk" "dist/LiuguangVideo-AndroidTV-Universal-${VERSION_TAG}.apk"
           (cd android && ./gradlew --stop || true)
           run_with_gradle_retry flutter build apk --split-per-abi --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            cp "build/app/outputs/flutter-apk/app-${abi}-release.apk" "dist/LiuguangVideo-Android-${abi}-${VERSION_TAG}.apk"
+            resign_and_verify_apk "dist/LiuguangVideo-Android-${abi}-${VERSION_TAG}.apk"
+          done
           (cd android && ./gradlew --stop || true)
           run_with_gradle_retry flutter build appbundle --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
-          mkdir -p dist
-          cp build/app/outputs/flutter-apk/app-release.apk "dist/LiuguangVideo-Android-Universal-${VERSION_TAG}.apk"
-          cp build/app/outputs/flutter-apk/app-release.apk "dist/LiuguangVideo-AndroidTV-Universal-${VERSION_TAG}.apk"
-          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/LiuguangVideo-Android-arm64-v8a-${VERSION_TAG}.apk"
-          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "dist/LiuguangVideo-Android-armeabi-v7a-${VERSION_TAG}.apk"
-          cp build/app/outputs/flutter-apk/app-x86_64-release.apk "dist/LiuguangVideo-Android-x86_64-${VERSION_TAG}.apk"
           cp build/app/outputs/bundle/release/app-release.aab "dist/LiuguangVideo-Android-Release-${VERSION_TAG}.aab"
       - uses: actions/upload-artifact@v4
         with:
@@ -133,7 +159,8 @@ jobs:
       - name: Build macOS DMG & ZIP
         run: |
           BUILD_NAME="${VERSION_TAG#v}"
-          BUILD_NUM=$((100 + GITHUB_RUN_NUMBER))
+          PUBSPEC_BUILD="$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f2)"
+          BUILD_NUM=$(( ${PUBSPEC_BUILD:-2000} + GITHUB_RUN_NUMBER ))
           flutter pub get
           flutter build macos --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
           mkdir -p dist
@@ -146,7 +173,8 @@ jobs:
       - name: Build iOS Unsigned IPA
         run: |
           BUILD_NAME="${VERSION_TAG#v}"
-          BUILD_NUM=$((100 + GITHUB_RUN_NUMBER))
+          PUBSPEC_BUILD="$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f2)"
+          BUILD_NUM=$(( ${PUBSPEC_BUILD:-2000} + GITHUB_RUN_NUMBER ))
           flutter build ios --release --no-codesign --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
           IPA_STAGE="$(mktemp -d)"
           mkdir -p "$IPA_STAGE/Payload"
@@ -160,7 +188,8 @@ jobs:
       - name: Build Apple TV (tvOS) Unsigned IPA
         run: |
           BUILD_NAME="${VERSION_TAG#v}"
-          BUILD_NUM=$((100 + GITHUB_RUN_NUMBER))
+          PUBSPEC_BUILD="$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f2)"
+          BUILD_NUM=$(( ${PUBSPEC_BUILD:-2000} + GITHUB_RUN_NUMBER ))
           TVOS_APP_PATH="$GITHUB_WORKSPACE/build/tvos/Build/Products/Release-appletvos/Runner.app"
           if ! xcodebuild -project tvos/Runner.xcodeproj -target Runner -sdk appletvos -configuration Release \
             MARKETING_VERSION="$BUILD_NAME" CURRENT_PROJECT_VERSION="$BUILD_NUM" \
@@ -216,7 +245,8 @@ jobs:
         shell: bash
         run: |
           BUILD_NAME="${VERSION_TAG#v}"
-          BUILD_NUM=$((100 + GITHUB_RUN_NUMBER))
+          PUBSPEC_BUILD="$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f2)"
+          BUILD_NUM=$(( ${PUBSPEC_BUILD:-2000} + GITHUB_RUN_NUMBER ))
           flutter pub get
           # Replace media-kit's stripped libmpv-win32-video-build (which lacks rv40, rv30, cook, etc.)
           # with the full-codec mpv-winbuild-cmake libmpv-2.dll so RMVB / RealVideo 4.0 + COOK play natively.
@@ -252,7 +282,8 @@ jobs:
       - name: Build Linux Release
         run: |
           BUILD_NAME="${VERSION_TAG#v}"
-          BUILD_NUM=$((100 + GITHUB_RUN_NUMBER))
+          PUBSPEC_BUILD="$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f2)"
+          BUILD_NUM=$(( ${PUBSPEC_BUILD:-2000} + GITHUB_RUN_NUMBER ))
           flutter pub get
           flutter build linux --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
           mkdir -p dist
