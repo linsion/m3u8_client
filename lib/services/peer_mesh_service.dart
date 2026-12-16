@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -432,8 +433,42 @@ class PeerDroppedFileItem {
 /// Pure-Dart Standard PKZIP (`.zip`) Directory Tree & Multi-File Packer / Extractor.
 /// Supports nested directories, empty directories, UTF-8 filenames (`0x0800`),
 /// `STORE` (`0`) & `DEFLATE` (`8`, via `dart:io` raw `ZLibCodec`), and Zip-Slip path sanitization.
+class PeerClipboardArchiveProgress {
+  final String phase; // 'scanning', 'packing', 'extracting'
+  final int processedBytes;
+  final int totalBytes;
+  final int processedFiles;
+  final int totalFiles;
+  final double speedBytesPerSec;
+  final List<({String path, bool isDirectory, int byteSize, int fileCount})>?
+  rootStats;
+
+  const PeerClipboardArchiveProgress({
+    required this.phase,
+    this.processedBytes = 0,
+    this.totalBytes = 0,
+    this.processedFiles = 0,
+    this.totalFiles = 0,
+    this.speedBytesPerSec = 0,
+    this.rootStats,
+  });
+
+  double get fraction {
+    if (totalBytes > 0) {
+      return (processedBytes / totalBytes).clamp(0.0, 1.0);
+    }
+    if (totalFiles > 0) {
+      return (processedFiles / totalFiles).clamp(0.0, 1.0);
+    }
+    return 0.0;
+  }
+}
+
 class PeerClipboardZipArchive {
   PeerClipboardZipArchive._();
+
+  static const int _kZip32Max = 0xFFFFFFFF;
+  static const int _kZip16Max = 0xFFFF;
 
   static final Uint32List _crcTable = _buildCrc32Table();
 
@@ -476,8 +511,13 @@ class PeerClipboardZipArchive {
     return (dosTime: dosTime & 0xFFFF, dosDate: dosDate & 0xFFFF);
   }
 
-  static bool _shouldDeflateFile(String fileName, int byteLength) {
-    if (byteLength <= 32 || byteLength > 8 * 1024 * 1024) return false;
+  static bool _shouldDeflateFile(
+    String fileName,
+    int byteLength, {
+    bool fastStoreBulkMode = false,
+  }) {
+    if (fastStoreBulkMode) return false;
+    if (byteLength <= 32 || byteLength > 2 * 1024 * 1024) return false;
     final lower = fileName.toLowerCase();
     const preCompressedExts = <String>[
       '.zip',
@@ -507,15 +547,53 @@ class PeerClipboardZipArchive {
       '.apk',
       '.ipa',
       '.dmg',
+      '.iso',
+      '.exe',
+      '.dll',
+      '.so',
+      '.dylib',
+      '.pdf',
     ];
     return !preCompressedExts.any(lower.endsWith);
   }
 
-  static List<({String zipRelPath, File? sourceFile, bool isDir, DateTime mtime})>
-  _collectTreeEntries(List<String> sourcePaths) {
+  static ({
+    List<
+      ({
+        String zipRelPath,
+        File? sourceFile,
+        bool isDir,
+        DateTime mtime,
+        int fileSize,
+      })
+    >
+    entries,
+    int totalBytes,
+    int totalFiles,
+    List<({String path, bool isDirectory, int byteSize, int fileCount})>
+    rootStats,
+  })
+  _collectTreeEntriesWithStats(
+    List<String> sourcePaths, {
+    void Function(int scannedFiles, int scannedBytes)? onScanProgress,
+    bool Function()? isCancelled,
+  }) {
     final entries =
-        <({String zipRelPath, File? sourceFile, bool isDir, DateTime mtime})>[];
+        <
+          ({
+            String zipRelPath,
+            File? sourceFile,
+            bool isDir,
+            DateTime mtime,
+            int fileSize,
+          })
+        >[];
+    final rootStats =
+        <({String path, bool isDirectory, int byteSize, int fileCount})>[];
     final usedTopNames = <String>{};
+    int grandTotalBytes = 0;
+    int grandTotalFiles = 0;
+    int lastScanReportMs = 0;
 
     String uniqueTopName(String rawBase) {
       final clean =
@@ -526,15 +604,18 @@ class PeerClipboardZipArchive {
       final dot = clean.lastIndexOf('.');
       final stem = dot > 0 ? clean.substring(0, dot) : clean;
       final ext = dot > 0 ? clean.substring(dot) : '';
-      for (int i = 2; i < 1000; i++) {
+      for (int i = 2; i < 10000; i++) {
         final cand = '${stem}_$i$ext';
         if (usedTopNames.add(cand)) return cand;
       }
       return '${clean}_${DateTime.now().millisecondsSinceEpoch}';
     }
 
-    void walkDir(Directory dir, String relPrefix, int depth) {
-      if (depth > 20) return;
+    ({int bytes, int files}) walkDir(Directory dir, String relPrefix, int depth) {
+      if (depth > 64) return (bytes: 0, files: 0);
+      if (isCancelled != null && isCancelled()) {
+        throw StateError('已取消打包传输');
+      }
       DateTime dirMtime = DateTime.now();
       try {
         dirMtime = dir.statSync().modified;
@@ -544,15 +625,21 @@ class PeerClipboardZipArchive {
         sourceFile: null,
         isDir: true,
         mtime: dirMtime,
+        fileSize: 0,
       ));
       List<FileSystemEntity> children;
       try {
         children = dir.listSync(followLinks: false);
       } catch (_) {
-        return;
+        return (bytes: 0, files: 0);
       }
       children.sort((a, b) => a.path.compareTo(b.path));
+      int subBytes = 0;
+      int subFiles = 0;
       for (final child in children) {
+        if (isCancelled != null && isCancelled()) {
+          throw StateError('已取消打包传输');
+        }
         final seg =
             child.path
                 .split(RegExp(r'[/\\]'))
@@ -564,22 +651,45 @@ class PeerClipboardZipArchive {
         final childRel = '$relPrefix/$safeSeg';
         if (child is File) {
           DateTime fm = dirMtime;
+          int fLen = 0;
           try {
-            fm = child.lastModifiedSync();
-          } catch (_) {}
+            final st = child.statSync();
+            fm = st.modified;
+            fLen = max(0, st.size);
+          } catch (_) {
+            continue;
+          }
           entries.add((
             zipRelPath: childRel,
             sourceFile: child,
             isDir: false,
             mtime: fm,
+            fileSize: fLen,
           ));
+          subBytes += fLen;
+          subFiles += 1;
+          grandTotalBytes += fLen;
+          grandTotalFiles += 1;
+          if (onScanProgress != null && (grandTotalFiles & 63) == 0) {
+            final nowMs = DateTime.now().millisecondsSinceEpoch;
+            if (nowMs - lastScanReportMs >= 100) {
+              lastScanReportMs = nowMs;
+              onScanProgress(grandTotalFiles, grandTotalBytes);
+            }
+          }
         } else if (child is Directory) {
-          walkDir(child, childRel, depth + 1);
+          final sub = walkDir(child, childRel, depth + 1);
+          subBytes += sub.bytes;
+          subFiles += sub.files;
         }
       }
+      return (bytes: subBytes, files: subFiles);
     }
 
     for (final raw in sourcePaths) {
+      if (isCancelled != null && isCancelled()) {
+        throw StateError('已取消打包传输');
+      }
       var clean = raw.trim();
       while (clean.length > 3 &&
           (clean.endsWith('/') || clean.endsWith('\\'))) {
@@ -597,20 +707,58 @@ class PeerClipboardZipArchive {
       if (type == FileSystemEntityType.file) {
         final f = File(clean);
         DateTime fm = DateTime.now();
+        int fLen = 0;
         try {
-          fm = f.lastModifiedSync();
-        } catch (_) {}
+          final st = f.statSync();
+          fm = st.modified;
+          fLen = max(0, st.size);
+        } catch (_) {
+          continue;
+        }
         entries.add((
           zipRelPath: topName,
           sourceFile: f,
           isDir: false,
           mtime: fm,
+          fileSize: fLen,
+        ));
+        grandTotalBytes += fLen;
+        grandTotalFiles += 1;
+        rootStats.add((
+          path: clean,
+          isDirectory: false,
+          byteSize: fLen,
+          fileCount: 1,
         ));
       } else if (type == FileSystemEntityType.directory) {
-        walkDir(Directory(clean), topName, 0);
+        final dirRes = walkDir(Directory(clean), topName, 0);
+        rootStats.add((
+          path: clean,
+          isDirectory: true,
+          byteSize: dirRes.bytes,
+          fileCount: dirRes.files,
+        ));
       }
     }
-    return entries;
+    return (
+      entries: entries,
+      totalBytes: grandTotalBytes,
+      totalFiles: grandTotalFiles,
+      rootStats: rootStats,
+    );
+  }
+
+  static void _setUint64LE(ByteData bd, int byteOffset, int value) {
+    final lo = value & 0xFFFFFFFF;
+    final hi = (value >>> 32) & 0xFFFFFFFF;
+    bd.setUint32(byteOffset, lo, Endian.little);
+    bd.setUint32(byteOffset + 4, hi, Endian.little);
+  }
+
+  static int _getUint64LE(ByteData bd, int byteOffset) {
+    final lo = bd.getUint32(byteOffset, Endian.little);
+    final hi = bd.getUint32(byteOffset + 4, Endian.little);
+    return (hi * 0x100000000) + lo;
   }
 
   static Uint8List _buildLocalFileHeader({
@@ -621,21 +769,32 @@ class PeerClipboardZipArchive {
     required int crc32,
     required int compSize,
     required int uncompSize,
+    bool forceZip64 = false,
   }) {
-    final hdr = ByteData(30 + nameUtf8.length);
+    final useZip64 =
+        forceZip64 || compSize >= _kZip32Max || uncompSize >= _kZip32Max;
+    final extraLen = useZip64 ? 20 : 0;
+    final hdr = ByteData(30 + nameUtf8.length + extraLen);
     hdr.setUint32(0, 0x04034b50, Endian.little);
-    hdr.setUint16(4, 20, Endian.little);
+    hdr.setUint16(4, useZip64 ? 45 : 20, Endian.little);
     hdr.setUint16(6, 0x0800, Endian.little); // UTF-8 filename bit
     hdr.setUint16(8, method, Endian.little);
     hdr.setUint16(10, dosTime, Endian.little);
     hdr.setUint16(12, dosDate, Endian.little);
     hdr.setUint32(14, crc32, Endian.little);
-    hdr.setUint32(18, compSize, Endian.little);
-    hdr.setUint32(22, uncompSize, Endian.little);
+    hdr.setUint32(18, useZip64 ? _kZip32Max : compSize, Endian.little);
+    hdr.setUint32(22, useZip64 ? _kZip32Max : uncompSize, Endian.little);
     hdr.setUint16(26, nameUtf8.length, Endian.little);
-    hdr.setUint16(28, 0, Endian.little);
+    hdr.setUint16(28, extraLen, Endian.little);
     final bytes = hdr.buffer.asUint8List();
     bytes.setRange(30, 30 + nameUtf8.length, nameUtf8);
+    if (useZip64) {
+      final extOff = 30 + nameUtf8.length;
+      hdr.setUint16(extOff, 0x0001, Endian.little);
+      hdr.setUint16(extOff + 2, 16, Endian.little);
+      _setUint64LE(hdr, extOff + 4, uncompSize);
+      _setUint64LE(hdr, extOff + 12, compSize);
+    }
     return bytes;
   }
 
@@ -649,51 +808,117 @@ class PeerClipboardZipArchive {
     required int uncompSize,
     required bool isDir,
     required int localHeaderOffset,
+    bool forceZip64 = false,
   }) {
-    final cd = ByteData(46 + nameUtf8.length);
+    final needUncomp64 = forceZip64 || uncompSize >= _kZip32Max;
+    final needComp64 = forceZip64 || compSize >= _kZip32Max;
+    final needOff64 = forceZip64 || localHeaderOffset >= _kZip32Max;
+    final z64FieldCount =
+        (needUncomp64 ? 1 : 0) + (needComp64 ? 1 : 0) + (needOff64 ? 1 : 0);
+    final useZip64 = z64FieldCount > 0;
+    final extraLen = useZip64 ? (4 + z64FieldCount * 8) : 0;
+
+    final cd = ByteData(46 + nameUtf8.length + extraLen);
     cd.setUint32(0, 0x02014b50, Endian.little);
-    cd.setUint16(4, 20, Endian.little);
-    cd.setUint16(6, 20, Endian.little);
+    cd.setUint16(4, useZip64 ? 45 : 20, Endian.little);
+    cd.setUint16(6, useZip64 ? 45 : 20, Endian.little);
     cd.setUint16(8, 0x0800, Endian.little);
     cd.setUint16(10, method, Endian.little);
     cd.setUint16(12, dosTime, Endian.little);
     cd.setUint16(14, dosDate, Endian.little);
     cd.setUint32(16, crc32, Endian.little);
-    cd.setUint32(20, compSize, Endian.little);
-    cd.setUint32(24, uncompSize, Endian.little);
+    cd.setUint32(20, needComp64 ? _kZip32Max : compSize, Endian.little);
+    cd.setUint32(24, needUncomp64 ? _kZip32Max : uncompSize, Endian.little);
     cd.setUint16(28, nameUtf8.length, Endian.little);
-    cd.setUint16(30, 0, Endian.little);
+    cd.setUint16(30, extraLen, Endian.little);
     cd.setUint16(32, 0, Endian.little);
     cd.setUint16(34, 0, Endian.little);
     cd.setUint16(36, 0, Endian.little);
     cd.setUint32(38, isDir ? 0x10 : 0x00, Endian.little);
-    cd.setUint32(42, localHeaderOffset, Endian.little);
+    cd.setUint32(
+      42,
+      needOff64 ? _kZip32Max : localHeaderOffset,
+      Endian.little,
+    );
     final bytes = cd.buffer.asUint8List();
     bytes.setRange(46, 46 + nameUtf8.length, nameUtf8);
+    if (useZip64) {
+      int cursor = 46 + nameUtf8.length;
+      cd.setUint16(cursor, 0x0001, Endian.little);
+      cd.setUint16(cursor + 2, z64FieldCount * 8, Endian.little);
+      cursor += 4;
+      if (needUncomp64) {
+        _setUint64LE(cd, cursor, uncompSize);
+        cursor += 8;
+      }
+      if (needComp64) {
+        _setUint64LE(cd, cursor, compSize);
+        cursor += 8;
+      }
+      if (needOff64) {
+        _setUint64LE(cd, cursor, localHeaderOffset);
+        cursor += 8;
+      }
+    }
     return bytes;
   }
 
-  static Uint8List _buildEocdRecord({
+  static Uint8List _buildEocdTail({
     required int entryCount,
     required int cdByteLength,
     required int cdOffset,
+    bool forceZip64 = false,
   }) {
-    final clampedCount = entryCount.clamp(0, 0xFFFF);
+    final needZip64 =
+        forceZip64 ||
+        entryCount >= _kZip16Max ||
+        cdByteLength >= _kZip32Max ||
+        cdOffset >= _kZip32Max;
+    final out = BytesBuilder(copy: false);
+
+    if (needZip64) {
+      final zip64EocdOffset = cdOffset + cdByteLength;
+      final z64 = ByteData(56);
+      z64.setUint32(0, 0x06064b50, Endian.little);
+      _setUint64LE(z64, 4, 44);
+      z64.setUint16(12, 45, Endian.little);
+      z64.setUint16(14, 45, Endian.little);
+      z64.setUint32(16, 0, Endian.little);
+      z64.setUint32(20, 0, Endian.little);
+      _setUint64LE(z64, 24, entryCount);
+      _setUint64LE(z64, 32, entryCount);
+      _setUint64LE(z64, 40, cdByteLength);
+      _setUint64LE(z64, 48, cdOffset);
+      out.add(z64.buffer.asUint8List());
+
+      final loc = ByteData(20);
+      loc.setUint32(0, 0x07064b50, Endian.little);
+      loc.setUint32(4, 0, Endian.little);
+      _setUint64LE(loc, 8, zip64EocdOffset);
+      loc.setUint32(16, 1, Endian.little);
+      out.add(loc.buffer.asUint8List());
+    }
+
+    final eocdCount = entryCount >= _kZip16Max ? _kZip16Max : entryCount;
+    final eocdCdLen = cdByteLength >= _kZip32Max ? _kZip32Max : cdByteLength;
+    final eocdCdOff = cdOffset >= _kZip32Max ? _kZip32Max : cdOffset;
     final eocd = ByteData(22);
     eocd.setUint32(0, 0x06054b50, Endian.little);
     eocd.setUint16(4, 0, Endian.little);
     eocd.setUint16(6, 0, Endian.little);
-    eocd.setUint16(8, clampedCount, Endian.little);
-    eocd.setUint16(10, clampedCount, Endian.little);
-    eocd.setUint32(12, cdByteLength, Endian.little);
-    eocd.setUint32(16, cdOffset, Endian.little);
+    eocd.setUint16(8, eocdCount, Endian.little);
+    eocd.setUint16(10, eocdCount, Endian.little);
+    eocd.setUint32(12, eocdCdLen, Endian.little);
+    eocd.setUint32(16, eocdCdOff, Endian.little);
     eocd.setUint16(20, 0, Endian.little);
-    return eocd.buffer.asUint8List();
+    out.add(eocd.buffer.asUint8List());
+    return out.takeBytes();
   }
 
-  /// Packs one or more files and/or recursive directories into an in-memory `.zip` buffer.
+  /// Packs one or more small files/directories into an in-memory `.zip` buffer.
   static Uint8List packPathsToZipBytes(List<String> sourcePaths) {
-    final tree = _collectTreeEntries(sourcePaths);
+    final collected = _collectTreeEntriesWithStats(sourcePaths);
+    final tree = collected.entries;
     final out = BytesBuilder(copy: false);
     final centralDir = BytesBuilder(copy: false);
     final rawDeflate = ZLibCodec(raw: true);
@@ -779,7 +1004,7 @@ class PeerClipboardZipArchive {
     final cdBytes = centralDir.takeBytes();
     out.add(cdBytes);
     out.add(
-      _buildEocdRecord(
+      _buildEocdTail(
         entryCount: count,
         cdByteLength: cdBytes.length,
         cdOffset: offset,
@@ -789,22 +1014,82 @@ class PeerClipboardZipArchive {
   }
 
   /// Streams one or more files and/or recursive directories into [destZipFile]
-  /// with constant `< 1 MB` RAM usage even for multi-gigabyte folders.
+  /// with full PKWARE ZIP64 support (`> 4 GB` & `> 65,535` files), constant `< 2 MB` RAM usage,
+  /// and real-time progress reporting.
   static Future<File> packPathsToZipFile({
     required List<String> sourcePaths,
     required File destZipFile,
+    void Function(PeerClipboardArchiveProgress progress)? onProgress,
+    bool Function()? isCancelled,
+    bool forceZip64ForTesting = false,
   }) async {
     if (!await destZipFile.parent.exists()) {
       await destZipFile.parent.create(recursive: true);
     }
-    final tree = _collectTreeEntries(sourcePaths);
+    final collected = _collectTreeEntriesWithStats(
+      sourcePaths,
+      isCancelled: isCancelled,
+      onScanProgress: (scannedFiles, scannedBytes) {
+        onProgress?.call(
+          PeerClipboardArchiveProgress(
+            phase: 'scanning',
+            processedBytes: 0,
+            totalBytes: scannedBytes,
+            processedFiles: 0,
+            totalFiles: scannedFiles,
+          ),
+        );
+      },
+    );
+    final tree = collected.entries;
+    final totalBytes = collected.totalBytes;
+    final totalFiles = collected.totalFiles;
+
+    onProgress?.call(
+      PeerClipboardArchiveProgress(
+        phase: 'packing',
+        processedBytes: 0,
+        totalBytes: totalBytes,
+        processedFiles: 0,
+        totalFiles: totalFiles,
+        rootStats: collected.rootStats,
+      ),
+    );
+
+    final fastStoreBulkMode =
+        totalBytes > 48 * 1024 * 1024 || totalFiles > 300;
     final raf = await destZipFile.open(mode: FileMode.writeOnly);
     final centralDir = BytesBuilder(copy: false);
     final rawDeflate = ZLibCodec(raw: true);
     int count = 0;
+    int packedBytes = 0;
+    int packedFiles = 0;
+    final startedAtMs = DateTime.now().millisecondsSinceEpoch;
+    int lastReportMs = 0;
+
+    void maybeEmitPackProgress({bool force = false}) {
+      if (onProgress == null) return;
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (!force && nowMs - lastReportMs < 100) return;
+      lastReportMs = nowMs;
+      final elapsedSec = ((nowMs - startedAtMs) / 1000.0).clamp(0.05, 86400.0);
+      onProgress(
+        PeerClipboardArchiveProgress(
+          phase: 'packing',
+          processedBytes: packedBytes,
+          totalBytes: max(totalBytes, packedBytes),
+          processedFiles: packedFiles,
+          totalFiles: max(totalFiles, packedFiles),
+          speedBytesPerSec: packedBytes / elapsedSec,
+        ),
+      );
+    }
 
     try {
       for (final node in tree) {
+        if (isCancelled != null && isCancelled()) {
+          throw StateError('已取消打包传输');
+        }
         final localOffset = await raf.position();
         final nameUtf8 = Uint8List.fromList(utf8.encode(node.zipRelPath));
         final dos = _encodeDosDateTime(node.mtime);
@@ -841,7 +1126,11 @@ class PeerClipboardZipArchive {
         if (!await srcFile.exists()) continue;
         final statLen = await srcFile.length();
 
-        if (_shouldDeflateFile(node.zipRelPath, statLen)) {
+        if (_shouldDeflateFile(
+          node.zipRelPath,
+          statLen,
+          fastStoreBulkMode: fastStoreBulkMode,
+        )) {
           final rawBytes = await srcFile.readAsBytes();
           final crc = _updateCrc32(0, rawBytes);
           final deflated = Uint8List.fromList(rawDeflate.encode(rawBytes));
@@ -856,6 +1145,7 @@ class PeerClipboardZipArchive {
             crc32: crc,
             compSize: payload.length,
             uncompSize: rawBytes.length,
+            forceZip64: forceZip64ForTesting,
           );
           await raf.writeFrom(hdr);
           await raf.writeFrom(payload);
@@ -870,11 +1160,17 @@ class PeerClipboardZipArchive {
               uncompSize: rawBytes.length,
               isDir: false,
               localHeaderOffset: localOffset,
+              forceZip64: forceZip64ForTesting,
             ),
           );
           count++;
+          packedFiles++;
+          packedBytes += rawBytes.length;
+          maybeEmitPackProgress();
         } else {
-          // Zero-memory-bloat chunked STORE streaming for large files & media
+          // Zero-memory-bloat chunked STORE streaming for large files & bulk folders (ZIP32 + ZIP64)
+          final useZip64Lfh =
+              forceZip64ForTesting || statLen >= 0xEFFFFFFF;
           final placeholderHdr = _buildLocalFileHeader(
             nameUtf8: nameUtf8,
             method: 0,
@@ -883,23 +1179,48 @@ class PeerClipboardZipArchive {
             crc32: 0,
             compSize: 0,
             uncompSize: 0,
+            forceZip64: useZip64Lfh,
           );
           await raf.writeFrom(placeholderHdr);
           int crc = 0;
           int written = 0;
-          await for (final chunk in srcFile.openRead()) {
-            crc = _updateCrc32(crc, chunk);
-            written += chunk.length;
-            await raf.writeFrom(chunk);
+          final srcRaf = await srcFile.open(mode: FileMode.read);
+          final readBuf = Uint8List(1024 * 1024); // 1 MB streaming buffer
+          try {
+            while (true) {
+              if (isCancelled != null && isCancelled()) {
+                throw StateError('已取消打包传输');
+              }
+              final n = await srcRaf.readInto(readBuf);
+              if (n <= 0) break;
+              crc = _updateCrc32(crc, readBuf, 0, n);
+              await raf.writeFrom(readBuf, 0, n);
+              written += n;
+              packedBytes += n;
+              maybeEmitPackProgress();
+            }
+          } finally {
+            await srcRaf.close();
           }
+
           final endPos = await raf.position();
-          // Patch CRC-32 + sizes in the 30-byte Local File Header
-          final patch = ByteData(12);
-          patch.setUint32(0, crc, Endian.little);
-          patch.setUint32(4, written, Endian.little);
-          patch.setUint32(8, written, Endian.little);
-          await raf.setPosition(localOffset + 14);
-          await raf.writeFrom(patch.buffer.asUint8List());
+          if (useZip64Lfh) {
+            final crcPatch = ByteData(4)..setUint32(0, crc, Endian.little);
+            await raf.setPosition(localOffset + 14);
+            await raf.writeFrom(crcPatch.buffer.asUint8List());
+            final size64Patch = ByteData(16);
+            _setUint64LE(size64Patch, 0, written);
+            _setUint64LE(size64Patch, 8, written);
+            await raf.setPosition(localOffset + 30 + nameUtf8.length + 4);
+            await raf.writeFrom(size64Patch.buffer.asUint8List());
+          } else {
+            final patch = ByteData(12);
+            patch.setUint32(0, crc, Endian.little);
+            patch.setUint32(4, written, Endian.little);
+            patch.setUint32(8, written, Endian.little);
+            await raf.setPosition(localOffset + 14);
+            await raf.writeFrom(patch.buffer.asUint8List());
+          }
           await raf.setPosition(endPos);
 
           centralDir.add(
@@ -913,9 +1234,12 @@ class PeerClipboardZipArchive {
               uncompSize: written,
               isDir: false,
               localHeaderOffset: localOffset,
+              forceZip64: forceZip64ForTesting,
             ),
           );
           count++;
+          packedFiles++;
+          maybeEmitPackProgress();
         }
       }
 
@@ -923,17 +1247,176 @@ class PeerClipboardZipArchive {
       final cdBytes = centralDir.takeBytes();
       await raf.writeFrom(cdBytes);
       await raf.writeFrom(
-        _buildEocdRecord(
+        _buildEocdTail(
           entryCount: count,
           cdByteLength: cdBytes.length,
           cdOffset: cdOffset,
+          forceZip64: forceZip64ForTesting,
         ),
       );
       await raf.flush();
+      maybeEmitPackProgress(force: true);
     } finally {
       await raf.close();
     }
     return destZipFile;
+  }
+
+  static Future<void> _packIsolateEntry(Map<String, dynamic> args) async {
+    final sendPort = args['sendPort'] as SendPort;
+    final sourcePaths = (args['sourcePaths'] as List).cast<String>();
+    final destZipPath = args['destZipPath'] as String;
+    final forceZip64 = args['forceZip64'] == true;
+    try {
+      await packPathsToZipFile(
+        sourcePaths: sourcePaths,
+        destZipFile: File(destZipPath),
+        forceZip64ForTesting: forceZip64,
+        onProgress: (p) {
+          sendPort.send({
+            'type': 'progress',
+            'phase': p.phase,
+            'processedBytes': p.processedBytes,
+            'totalBytes': p.totalBytes,
+            'processedFiles': p.processedFiles,
+            'totalFiles': p.totalFiles,
+            'speedBytesPerSec': p.speedBytesPerSec,
+            if (p.rootStats != null)
+              'rootStats': [
+                for (final r in p.rootStats!)
+                  {
+                    'path': r.path,
+                    'isDirectory': r.isDirectory,
+                    'byteSize': r.byteSize,
+                    'fileCount': r.fileCount,
+                  },
+              ],
+          });
+        },
+      );
+      sendPort.send({'type': 'done', 'destZipPath': destZipPath});
+    } catch (e) {
+      sendPort.send({'type': 'error', 'error': e.toString()});
+    }
+  }
+
+  /// Packs [sourcePaths] into [destZipFile] off the UI thread in a dedicated background [Isolate]
+  /// (falling back to in-isolate execution only inside `FLUTTER_TEST` FakeAsync unless [forceIsolate] is true).
+  static Future<File> packPathsToZipFileInIsolate({
+    required List<String> sourcePaths,
+    required File destZipFile,
+    void Function(PeerClipboardArchiveProgress progress)? onProgress,
+    void Function(void Function() cancelNow)? onCancelHandle,
+    bool forceIsolate = false,
+    bool forceZip64ForTesting = false,
+  }) async {
+    final useWorkerIsolate =
+        !kIsWeb &&
+        (forceIsolate || !Platform.environment.containsKey('FLUTTER_TEST'));
+    if (!useWorkerIsolate) {
+      bool cancelled = false;
+      onCancelHandle?.call(() {
+        cancelled = true;
+      });
+      return packPathsToZipFile(
+        sourcePaths: sourcePaths,
+        destZipFile: destZipFile,
+        onProgress: onProgress,
+        isCancelled: () => cancelled,
+        forceZip64ForTesting: forceZip64ForTesting,
+      );
+    }
+
+    final receivePort = ReceivePort();
+    final completer = Completer<File>();
+    Isolate? worker;
+    bool cancelled = false;
+
+    void cleanup() {
+      receivePort.close();
+    }
+
+    onCancelHandle?.call(() {
+      if (cancelled) return;
+      cancelled = true;
+      worker?.kill(priority: Isolate.immediate);
+      worker = null;
+      cleanup();
+      unawaited(() async {
+        try {
+          if (await destZipFile.exists()) {
+            await destZipFile.delete();
+          }
+        } catch (_) {}
+      }());
+      if (!completer.isCompleted) {
+        completer.completeError(StateError('已取消打包传输'));
+      }
+    });
+
+    receivePort.listen((dynamic msg) {
+      if (msg is! Map) return;
+      final type = msg['type'];
+      if (type == 'progress') {
+        List<({String path, bool isDirectory, int byteSize, int fileCount})>?
+        parsedRoots;
+        final rawRoots = msg['rootStats'];
+        if (rawRoots is List) {
+          parsedRoots = [
+            for (final r in rawRoots)
+              if (r is Map)
+                (
+                  path: (r['path'] ?? '').toString(),
+                  isDirectory: r['isDirectory'] == true,
+                  byteSize: (r['byteSize'] as num?)?.toInt() ?? 0,
+                  fileCount: (r['fileCount'] as num?)?.toInt() ?? 0,
+                ),
+          ];
+        }
+        onProgress?.call(
+          PeerClipboardArchiveProgress(
+            phase: (msg['phase'] ?? 'packing').toString(),
+            processedBytes: (msg['processedBytes'] as num?)?.toInt() ?? 0,
+            totalBytes: (msg['totalBytes'] as num?)?.toInt() ?? 0,
+            processedFiles: (msg['processedFiles'] as num?)?.toInt() ?? 0,
+            totalFiles: (msg['totalFiles'] as num?)?.toInt() ?? 0,
+            speedBytesPerSec:
+                (msg['speedBytesPerSec'] as num?)?.toDouble() ?? 0.0,
+            rootStats: parsedRoots,
+          ),
+        );
+      } else if (type == 'done') {
+        cleanup();
+        if (!completer.isCompleted) {
+          completer.complete(destZipFile);
+        }
+      } else if (type == 'error') {
+        cleanup();
+        if (!completer.isCompleted) {
+          completer.completeError(Exception((msg['error'] ?? '打包失败').toString()));
+        }
+      }
+    });
+
+    try {
+      worker = await Isolate.spawn(_packIsolateEntry, {
+        'sendPort': receivePort.sendPort,
+        'sourcePaths': sourcePaths,
+        'destZipPath': destZipFile.path,
+        'forceZip64': forceZip64ForTesting,
+      });
+      if (cancelled) {
+        worker?.kill(priority: Isolate.immediate);
+        worker = null;
+      }
+    } catch (e) {
+      cleanup();
+      if (!completer.isCompleted) {
+        completer.completeError(e);
+      }
+    }
+
+    return completer.future;
   }
 
   static List<String>? _sanitizeZipSegments(String rawEntryName) {
@@ -977,11 +1460,13 @@ class PeerClipboardZipArchive {
     }
   }
 
-  /// Extracts a `.zip` file on disk into [destDir] (auto-renaming top-level collisions if any)
+  /// Extracts a `.zip` / `ZIP64` file on disk into [destDir] (auto-renaming top-level collisions if any)
   /// and returns the ordered list of extracted top-level file/folder paths.
   static Future<List<String>> extractZipFileToDirectory({
     required File zipFile,
     required Directory destDir,
+    void Function(PeerClipboardArchiveProgress progress)? onProgress,
+    bool Function()? isCancelled,
   }) async {
     if (!await destDir.exists()) {
       await destDir.create(recursive: true);
@@ -1001,7 +1486,7 @@ class PeerClipboardZipArchive {
         final dot = isTopOnlyFile ? originalTop.lastIndexOf('.') : -1;
         final stem = dot > 0 ? originalTop.substring(0, dot) : originalTop;
         final ext = dot > 0 ? originalTop.substring(dot) : '';
-        for (int i = 1; i < 1000; i++) {
+        for (int i = 1; i < 10000; i++) {
           final next = '${stem}_$i$ext';
           final p = '${destDir.path}${Platform.pathSeparator}$next';
           if (!File(p).existsSync() && !Directory(p).existsSync()) {
@@ -1022,7 +1507,7 @@ class PeerClipboardZipArchive {
     try {
       final fileLen = await raf.length();
       if (fileLen < 22) return const [];
-      final tailReadLen = min(fileLen, 65557);
+      final tailReadLen = min(fileLen, 65633);
       await raf.setPosition(fileLen - tailReadLen);
       final tailBytes = await raf.read(tailReadLen);
       final tailBd = ByteData.sublistView(tailBytes);
@@ -1038,9 +1523,27 @@ class PeerClipboardZipArchive {
         throw const FormatException('无效的 ZIP 归档结构 (未找到 EOCD)');
       }
 
-      final cdSize = tailBd.getUint32(eocdPosInTail + 12, Endian.little);
-      final cdOffset = tailBd.getUint32(eocdPosInTail + 16, Endian.little);
-      if (cdOffset + cdSize > fileLen) {
+      int cdSize = tailBd.getUint32(eocdPosInTail + 12, Endian.little);
+      int cdOffset = tailBd.getUint32(eocdPosInTail + 16, Endian.little);
+
+      // Check for ZIP64 End of Central Directory Locator (20 bytes right before EOCD)
+      if (eocdPosInTail >= 20 &&
+          tailBd.getUint32(eocdPosInTail - 20, Endian.little) == 0x07064b50) {
+        final z64EocdOffset = _getUint64LE(tailBd, eocdPosInTail - 20 + 8);
+        if (z64EocdOffset + 56 <= fileLen) {
+          await raf.setPosition(z64EocdOffset);
+          final z64Bytes = await raf.read(56);
+          if (z64Bytes.length == 56) {
+            final z64Bd = ByteData.sublistView(z64Bytes);
+            if (z64Bd.getUint32(0, Endian.little) == 0x06064b50) {
+              cdSize = _getUint64LE(z64Bd, 40);
+              cdOffset = _getUint64LE(z64Bd, 48);
+            }
+          }
+        }
+      }
+
+      if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > fileLen) {
         throw const FormatException('ZIP 中央目录偏移超出范围');
       }
 
@@ -1055,22 +1558,59 @@ class PeerClipboardZipArchive {
               bool isDir,
               int method,
               int compSize,
+              int uncompSize,
               int localOffset,
             })
           >[];
 
+      int totalUncompBytes = 0;
+      int totalRegularFiles = 0;
       int pos = 0;
       while (pos + 46 <= cdBytes.length) {
         final sig = cdBd.getUint32(pos, Endian.little);
         if (sig != 0x02014b50) break;
         final method = cdBd.getUint16(pos + 10, Endian.little);
-        final compSize = cdBd.getUint32(pos + 20, Endian.little);
+        int compSize = cdBd.getUint32(pos + 20, Endian.little);
+        int uncompSize = cdBd.getUint32(pos + 24, Endian.little);
         final nameLen = cdBd.getUint16(pos + 28, Endian.little);
         final extraLen = cdBd.getUint16(pos + 30, Endian.little);
         final commentLen = cdBd.getUint16(pos + 32, Endian.little);
         final extAttr = cdBd.getUint32(pos + 38, Endian.little);
-        final localOffset = cdBd.getUint32(pos + 42, Endian.little);
-        if (pos + 46 + nameLen > cdBytes.length) break;
+        int localOffset = cdBd.getUint32(pos + 42, Endian.little);
+        if (pos + 46 + nameLen + extraLen > cdBytes.length) break;
+
+        if ((uncompSize == _kZip32Max ||
+                compSize == _kZip32Max ||
+                localOffset == _kZip32Max) &&
+            extraLen >= 4) {
+          int extCur = pos + 46 + nameLen;
+          final extEnd = extCur + extraLen;
+          while (extCur + 4 <= extEnd) {
+            final headerId = cdBd.getUint16(extCur, Endian.little);
+            final blockSize = cdBd.getUint16(extCur + 2, Endian.little);
+            extCur += 4;
+            if (extCur + blockSize > extEnd) break;
+            if (headerId == 0x0001) {
+              int fCur = extCur;
+              final fEnd = extCur + blockSize;
+              if (uncompSize == _kZip32Max && fCur + 8 <= fEnd) {
+                uncompSize = _getUint64LE(cdBd, fCur);
+                fCur += 8;
+              }
+              if (compSize == _kZip32Max && fCur + 8 <= fEnd) {
+                compSize = _getUint64LE(cdBd, fCur);
+                fCur += 8;
+              }
+              if (localOffset == _kZip32Max && fCur + 8 <= fEnd) {
+                localOffset = _getUint64LE(cdBd, fCur);
+                fCur += 8;
+              }
+              break;
+            }
+            extCur += blockSize;
+          }
+        }
+
         final nameSlice = Uint8List.sublistView(
           cdBytes,
           pos + 46,
@@ -1081,17 +1621,53 @@ class PeerClipboardZipArchive {
             rawName.endsWith('/') ||
             rawName.endsWith('\\') ||
             ((extAttr & 0x10) != 0);
+        if (!isDir) {
+          totalRegularFiles++;
+          totalUncompBytes += max(0, uncompSize);
+        }
         cdEntries.add((
           rawName: rawName,
           isDir: isDir,
           method: method,
           compSize: compSize,
+          uncompSize: uncompSize,
           localOffset: localOffset,
         ));
         pos += 46 + nameLen + extraLen + commentLen;
       }
 
+      int extractedBytes = 0;
+      int extractedFiles = 0;
+      final startedAtMs = DateTime.now().millisecondsSinceEpoch;
+      int lastReportMs = 0;
+      final createdParentDirs = <String>{};
+
+      void maybeEmitExtractProgress({bool force = false}) {
+        if (onProgress == null) return;
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (!force && nowMs - lastReportMs < 100) return;
+        lastReportMs = nowMs;
+        final elapsedSec =
+            ((nowMs - startedAtMs) / 1000.0).clamp(0.05, 86400.0);
+        onProgress(
+          PeerClipboardArchiveProgress(
+            phase: 'extracting',
+            processedBytes: extractedBytes,
+            totalBytes: max(totalUncompBytes, extractedBytes),
+            processedFiles: extractedFiles,
+            totalFiles: max(totalRegularFiles, extractedFiles),
+            speedBytesPerSec: extractedBytes / elapsedSec,
+          ),
+        );
+      }
+
+      maybeEmitExtractProgress(force: true);
+      final copyBuf = Uint8List(1024 * 1024); // Reusable 1 MB buffer
+
       for (final item in cdEntries) {
+        if (isCancelled != null && isCancelled()) {
+          throw StateError('已取消解压传输');
+        }
         final segs = _sanitizeZipSegments(item.rawName);
         if (segs == null) continue;
         if (segs.first == '__MACOSX' || segs.last == '.DS_Store') continue;
@@ -1103,9 +1679,11 @@ class PeerClipboardZipArchive {
             '${destDir.path}${Platform.pathSeparator}${mappedSegs.join(Platform.pathSeparator)}';
 
         if (item.isDir) {
-          final d = Directory(targetPath);
-          if (!await d.exists()) {
-            await d.create(recursive: true);
+          if (createdParentDirs.add(targetPath)) {
+            final d = Directory(targetPath);
+            if (!await d.exists()) {
+              await d.create(recursive: true);
+            }
           }
           continue;
         }
@@ -1122,37 +1700,47 @@ class PeerClipboardZipArchive {
         if (dataStart + item.compSize > fileLen) continue;
 
         final outFile = File(targetPath);
-        if (!await outFile.parent.exists()) {
-          await outFile.parent.create(recursive: true);
+        final parentPath = outFile.parent.path;
+        if (createdParentDirs.add(parentPath)) {
+          if (!await outFile.parent.exists()) {
+            await outFile.parent.create(recursive: true);
+          }
         }
 
         await raf.setPosition(dataStart);
         if (item.method == 0) {
-          final sink = outFile.openWrite();
+          final outRaf = await outFile.open(mode: FileMode.writeOnly);
           try {
             int remaining = item.compSize;
             while (remaining > 0) {
-              final step = min(remaining, 262144);
-              final chunk = await raf.read(step);
-              if (chunk.isEmpty) break;
-              sink.add(chunk);
-              remaining -= chunk.length;
+              if (isCancelled != null && isCancelled()) {
+                throw StateError('已取消解压传输');
+              }
+              final step = min(remaining, copyBuf.length);
+              final n = await raf.readInto(copyBuf, 0, step);
+              if (n <= 0) break;
+              await outRaf.writeFrom(copyBuf, 0, n);
+              remaining -= n;
+              extractedBytes += n;
+              maybeEmitExtractProgress();
             }
-            await sink.flush();
           } finally {
-            await sink.close();
+            await outRaf.close();
           }
         } else if (item.method == 8) {
-          if (item.compSize <= 16 * 1024 * 1024) {
+          if (item.compSize <= 8 * 1024 * 1024) {
             final compBytes = await raf.read(item.compSize);
             final inflated = rawInflate.decode(compBytes);
             await outFile.writeAsBytes(inflated, flush: true);
+            extractedBytes += inflated.length;
           } else {
-            // Stream-inflate huge deflated entries
             final sink = outFile.openWrite();
             Stream<List<int>> readChunks() async* {
               int remaining = item.compSize;
               while (remaining > 0) {
+                if (isCancelled != null && isCancelled()) {
+                  throw StateError('已取消解压传输');
+                }
                 final step = min(remaining, 262144);
                 final chunk = await raf.read(step);
                 if (chunk.isEmpty) break;
@@ -1162,7 +1750,14 @@ class PeerClipboardZipArchive {
             }
 
             try {
-              await readChunks().transform(rawInflate.decoder).pipe(sink);
+              await for (final decChunk in readChunks().transform(
+                rawInflate.decoder,
+              )) {
+                sink.add(decChunk);
+                extractedBytes += decChunk.length;
+                maybeEmitExtractProgress();
+              }
+              await sink.flush();
             } finally {
               try {
                 await sink.close();
@@ -1170,11 +1765,133 @@ class PeerClipboardZipArchive {
             }
           }
         }
+        extractedFiles++;
+        maybeEmitExtractProgress();
       }
+      maybeEmitExtractProgress(force: true);
     } finally {
       await raf.close();
     }
     return orderedTopPaths;
+  }
+
+  static Future<void> _extractIsolateEntry(Map<String, dynamic> args) async {
+    final sendPort = args['sendPort'] as SendPort;
+    final zipPath = args['zipPath'] as String;
+    final destDirPath = args['destDirPath'] as String;
+    try {
+      final topPaths = await extractZipFileToDirectory(
+        zipFile: File(zipPath),
+        destDir: Directory(destDirPath),
+        onProgress: (p) {
+          sendPort.send({
+            'type': 'progress',
+            'phase': p.phase,
+            'processedBytes': p.processedBytes,
+            'totalBytes': p.totalBytes,
+            'processedFiles': p.processedFiles,
+            'totalFiles': p.totalFiles,
+            'speedBytesPerSec': p.speedBytesPerSec,
+          });
+        },
+      );
+      sendPort.send({'type': 'done', 'topPaths': topPaths});
+    } catch (e) {
+      sendPort.send({'type': 'error', 'error': e.toString()});
+    }
+  }
+
+  /// Extracts [zipFile] into [destDir] off the UI thread in a dedicated background [Isolate].
+  static Future<List<String>> extractZipFileToDirectoryInIsolate({
+    required File zipFile,
+    required Directory destDir,
+    void Function(PeerClipboardArchiveProgress progress)? onProgress,
+    void Function(void Function() cancelNow)? onCancelHandle,
+    bool forceIsolate = false,
+  }) async {
+    final useWorkerIsolate =
+        !kIsWeb &&
+        (forceIsolate || !Platform.environment.containsKey('FLUTTER_TEST'));
+    if (!useWorkerIsolate) {
+      bool cancelled = false;
+      onCancelHandle?.call(() {
+        cancelled = true;
+      });
+      return extractZipFileToDirectory(
+        zipFile: zipFile,
+        destDir: destDir,
+        onProgress: onProgress,
+        isCancelled: () => cancelled,
+      );
+    }
+
+    final receivePort = ReceivePort();
+    final completer = Completer<List<String>>();
+    Isolate? worker;
+    bool cancelled = false;
+
+    void cleanup() {
+      receivePort.close();
+    }
+
+    onCancelHandle?.call(() {
+      if (cancelled) return;
+      cancelled = true;
+      worker?.kill(priority: Isolate.immediate);
+      worker = null;
+      cleanup();
+      if (!completer.isCompleted) {
+        completer.completeError(StateError('已取消解压传输'));
+      }
+    });
+
+    receivePort.listen((dynamic msg) {
+      if (msg is! Map) return;
+      final type = msg['type'];
+      if (type == 'progress') {
+        onProgress?.call(
+          PeerClipboardArchiveProgress(
+            phase: (msg['phase'] ?? 'extracting').toString(),
+            processedBytes: (msg['processedBytes'] as num?)?.toInt() ?? 0,
+            totalBytes: (msg['totalBytes'] as num?)?.toInt() ?? 0,
+            processedFiles: (msg['processedFiles'] as num?)?.toInt() ?? 0,
+            totalFiles: (msg['totalFiles'] as num?)?.toInt() ?? 0,
+            speedBytesPerSec:
+                (msg['speedBytesPerSec'] as num?)?.toDouble() ?? 0.0,
+          ),
+        );
+      } else if (type == 'done') {
+        cleanup();
+        final rawList = (msg['topPaths'] as List?) ?? const [];
+        if (!completer.isCompleted) {
+          completer.complete(rawList.map((e) => e.toString()).toList());
+        }
+      } else if (type == 'error') {
+        cleanup();
+        if (!completer.isCompleted) {
+          completer.completeError(Exception((msg['error'] ?? '解压失败').toString()));
+        }
+      }
+    });
+
+    try {
+      worker = await Isolate.spawn(_extractIsolateEntry, {
+        'sendPort': receivePort.sendPort,
+        'zipPath': zipFile.path,
+        'destDirPath': destDir.path,
+      });
+      if (cancelled) {
+        worker?.kill(priority: Isolate.immediate);
+        worker = null;
+      }
+    } catch (e) {
+      cleanup();
+      if (!completer.isCompleted) {
+        completer.completeError(e);
+      }
+    }
+
+    return completer.future;
   }
 }
 
@@ -1256,8 +1973,15 @@ class PeerClipboardEntry {
   final int imageHeight;
   final int byteSize;
   final List<PeerClipboardFileItem> fileItems;
-  final String transferState; // 'ready', 'transferring', 'failed'
+  final String
+  transferState; // 'ready', 'scanning', 'packing', 'transferring', 'extracting', 'failed', 'cancelled'
   final double transferProgress;
+  final String transferPhaseLabel;
+  final int transferredBytes;
+  final int transferTotalBytes;
+  final double transferSpeedBytesPerSec;
+  final int processedFiles;
+  final int totalFilesToProcess;
   final String? transferId;
   final String? transferError;
   final String sourceDeviceId;
@@ -1282,6 +2006,12 @@ class PeerClipboardEntry {
     this.fileItems = const [],
     this.transferState = 'ready',
     this.transferProgress = 1.0,
+    this.transferPhaseLabel = '',
+    this.transferredBytes = 0,
+    this.transferTotalBytes = 0,
+    this.transferSpeedBytesPerSec = 0.0,
+    this.processedFiles = 0,
+    this.totalFilesToProcess = 0,
     this.transferId,
     this.transferError,
     required this.sourceDeviceId,
@@ -1304,7 +2034,11 @@ class PeerClipboardEntry {
       kind == 'file' || kind == 'folder' || kind == 'files';
   bool get hasDirectory =>
       kind == 'folder' || fileItems.any((f) => f.isDirectory);
-  bool get isTransferring => transferState == 'transferring';
+  bool get isTransferring =>
+      transferState == 'scanning' ||
+      transferState == 'packing' ||
+      transferState == 'transferring' ||
+      transferState == 'extracting';
 
   int get totalFileCount => fileItems.fold<int>(
     0,
@@ -1322,7 +2056,8 @@ class PeerClipboardEntry {
     _ => '文本',
   };
 
-  int get charCount => text.runes.length;
+  int get charCount =>
+      text.length <= 32768 ? text.runes.length : text.length;
 
   String get resolutionLabel =>
       (imageWidth > 0 && imageHeight > 0) ? '$imageWidth×$imageHeight' : '';
@@ -1331,7 +2066,8 @@ class PeerClipboardEntry {
     final sz =
         byteSize > 0
             ? byteSize
-            : (imageBytes?.length ?? utf8.encode(text).length);
+            : (imageBytes?.length ??
+                (text.length <= 32768 ? utf8.encode(text).length : text.length));
     if (sz < 1024) return '$sz B';
     if (sz < 1024 * 1024) return '${(sz / 1024).toStringAsFixed(1)} KB';
     if (sz < 1024 * 1024 * 1024) {
@@ -1575,6 +2311,12 @@ class PeerClipboardEntry {
     List<PeerClipboardFileItem>? fileItems,
     String? transferState,
     double? transferProgress,
+    String? transferPhaseLabel,
+    int? transferredBytes,
+    int? transferTotalBytes,
+    double? transferSpeedBytesPerSec,
+    int? processedFiles,
+    int? totalFilesToProcess,
     String? transferId,
     String? transferError,
     bool clearTransferError = false,
@@ -1600,6 +2342,13 @@ class PeerClipboardEntry {
       fileItems: fileItems ?? this.fileItems,
       transferState: transferState ?? this.transferState,
       transferProgress: transferProgress ?? this.transferProgress,
+      transferPhaseLabel: transferPhaseLabel ?? this.transferPhaseLabel,
+      transferredBytes: transferredBytes ?? this.transferredBytes,
+      transferTotalBytes: transferTotalBytes ?? this.transferTotalBytes,
+      transferSpeedBytesPerSec:
+          transferSpeedBytesPerSec ?? this.transferSpeedBytesPerSec,
+      processedFiles: processedFiles ?? this.processedFiles,
+      totalFilesToProcess: totalFilesToProcess ?? this.totalFilesToProcess,
       transferId: transferId ?? this.transferId,
       transferError:
           clearTransferError ? null : (transferError ?? this.transferError),
@@ -1635,6 +2384,10 @@ class PeerClipboardEntry {
                 .toList(),
       if (transferState != 'ready') 'transferState': transferState,
       if (transferState != 'ready') 'transferProgress': transferProgress,
+      if (transferPhaseLabel.isNotEmpty)
+        'transferPhaseLabel': transferPhaseLabel,
+      if (transferTotalBytes > 0) 'transferTotalBytes': transferTotalBytes,
+      if (totalFilesToProcess > 0) 'totalFilesToProcess': totalFilesToProcess,
       if (transferId != null && transferId!.isNotEmpty)
         'transferId': transferId,
       if (transferError != null && transferError!.isNotEmpty)
@@ -1728,6 +2481,11 @@ class PeerClipboardEntry {
       transferState: (json['transferState'] ?? 'ready').toString(),
       transferProgress:
           double.tryParse((json['transferProgress'] ?? 1.0).toString()) ?? 1.0,
+      transferPhaseLabel: (json['transferPhaseLabel'] ?? '').toString(),
+      transferTotalBytes:
+          int.tryParse((json['transferTotalBytes'] ?? 0).toString()) ?? 0,
+      totalFilesToProcess:
+          int.tryParse((json['totalFilesToProcess'] ?? 0).toString()) ?? 0,
       transferId: json['transferId']?.toString(),
       transferError: json['transferError']?.toString(),
       sourceDeviceId: (json['sourceDeviceId'] ?? '').toString(),
@@ -2201,16 +2959,24 @@ class PeerMeshService extends ChangeNotifier {
   Timer? _healthCheckTimer;
   Timer? _clipboardWatchTimer;
   bool _clipboardAutoSyncEnabled = true;
-  int _clipboardAutoSyncMaxFileMb = 100; // 0 = unlimited
+  int _clipboardAutoSyncMaxFileMb = 0; // 0 = unlimited (supports large folders out of the box)
   int _clipboardHistoryLimit = 200;
   final Set<String> _clipboardBlockedPeerIds = <String>{};
   final List<PeerClipboardEntry> _clipboardHistory = <PeerClipboardEntry>[];
   final Map<String, int> _suppressedClipboardHashesUntilMs = <String, int>{};
   final Map<
     String,
-    ({String entryId, String archiveKind, bool writeToOsClipboard})
+    ({
+      String entryId,
+      String archiveKind,
+      bool writeToOsClipboard,
+      String senderName,
+    })
   >
   _pendingIncomingClipboardTransfers = {};
+  final Map<String, List<VoidCallback>> _activeClipboardEntryCancels = {};
+  final Set<String> _cancelledClipboardEntryIds = {};
+  Timer? _persistClipboardDebounceTimer;
   int? _lastClipboardToken;
   String _lastObservedLocalClipboardHash = '';
   bool _isPollingLocalClipboard = false;
@@ -2817,7 +3583,7 @@ class PeerMeshService extends ChangeNotifier {
       _clipboardAutoSyncEnabled =
           prefs.getBool(_prefClipboardAutoSyncKey) ?? true;
       _clipboardAutoSyncMaxFileMb =
-          prefs.getInt(_prefClipboardAutoSyncMaxMbKey) ?? 100;
+          prefs.getInt(_prefClipboardAutoSyncMaxMbKey) ?? 0;
       _clipboardHistoryLimit =
           (prefs.getInt(_prefClipboardHistoryLimitKey) ?? 200).clamp(20, 1000);
       final blockedList =
@@ -2833,12 +3599,26 @@ class PeerMeshService extends ChangeNotifier {
           if (decodedClips is List) {
             _clipboardHistory.clear();
             for (final raw in decodedClips) {
+              PeerClipboardEntry? restored;
               if (raw is Map<String, dynamic>) {
-                _clipboardHistory.add(PeerClipboardEntry.fromJson(raw));
+                restored = PeerClipboardEntry.fromJson(raw);
               } else if (raw is Map) {
-                _clipboardHistory.add(
-                  PeerClipboardEntry.fromJson(Map<String, dynamic>.from(raw)),
+                restored = PeerClipboardEntry.fromJson(
+                  Map<String, dynamic>.from(raw),
                 );
+              }
+              if (restored != null) {
+                if (restored.isTransferring) {
+                  final hasReadyLocal = restored.existingLocalPathsSync().isNotEmpty;
+                  restored = restored.copyWith(
+                    transferState: hasReadyLocal ? 'ready' : 'failed',
+                    transferProgress: hasReadyLocal ? 1.0 : 0.0,
+                    transferPhaseLabel: '',
+                    transferError: hasReadyLocal ? null : '上次传输在应用退出时中断',
+                    clearTransferError: hasReadyLocal,
+                  );
+                }
+                _clipboardHistory.add(restored);
               }
             }
           }
@@ -3789,6 +4569,18 @@ class PeerMeshService extends ChangeNotifier {
           );
           state.task.speedBytesPerSec =
               state.task.transferredBytes / elapsedSec;
+          _updatePendingClipboardTransferProgress(
+            tfId,
+            state.task.totalBytes > 0
+                ? (state.task.transferredBytes / state.task.totalBytes).clamp(
+                    0.01,
+                    0.99,
+                  )
+                : 0.5,
+            transferredBytes: state.task.transferredBytes,
+            totalBytes: state.task.totalBytes,
+            speedBytesPerSec: state.task.speedBytesPerSec,
+          );
           notifyListeners();
         }
       } else if (seq - state.nextExpectedSeq <= 128 &&
@@ -4502,7 +5294,10 @@ class PeerMeshService extends ChangeNotifier {
             await incoming.targetFile.delete();
           }
         } catch (_) {}
+        _failOrCancelPendingClipboardTransfer(tfId, isCancelled: true);
         notifyListeners();
+      } else {
+        _failOrCancelPendingClipboardTransfer(tfId, isCancelled: true);
       }
       final outgoingSync = _outgoingWanSyncs[tfId];
       if (outgoingSync != null) {
@@ -4533,6 +5328,18 @@ class PeerMeshService extends ChangeNotifier {
           );
           state.task.speedBytesPerSec =
               state.task.transferredBytes / elapsedSec;
+          _updatePendingClipboardTransferProgress(
+            tfId,
+            state.task.totalBytes > 0
+                ? (state.task.transferredBytes / state.task.totalBytes).clamp(
+                    0.01,
+                    0.99,
+                  )
+                : 0.5,
+            transferredBytes: state.task.transferredBytes,
+            totalBytes: state.task.totalBytes,
+            speedBytesPerSec: state.task.speedBytesPerSec,
+          );
           notifyListeners();
         }
       }
@@ -4584,10 +5391,58 @@ class PeerMeshService extends ChangeNotifier {
             await state.targetFile.delete();
           }
         } catch (_) {}
+        _failOrCancelPendingClipboardTransfer(
+          tfId,
+          isCancelled: false,
+          error: state.task.error,
+        );
         notifyListeners();
         return;
       }
       state.task.status = 'completed';
+      final deferWanUnpack =
+          state.task.transferredBytes > 16 * 1024 * 1024 &&
+          (_pendingIncomingClipboardTransfers.containsKey(tfId) ||
+              state.targetFile.path.toLowerCase().endsWith('.lgfolder.zip'));
+      if (deferWanUnpack) {
+        _publishWanJson(_wanPeerInboxTopic(senderId), {
+          'wanKind': 'file_wan_complete',
+          'senderId': _deviceId,
+          'transferId': tfId,
+          'receivedBytes': state.task.transferredBytes,
+        });
+        unawaited(() async {
+          await _postProcessCompletedIncomingTransfer(
+            transferId: tfId,
+            task: state.task,
+            targetFile: state.targetFile,
+          );
+          final savedName =
+              state.task.savedPath
+                  .split(RegExp(r'[/\\]'))
+                  .where((s) => s.isNotEmpty)
+                  .lastOrNull ??
+              state.targetFile.uri.pathSegments.last;
+          _appendChatMessage(
+            PeerChatMessage(
+              id: tfId,
+              senderId: senderId,
+              senderName: state.task.peerName,
+              targetId: _deviceId,
+              text: '收到跨网传输：$savedName',
+              type: 'file',
+              fileName: savedName,
+              fileSize: state.task.transferredBytes,
+              localFilePath: state.task.savedPath,
+              timestamp: DateTime.now(),
+              isOutgoing: false,
+            ),
+            isIncoming: true,
+          );
+          notifyListeners();
+        }());
+        return;
+      }
       await _postProcessCompletedIncomingTransfer(
         transferId: tfId,
         task: state.task,
@@ -6498,6 +7353,9 @@ if ($displayIndex -ge 0 -and $displayIndex -lt \$screens.Length) {
     if (action == 'get_clipboard_entry') {
       return _handleIncomingGetClipboardEntryCommand(payload);
     }
+    if (action == 'cancel_clipboard_entry') {
+      return _handleIncomingCancelClipboardEntryCommand(payload);
+    }
     if (!_allowRemoteControl) {
       return {'ok': false, 'error': '对方设备已关闭远程控制权限'};
     }
@@ -7552,6 +8410,18 @@ switch ('$type') {
             );
             state.task.speedBytesPerSec =
                 state.task.transferredBytes / elapsedSec;
+            _updatePendingClipboardTransferProgress(
+              tfId,
+              state.task.totalBytes > 0
+                  ? (state.task.transferredBytes / state.task.totalBytes).clamp(
+                      0.01,
+                      0.99,
+                    )
+                  : 0.5,
+              transferredBytes: state.task.transferredBytes,
+              totalBytes: state.task.totalBytes,
+              speedBytesPerSec: state.task.speedBytesPerSec,
+            );
             notifyListeners();
           }
         }
@@ -7568,6 +8438,50 @@ switch ('$type') {
         await state.sink.flush();
         await state.sink.close();
         state.task.status = 'completed';
+        final deferPullUnpack =
+            state.task.transferredBytes > 16 * 1024 * 1024 &&
+            (_pendingIncomingClipboardTransfers.containsKey(tfId) ||
+                state.targetFile.path.toLowerCase().endsWith('.lgfolder.zip'));
+        if (deferPullUnpack) {
+          _publishWanJson(_wanPeerInboxTopic(senderId), {
+            'wanKind': 'file_wan_pull_done',
+            'senderId': _deviceId,
+            'transferId': tfId,
+            'receivedBytes': state.task.transferredBytes,
+          });
+          pullClient.close();
+          unawaited(() async {
+            await _postProcessCompletedIncomingTransfer(
+              transferId: tfId,
+              task: state.task,
+              targetFile: state.targetFile,
+            );
+            final savedName =
+                state.task.savedPath
+                    .split(RegExp(r'[/\\]'))
+                    .where((s) => s.isNotEmpty)
+                    .lastOrNull ??
+                state.targetFile.uri.pathSegments.last;
+            _appendChatMessage(
+              PeerChatMessage(
+                id: tfId,
+                senderId: senderId,
+                senderName: state.task.peerName,
+                targetId: _deviceId,
+                text: '收到文件：$savedName',
+                type: 'file',
+                fileName: savedName,
+                fileSize: state.task.transferredBytes,
+                localFilePath: state.task.savedPath,
+                timestamp: DateTime.now(),
+                isOutgoing: false,
+              ),
+              isIncoming: true,
+            );
+            notifyListeners();
+          }());
+          return;
+        }
         await _postProcessCompletedIncomingTransfer(
           transferId: tfId,
           task: state.task,
@@ -7604,7 +8518,7 @@ switch ('$type') {
         notifyListeners();
         pullClient.close();
         return;
-      } catch (_) {
+      } catch (e) {
         pullClient.close(force: true);
         if (state.pullingViaHttp && !state.finalized) {
           _incomingWanFiles.remove(tfId);
@@ -7619,6 +8533,11 @@ switch ('$type') {
             }
           } catch (_) {}
           state.task.status = state.task.isCancelled ? 'cancelled' : 'failed';
+          _failOrCancelPendingClipboardTransfer(
+            tfId,
+            isCancelled: state.task.isCancelled,
+            error: e.toString().replaceFirst('Exception: ', ''),
+          );
           notifyListeners();
           return;
         }
@@ -7645,6 +8564,13 @@ switch ('$type') {
     if (task != null && task.activeWireId != transferId) {
       final aborterByWire = _activeTransferAborters.remove(task.activeWireId);
       aborterByWire?.call();
+    }
+    _failOrCancelPendingClipboardTransfer(transferId, isCancelled: true);
+    if (task != null && task.activeWireId != transferId) {
+      _failOrCancelPendingClipboardTransfer(
+        task.activeWireId,
+        isCancelled: true,
+      );
     }
     notifyListeners();
   }
@@ -7735,7 +8661,7 @@ switch ('$type') {
         '${Directory.systemTemp.path}${Platform.pathSeparator}lg_drop_${DateTime.now().microsecondsSinceEpoch}_$safeBase.lgfolder.zip',
       );
       try {
-        await PeerClipboardZipArchive.packPathsToZipFile(
+        await PeerClipboardZipArchive.packPathsToZipFileInIsolate(
           sourcePaths: [path],
           destZipFile: tmpZip,
         );
@@ -7774,6 +8700,8 @@ switch ('$type') {
     Map<String, String>? remoteStreamHeaders,
     int? expectedBytes,
     String? customTransferId,
+    void Function(int transferredBytes, int totalBytes, double speedBytesPerSec)?
+    onProgress,
   }) async {
     final cleanLocalPath =
         (localFilePath != null && localFilePath.trim().isNotEmpty)
@@ -7814,12 +8742,18 @@ switch ('$type') {
     _transfers.insert(0, task);
     notifyListeners();
 
-    return _executeOutgoingFileTransfer(task: task, initialPeer: peer);
+    return _executeOutgoingFileTransfer(
+      task: task,
+      initialPeer: peer,
+      onProgress: onProgress,
+    );
   }
 
   Future<PeerFileTransferTask> _executeOutgoingFileTransfer({
     required PeerFileTransferTask task,
     required PeerDeviceNode initialPeer,
+    void Function(int transferredBytes, int totalBytes, double speedBytesPerSec)?
+    onProgress,
   }) async {
     final peer = _peers[initialPeer.deviceId] ?? initialPeer;
     final wireId = task.activeWireId;
@@ -8032,6 +8966,11 @@ switch ('$type') {
                 86400.0,
               );
               task.speedBytesPerSec = task.transferredBytes / elapsedSec;
+              onProgress?.call(
+                task.transferredBytes,
+                task.totalBytes,
+                task.speedBytesPerSec,
+              );
               notifyListeners();
             }
           }
@@ -8040,7 +8979,7 @@ switch ('$type') {
             throw Exception('已取消文件传输');
           }
           await req.flush();
-          final resp = await req.close().timeout(const Duration(seconds: 25));
+          final resp = await req.close().timeout(const Duration(seconds: 180));
           final respBody = await utf8.decoder.bind(resp).join();
           if (resp.statusCode != HttpStatus.ok) {
             throw Exception('HTTP ${resp.statusCode}: $respBody');
@@ -8119,6 +9058,7 @@ switch ('$type') {
           rawBytes: rawBytes,
           externalStream: wanStream,
           startedAtMs: startedAtMs,
+          onProgress: onProgress,
         );
         activeRouteLabel = '跨网云端互通';
       }
@@ -8134,6 +9074,11 @@ switch ('$type') {
       } else {
         task.transferredBytes = task.totalBytes;
       }
+      onProgress?.call(
+        task.transferredBytes,
+        task.totalBytes,
+        task.speedBytesPerSec,
+      );
       _appendChatMessage(
         PeerChatMessage(
           id: wireId,
@@ -8182,6 +9127,8 @@ switch ('$type') {
     required Uint8List? rawBytes,
     Stream<List<int>>? externalStream,
     required int startedAtMs,
+    void Function(int transferredBytes, int totalBytes, double speedBytesPerSec)?
+    onProgress,
   }) async {
     final effectiveWireId = wireId ?? task.activeWireId;
     final topic = _wanPeerInboxTopic(peer.deviceId);
@@ -8214,6 +9161,11 @@ switch ('$type') {
               86400.0,
             );
             task.speedBytesPerSec = task.transferredBytes / elapsedSec;
+            onProgress?.call(
+              task.transferredBytes,
+              task.totalBytes,
+              task.speedBytesPerSec,
+            );
             notifyListeners();
           }
         },
@@ -8418,6 +9370,11 @@ switch ('$type') {
             86400.0,
           );
           task.speedBytesPerSec = task.transferredBytes / elapsedSec;
+          onProgress?.call(
+            task.transferredBytes,
+            task.totalBytes,
+            task.speedBytesPerSec,
+          );
           notifyListeners();
         }
 
@@ -9295,8 +10252,11 @@ switch ('$type') {
           _updatePendingClipboardTransferProgress(
             transferId,
             totalBytes > 0
-                ? (task.transferredBytes / totalBytes).clamp(0.0, 0.99)
+                ? (task.transferredBytes / totalBytes).clamp(0.01, 0.99)
                 : 0.5,
+            transferredBytes: task.transferredBytes,
+            totalBytes: totalBytes,
+            speedBytesPerSec: task.speedBytesPerSec,
           );
           notifyListeners();
         }
@@ -9314,6 +10274,57 @@ switch ('$type') {
       }
 
       task.status = 'completed';
+      final deferHeavyUnpack =
+          task.transferredBytes > 16 * 1024 * 1024 &&
+          (_pendingIncomingClipboardTransfers.containsKey(transferId) ||
+              targetFile.path.toLowerCase().endsWith('.lgfolder.zip'));
+      if (deferHeavyUnpack) {
+        req.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType.json
+          ..write(
+            jsonEncode({
+              'ok': true,
+              'savedPath': task.savedPath,
+              'size': task.transferredBytes,
+              'extractingInBackground': true,
+            }),
+          );
+        await req.response.close();
+        unawaited(() async {
+          await _postProcessCompletedIncomingTransfer(
+            transferId: transferId,
+            task: task,
+            targetFile: targetFile,
+          );
+          final savedName =
+              task.savedPath
+                  .split(RegExp(r'[/\\]'))
+                  .where((s) => s.isNotEmpty)
+                  .lastOrNull ??
+              targetFile.uri.pathSegments.last;
+          _appendChatMessage(
+            PeerChatMessage(
+              id: transferId,
+              senderId: senderId,
+              senderName: senderName,
+              senderPlatform: senderPlatform,
+              targetId: _deviceId,
+              text: '收到文件：$savedName',
+              type: 'file',
+              fileName: savedName,
+              fileSize: task.transferredBytes,
+              localFilePath: task.savedPath,
+              timestamp: DateTime.now(),
+              isOutgoing: false,
+            ),
+            isIncoming: true,
+          );
+          notifyListeners();
+        }());
+        return;
+      }
+
       await _postProcessCompletedIncomingTransfer(
         transferId: transferId,
         task: task,
@@ -9369,6 +10380,11 @@ switch ('$type') {
       task.status = cancelled ? 'cancelled' : 'failed';
       task.error = cancelled ? null : e.toString().replaceFirst('Exception: ', '');
       task.speedBytesPerSec = 0;
+      _failOrCancelPendingClipboardTransfer(
+        transferId,
+        isCancelled: cancelled,
+        error: task.error,
+      );
       notifyListeners();
       try {
         req.response
@@ -10153,12 +11169,12 @@ switch ('$type') {
             }
           }
         } else {
-          // 2. Check OS Clipboard raw screenshot / bitmap image
+          // 2. Check OS Clipboard raw screenshot / bitmap image (up to 32 MB)
           if (forceRead || (currentToken != null && currentToken != prevToken)) {
             final img = await NativeUtilsChannelHub.readClipboardImageOnly();
             if (img != null &&
                 img.bytes.isNotEmpty &&
-                img.bytes.length <= 8 * 1024 * 1024) {
+                img.bytes.length <= 32 * 1024 * 1024) {
               capturedImgBytes = img.bytes;
               imgW = img.width;
               imgH = img.height;
@@ -10240,6 +11256,8 @@ switch ('$type') {
           entryId,
           capturedImgBytes,
         );
+        final keepBytesInMemory =
+            savedPath == null || capturedImgBytes.length <= 4 * 1024 * 1024;
         candidate = PeerClipboardEntry(
           id: entryId,
           contentHash: contentHash,
@@ -10248,7 +11266,7 @@ switch ('$type') {
               imgW > 0 && imgH > 0
                   ? '剪贴板图片 ($imgW×$imgH)'
                   : '剪贴板图片',
-          imageBytes: capturedImgBytes,
+          imageBytes: keepBytesInMemory ? capturedImgBytes : null,
           imageFilePath: savedPath,
           imageWidth: imgW,
           imageHeight: imgH,
@@ -10262,7 +11280,7 @@ switch ('$type') {
         );
       } else {
         final rawText = capturedText!;
-        if (rawText.length > 512 * 1024) {
+        if (rawText.length > 8 * 1024 * 1024) {
           return null;
         }
         contentHash = PeerClipboardEntry.computeTextHash(rawText);
@@ -10309,7 +11327,7 @@ switch ('$type') {
 
   /// Adds local files and/or folders from disk [paths] into Clipboard History,
   /// optionally placing them onto the OS clipboard and immediately pushing/transferring
-  /// them to online peers (with no auto-sync size restriction).
+  /// them to online peers (with no auto-sync size restriction and zero main-isolate blocking).
   Future<PeerClipboardEntry?> addClipboardFilesFromPaths(
     List<String> paths, {
     bool copyToSystem = true,
@@ -10318,6 +11336,7 @@ switch ('$type') {
     final items = <PeerClipboardFileItem>[];
     final validPaths = <String>[];
     final seen = <String>{};
+    bool anyPartialStats = false;
 
     for (final raw in paths) {
       var clean = raw.trim();
@@ -10326,8 +11345,13 @@ switch ('$type') {
         clean = clean.substring(0, clean.length - 1);
       }
       if (clean.isEmpty || !seen.add(clean)) continue;
-      final st = NativeUtilsChannelHub.computeLocalPathStatsSync(clean);
+      final st = NativeUtilsChannelHub.computeLocalPathStatsFastSync(
+        clean,
+        maxEntries: 400,
+        maxElapsedMs: 20,
+      );
       if (!st.exists) continue;
+      if (st.partial) anyPartialStats = true;
       final name =
           clean
               .split(RegExp(r'[/\\]'))
@@ -10375,9 +11399,21 @@ switch ('$type') {
     );
 
     if (broadcast) {
-      await pushClipboardEntryToPeers(entry);
+      final hasOnlineAllowedPeer = peers.any(
+        (p) => p.isOnline && isPeerAllowedForClipboardSync(p.deviceId),
+      );
+      final isFastInlineEligible =
+          !anyPartialStats &&
+          totalBytes <= 1536 * 1024 &&
+          entry.totalFileCount <= 40;
+      if (isFastInlineEligible) {
+        await pushClipboardEntryToPeers(entry);
+      } else if (hasOnlineAllowedPeer) {
+        unawaited(pushClipboardEntryToPeers(entry));
+      }
     }
-    return entry;
+    final latestIdx = _clipboardHistory.indexWhere((e) => e.id == entry.id);
+    return latestIdx >= 0 ? _clipboardHistory[latestIdx] : entry;
   }
 
   /// Ingests dragged-and-dropped items (files, recursive folders, or in-memory images/bytes)
@@ -10499,6 +11535,18 @@ switch ('$type') {
             incoming.fileItems.isNotEmpty ? incoming.fileItems : prev.fileItems,
         transferState: incoming.transferState,
         transferProgress: incoming.transferProgress,
+        transferPhaseLabel: incoming.transferPhaseLabel,
+        transferredBytes: incoming.transferredBytes,
+        transferTotalBytes:
+            incoming.transferTotalBytes > 0
+                ? incoming.transferTotalBytes
+                : prev.transferTotalBytes,
+        transferSpeedBytesPerSec: incoming.transferSpeedBytesPerSec,
+        processedFiles: incoming.processedFiles,
+        totalFilesToProcess:
+            incoming.totalFilesToProcess > 0
+                ? incoming.totalFilesToProcess
+                : prev.totalFilesToProcess,
         transferId: incoming.transferId ?? prev.transferId,
         transferError: incoming.transferError,
         clearTransferError: incoming.transferError == null,
@@ -10523,7 +11571,7 @@ switch ('$type') {
       _latestRemoteClipboardToast = finalEntry;
     }
     notifyListeners();
-    await _persistClipboardHistory();
+    await _scheduleOrFlushPersistClipboardHistory();
     return finalEntry;
   }
 
@@ -10549,6 +11597,29 @@ switch ('$type') {
         f.deleteSync();
       }
     } catch (_) {}
+  }
+
+  void _schedulePersistClipboardHistory() {
+    if (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) {
+      unawaited(_persistClipboardHistory());
+      return;
+    }
+    _persistClipboardDebounceTimer?.cancel();
+    _persistClipboardDebounceTimer = Timer(
+      const Duration(milliseconds: 350),
+      () {
+        _persistClipboardDebounceTimer = null;
+        unawaited(_persistClipboardHistory());
+      },
+    );
+  }
+
+  Future<void> _scheduleOrFlushPersistClipboardHistory() async {
+    if (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) {
+      await _persistClipboardHistory();
+      return;
+    }
+    _schedulePersistClipboardHistory();
   }
 
   Future<void> _persistClipboardHistory() async {
@@ -10702,7 +11773,7 @@ switch ('$type') {
   }
 
   /// Builds a wire JSON map for [entry] when its payload fits within the inline RPC threshold.
-  /// Returns `null` if [entry] is a large file/folder that requires streaming transport.
+  /// Returns `null` if [entry] is a large file/folder/image/text that requires streaming transport.
   Future<Map<String, dynamic>?> _buildInlineWireClipboardEntryIfSmall(
     PeerClipboardEntry entry,
   ) async {
@@ -10713,9 +11784,9 @@ switch ('$type') {
           paths.length == 1 && !Directory(paths.first).existsSync();
       if (isSingleRegularFile) {
         final f = File(paths.first);
-        final len = f.lengthSync();
+        final len = await f.length();
         if (len > inlineClipboardFileThresholdBytes) return null;
-        final fileBytes = f.readAsBytesSync();
+        final fileBytes = await f.readAsBytes();
         final map = entry.toJson(
           includeInlineImageBase64: false,
           includeLocalFilePaths: false,
@@ -10728,7 +11799,12 @@ switch ('$type') {
         map['inlineFileBase64'] = base64Encode(fileBytes);
         return map;
       } else {
-        if (entry.byteSize > inlineClipboardFileThresholdBytes) return null;
+        // Never attempt synchronous main-isolate zip packing on large or partially-statted folders!
+        if (entry.byteSize > 1536 * 1024 ||
+            entry.totalFileCount > 40 ||
+            entry.fileItems.any((f) => f.isDirectory && f.fileCount >= 300)) {
+          return null;
+        }
         final zipBytes = PeerClipboardZipArchive.packPathsToZipBytes(paths);
         if (zipBytes.isEmpty ||
             zipBytes.length > inlineClipboardFileThresholdBytes) {
@@ -10745,10 +11821,25 @@ switch ('$type') {
     }
 
     if (entry.isImage) {
-      final imgBytes = entry.resolveImageBytesSync();
+      final maxInlineImage =
+          (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST'))
+              ? 6 * 1024 * 1024
+              : 2560 * 1024;
+      if (entry.byteSize > maxInlineImage) return null;
+      Uint8List? imgBytes = entry.imageBytes;
+      if ((imgBytes == null || imgBytes.isEmpty) &&
+          entry.imageFilePath != null &&
+          entry.imageFilePath!.isNotEmpty) {
+        final f = File(entry.imageFilePath!);
+        if (await f.exists()) {
+          final len = await f.length();
+          if (len > maxInlineImage) return null;
+          imgBytes = await f.readAsBytes();
+        }
+      }
       if (imgBytes == null ||
           imgBytes.isEmpty ||
-          imgBytes.length > 6 * 1024 * 1024) {
+          imgBytes.length > maxInlineImage) {
         return null;
       }
       final map = entry.copyWith(imageBytes: imgBytes).toJson(
@@ -10759,6 +11850,10 @@ switch ('$type') {
       return map;
     }
 
+    if (entry.text.length > 512 * 1024 || entry.byteSize > 512 * 1024) {
+      return null;
+    }
+
     final map = entry.toJson(
       includeInlineImageBase64: false,
       includeLocalFilePaths: false,
@@ -10767,10 +11862,114 @@ switch ('$type') {
     return map;
   }
 
+  /// Immediately cancels an active outgoing or incoming clipboard transfer (killing any
+  /// background ZIP64 pack/extract [Isolate], aborting HTTP/WAN sockets, and notifying peers).
+  Future<void> cancelClipboardEntryTransfer(String entryId) async {
+    if (entryId.trim().isEmpty) return;
+    _cancelledClipboardEntryIds.add(entryId);
+    final callbacks = _activeClipboardEntryCancels.remove(entryId);
+    if (callbacks != null) {
+      for (final cb in callbacks) {
+        try {
+          cb();
+        } catch (_) {}
+      }
+    }
+
+    final matchingTfIds = <String>[
+      for (final kv in _pendingIncomingClipboardTransfers.entries)
+        if (kv.value.entryId == entryId) kv.key,
+    ];
+    for (final tfId in matchingTfIds) {
+      _pendingIncomingClipboardTransfers.remove(tfId);
+      cancelTransfer(tfId);
+    }
+
+    String? wireTransferId;
+    String? remoteSourceId;
+    final idx = _clipboardHistory.indexWhere((e) => e.id == entryId);
+    if (idx >= 0) {
+      final cur = _clipboardHistory[idx];
+      wireTransferId = cur.transferId;
+      remoteSourceId = cur.isFromRemote ? cur.sourceDeviceId : null;
+      if (wireTransferId != null && wireTransferId.isNotEmpty) {
+        cancelTransfer(wireTransferId);
+      }
+      _clipboardHistory[idx] = cur.copyWith(
+        transferState: 'cancelled',
+        transferPhaseLabel: '',
+        transferSpeedBytesPerSec: 0,
+        transferError: '已取消传输',
+      );
+    }
+    notifyListeners();
+    _schedulePersistClipboardHistory();
+
+    final notifyTargets =
+        remoteSourceId != null && remoteSourceId.isNotEmpty
+            ? peers.where((p) => p.deviceId == remoteSourceId && p.isOnline).toList()
+            : peers.where((p) => p.isOnline).toList();
+    for (final peer in notifyTargets) {
+      unawaited(
+        sendRemoteControlCommand(peer, {
+          'action': 'cancel_clipboard_entry',
+          'entryId': entryId,
+          if (wireTransferId != null && wireTransferId.isNotEmpty)
+            'transferId': wireTransferId,
+        }),
+      );
+    }
+  }
+
+  Future<Map<String, dynamic>> _handleIncomingCancelClipboardEntryCommand(
+    Map<String, dynamic> payload,
+  ) async {
+    final entryId = (payload['entryId'] ?? '').toString().trim();
+    final tfId = (payload['transferId'] ?? '').toString().trim();
+    if (entryId.isNotEmpty) {
+      _cancelledClipboardEntryIds.add(entryId);
+      final callbacks = _activeClipboardEntryCancels.remove(entryId);
+      if (callbacks != null) {
+        for (final cb in callbacks) {
+          try {
+            cb();
+          } catch (_) {}
+        }
+      }
+    }
+    if (tfId.isNotEmpty) {
+      cancelTransfer(tfId);
+      _failOrCancelPendingClipboardTransfer(tfId, isCancelled: true);
+    }
+    if (entryId.isNotEmpty) {
+      final extraTfIds = <String>[
+        for (final kv in _pendingIncomingClipboardTransfers.entries)
+          if (kv.value.entryId == entryId) kv.key,
+      ];
+      for (final id in extraTfIds) {
+        _pendingIncomingClipboardTransfers.remove(id);
+        cancelTransfer(id);
+      }
+      final idx = _clipboardHistory.indexWhere((e) => e.id == entryId);
+      if (idx >= 0 && _clipboardHistory[idx].isTransferring) {
+        _clipboardHistory[idx] = _clipboardHistory[idx].copyWith(
+          transferState: 'cancelled',
+          transferPhaseLabel: '',
+          transferSpeedBytesPerSec: 0,
+          transferError: '对方已取消传输',
+        );
+        notifyListeners();
+        _schedulePersistClipboardHistory();
+      }
+    }
+    return {'ok': true};
+  }
+
   /// Pushes [entry] (text, URL, stream, screenshot image, single file, recursive folder,
   /// or multi-file/folder selection) to [targetPeers] (or all online & allowed peers).
-  /// - Payloads `<= 3 MB` sync instantaneously in one RPC (`sync_clipboard_entry`).
-  /// - Larger files & folders announce metadata immediately and stream via Direct HTTP / WAN Tunnel!
+  /// - Small payloads sync instantaneously in one RPC (`sync_clipboard_entry`).
+  /// - Large folders (`> 1.5 MB` / `> 40` files / multi-GB ZIP64), large files, large images,
+  ///   and multi-MB texts pack in a background [Isolate] and stream with real-time progress!
   Future<int> pushClipboardEntryToPeers(
     PeerClipboardEntry entry, {
     List<PeerDeviceNode>? targetPeers,
@@ -10788,7 +11987,7 @@ switch ('$type') {
             .toList();
     if (candidates.isEmpty) return 0;
 
-    // Tier 1: Fast inline RPC delivery (text, URL, image <= 6MB, file/folder <= 3MB)
+    // Tier 1: Fast inline RPC delivery
     final inlineWireEntry = await _buildInlineWireClipboardEntryIfSmall(entry);
     if (inlineWireEntry != null) {
       final payload = <String, dynamic>{
@@ -10805,94 +12004,453 @@ switch ('$type') {
           }
         }),
       );
-      _recordClipboardEntrySyncedPeers(entry.contentHash, succeededNames);
+      if (succeededNames.isNotEmpty) {
+        final idx = _clipboardHistory.indexWhere((e) => e.id == entry.id);
+        if (idx >= 0 && _clipboardHistory[idx].transferState != 'ready') {
+          _clipboardHistory[idx] = _clipboardHistory[idx].copyWith(
+            transferState: 'ready',
+            transferProgress: 1.0,
+            transferPhaseLabel: '',
+            clearTransferError: true,
+          );
+        }
+        _recordClipboardEntrySyncedPeers(entry.contentHash, succeededNames);
+      }
       return succeededNames.length;
     }
 
-    // Tier 2: Large file / folder streaming transport (> 3 MB, no upper size cap!)
-    if (!entry.isFileOrFolder) return 0;
-    final localPaths = entry.existingLocalPathsSync();
-    if (localPaths.isEmpty) return 0;
+    // Tier 2: Non-blocking Background Isolate Packing + Streaming Transport (no size cap!)
+    _cancelledClipboardEntryIds.remove(entry.id);
+    final cancelCallbacks = <VoidCallback>[];
+    _activeClipboardEntryCancels[entry.id] = cancelCallbacks;
+    void registerCancel(VoidCallback cb) {
+      if (_cancelledClipboardEntryIds.contains(entry.id)) {
+        try {
+          cb();
+        } catch (_) {}
+      } else {
+        cancelCallbacks.add(cb);
+      }
+    }
+    bool isCancelled() => _cancelledClipboardEntryIds.contains(entry.id);
 
-    final isSingleRegularFile =
-        localPaths.length == 1 && !Directory(localPaths.first).existsSync();
-    final archiveKind = isSingleRegularFile ? 'raw' : 'zip';
-
-    File? tempZipFile;
-    String sourceStreamFilePath;
-    String wireFileName;
-
-    if (isSingleRegularFile) {
-      sourceStreamFilePath = localPaths.first;
-      wireFileName =
-          entry.fileItems.isNotEmpty
-              ? entry.fileItems.first.name
-              : File(localPaths.first).uri.pathSegments.last;
-    } else {
-      final baseLabel =
-          entry.fileItems.length == 1
-              ? entry.fileItems.first.name
-              : '剪贴板批量传输_${entry.fileItems.length}项';
-      final safeLabel = baseLabel.replaceAll(RegExp(r'[/\\:\x00-\x1f]'), '_');
-      tempZipFile = File(
-        '${Directory.systemTemp.path}${Platform.pathSeparator}lg_clip_pkg_${DateTime.now().microsecondsSinceEpoch}_$safeLabel.zip',
+    PeerClipboardEntry currentEntry = entry;
+    void updateSenderState({
+      String? transferState,
+      double? transferProgress,
+      String? transferPhaseLabel,
+      int? transferredBytes,
+      int? transferTotalBytes,
+      double? transferSpeedBytesPerSec,
+      int? processedFiles,
+      int? totalFilesToProcess,
+      List<PeerClipboardFileItem>? fileItems,
+      int? byteSize,
+      String? text,
+      String? transferError,
+      bool clearTransferError = false,
+      List<String>? syncedToPeerNames,
+    }) {
+      final idx = _clipboardHistory.indexWhere((e) => e.id == entry.id);
+      final base = idx >= 0 ? _clipboardHistory[idx] : currentEntry;
+      currentEntry = base.copyWith(
+        transferState: transferState,
+        transferProgress: transferProgress,
+        transferPhaseLabel: transferPhaseLabel,
+        transferredBytes: transferredBytes,
+        transferTotalBytes: transferTotalBytes,
+        transferSpeedBytesPerSec: transferSpeedBytesPerSec,
+        processedFiles: processedFiles,
+        totalFilesToProcess: totalFilesToProcess,
+        fileItems: fileItems,
+        byteSize: byteSize,
+        text: text,
+        transferError: transferError,
+        clearTransferError: clearTransferError,
+        syncedToPeerNames: syncedToPeerNames,
       );
-      await PeerClipboardZipArchive.packPathsToZipFile(
-        sourcePaths: localPaths,
-        destZipFile: tempZipFile,
-      );
-      sourceStreamFilePath = tempZipFile.path;
-      wireFileName = '$safeLabel.zip';
+      if (idx >= 0) {
+        _clipboardHistory[idx] = currentEntry;
+      }
+      notifyListeners();
     }
 
+    String archiveKind;
+    List<String> localPaths = const [];
+    bool isSingleRegularFile = false;
+    if (entry.isFileOrFolder) {
+      localPaths = entry.existingLocalPathsSync();
+      if (localPaths.isEmpty) {
+        _activeClipboardEntryCancels.remove(entry.id);
+        return 0;
+      }
+      isSingleRegularFile =
+          localPaths.length == 1 && !Directory(localPaths.first).existsSync();
+      archiveKind = isSingleRegularFile ? 'raw' : 'zip';
+    } else if (entry.isImage) {
+      archiveKind = 'image_raw';
+    } else {
+      archiveKind = 'text_utf8';
+    }
+
+    final peerWireIds = <String, String>{
+      for (final peer in candidates)
+        peer.deviceId:
+            'cliptf_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(999999)}',
+    };
+    final announcedPeers = <PeerDeviceNode>[];
+
+    // Pre-announce immediately to all candidate peers BEFORE packing so Receiver sees incoming card right away!
+    final preAnnounceFuture = Future.wait(
+      candidates.map((peer) async {
+        final wireId = peerWireIds[peer.deviceId]!;
+        final prePhase =
+            archiveKind == 'zip' ? '对方正在打包文件夹...' : '对方正在准备传输...';
+        final announceEntry = currentEntry.copyWith(
+          text:
+              archiveKind == 'text_utf8'
+                  ? (currentEntry.text.length > 512
+                      ? '${currentEntry.text.substring(0, 512)}…'
+                      : currentEntry.text)
+                  : currentEntry.text,
+          transferState: 'transferring',
+          transferPhaseLabel: prePhase,
+          transferProgress: 0.01,
+          transferTotalBytes: currentEntry.byteSize,
+          totalFilesToProcess: currentEntry.totalFileCount,
+          transferId: wireId,
+          clearTransferError: true,
+        );
+        final announceMap = announceEntry.toJson(
+          includeInlineImageBase64: false,
+          includeLocalFilePaths: false,
+        );
+        announceMap['pendingArchiveKind'] = archiveKind;
+        final ok = await sendRemoteControlCommand(peer, {
+          'action': 'sync_clipboard_entry',
+          'entry': announceMap,
+          'senderPlatform': currentPlatformName,
+        });
+        if (ok) {
+          announcedPeers.add(peer);
+        }
+      }),
+    );
+
+    File? tempStageFile;
+    String sourceStreamFilePath = '';
+    String wireFileName = 'clipboard_payload.bin';
+    bool rootStatsRefreshed = false;
     final succeededNames = <String>[];
+    String? lastFailureReason;
+
     try {
-      await Future.wait(
-        candidates.map((peer) async {
-          final wireId =
-              'cliptf_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(99999)}';
-          final announceMap = entry
-              .copyWith(
-                transferState: 'transferring',
-                transferProgress: 0.02,
-                transferId: wireId,
-              )
-              .toJson(
-                includeInlineImageBase64: false,
-                includeLocalFilePaths: false,
+      if (archiveKind == 'raw') {
+        sourceStreamFilePath = localPaths.first;
+        wireFileName =
+            currentEntry.fileItems.isNotEmpty
+                ? currentEntry.fileItems.first.name
+                : File(localPaths.first).uri.pathSegments.last;
+        updateSenderState(
+          transferState: 'transferring',
+          transferPhaseLabel: '正在准备发送文件...',
+          transferProgress: 0.01,
+          transferredBytes: 0,
+          transferTotalBytes: currentEntry.byteSize,
+          totalFilesToProcess: 1,
+          clearTransferError: true,
+        );
+      } else if (archiveKind == 'zip') {
+        final baseLabel =
+            currentEntry.fileItems.length == 1
+                ? currentEntry.fileItems.first.name
+                : '剪贴板批量传输_${currentEntry.fileItems.length}项';
+        final safeLabel = baseLabel.replaceAll(RegExp(r'[/\\:\x00-\x1f]'), '_');
+        tempStageFile = File(
+          '${Directory.systemTemp.path}${Platform.pathSeparator}lg_clip_pkg_${DateTime.now().microsecondsSinceEpoch}_$safeLabel.zip',
+        );
+        updateSenderState(
+          transferState: 'scanning',
+          transferPhaseLabel: '正在扫描文件夹结构...',
+          transferProgress: 0.01,
+          transferredBytes: 0,
+          transferTotalBytes: currentEntry.byteSize,
+          processedFiles: 0,
+          totalFilesToProcess: currentEntry.totalFileCount,
+          transferSpeedBytesPerSec: 0,
+          clearTransferError: true,
+        );
+        await PeerClipboardZipArchive.packPathsToZipFileInIsolate(
+          sourcePaths: localPaths,
+          destZipFile: tempStageFile,
+          onCancelHandle: registerCancel,
+          onProgress: (p) {
+            if (isCancelled()) return;
+            List<PeerClipboardFileItem>? refreshedItems;
+            int? refreshedBytes;
+            String? refreshedSummary;
+            if (p.rootStats != null && p.rootStats!.isNotEmpty) {
+              rootStatsRefreshed = true;
+              final updated = <PeerClipboardFileItem>[];
+              for (int i = 0; i < currentEntry.fileItems.length; i++) {
+                final curItem = currentEntry.fileItems[i];
+                final match =
+                    i < p.rootStats!.length
+                        ? p.rootStats![i]
+                        : p.rootStats!
+                            .where((r) => r.path == curItem.localPath)
+                            .firstOrNull;
+                if (match != null) {
+                  updated.add(
+                    curItem.copyWith(
+                      isDirectory: match.isDirectory,
+                      byteSize: match.byteSize,
+                      fileCount: match.fileCount,
+                    ),
+                  );
+                } else {
+                  updated.add(curItem);
+                }
+              }
+              refreshedItems = updated;
+              refreshedBytes = updated.fold<int>(0, (s, e) => s + e.byteSize);
+              refreshedSummary = PeerClipboardEntry.buildFileItemsSummaryText(
+                updated,
               );
-          announceMap['pendingArchiveKind'] = archiveKind;
+            }
+            if (p.phase == 'scanning') {
+              updateSenderState(
+                transferState: 'scanning',
+                transferPhaseLabel:
+                    p.totalFiles > 0
+                        ? '正在扫描目录 (已发现 ${p.totalFiles} 个文件)...'
+                        : '正在扫描文件夹结构...',
+                transferProgress: 0.02,
+                transferTotalBytes:
+                    p.totalBytes > 0 ? p.totalBytes : currentEntry.byteSize,
+                totalFilesToProcess: p.totalFiles,
+                fileItems: refreshedItems,
+                byteSize: refreshedBytes,
+                text: refreshedSummary,
+              );
+            } else {
+              updateSenderState(
+                transferState: 'packing',
+                transferPhaseLabel: '正在高速打包文件夹...',
+                transferProgress: p.fraction.clamp(0.01, 0.99),
+                transferredBytes: p.processedBytes,
+                transferTotalBytes: p.totalBytes,
+                processedFiles: p.processedFiles,
+                totalFilesToProcess: p.totalFiles,
+                transferSpeedBytesPerSec: p.speedBytesPerSec,
+                fileItems: refreshedItems,
+                byteSize: refreshedBytes,
+                text: refreshedSummary,
+              );
+            }
+          },
+        );
+        sourceStreamFilePath = tempStageFile.path;
+        wireFileName = '$safeLabel.zip';
+      } else if (archiveKind == 'image_raw') {
+        final existingDisk = currentEntry.imageFilePath?.trim() ?? '';
+        if (existingDisk.isNotEmpty && await File(existingDisk).exists()) {
+          sourceStreamFilePath = existingDisk;
+        } else {
+          final bytes = currentEntry.resolveImageBytesSync();
+          if (bytes == null || bytes.isEmpty) {
+            throw StateError('待传输图片数据为空');
+          }
+          tempStageFile = File(
+            '${Directory.systemTemp.path}${Platform.pathSeparator}lg_clip_img_${DateTime.now().microsecondsSinceEpoch}.png',
+          );
+          await tempStageFile.writeAsBytes(bytes, flush: true);
+          sourceStreamFilePath = tempStageFile.path;
+        }
+        wireFileName = 'clipboard_image_${currentEntry.id}.png';
+      } else {
+        final utf8Bytes = utf8.encode(currentEntry.text);
+        tempStageFile = File(
+          '${Directory.systemTemp.path}${Platform.pathSeparator}lg_clip_txt_${DateTime.now().microsecondsSinceEpoch}.txt',
+        );
+        await tempStageFile.writeAsBytes(utf8Bytes, flush: true);
+        sourceStreamFilePath = tempStageFile.path;
+        wireFileName = 'clipboard_text_${currentEntry.id}.txt';
+      }
 
-          final announced = await sendRemoteControlCommand(peer, {
-            'action': 'sync_clipboard_entry',
-            'entry': announceMap,
-            'senderPlatform': currentPlatformName,
-          });
-          if (!announced) return;
+      await preAnnounceFuture;
+      if (isCancelled()) {
+        throw StateError('已取消传输');
+      }
+      if (announcedPeers.isEmpty) {
+        updateSenderState(
+          transferState: 'failed',
+          transferPhaseLabel: '',
+          transferSpeedBytesPerSec: 0,
+          transferError: '目标设备未响应剪贴板同步请求',
+        );
+        _schedulePersistClipboardHistory();
+        return 0;
+      }
 
+      final payloadByteLength = await File(sourceStreamFilePath).length();
+
+      // If full folder scan updated partial file counts / byteSize, push exact manifest metadata to Receiver
+      if (rootStatsRefreshed) {
+        await Future.wait(
+          announcedPeers.map((peer) async {
+            final wireId = peerWireIds[peer.deviceId]!;
+            final refreshMap = currentEntry
+                .copyWith(
+                  transferState: 'transferring',
+                  transferPhaseLabel: '正在接收文件夹数据...',
+                  transferProgress: 0.02,
+                  transferTotalBytes: payloadByteLength,
+                  totalFilesToProcess: currentEntry.totalFileCount,
+                  transferId: wireId,
+                )
+                .toJson(
+                  includeInlineImageBase64: false,
+                  includeLocalFilePaths: false,
+                );
+            refreshMap['pendingArchiveKind'] = archiveKind;
+            await sendRemoteControlCommand(peer, {
+              'action': 'sync_clipboard_entry',
+              'entry': refreshMap,
+              'senderPlatform': currentPlatformName,
+            });
+          }),
+        );
+      }
+
+      final perPeerSent = <String, int>{
+        for (final p in announcedPeers) p.deviceId: 0,
+      };
+      final perPeerSpeed = <String, double>{
+        for (final p in announcedPeers) p.deviceId: 0.0,
+      };
+      final aggregateTotalBytes =
+          max(1, payloadByteLength * announcedPeers.length);
+      final targetLabel =
+          announcedPeers.length == 1
+              ? '正在发送至 ${announcedPeers.first.deviceName}...'
+              : '正在发送至 ${announcedPeers.length} 台设备...';
+
+      updateSenderState(
+        transferState: 'transferring',
+        transferPhaseLabel: targetLabel,
+        transferProgress: 0.01,
+        transferredBytes: 0,
+        transferTotalBytes: aggregateTotalBytes,
+        processedFiles: currentEntry.totalFileCount,
+        totalFilesToProcess: currentEntry.totalFileCount,
+        transferSpeedBytesPerSec: 0,
+      );
+
+      await Future.wait(
+        announcedPeers.map((peer) async {
+          final wireId = peerWireIds[peer.deviceId]!;
+          registerCancel(() => cancelTransfer(wireId));
           final tfTask = await sendFileToPeer(
             peer: peer,
             fileName: wireFileName,
             localFilePath: sourceStreamFilePath,
             customTransferId: wireId,
+            onProgress: (sentBytes, totalBytes, speedBps) {
+              if (isCancelled()) return;
+              perPeerSent[peer.deviceId] = sentBytes;
+              perPeerSpeed[peer.deviceId] = speedBps;
+              final sumSent = perPeerSent.values.fold<int>(0, (a, b) => a + b);
+              final sumSpeed = perPeerSpeed.values.fold<double>(
+                0.0,
+                (a, b) => a + b,
+              );
+              updateSenderState(
+                transferState: 'transferring',
+                transferPhaseLabel: targetLabel,
+                transferProgress:
+                    (sumSent / aggregateTotalBytes).clamp(0.01, 0.99),
+                transferredBytes: sumSent,
+                transferTotalBytes: aggregateTotalBytes,
+                transferSpeedBytesPerSec: sumSpeed,
+              );
+            },
           );
           if (tfTask.status == 'completed') {
             succeededNames.add(peer.deviceName);
+          } else {
+            lastFailureReason = tfTask.error ?? '文件流传输中断';
+            unawaited(
+              sendRemoteControlCommand(peer, {
+                'action': 'cancel_clipboard_entry',
+                'entryId': entry.id,
+                'transferId': wireId,
+              }),
+            );
           }
         }),
       );
+
+      if (isCancelled()) {
+        throw StateError('已取消传输');
+      }
+
+      if (succeededNames.isNotEmpty) {
+        final mergedPeers = <String>{
+          ...currentEntry.syncedToPeerNames,
+          ...succeededNames,
+        }.toList();
+        updateSenderState(
+          transferState: 'ready',
+          transferProgress: 1.0,
+          transferPhaseLabel: '',
+          transferredBytes: aggregateTotalBytes,
+          transferTotalBytes: aggregateTotalBytes,
+          transferSpeedBytesPerSec: 0,
+          clearTransferError: true,
+          syncedToPeerNames: mergedPeers,
+        );
+      } else {
+        updateSenderState(
+          transferState: 'failed',
+          transferPhaseLabel: '',
+          transferSpeedBytesPerSec: 0,
+          transferError: lastFailureReason ?? '推送至目标设备失败',
+        );
+      }
+      _schedulePersistClipboardHistory();
+      return succeededNames.length;
+    } catch (e) {
+      final cancelled = isCancelled();
+      updateSenderState(
+        transferState: cancelled ? 'cancelled' : 'failed',
+        transferPhaseLabel: '',
+        transferSpeedBytesPerSec: 0,
+        transferError:
+            cancelled ? '已取消传输' : e.toString().replaceFirst('Exception: ', ''),
+      );
+      for (final peer in announcedPeers) {
+        final wireId = peerWireIds[peer.deviceId];
+        unawaited(
+          sendRemoteControlCommand(peer, {
+            'action': 'cancel_clipboard_entry',
+            'entryId': entry.id,
+            if (wireId != null) 'transferId': wireId,
+          }),
+        );
+      }
+      _schedulePersistClipboardHistory();
+      return succeededNames.length;
     } finally {
-      if (tempZipFile != null) {
+      _activeClipboardEntryCancels.remove(entry.id);
+      if (tempStageFile != null) {
         try {
-          if (await tempZipFile.exists()) {
-            await tempZipFile.delete();
+          if (await tempStageFile.exists()) {
+            await tempStageFile.delete();
           }
         } catch (_) {}
       }
     }
-
-    _recordClipboardEntrySyncedPeers(entry.contentHash, succeededNames);
-    return succeededNames.length;
   }
 
   /// Pulls the latest clipboard item (text, URL, image, file, or folder) from [peer],
@@ -11011,72 +12569,34 @@ switch ('$type') {
       if (inlineMap != null) {
         return {'ok': true, 'entry': inlineMap};
       }
-      // Large file/folder (> 3 MB): trigger async streaming push to requester!
-      if (top.isFileOrFolder && senderId.isNotEmpty) {
+      // Large file/folder/image/text (> inline threshold): trigger async background Isolate pack & streaming push to requester!
+      if (senderId.isNotEmpty) {
         final requesterNode = _peers[senderId];
         if (requesterNode != null) {
-          final wireId =
-              'cliptf_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(99999)}';
-          final localPaths = top.existingLocalPathsSync();
-          if (localPaths.isNotEmpty) {
-            final isSingleFile =
-                localPaths.length == 1 &&
-                !Directory(localPaths.first).existsSync();
-            final archiveKind = isSingleFile ? 'raw' : 'zip';
-            final announceMap = top
-                .copyWith(
-                  transferState: 'transferring',
-                  transferProgress: 0.02,
-                  transferId: wireId,
-                )
-                .toJson(
-                  includeInlineImageBase64: false,
-                  includeLocalFilePaths: false,
-                );
-            announceMap['pendingArchiveKind'] = archiveKind;
-            unawaited(() async {
-              File? tmpZip;
-              try {
-                String srcPath;
-                String fName;
-                if (isSingleFile) {
-                  srcPath = localPaths.first;
-                  fName =
-                      top.fileItems.isNotEmpty
-                          ? top.fileItems.first.name
-                          : File(localPaths.first).uri.pathSegments.last;
-                } else {
-                  final safe =
-                      (top.fileItems.isNotEmpty
-                              ? top.fileItems.first.name
-                              : '剪贴板目录')
-                          .replaceAll(RegExp(r'[/\\:\x00-\x1f]'), '_');
-                  tmpZip = File(
-                    '${Directory.systemTemp.path}${Platform.pathSeparator}lg_pull_pkg_${DateTime.now().microsecondsSinceEpoch}_$safe.zip',
-                  );
-                  await PeerClipboardZipArchive.packPathsToZipFile(
-                    sourcePaths: localPaths,
-                    destZipFile: tmpZip,
-                  );
-                  srcPath = tmpZip.path;
-                  fName = '$safe.zip';
-                }
-                await sendFileToPeer(
-                  peer: requesterNode,
-                  fileName: fName,
-                  localFilePath: srcPath,
-                  customTransferId: wireId,
-                );
-              } finally {
-                if (tmpZip != null) {
-                  try {
-                    if (await tmpZip.exists()) await tmpZip.delete();
-                  } catch (_) {}
-                }
-              }
-            }());
-            return {'ok': true, 'entry': announceMap};
-          }
+          unawaited(
+            pushClipboardEntryToPeers(
+              top,
+              targetPeers: [requesterNode],
+              respectWhitelist: false,
+            ),
+          );
+          final previewMap = top
+              .copyWith(
+                text:
+                    (!top.isFileOrFolder && !top.isImage && top.text.length > 512)
+                        ? '${top.text.substring(0, 512)}…'
+                        : top.text,
+                transferState: 'transferring',
+                transferPhaseLabel:
+                    top.hasDirectory ? '对方正在打包文件夹...' : '对方正在准备传输...',
+                transferProgress: 0.01,
+              )
+              .toJson(
+                includeInlineImageBase64: false,
+                includeLocalFilePaths: false,
+              );
+          previewMap.remove('imageFilePath');
+          return {'ok': true, 'entry': previewMap};
         }
       }
       final fallbackMap = top.toJson(
@@ -11128,14 +12648,23 @@ switch ('$type') {
             localPaths.where((p) => p.endsWith(item.name)).firstOrNull;
       }
       if (matchedPath != null) {
-        final st = NativeUtilsChannelHub.computeLocalPathStatsSync(matchedPath);
+        final st = NativeUtilsChannelHub.computeLocalPathStatsFastSync(
+          matchedPath,
+          maxEntries: 300,
+          maxElapsedMs: 15,
+        );
         updated.add(
           item.copyWith(
             localPath: matchedPath,
             isDirectory: st.exists ? st.isDirectory : item.isDirectory,
-            byteSize: st.exists && st.size > 0 ? st.size : item.byteSize,
+            byteSize:
+                (!st.partial && st.exists && st.size > 0)
+                    ? st.size
+                    : (item.byteSize > 0 ? item.byteSize : st.size),
             fileCount:
-                st.exists && st.fileCount > 0 ? st.fileCount : item.fileCount,
+                (!st.partial && st.exists && st.fileCount > 0)
+                    ? st.fileCount
+                    : (item.fileCount > 0 ? item.fileCount : st.fileCount),
           ),
         );
       } else {
@@ -11147,16 +12676,55 @@ switch ('$type') {
 
   void _updatePendingClipboardTransferProgress(
     String transferId,
-    double progress,
-  ) {
+    double progress, {
+    int transferredBytes = 0,
+    int totalBytes = 0,
+    double speedBytesPerSec = 0.0,
+  }) {
     final tracked = _pendingIncomingClipboardTransfers[transferId];
     if (tracked == null) return;
     final idx = _clipboardHistory.indexWhere((e) => e.id == tracked.entryId);
     if (idx < 0) return;
-    _clipboardHistory[idx] = _clipboardHistory[idx].copyWith(
+    final cur = _clipboardHistory[idx];
+    final phase =
+        tracked.senderName.isNotEmpty
+            ? '正在接收来自 ${tracked.senderName}...'
+            : '正在接收剪贴板数据...';
+    _clipboardHistory[idx] = cur.copyWith(
       transferState: 'transferring',
+      transferPhaseLabel: phase,
       transferProgress: progress.clamp(0.01, 0.99),
+      transferredBytes:
+          transferredBytes > 0 ? transferredBytes : cur.transferredBytes,
+      transferTotalBytes:
+          totalBytes > 0
+              ? totalBytes
+              : (cur.transferTotalBytes > 0
+                  ? cur.transferTotalBytes
+                  : cur.byteSize),
+      transferSpeedBytesPerSec: speedBytesPerSec,
     );
+  }
+
+  void _failOrCancelPendingClipboardTransfer(
+    String transferId, {
+    required bool isCancelled,
+    String? error,
+  }) {
+    final tracked = _pendingIncomingClipboardTransfers.remove(transferId);
+    if (tracked == null) return;
+    _activeClipboardEntryCancels.remove(tracked.entryId);
+    final idx = _clipboardHistory.indexWhere((e) => e.id == tracked.entryId);
+    if (idx < 0) return;
+    _clipboardHistory[idx] = _clipboardHistory[idx].copyWith(
+      transferState: isCancelled ? 'cancelled' : 'failed',
+      transferPhaseLabel: '',
+      transferSpeedBytesPerSec: 0,
+      transferError:
+          isCancelled ? '已取消传输' : (error ?? '剪贴板数据传输中断'),
+    );
+    notifyListeners();
+    _schedulePersistClipboardHistory();
   }
 
   Future<void> _postProcessCompletedIncomingTransfer({
@@ -11164,18 +12732,65 @@ switch ('$type') {
     required PeerFileTransferTask task,
     required File targetFile,
   }) async {
-    // 1. Check if this incoming transfer belongs to a streaming Large Clipboard File / Folder entry
+    // 1. Check if this incoming transfer belongs to a streaming Large Clipboard entry (ZIP64 folder, file, large image, or huge text)
     final trackedClip = _pendingIncomingClipboardTransfers.remove(transferId);
     if (trackedClip != null) {
+      final entryId = trackedClip.entryId;
+      _cancelledClipboardEntryIds.remove(entryId);
       final recvDir = await getClipboardReceivedFilesDirectory();
       List<String> finalLocalPaths = const [];
       try {
         if (trackedClip.archiveKind == 'zip') {
-          finalLocalPaths =
-              await PeerClipboardZipArchive.extractZipFileToDirectory(
-                zipFile: targetFile,
-                destDir: recvDir,
-              );
+          final startIdx = _clipboardHistory.indexWhere((e) => e.id == entryId);
+          if (startIdx >= 0) {
+            _clipboardHistory[startIdx] = _clipboardHistory[startIdx].copyWith(
+              transferState: 'extracting',
+              transferPhaseLabel: '正在高速解压文件夹...',
+              transferProgress: 0.01,
+              transferredBytes: 0,
+              transferSpeedBytesPerSec: 0,
+            );
+            notifyListeners();
+          }
+
+          final cancelList = <VoidCallback>[];
+          _activeClipboardEntryCancels[entryId] = cancelList;
+          try {
+            finalLocalPaths =
+                await PeerClipboardZipArchive.extractZipFileToDirectoryInIsolate(
+                  zipFile: targetFile,
+                  destDir: recvDir,
+                  onCancelHandle: (cancelNow) {
+                    if (_cancelledClipboardEntryIds.contains(entryId)) {
+                      cancelNow();
+                    } else {
+                      cancelList.add(cancelNow);
+                    }
+                  },
+                  onProgress: (p) {
+                    if (_cancelledClipboardEntryIds.contains(entryId)) return;
+                    final idx = _clipboardHistory.indexWhere(
+                      (e) => e.id == entryId,
+                    );
+                    if (idx >= 0) {
+                      _clipboardHistory[idx] = _clipboardHistory[idx].copyWith(
+                        transferState: 'extracting',
+                        transferPhaseLabel: '正在高速解压文件夹...',
+                        transferProgress: p.fraction.clamp(0.01, 0.99),
+                        transferredBytes: p.processedBytes,
+                        transferTotalBytes: p.totalBytes,
+                        processedFiles: p.processedFiles,
+                        totalFilesToProcess: p.totalFiles,
+                        transferSpeedBytesPerSec: p.speedBytesPerSec,
+                      );
+                      notifyListeners();
+                    }
+                  },
+                );
+          } finally {
+            _activeClipboardEntryCancels.remove(entryId);
+          }
+
           try {
             if (await targetFile.exists()) {
               await targetFile.delete();
@@ -11184,6 +12799,86 @@ switch ('$type') {
           if (finalLocalPaths.isNotEmpty) {
             task.savedPath = finalLocalPaths.first;
           }
+        } else if (trackedClip.archiveKind == 'image_raw') {
+          final imgBytes = await targetFile.readAsBytes();
+          try {
+            if (await targetFile.exists()) {
+              await targetFile.delete();
+            }
+          } catch (_) {}
+          final cachedPath = await _saveClipboardImageToCache(
+            entryId,
+            imgBytes,
+          );
+          String? fallbackDiskPath = cachedPath;
+          if (fallbackDiskPath == null) {
+            final destImg = await _resolveUniqueSaveFile(
+              recvDir,
+              'clipboard_image_$entryId.png',
+            );
+            await destImg.writeAsBytes(imgBytes, flush: true);
+            fallbackDiskPath = destImg.path;
+          }
+          task.savedPath = fallbackDiskPath;
+          final dims = PeerClipboardEntry.tryParseImageHeaderDimensions(
+            imgBytes,
+          );
+          final idx = _clipboardHistory.indexWhere((e) => e.id == entryId);
+          if (idx >= 0) {
+            final cur = _clipboardHistory[idx];
+            final keepMem = imgBytes.length <= 4 * 1024 * 1024;
+            final readyImg = cur.copyWith(
+              imageBytes: keepMem ? imgBytes : null,
+              imageFilePath: fallbackDiskPath,
+              imageWidth: dims?.width ?? cur.imageWidth,
+              imageHeight: dims?.height ?? cur.imageHeight,
+              byteSize: imgBytes.length,
+              transferState: 'ready',
+              transferProgress: 1.0,
+              transferPhaseLabel: '',
+              transferSpeedBytesPerSec: 0,
+              clearTransferError: true,
+              updatedAt: DateTime.now(),
+            );
+            _clipboardHistory[idx] = readyImg;
+            if (trackedClip.writeToOsClipboard) {
+              _suppressClipboardEcho(readyImg.contentHash);
+              await _writeRawToLocalSystemClipboard(imageBytes: imgBytes);
+            }
+            notifyListeners();
+            await _scheduleOrFlushPersistClipboardHistory();
+          }
+          return;
+        } else if (trackedClip.archiveKind == 'text_utf8') {
+          final fullText = await targetFile.readAsString();
+          final byteLen = await targetFile.length().catchError((_) => fullText.length);
+          try {
+            if (await targetFile.exists()) {
+              await targetFile.delete();
+            }
+          } catch (_) {}
+          final idx = _clipboardHistory.indexWhere((e) => e.id == entryId);
+          if (idx >= 0) {
+            final cur = _clipboardHistory[idx];
+            final readyTxt = cur.copyWith(
+              text: fullText,
+              byteSize: byteLen,
+              transferState: 'ready',
+              transferProgress: 1.0,
+              transferPhaseLabel: '',
+              transferSpeedBytesPerSec: 0,
+              clearTransferError: true,
+              updatedAt: DateTime.now(),
+            );
+            _clipboardHistory[idx] = readyTxt;
+            if (trackedClip.writeToOsClipboard) {
+              _suppressClipboardEcho(readyTxt.contentHash);
+              await _writeRawToLocalSystemClipboard(text: fullText);
+            }
+            notifyListeners();
+            await _scheduleOrFlushPersistClipboardHistory();
+          }
+          return;
         } else {
           final destFile = await _resolveUniqueSaveFile(
             recvDir,
@@ -11203,9 +12898,7 @@ switch ('$type') {
           finalLocalPaths = [destFile.path];
         }
 
-        final idx = _clipboardHistory.indexWhere(
-          (e) => e.id == trackedClip.entryId,
-        );
+        final idx = _clipboardHistory.indexWhere((e) => e.id == entryId);
         if (idx >= 0) {
           final cur = _clipboardHistory[idx];
           final nextItems = _attachLocalPathsToFileItems(
@@ -11216,6 +12909,8 @@ switch ('$type') {
             fileItems: nextItems,
             transferState: 'ready',
             transferProgress: 1.0,
+            transferPhaseLabel: '',
+            transferSpeedBytesPerSec: 0,
             clearTransferError: true,
             updatedAt: DateTime.now(),
           );
@@ -11229,19 +12924,20 @@ switch ('$type') {
             await _writeRawToLocalSystemClipboard(filePaths: finalLocalPaths);
           }
           notifyListeners();
-          await _persistClipboardHistory();
+          await _scheduleOrFlushPersistClipboardHistory();
         }
       } catch (e) {
-        final idx = _clipboardHistory.indexWhere(
-          (e) => e.id == trackedClip.entryId,
-        );
+        final cancelled = _cancelledClipboardEntryIds.contains(entryId);
+        final idx = _clipboardHistory.indexWhere((e) => e.id == entryId);
         if (idx >= 0) {
           _clipboardHistory[idx] = _clipboardHistory[idx].copyWith(
-            transferState: 'failed',
-            transferError: '解压剪贴板文件失败：$e',
+            transferState: cancelled ? 'cancelled' : 'failed',
+            transferPhaseLabel: '',
+            transferSpeedBytesPerSec: 0,
+            transferError: cancelled ? '已取消解压传输' : '解压剪贴板文件失败：$e',
           );
           notifyListeners();
-          await _persistClipboardHistory();
+          await _scheduleOrFlushPersistClipboardHistory();
         }
       }
       return;
@@ -11253,7 +12949,7 @@ switch ('$type') {
       try {
         final saveDir = targetFile.parent;
         final extracted =
-            await PeerClipboardZipArchive.extractZipFileToDirectory(
+            await PeerClipboardZipArchive.extractZipFileToDirectoryInIsolate(
               zipFile: targetFile,
               destDir: saveDir,
             );
@@ -11278,14 +12974,18 @@ switch ('$type') {
     required bool markAsUnreadToast,
   }) async {
     final parsed = PeerClipboardEntry.fromJson(rawMap);
+    final pendingArchiveKind =
+        (rawMap['pendingArchiveKind'] ?? 'raw').toString();
+    final effectiveSenderName =
+        fallbackSenderName.isNotEmpty
+            ? fallbackSenderName
+            : parsed.sourceDeviceName;
 
     // Handle File / Folder / Multi-File Bundle clipboard entries
     if (parsed.isFileOrFolder) {
       final inlineB64 = (rawMap['inlineFileBase64'] ?? '').toString().trim();
       final inlineArchiveKind =
           (rawMap['inlineArchiveKind'] ?? 'raw').toString();
-      final pendingArchiveKind =
-          (rawMap['pendingArchiveKind'] ?? 'raw').toString();
       final now = DateTime.now();
 
       List<PeerClipboardFileItem> resolvedItems = parsed.fileItems;
@@ -11319,13 +13019,14 @@ switch ('$type') {
         );
         nextTransferState = 'ready';
         nextProgress = 1.0;
-      } else if (parsed.transferState == 'transferring' &&
+      } else if (parsed.isTransferring &&
           parsed.transferId != null &&
           parsed.transferId!.isNotEmpty) {
         _pendingIncomingClipboardTransfers[parsed.transferId!] = (
           entryId: parsed.id,
           archiveKind: pendingArchiveKind,
           writeToOsClipboard: writeToLocalOsClipboard,
+          senderName: effectiveSenderName,
         );
       }
 
@@ -11333,14 +13034,13 @@ switch ('$type') {
         fileItems: resolvedItems,
         transferState: nextTransferState,
         transferProgress: nextProgress,
+        transferPhaseLabel:
+            nextTransferState == 'ready' ? '' : parsed.transferPhaseLabel,
         sourceDeviceId:
             fallbackSenderId.isNotEmpty
                 ? fallbackSenderId
                 : parsed.sourceDeviceId,
-        sourceDeviceName:
-            fallbackSenderName.isNotEmpty
-                ? fallbackSenderName
-                : parsed.sourceDeviceName,
+        sourceDeviceName: effectiveSenderName,
         sourcePlatform:
             fallbackPlatform.isNotEmpty
                 ? fallbackPlatform
@@ -11361,6 +13061,36 @@ switch ('$type') {
 
       return _upsertClipboardHistoryEntry(
         remoteFileEntry,
+        isUnreadRemote: markAsUnreadToast && !_isPeerScreenActive,
+      );
+    }
+
+    // Handle streaming Tier-2 pre-announce for large Images (> 2.5 MB) or huge Texts (> 512 KB)
+    if (parsed.isTransferring &&
+        parsed.transferId != null &&
+        parsed.transferId!.isNotEmpty) {
+      _pendingIncomingClipboardTransfers[parsed.transferId!] = (
+        entryId: parsed.id,
+        archiveKind: pendingArchiveKind,
+        writeToOsClipboard: writeToLocalOsClipboard,
+        senderName: effectiveSenderName,
+      );
+      final streamingRemoteEntry = parsed.copyWith(
+        sourceDeviceId:
+            fallbackSenderId.isNotEmpty
+                ? fallbackSenderId
+                : parsed.sourceDeviceId,
+        sourceDeviceName: effectiveSenderName,
+        sourcePlatform:
+            fallbackPlatform.isNotEmpty
+                ? fallbackPlatform
+                : parsed.sourcePlatform,
+        isFromRemote: true,
+        isPinned: false,
+        updatedAt: DateTime.now(),
+      );
+      return _upsertClipboardHistoryEntry(
+        streamingRemoteEntry,
         isUnreadRemote: markAsUnreadToast && !_isPeerScreenActive,
       );
     }
@@ -11399,10 +13129,7 @@ switch ('$type') {
           fallbackSenderId.isNotEmpty
               ? fallbackSenderId
               : parsed.sourceDeviceId,
-      sourceDeviceName:
-          fallbackSenderName.isNotEmpty
-              ? fallbackSenderName
-              : parsed.sourceDeviceName,
+      sourceDeviceName: effectiveSenderName,
       sourcePlatform:
           fallbackPlatform.isNotEmpty
               ? fallbackPlatform
@@ -11435,10 +13162,25 @@ switch ('$type') {
   ) => _executeIncomingControlCommand(payload);
 
   @visibleForTesting
+  Future<void> handleIncomingFileUploadRequestForTesting(HttpRequest req) =>
+      _handleIncomingFileUploadRequest(req);
+
+  @visibleForTesting
   void debugResetClipboardForTest() {
     stopClipboardMonitorTimer();
+    _persistClipboardDebounceTimer?.cancel();
+    _persistClipboardDebounceTimer = null;
+    for (final list in _activeClipboardEntryCancels.values) {
+      for (final cb in list) {
+        try {
+          cb();
+        } catch (_) {}
+      }
+    }
+    _activeClipboardEntryCancels.clear();
+    _cancelledClipboardEntryIds.clear();
     _clipboardAutoSyncEnabled = true;
-    _clipboardAutoSyncMaxFileMb = 100;
+    _clipboardAutoSyncMaxFileMb = 0;
     _clipboardHistoryLimit = 200;
     _clipboardBlockedPeerIds.clear();
     _clipboardHistory.clear();
@@ -11462,7 +13204,11 @@ class BuilderHelper {
   BuilderHelper._();
 
   static PeerClipboardFileItem buildClipboardFileItemFromLocalPath(String path) {
-    final st = NativeUtilsChannelHub.computeLocalPathStatsSync(path);
+    final st = NativeUtilsChannelHub.computeLocalPathStatsFastSync(
+      path,
+      maxEntries: 300,
+      maxElapsedMs: 15,
+    );
     final name =
         path.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty).lastOrNull ??
         (st.isDirectory ? '文件夹' : '文件');

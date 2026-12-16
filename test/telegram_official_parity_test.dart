@@ -19,6 +19,18 @@ class _ParityTelegramApiClient extends ApiClient {
   List<TelegramChat> chats = [];
   final Map<String, List<TelegramMessage>> messagesByPeer = {};
   final Map<String, TelegramMessage?> pinnedByPeer = {};
+  bool enableServerPins = false;
+  final Map<String, List<TelegramMessage>> serverPinnedByPeer = {};
+  final List<
+      ({
+        String peer,
+        int messageId,
+        bool pinned,
+        bool silent,
+        bool pmOneside,
+      })> pinMessageCalls = [];
+  final List<String> unpinAllCalls = [];
+  final List<({String peer, bool pinned, String folder})> dialogPinCalls = [];
 
   @override
   Future<bool> verifyConnection() async => true;
@@ -81,6 +93,118 @@ class _ParityTelegramApiClient extends ApiClient {
     messages: List<TelegramMessage>.of(messagesByPeer[peer] ?? const []),
     nextOffset: 0,
   );
+
+  @override
+  Future<
+      ({
+        List<TelegramMessage> messages,
+        int totalCount,
+        int nextOffset,
+        bool supportedByServer,
+      })> fetchTelegramPinnedMessages({
+    required String accountId,
+    required String peer,
+    int offsetId = 0,
+    int limit = 50,
+  }) async {
+    if (!enableServerPins) {
+      return (
+        messages: const <TelegramMessage>[],
+        totalCount: 0,
+        nextOffset: 0,
+        supportedByServer: false,
+      );
+    }
+    final list = List<TelegramMessage>.of(serverPinnedByPeer[peer] ?? const [])
+      ..sort((a, b) => a.id.compareTo(b.id));
+    return (
+      messages: list,
+      totalCount: list.length,
+      nextOffset: 0,
+      supportedByServer: true,
+    );
+  }
+
+  @override
+  Future<
+      ({
+        TelegramMessage? message,
+        TelegramMessage? serviceMessage,
+        bool syncedOnServer,
+      })> setTelegramMessagePinned({
+    required String accountId,
+    required String peer,
+    required int messageId,
+    required bool pinned,
+    bool silent = false,
+    bool pmOneside = false,
+  }) async {
+    pinMessageCalls.add((
+      peer: peer,
+      messageId: messageId,
+      pinned: pinned,
+      silent: silent,
+      pmOneside: pmOneside,
+    ));
+    if (!enableServerPins) {
+      return (message: null, serviceMessage: null, syncedOnServer: false);
+    }
+    final list = serverPinnedByPeer.putIfAbsent(peer, () => []);
+    list.removeWhere((m) => m.id == messageId);
+    TelegramMessage? target;
+    for (final m in (messagesByPeer[peer] ?? const <TelegramMessage>[])) {
+      if (m.id == messageId) {
+        target = m.copyWith(pinned: pinned);
+        break;
+      }
+    }
+    if (pinned && target != null) {
+      list.add(target);
+      list.sort((a, b) => a.id.compareTo(b.id));
+    }
+    return (
+      message: target,
+      serviceMessage: pinned && !silent
+          ? TelegramMessage(
+              id: 999,
+              date: 1700000900,
+              sender: '我',
+              text: '📌 置顶了一条消息',
+              outgoing: true,
+              actionType: 'pin_message',
+              replyToId: messageId,
+            )
+          : null,
+      syncedOnServer: true,
+    );
+  }
+
+  @override
+  Future<bool> unpinAllTelegramMessages({
+    required String accountId,
+    required String peer,
+    int topicId = 0,
+  }) async {
+    unpinAllCalls.add(peer);
+    if (!enableServerPins) return false;
+    serverPinnedByPeer.remove(peer);
+    return true;
+  }
+
+  @override
+  Future<bool> setTelegramDialogPinned({
+    required String accountId,
+    required String peer,
+    required bool pinned,
+    String folder = '0',
+  }) async {
+    dialogPinCalls.add((peer: peer, pinned: pinned, folder: folder));
+    if (!enableServerPins) return false;
+    chats = chats
+        .map((c) => c.peer == peer ? c.copyWith(pinned: pinned) : c)
+        .toList();
+    return true;
+  }
 }
 
 void main() {
@@ -273,7 +397,7 @@ void main() {
         await tester.pump();
         expect(selectableOrRichContainsText('终局隐藏彩蛋'), isTrue);
 
-        // 5. Right-click message -> Pin message to Official Telegram Top Pinned Bar
+        // 5. Right-click message -> Pin message via Official Telegram Confirm Dialog to Top Pinned Bar
         final msgFinder = find.text('第一条连发消息');
         await tester.tap(msgFinder, buttons: kSecondaryMouseButton);
         await tester.pumpAndSettle();
@@ -282,10 +406,22 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(
+          find.byKey(const ValueKey('tg_pin_confirm_dialog')),
+          findsOneWidget,
+        );
+        expect(find.text('通知所有群成员'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('tg_confirm_pin_btn')));
+        await tester.pumpAndSettle();
+
+        expect(
           find.byKey(const ValueKey('tg_pinned_message_bar_chat:2002')),
           findsOneWidget,
         );
         expect(find.text('置顶消息'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('tg_msg_pin_badge_101')),
+          findsOneWidget,
+        );
 
         // Unpin via the top bar close button
         await tester.tap(
@@ -497,6 +633,195 @@ void main() {
         expect(
           viewerZoomed.transformationController!.value.getMaxScaleOnAxis(),
           closeTo(1.0, 0.05),
+        );
+      },
+    );
+
+    testWidgets(
+      'Native Telegram multi-pinned messages (server sync, cycling, list dialog, silent/pm_oneside options, unpin all) & sidebar dialog pinning work end-to-end',
+      (WidgetTester tester) async {
+        await tester.binding.setSurfaceSize(const Size(1360, 900));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        SharedPreferences.setMockInitialValues({});
+        TelegramScreen.resetSessionCacheForTest();
+
+        final api = _ParityTelegramApiClient()..enableServerPins = true;
+        const groupPeer = 'channel:5005';
+        const privatePeer = 'user:6006';
+
+        api.chats = const [
+          TelegramChat(
+            peer: groupPeer,
+            title: '核心研发超级群',
+            kind: '超级群',
+            preview: '欢迎阅读群规',
+            date: 1700001000,
+            topMessageId: 503,
+            pinned: false,
+          ),
+          TelegramChat(
+            peer: privatePeer,
+            title: '小王',
+            kind: '私聊',
+            preview: '晚上见',
+            date: 1700000800,
+            topMessageId: 601,
+            pinned: false,
+          ),
+        ];
+
+        const msg501 = TelegramMessage(
+          id: 501,
+          date: 1700000100,
+          sender: '群主',
+          text: '群规第一条：文明交流',
+          pinned: true,
+        );
+        const msg502 = TelegramMessage(
+          id: 502,
+          date: 1700000500,
+          sender: '管理员',
+          text: '本周发版时间表 v1.5.6',
+          pinned: true,
+        );
+        const msg503 = TelegramMessage(
+          id: 503,
+          date: 1700000900,
+          sender: '开发者',
+          text: '待置顶的新提案消息',
+        );
+
+        api.messagesByPeer[groupPeer] = const [msg501, msg502, msg503];
+        api.serverPinnedByPeer[groupPeer] = [msg501, msg502];
+        api.messagesByPeer[privatePeer] = const [
+          TelegramMessage(
+            id: 601,
+            date: 1700000800,
+            sender: '小王',
+            text: '私聊重要地址备忘',
+          ),
+        ];
+
+        final appState = AppState(customApi: api);
+        addTearDown(appState.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: VideoPlatformTheme.buildTheme(),
+            home: Scaffold(body: TelegramScreen(appState: appState)),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        await tester.tap(find.text('核心研发超级群').first);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        // 1. Existing 2 server-pinned messages load automatically; newest (#2) is active!
+        expect(
+          find.byKey(const ValueKey('tg_pinned_message_bar_channel:5005')),
+          findsOneWidget,
+        );
+        expect(find.text('置顶消息 #2'), findsOneWidget);
+        expect(find.text('2/2'), findsOneWidget);
+        expect(find.text('本周发版时间表 v1.5.6'), findsAtLeastNWidgets(2));
+        expect(
+          find.byKey(const ValueKey('tg_msg_pin_badge_501')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('tg_msg_pin_badge_502')),
+          findsOneWidget,
+        );
+
+        // 2. Tap top pinned bar -> jumps to #2 and cycles bar display to #1!
+        await tester.tap(find.text('置顶消息 #2'));
+        await tester.pumpAndSettle();
+        expect(find.text('置顶消息 #1'), findsOneWidget);
+        expect(find.text('1/2'), findsOneWidget);
+
+        // 3. Pin a 3rd message silently (uncheck '通知所有群成员') -> syncs with silent: true!
+        await tester.tap(
+          find.text('待置顶的新提案消息').last,
+          buttons: kSecondaryMouseButton,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('置顶此消息'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('tg_pin_notify_checkbox')));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('tg_confirm_pin_btn')));
+        await tester.pumpAndSettle();
+
+        expect(api.pinMessageCalls.last.messageId, 503);
+        expect(api.pinMessageCalls.last.pinned, isTrue);
+        expect(api.pinMessageCalls.last.silent, isTrue);
+        expect(find.text('置顶消息 #3'), findsOneWidget);
+        expect(find.text('3/3'), findsOneWidget);
+
+        // 4. Open Pinned Messages List Dialog -> Unpin All 3 messages!
+        await tester.tap(
+          find.byKey(const ValueKey('tg_pinned_list_btn_channel:5005')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('tg_pinned_messages_dialog_channel:5005')),
+          findsOneWidget,
+        );
+        expect(find.text('3 条置顶消息'), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(const ValueKey('tg_unpin_all_btn_channel:5005')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('tg_confirm_unpin_all_btn')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(api.unpinAllCalls, contains(groupPeer));
+        expect(
+          find.byKey(const ValueKey('tg_pinned_message_bar_channel:5005')),
+          findsNothing,
+        );
+
+        // 5. Right-click private chat '小王' in left sidebar -> '置顶此会话' moves it to top!
+        final privateChatRow = find.byKey(
+          const ValueKey('tg_chat_row_default_user:6006'),
+        );
+        await tester.tap(privateChatRow, buttons: kSecondaryMouseButton);
+        await tester.pumpAndSettle();
+        expect(find.text('置顶此会话'), findsOneWidget);
+        await tester.tap(find.text('置顶此会话'));
+        await tester.pumpAndSettle();
+
+        expect(api.dialogPinCalls.last.peer, privatePeer);
+        expect(api.dialogPinCalls.last.pinned, isTrue);
+
+        // 6. Open private chat '小王' -> Pin message with one-sided pin (uncheck '同时为「小王」置顶')
+        await tester.tap(privateChatRow);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.text('私聊重要地址备忘').last,
+          buttons: kSecondaryMouseButton,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('置顶此消息'));
+        await tester.pumpAndSettle();
+        expect(find.text('同时为「小王」置顶'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('tg_pin_both_sides_checkbox')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('tg_confirm_pin_btn')));
+        await tester.pumpAndSettle();
+
+        expect(api.pinMessageCalls.last.peer, privatePeer);
+        expect(api.pinMessageCalls.last.pmOneside, isTrue);
+        expect(
+          find.byKey(const ValueKey('tg_pinned_message_bar_user:6006')),
+          findsOneWidget,
         );
       },
     );

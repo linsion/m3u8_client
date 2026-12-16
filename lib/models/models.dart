@@ -2965,6 +2965,7 @@ class TelegramMessage {
   final String forwardedFrom;
   final int views;
   final bool edited;
+  final bool pinned;
 
   const TelegramMessage({
     required this.id,
@@ -2989,6 +2990,7 @@ class TelegramMessage {
     this.forwardedFrom = '',
     this.views = 0,
     this.edited = false,
+    this.pinned = false,
   });
 
   static const String kUnsupportedPlaceholder = '[暂不支持的消息类型]';
@@ -3314,6 +3316,7 @@ class TelegramMessage {
     String? forwardedFrom,
     int? views,
     bool? edited,
+    bool? pinned,
   }) {
     return TelegramMessage(
       id: id ?? this.id,
@@ -3338,7 +3341,43 @@ class TelegramMessage {
       forwardedFrom: forwardedFrom ?? this.forwardedFrom,
       views: views ?? this.views,
       edited: edited ?? this.edited,
+      pinned: pinned ?? this.pinned,
     );
+  }
+
+  Map<String, dynamic> toPinCacheJson() {
+    final att = attachment;
+    return <String, dynamic>{
+      'id': id,
+      'date': date,
+      'sender': sender,
+      'text': text,
+      'outgoing': outgoing,
+      'silent': silent,
+      'grouped_id': groupedId,
+      'reply_to_id': replyToId,
+      'forwarded_from': forwardedFrom,
+      'views': views,
+      'edited': edited,
+      'pinned': true,
+      if (att != null && att.isValid)
+        'attachment': <String, dynamic>{
+          'kind': att.kind,
+          'name': att.name,
+          'file_name': att.fileName,
+          'title': att.title,
+          'performer': att.performer,
+          'voice': att.voice,
+          'size': att.size,
+          'mime_type': att.mimeType,
+          'duration': att.duration,
+          'width': att.width,
+          'height': att.height,
+          'url': att.url,
+          if (att.thumbnail.length <= 4096) 'thumbnail': att.thumbnail,
+          'has_thumbnail': att.hasThumbnail,
+        },
+    };
   }
 
   static List<List<TelegramMessageButton>> _parseButtonRows(dynamic rawButtons) {
@@ -3533,6 +3572,7 @@ class TelegramMessage {
       forwardedFrom: parsedForwardedFrom,
       views: parsedViews,
       edited: parsedEdited,
+      pinned: json['pinned'] == true || json['is_pinned'] == true,
     );
   }
 }
@@ -3671,6 +3711,9 @@ class TelegramNotificationEvent {
   final int readOutboxMaxId;
   final bool refresh;
   final List<int> deletedIds;
+  final List<int> pinnedIds;
+  final bool? pinnedState;
+  final bool dialogsPinChanged;
   final TelegramMessage? message;
 
   const TelegramNotificationEvent({
@@ -3685,6 +3728,9 @@ class TelegramNotificationEvent {
     this.readOutboxMaxId = 0,
     this.refresh = false,
     this.deletedIds = const [],
+    this.pinnedIds = const [],
+    this.pinnedState,
+    this.dialogsPinChanged = false,
     this.message,
   });
 
@@ -3697,6 +3743,16 @@ class TelegramNotificationEvent {
         if (id != null && id > 0) deleted.add(id);
       }
     }
+    final pinned = <int>[];
+    final rawPinned = json['pinned_ids'];
+    if (rawPinned is List) {
+      for (final item in rawPinned) {
+        final id = int.tryParse(item.toString());
+        if (id != null && id > 0) pinned.add(id);
+      }
+    }
+    final bool? parsedPinnedState =
+        json['pinned'] is bool ? json['pinned'] as bool : null;
     final rawMsg = json['message'];
     return TelegramNotificationEvent(
       accountId: (json['account_id'] ?? 'default').toString().trim().isEmpty
@@ -3717,6 +3773,9 @@ class TelegramNotificationEvent {
           int.tryParse((json['read_outbox_max_id'] ?? 0).toString()) ?? 0,
       refresh: json['refresh'] == true,
       deletedIds: deleted,
+      pinnedIds: pinned,
+      pinnedState: parsedPinnedState,
+      dialogsPinChanged: json['dialogs_pin_changed'] == true,
       message: rawMsg is Map<String, dynamic>
           ? TelegramMessage.fromJson(rawMsg)
           : null,

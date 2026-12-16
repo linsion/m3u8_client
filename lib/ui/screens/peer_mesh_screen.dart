@@ -8376,7 +8376,9 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
       };
       if (!catOk) return false;
       if (q.isEmpty) return true;
-      if (e.text.toLowerCase().contains(q) ||
+      final textHead =
+          e.text.length > 65536 ? e.text.substring(0, 65536) : e.text;
+      if (textHead.toLowerCase().contains(q) ||
           e.sourceDeviceName.toLowerCase().contains(q) ||
           e.kindLabel.toLowerCase().contains(q)) {
         return true;
@@ -8387,6 +8389,54 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
             (f.localPath?.toLowerCase().contains(q) ?? false),
       );
     }).toList();
+  }
+
+  static bool _isPreviewableImageFilePath(String path) {
+    if (path.isEmpty) return false;
+    final lower = path.toLowerCase();
+    return lower.endsWith('.png') ||
+        lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.gif') ||
+        lower.endsWith('.webp') ||
+        lower.endsWith('.bmp');
+  }
+
+  static String _formatTransferSpeed(double bytesPerSec) {
+    if (bytesPerSec <= 0) return '';
+    if (bytesPerSec >= 1024 * 1024) {
+      return '${(bytesPerSec / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+    }
+    if (bytesPerSec >= 1024) {
+      return '${(bytesPerSec / 1024).toStringAsFixed(0)} KB/s';
+    }
+    return '${bytesPerSec.toStringAsFixed(0)} B/s';
+  }
+
+  static String _formatTransferEta(PeerClipboardEntry entry) {
+    final speed = entry.transferSpeedBytesPerSec;
+    final total = entry.transferTotalBytes;
+    final done = entry.transferredBytes;
+    if (speed < 1024 || total <= done || total <= 0) return '';
+    final remSec = ((total - done) / speed).ceil().clamp(1, 359999);
+    if (remSec < 60) return '预计剩余 ~${remSec}s';
+    final m = remSec ~/ 60;
+    final s = remSec % 60;
+    return '预计剩余 ~${m}m${s}s';
+  }
+
+  static String _resolveClipboardPhaseTitle(PeerClipboardEntry entry) {
+    if (entry.transferPhaseLabel.trim().isNotEmpty) {
+      return entry.transferPhaseLabel.trim();
+    }
+    return switch (entry.transferState) {
+      'scanning' => '正在扫描目录结构...',
+      'packing' => '正在高速打包文件夹...',
+      'extracting' => '正在高速解压文件夹...',
+      'transferring' =>
+        entry.isFromRemote ? '正在接收剪贴板数据...' : '正在发送剪贴板数据...',
+      _ => '正在处理...',
+    };
   }
 
   IconData _fileExtensionIcon(String fileName, {bool isDirectory = false}) {
@@ -8526,6 +8576,37 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
       _showHud('当前暂无在线互联设备', isError: true);
       return;
     }
+    final isLargeStreamingPayload =
+        (entry.isFileOrFolder &&
+            (entry.hasDirectory &&
+                    (entry.byteSize > 1536 * 1024 ||
+                        entry.totalFileCount > 40 ||
+                        entry.fileItems.any(
+                          (f) => f.isDirectory && f.fileCount >= 300,
+                        )) ||
+                entry.byteSize > 3 * 1024 * 1024)) ||
+        (entry.isImage && entry.byteSize > 2560 * 1024) ||
+        (!entry.isFileOrFolder && !entry.isImage && entry.byteSize > 512 * 1024);
+
+    if (isLargeStreamingPayload) {
+      _showHud('已开始后台高速打包并推送，可在卡片查看实时进度');
+      unawaited(
+        _mesh
+            .pushClipboardEntryToPeers(
+              entry,
+              targetPeers: targets,
+              respectWhitelist: targets == null,
+            )
+            .then((count) {
+              if (!mounted) return;
+              if (count > 0) {
+                _showHud('已完成推送至 $count 台设备');
+              }
+            }),
+      );
+      return;
+    }
+
     final count = await _mesh.pushClipboardEntryToPeers(
       entry,
       targetPeers: targets,
@@ -8593,8 +8674,25 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
   }
 
   Future<void> _showImageLightboxDialog(PeerClipboardEntry entry) async {
-    final bytes = entry.resolvePreviewImageBytesSync();
-    if (bytes == null || bytes.isEmpty) return;
+    Uint8List? bytes = entry.imageBytes;
+    if ((bytes == null || bytes.isEmpty) && !kIsWeb) {
+      final candidatePath =
+          entry.isImage
+              ? (entry.imageFilePath ?? '')
+              : (entry.fileItems.isNotEmpty
+                  ? (entry.fileItems.first.localPath ?? '')
+                  : '');
+      if (candidatePath.isNotEmpty) {
+        try {
+          final f = File(candidatePath);
+          if (await f.exists()) {
+            bytes = await f.readAsBytes();
+          }
+        } catch (_) {}
+      }
+    }
+    if (!mounted || bytes == null || bytes.isEmpty) return;
+    final resolvedBytes = bytes;
     await showDialog<void>(
       context: context,
       builder: (ctx) {
@@ -8612,7 +8710,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                   child: InteractiveViewer(
                     minScale: 0.5,
                     maxScale: 5.0,
-                    child: Image.memory(bytes, fit: BoxFit.contain),
+                    child: Image.memory(resolvedBytes, fit: BoxFit.contain),
                   ),
                 ),
               ),
@@ -8693,6 +8791,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
         final linkCount = all.where((e) => e.isLink).length;
         final imageCount = all.where((e) => e.isImage).length;
         final remoteCount = all.where((e) => e.isFromRemote).length;
+        final activeTransfers = all.where((e) => e.isTransferring).toList();
         final autoFileCapMb = _mesh.clipboardAutoSyncMaxFileMb;
         final autoFileCapLabel =
             autoFileCapMb <= 0 ? '自动传文件: 不限' : '自动传文件 ≤ ${autoFileCapMb}MB';
@@ -8935,10 +9034,10 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                         itemBuilder:
                             (_) => [
                               for (final cap in const [
-                                (mb: 20, label: '自动实时同步文件 ≤ 20 MB'),
-                                (mb: 100, label: '自动实时同步文件 ≤ 100 MB (推荐)'),
+                                (mb: 0, label: '自动实时同步文件：不限大小 (默认推荐)'),
+                                (mb: 100, label: '自动实时同步文件 ≤ 100 MB'),
                                 (mb: 500, label: '自动实时同步文件 ≤ 500 MB'),
-                                (mb: 0, label: '自动实时同步文件：不限大小'),
+                                (mb: 20, label: '自动实时同步文件 ≤ 20 MB'),
                               ])
                                 PopupMenuItem<int>(
                                   value: cap.mb,
@@ -9407,6 +9506,142 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                 ),
               ),
 
+            // Active Clipboard Transfer Summary Banner (Real-Time Progress & Instant Cancel)
+            if (activeTransfers.isNotEmpty)
+              Builder(
+                builder: (_) {
+                  final primary = activeTransfers.first;
+                  final phaseTitle = _resolveClipboardPhaseTitle(primary);
+                  final pctLabel =
+                      primary.transferState == 'scanning'
+                          ? '扫描中'
+                          : '${(primary.transferProgress.clamp(0.0, 1.0) * 100).toStringAsFixed(0)}%';
+                  final speedLabel = _formatTransferSpeed(
+                    primary.transferSpeedBytesPerSec,
+                  );
+                  final etaLabel = _formatTransferEta(primary);
+                  final itemTitle =
+                      primary.fileItems.isNotEmpty
+                          ? primary.fileItems.first.name
+                          : (primary.text.length > 48
+                              ? '${primary.text.substring(0, 48)}…'
+                              : primary.text);
+                  return Container(
+                    key: const ValueKey('clip_active_transfer_banner'),
+                    padding: const EdgeInsets.fromLTRB(14, 8, 12, 9),
+                    decoration: BoxDecoration(
+                      color: VideoPlatformTheme.accent.withValues(alpha: 0.11),
+                      border: Border(
+                        bottom: BorderSide(
+                          color: VideoPlatformTheme.accent.withValues(
+                            alpha: 0.42,
+                          ),
+                        ),
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              primary.transferState == 'packing' ||
+                                      primary.transferState == 'extracting'
+                                  ? Icons.archive_outlined
+                                  : Icons.sync_rounded,
+                              size: 16,
+                              color: VideoPlatformTheme.accent,
+                            ),
+                            const SizedBox(width: 7),
+                            Expanded(
+                              child: Text(
+                                activeTransfers.length > 1
+                                    ? '[$itemTitle 等 ${activeTransfers.length} 项] $phaseTitle'
+                                    : '[$itemTitle] $phaseTitle',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: VideoPlatformTheme.textPrimary,
+                                ),
+                              ),
+                            ),
+                            if (speedLabel.isNotEmpty) ...[
+                              const SizedBox(width: 8),
+                              Text(
+                                speedLabel,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: VideoPlatformTheme.accent,
+                                ),
+                              ),
+                            ],
+                            if (etaLabel.isNotEmpty) ...[
+                              const SizedBox(width: 8),
+                              Text(
+                                etaLabel,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: VideoPlatformTheme.textSecondary,
+                                ),
+                              ),
+                            ],
+                            const SizedBox(width: 8),
+                            Text(
+                              pctLabel,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w800,
+                                color: VideoPlatformTheme.accent,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            TextButton.icon(
+                              key: ValueKey('clip_banner_cancel_${primary.id}'),
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
+                                ),
+                                foregroundColor: VideoPlatformTheme.danger,
+                              ),
+                              onPressed:
+                                  () => _mesh.cancelClipboardEntryTransfer(
+                                    primary.id,
+                                  ),
+                              icon: const Icon(Icons.cancel_outlined, size: 14),
+                              label: const Text(
+                                '取消',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 5),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: LinearProgressIndicator(
+                            minHeight: 5,
+                            value:
+                                primary.transferState == 'scanning'
+                                    ? null
+                                    : primary.transferProgress.clamp(0.01, 0.99),
+                            color: VideoPlatformTheme.accent,
+                            backgroundColor: VideoPlatformTheme.bgInput,
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+
             // Main Clipboard History Cards Stream
             Expanded(
               child:
@@ -9539,6 +9774,219 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
     );
   }
 
+  Widget _buildCardTransferStatusPanel(
+    PeerClipboardEntry entry, {
+    required List<PeerDeviceNode> onlinePeers,
+  }) {
+    if (entry.isTransferring) {
+      final phaseTitle = _resolveClipboardPhaseTitle(entry);
+      final isIndeterminate = entry.transferState == 'scanning';
+      final pctText =
+          isIndeterminate
+              ? '扫描中'
+              : '${(entry.transferProgress.clamp(0.0, 1.0) * 100).toStringAsFixed(0)}%';
+      final speedText = _formatTransferSpeed(entry.transferSpeedBytesPerSec);
+      final etaText = _formatTransferEta(entry);
+      final totalBytes =
+          entry.transferTotalBytes > 0
+              ? entry.transferTotalBytes
+              : entry.byteSize;
+      final bytesMetric =
+          totalBytes > 0
+              ? (entry.transferredBytes > 0
+                  ? '${_PeerMeshScreenState._formatBytes(entry.transferredBytes)} / ${_PeerMeshScreenState._formatBytes(totalBytes)}'
+                  : '总大小 ${_PeerMeshScreenState._formatBytes(totalBytes)}')
+              : '';
+      final totalFiles =
+          entry.totalFilesToProcess > 0
+              ? entry.totalFilesToProcess
+              : entry.totalFileCount;
+      final filesMetric =
+          (totalFiles > 1 || entry.hasDirectory)
+              ? (entry.processedFiles > 0
+                  ? '文件 ${entry.processedFiles} / $totalFiles'
+                  : '共 $totalFiles 个文件')
+              : '';
+      final metaParts = <String>[
+        if (bytesMetric.isNotEmpty) bytesMetric,
+        if (filesMetric.isNotEmpty) filesMetric,
+        if (speedText.isNotEmpty) speedText,
+        if (etaText.isNotEmpty) etaText,
+      ];
+
+      final IconData phaseIcon = switch (entry.transferState) {
+        'scanning' => Icons.manage_search_rounded,
+        'packing' => Icons.folder_zip_rounded,
+        'extracting' => Icons.unarchive_rounded,
+        _ =>
+          entry.isFromRemote
+              ? Icons.downloading_rounded
+              : Icons.upload_rounded,
+      };
+
+      return Container(
+        key: ValueKey('peer_clip_transfer_panel_${entry.id}'),
+        margin: const EdgeInsets.only(top: 8),
+        padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
+        decoration: BoxDecoration(
+          color: VideoPlatformTheme.accent.withValues(alpha: 0.09),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: VideoPlatformTheme.accent.withValues(alpha: 0.35),
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(phaseIcon, size: 15, color: VideoPlatformTheme.accent),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    phaseTitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.8,
+                      fontWeight: FontWeight.w700,
+                      color: VideoPlatformTheme.textPrimary,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  pctText,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: VideoPlatformTheme.accent,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                TextButton.icon(
+                  key: ValueKey('peer_clip_cancel_${entry.id}'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    foregroundColor: VideoPlatformTheme.danger,
+                  ),
+                  onPressed:
+                      () => _mesh.cancelClipboardEntryTransfer(entry.id),
+                  icon: const Icon(Icons.close_rounded, size: 13.5),
+                  label: const Text(
+                    '取消',
+                    style: TextStyle(
+                      fontSize: 11.3,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                key: ValueKey('peer_clip_progress_${entry.id}'),
+                minHeight: 6,
+                value:
+                    isIndeterminate
+                        ? null
+                        : entry.transferProgress.clamp(0.01, 0.99),
+                color: VideoPlatformTheme.accent,
+                backgroundColor: VideoPlatformTheme.bgCard,
+              ),
+            ),
+            if (metaParts.isNotEmpty) ...[
+              const SizedBox(height: 5),
+              Text(
+                metaParts.join(' · '),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: VideoPlatformTheme.textSecondary,
+                ),
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+
+    if (entry.transferState == 'failed' || entry.transferState == 'cancelled') {
+      final isCancelled = entry.transferState == 'cancelled';
+      final statusColor =
+          isCancelled ? const Color(0xFFF59E0B) : VideoPlatformTheme.danger;
+      final statusMsg =
+          (entry.transferError ?? '').trim().isNotEmpty
+              ? entry.transferError!.trim()
+              : (isCancelled ? '已取消传输' : '传输失败');
+      return Container(
+        key: ValueKey('peer_clip_transfer_panel_${entry.id}'),
+        margin: const EdgeInsets.only(top: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: statusColor.withValues(alpha: 0.11),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: statusColor.withValues(alpha: 0.38)),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              isCancelled
+                  ? Icons.info_outline_rounded
+                  : Icons.error_outline_rounded,
+              size: 14.5,
+              color: statusColor,
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                statusMsg,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.3,
+                  fontWeight: FontWeight.w600,
+                  color: statusColor,
+                ),
+              ),
+            ),
+            if (!entry.isFromRemote && onlinePeers.isNotEmpty)
+              TextButton.icon(
+                key: ValueKey('peer_clip_retry_${entry.id}'),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () => _handlePushEntry(entry),
+                icon: const Icon(Icons.refresh_rounded, size: 13.5),
+                label: const Text(
+                  '重试推送',
+                  style: TextStyle(fontSize: 11.3, fontWeight: FontWeight.w700),
+                ),
+              ),
+          ],
+        ),
+      );
+    }
+
+    return const SizedBox.shrink();
+  }
+
   Widget _buildClipboardHistoryCard(
     PeerClipboardEntry entry, {
     required List<PeerDeviceNode> onlinePeers,
@@ -9563,15 +10011,52 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
       'url' => Icons.link_rounded,
       _ => Icons.notes_rounded,
     };
-    final imgBytes =
-        (entry.isImage || entry.isFile)
-            ? entry.resolvePreviewImageBytesSync()
+
+    // Zero synchronous disk I/O inside build(): use in-memory bytes or async Image.file decoding!
+    final Uint8List? inMemImgBytes = entry.imageBytes;
+    final List<String> localPaths =
+        entry.isFileOrFolder
+            ? <String>[
+              for (final f in entry.fileItems)
+                if ((f.localPath ?? '').trim().isNotEmpty) f.localPath!.trim(),
+            ]
+            : ((entry.imageFilePath ?? '').trim().isNotEmpty
+                ? <String>[entry.imageFilePath!.trim()]
+                : const <String>[]);
+    final String? singleFilePreviewImgPath =
+        (!kIsWeb &&
+                entry.isFile &&
+                entry.fileItems.length == 1 &&
+                !entry.fileItems.first.isDirectory &&
+                localPaths.isNotEmpty &&
+                _isPreviewableImageFilePath(localPaths.first))
+            ? localPaths.first
             : null;
-    final localPaths = entry.existingLocalPathsSync();
-    final canDragOutToOs =
+    final String? diskImagePath =
+        (!kIsWeb && entry.isImage && localPaths.isNotEmpty)
+            ? localPaths.first
+            : singleFilePreviewImgPath;
+    final bool firstItemIsDirectory =
+        entry.isFolder ||
+        (entry.fileItems.isNotEmpty && entry.fileItems.first.isDirectory);
+    final bool canDragOutToOs =
         !kIsWeb &&
+        !entry.isTransferring &&
         ((entry.isFileOrFolder && localPaths.isNotEmpty) ||
-            (entry.isImage && (imgBytes != null || localPaths.isNotEmpty)));
+            (entry.isImage &&
+                ((inMemImgBytes != null && inMemImgBytes.isNotEmpty) ||
+                    localPaths.isNotEmpty)));
+    final bool exceedsUserAutoCap =
+        !entry.isFromRemote &&
+        entry.isFileOrFolder &&
+        !entry.isTransferring &&
+        entry.syncedToPeerNames.isEmpty &&
+        _mesh.clipboardAutoSyncMaxFileMb > 0 &&
+        entry.byteSize > _mesh.clipboardAutoSyncMaxFileMb * 1024 * 1024;
+    final String cappedPreviewText =
+        entry.text.length > 800
+            ? '${entry.text.substring(0, 800)}…'
+            : entry.text;
 
     return Container(
       key: ValueKey('peer_clip_card_${entry.id}'),
@@ -9581,10 +10066,12 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
         borderRadius: BorderRadius.circular(13),
         border: Border.all(
           color:
-              entry.isPinned
-                  ? VideoPlatformTheme.accent.withValues(alpha: 0.65)
-                  : VideoPlatformTheme.borderSubtle,
-          width: entry.isPinned ? 1.3 : 1.0,
+              entry.isTransferring
+                  ? VideoPlatformTheme.accent.withValues(alpha: 0.72)
+                  : (entry.isPinned
+                      ? VideoPlatformTheme.accent.withValues(alpha: 0.65)
+                      : VideoPlatformTheme.borderSubtle),
+          width: (entry.isPinned || entry.isTransferring) ? 1.3 : 1.0,
         ),
       ),
       child: Column(
@@ -9706,6 +10193,25 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                     ),
                   ),
                 ),
+              if (exceedsUserAutoCap)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF59E0B).withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(7),
+                  ),
+                  child: const Text(
+                    '超出自动同步上限 · 可点击推送',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFFF59E0B),
+                    ),
+                  ),
+                ),
               Text(
                 [
                   if (entry.isImage && entry.resolutionLabel.isNotEmpty)
@@ -9818,19 +10324,23 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                           ],
                         ),
                       ),
-                      if (imgBytes != null && imgBytes.isNotEmpty) ...[
+                      if (singleFilePreviewImgPath != null &&
+                          !entry.isTransferring) ...[
                         const SizedBox(width: 10),
                         TvInkWell(
                           borderRadius: BorderRadius.circular(7),
                           onTap: () => _showImageLightboxDialog(entry),
                           child: ClipRRect(
                             borderRadius: BorderRadius.circular(7),
-                            child: Image.memory(
-                              imgBytes,
+                            child: Image.file(
+                              File(singleFilePreviewImgPath),
                               width: 72,
                               height: 54,
+                              cacheWidth: 180,
                               fit: BoxFit.cover,
                               gaplessPlayback: true,
+                              errorBuilder: (_, __, ___) =>
+                                  const SizedBox.shrink(),
                             ),
                           ),
                         ),
@@ -9851,111 +10361,119 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                       ),
                     ),
                   ],
-                  if (entry.isTransferring) ...[
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(4),
-                            child: LinearProgressIndicator(
-                              minHeight: 5,
-                              value: entry.transferProgress.clamp(0.02, 0.99),
-                              color: VideoPlatformTheme.accent,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          '传输解压中 ${(entry.transferProgress * 100).toStringAsFixed(0)}%',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: VideoPlatformTheme.accent,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ] else if (entry.transferState == 'failed' &&
-                      (entry.transferError ?? '').isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      entry.transferError!,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: VideoPlatformTheme.danger,
-                      ),
-                    ),
-                  ],
+                  _buildCardTransferStatusPanel(
+                    entry,
+                    onlinePeers: onlinePeers,
+                  ),
                 ],
               ),
             )
           else if (entry.isImage)
-            TvInkWell(
-              borderRadius: BorderRadius.circular(9),
-              onTap: () => _showImageLightboxDialog(entry),
-              child: Container(
-                height: 132,
-                width: double.infinity,
-                decoration: BoxDecoration(
-                  color: VideoPlatformTheme.bgInput,
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TvInkWell(
                   borderRadius: BorderRadius.circular(9),
-                  border: Border.all(color: VideoPlatformTheme.borderSubtle),
-                ),
-                clipBehavior: Clip.antiAlias,
-                alignment: Alignment.center,
-                child:
-                    (imgBytes != null && imgBytes.isNotEmpty)
-                        ? Image.memory(
-                          imgBytes,
-                          fit: BoxFit.contain,
-                          gaplessPlayback: true,
-                        )
-                        : Text(
-                          '图片缓存已清理',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: VideoPlatformTheme.textMuted,
-                          ),
-                        ),
-              ),
-            )
-          else
-            TvInkWell(
-              borderRadius: BorderRadius.circular(8),
-              onTap: () => _showCreateOrEditTextDialog(existing: entry),
-              child: Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 8,
-                ),
-                decoration: BoxDecoration(
-                  color: VideoPlatformTheme.bgInput,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Text(
-                  entry.text,
-                  maxLines: 4,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    height: 1.42,
-                    fontFamily:
-                        (entry.isLink || entry.text.contains('\n'))
-                            ? VideoPlatformTheme.monospaceFontFamily
-                            : null,
-                    fontFamilyFallback:
-                        (entry.isLink || entry.text.contains('\n'))
-                            ? VideoPlatformTheme.monospaceFontFallback
-                            : null,
-                    color:
-                        entry.isLink
-                            ? const Color(0xFF38BDF8)
-                            : VideoPlatformTheme.textPrimary,
+                  onTap:
+                      entry.isTransferring
+                          ? null
+                          : () => _showImageLightboxDialog(entry),
+                  child: Container(
+                    height: 132,
+                    width: double.infinity,
+                    decoration: BoxDecoration(
+                      color: VideoPlatformTheme.bgInput,
+                      borderRadius: BorderRadius.circular(9),
+                      border: Border.all(
+                        color: VideoPlatformTheme.borderSubtle,
+                      ),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    alignment: Alignment.center,
+                    child:
+                        (inMemImgBytes != null && inMemImgBytes.isNotEmpty)
+                            ? Image.memory(
+                              inMemImgBytes,
+                              cacheWidth: 520,
+                              fit: BoxFit.contain,
+                              gaplessPlayback: true,
+                            )
+                            : (diskImagePath != null
+                                ? Image.file(
+                                  File(diskImagePath),
+                                  cacheWidth: 520,
+                                  fit: BoxFit.contain,
+                                  gaplessPlayback: true,
+                                  errorBuilder:
+                                      (_, __, ___) => Text(
+                                        entry.isTransferring
+                                            ? '正在接收高清图片...'
+                                            : '图片缓存已清理',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: VideoPlatformTheme.textMuted,
+                                        ),
+                                      ),
+                                )
+                                : Text(
+                                  entry.isTransferring
+                                      ? '正在接收高清图片...'
+                                      : '图片缓存已清理',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: VideoPlatformTheme.textMuted,
+                                  ),
+                                )),
                   ),
                 ),
-              ),
+                _buildCardTransferStatusPanel(entry, onlinePeers: onlinePeers),
+              ],
+            )
+          else
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TvInkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap:
+                      entry.isTransferring
+                          ? null
+                          : () => _showCreateOrEditTextDialog(existing: entry),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: VideoPlatformTheme.bgInput,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      cappedPreviewText,
+                      maxLines: 4,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        height: 1.42,
+                        fontFamily:
+                            (entry.isLink || cappedPreviewText.contains('\n'))
+                                ? VideoPlatformTheme.monospaceFontFamily
+                                : null,
+                        fontFamilyFallback:
+                            (entry.isLink || cappedPreviewText.contains('\n'))
+                                ? VideoPlatformTheme.monospaceFontFallback
+                                : null,
+                        color:
+                            entry.isLink
+                                ? const Color(0xFF38BDF8)
+                                : VideoPlatformTheme.textPrimary,
+                      ),
+                    ),
+                  ),
+                ),
+                _buildCardTransferStatusPanel(entry, onlinePeers: onlinePeers),
+              ],
             ),
 
           const SizedBox(height: 8),
@@ -10115,7 +10633,10 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                   ),
                 ),
 
-              if (entry.isFileOrFolder && localPaths.isNotEmpty && !kIsWeb) ...[
+              if (entry.isFileOrFolder &&
+                  localPaths.isNotEmpty &&
+                  !entry.isTransferring &&
+                  !kIsWeb) ...[
                 OutlinedButton.icon(
                   key: ValueKey('peer_clip_open_${entry.id}'),
                   style: OutlinedButton.styleFrom(
@@ -10134,14 +10655,12 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                     }
                   },
                   icon: Icon(
-                    Directory(localPaths.first).existsSync()
+                    firstItemIsDirectory
                         ? Icons.folder_open_rounded
                         : Icons.open_in_new_rounded,
                     size: 14,
                   ),
-                  label: Text(
-                    Directory(localPaths.first).existsSync() ? '打开文件夹' : '打开',
-                  ),
+                  label: Text(firstItemIsDirectory ? '打开文件夹' : '打开'),
                 ),
                 OutlinedButton.icon(
                   key: ValueKey('peer_clip_reveal_${entry.id}'),
@@ -10281,8 +10800,14 @@ class _PeerClipboardTextEditorDialog extends StatefulWidget {
 
 class _PeerClipboardTextEditorDialogState
     extends State<_PeerClipboardTextEditorDialog> {
+  static const int _kMaxEditableChars = 120000;
+  late final bool _isOversizedReadOnly =
+      widget.isEditingExisting && widget.initialText.length > _kMaxEditableChars;
   late final TextEditingController _ctrl = TextEditingController(
-    text: widget.initialText,
+    text:
+        _isOversizedReadOnly
+            ? widget.initialText.substring(0, _kMaxEditableChars)
+            : widget.initialText,
   );
   late bool _pushImmediately = widget.initialPushImmediately;
 
@@ -10310,10 +10835,22 @@ class _PeerClipboardTextEditorDialogState
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (_isOversizedReadOnly)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  '文本内容较大 (${widget.initialText.length} 字)，为保持界面流畅仅预览前 $_kMaxEditableChars 字；点击卡片「复制」可复制完整内容。',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: VideoPlatformTheme.accent,
+                  ),
+                ),
+              ),
             TextField(
               key: const ValueKey('clip_editor_textfield'),
               controller: _ctrl,
-              autofocus: true,
+              readOnly: _isOversizedReadOnly,
+              autofocus: !_isOversizedReadOnly,
               minLines: 5,
               maxLines: 12,
               style: TextStyle(

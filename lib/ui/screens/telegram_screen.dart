@@ -362,6 +362,11 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _savedLocalPathsByKey.clear();
     _blockedBotPeerKeys.clear();
     _deletedDialogTopMsgIds.clear();
+    _cachedPinnedMessagesByPeerKey.clear();
+    _cachedPinnedTotalCountByPeerKey.clear();
+    _serverPinsLoadedPeers.clear();
+    _localFallbackPinnedMsgIdsByPeerKey.clear();
+    _localDialogPinOverrides.clear();
     _syncedArchivedMuteAccounts.clear();
     _TelegramAttachmentImage._bytesCache.clear();
     _TelegramAttachmentImage._intrinsicSizeCache.clear();
@@ -511,8 +516,18 @@ class _TelegramScreenState extends State<TelegramScreen> {
   // Official Telegram Bot State (Blocked Bots, Locally Deleted Empty Dialogs, Persistent Reply Keyboard)
   static const String _prefTgBlockedPeersKey = 'm3u8_tg_blocked_peers_v1';
   static const String _prefTgDeletedDialogsKey = 'm3u8_tg_deleted_dialogs_v1';
+  static const String _prefTgLocalPinnedMessagesKey =
+      'm3u8_tg_local_pinned_msgs_v1';
+  static const String _prefTgLocalPinnedChatsKey =
+      'm3u8_tg_local_pinned_chats_v1';
   static final Set<String> _blockedBotPeerKeys = {};
   static final Map<String, int> _deletedDialogTopMsgIds = {};
+  static final Map<String, List<TelegramMessage>>
+      _cachedPinnedMessagesByPeerKey = {};
+  static final Map<String, int> _cachedPinnedTotalCountByPeerKey = {};
+  static final Set<String> _serverPinsLoadedPeers = {};
+  static final Map<String, Set<int>> _localFallbackPinnedMsgIdsByPeerKey = {};
+  static final Map<String, bool> _localDialogPinOverrides = {};
   bool _showBotReplyKeyboardDock = true;
 
   final Set<int> _selectedMessageIds = {};
@@ -571,7 +586,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
   String _uploadStatusText = '';
   bool _isDraggingFilesOverChat = false;
   String _activeSelectedBubbleText = '';
-  final Map<String, TelegramMessage> _pinnedMessagesByPeerKey = {};
+  final Map<String, int> _activePinnedIndexByPeerKey = {};
+  final Map<String, int> _hiddenPinnedTopIdByPeerKey = {};
+  final Set<String> _loadingPinnedPeers = {};
   final Map<String, int> _unreadDividerFirstMsgIdByPeerKey = {};
   final Map<String, int> _unreadDividerCountByPeerKey = {};
   final Map<String, int> _pendingOpenUnreadCountByPeerKey = {};
@@ -1366,7 +1383,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       return;
     }
 
-    if (event.foldersChanged || event.refresh) {
+    if (event.foldersChanged || event.dialogsPinChanged || event.refresh) {
       unawaited(
         widget.appState.api
             .fetchTelegramFolders(_activeAccountId)
@@ -1378,7 +1395,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
           }
         }).catchError((_) {}),
       );
-      if (event.refresh) {
+      if (event.dialogsPinChanged) {
+        unawaited(_loadFoldersAndChats(loadMore: false, silent: true));
+      } else if (event.refresh) {
         unawaited(_pollLiveUpdates(forceChatListSync: true));
       }
     }
@@ -1648,6 +1667,19 @@ class _TelegramScreenState extends State<TelegramScreen> {
         final beforeLen = _messages.length;
         _messages = _messages.where((m) => !delSet.contains(m.id)).toList();
         if (_messages.length != beforeLen) changed = true;
+        if (_removePinnedMessageIdsFromCache(activeChat.peer, delSet)) {
+          changed = true;
+        }
+      }
+      if (event.pinnedIds.isNotEmpty || event.pinnedState != null) {
+        if (_applyRealtimePinUpdate(
+          activeChat,
+          pinnedIds: event.pinnedIds,
+          pinnedState: event.pinnedState,
+          embeddedMessage: msg,
+        )) {
+          changed = true;
+        }
       }
       if (msg != null && msg.id > 0 && !_replacedOldMessageIds.contains(msg.id)) {
         final nextMessages = List<TelegramMessage>.from(_messages);
@@ -1742,6 +1774,25 @@ class _TelegramScreenState extends State<TelegramScreen> {
           );
           _scrollToBottom(animated: true);
         }
+      }
+    } else if (event.peer.isNotEmpty) {
+      if (event.deletedIds.isNotEmpty) {
+        _removePinnedMessageIdsFromCache(
+          event.peer,
+          event.deletedIds.toSet(),
+        );
+      }
+      if (event.pinnedIds.isNotEmpty || event.pinnedState != null) {
+        final bgChat = _chats.firstWhere(
+          (c) => c.peer == event.peer,
+          orElse: () => TelegramChat(peer: event.peer, title: event.chatTitle),
+        );
+        _applyRealtimePinUpdate(
+          bgChat,
+          pinnedIds: event.pinnedIds,
+          pinnedState: event.pinnedState,
+          embeddedMessage: msg,
+        );
       }
     }
   }
@@ -1888,6 +1939,46 @@ class _TelegramScreenState extends State<TelegramScreen> {
           decodedDeleted.forEach((k, v) {
             final topId = int.tryParse(v.toString()) ?? 0;
             _deletedDialogTopMsgIds[k.toString()] = topId;
+          });
+        }
+      }
+      final rawLocalPins = prefs.getString(_prefTgLocalPinnedMessagesKey);
+      if (rawLocalPins != null && rawLocalPins.isNotEmpty) {
+        final decodedPins = jsonDecode(rawLocalPins);
+        if (decodedPins is Map) {
+          decodedPins.forEach((k, v) {
+            final key = k.toString();
+            if (_serverPinsLoadedPeers.contains(key) || v is! List) return;
+            final list = <TelegramMessage>[];
+            final idSet = <int>{};
+            for (final item in v) {
+              if (item is Map) {
+                final parsed = TelegramMessage.fromJson(
+                  Map<String, dynamic>.from(item),
+                ).copyWith(pinned: true);
+                if (parsed.id > 0) {
+                  list.add(parsed);
+                  idSet.add(parsed.id);
+                }
+              }
+            }
+            if (list.isNotEmpty) {
+              list.sort((a, b) => a.id.compareTo(b.id));
+              _cachedPinnedMessagesByPeerKey[key] = list;
+              _localFallbackPinnedMsgIdsByPeerKey[key] = idSet;
+            }
+          });
+        }
+      }
+      final rawLocalChatPins = prefs.getString(_prefTgLocalPinnedChatsKey);
+      if (rawLocalChatPins != null && rawLocalChatPins.isNotEmpty) {
+        final decodedChatPins = jsonDecode(rawLocalChatPins);
+        if (decodedChatPins is Map) {
+          _localDialogPinOverrides.clear();
+          decodedChatPins.forEach((k, v) {
+            if (v is bool) {
+              _localDialogPinOverrides[k.toString()] = v;
+            }
           });
         }
       }
@@ -5361,13 +5452,17 @@ class _TelegramScreenState extends State<TelegramScreen> {
         if (loadMore) {
           final existingPeers = _chats.map((c) => c.peer).toSet();
           final incoming = _applyReadStateToChats(
-            res.chats.where((c) => !existingPeers.contains(c.peer)).toList(),
+            _applyLocalDialogPinOverrides(
+              reqAccountId,
+              reqFolderKey,
+              res.chats.where((c) => !existingPeers.contains(c.peer)).toList(),
+            ),
             activeSelectedPeer: _selectedChat?.peer,
           );
-          _chats = [
-            ..._chats,
-            ...incoming,
-          ];
+          _chats = _sortChatsPreservingPinnedOrder(
+            [..._chats, ...incoming],
+            previousChats: _chats,
+          );
         } else {
           final currentSelBelongsToList = _selectedChat != null &&
               res.chats.any((c) => c.peer == _selectedChat!.peer);
@@ -5417,7 +5512,11 @@ class _TelegramScreenState extends State<TelegramScreen> {
             }
           }
           final processed = _applyReadStateToChats(
-            mergedRaw,
+            _applyLocalDialogPinOverrides(
+              reqAccountId,
+              reqFolderKey,
+              mergedRaw,
+            ),
             activeSelectedPeer: initialTargetPeer,
           );
           _chats = _sortChatsPreservingPinnedOrder(
@@ -5426,6 +5525,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
           );
           if (shouldAutoSelectFirst && _chats.isNotEmpty) {
             _selectedChat = _chats.first;
+            unawaited(_refreshChatPinnedMessages(_selectedChat!));
             if (_selectedChat!.peer.startsWith('user:') &&
                 !_selectedChat!.self) {
               unawaited(_ensureUserPeerBotProfileResolved(_selectedChat!));
@@ -5573,6 +5673,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       });
       _cachedSelectedChatByAccount[_activeAccountId] = cleanChat;
       _syncReadingContext();
+      unawaited(_refreshChatPinnedMessages(cleanChat));
 
       final savedScroll = cached.scrollOffset;
       if (!hadUnread && savedScroll != null) {
@@ -5678,6 +5779,11 @@ class _TelegramScreenState extends State<TelegramScreen> {
         }
       }
       _recordDiscoveredGroupMembers(chat, normalizedIncoming);
+      _syncPinnedMessagesFromHistorySlice(
+        chat,
+        normalizedIncoming,
+        accountId: reqAccountId,
+      );
       setState(() {
         if (loadOlder) {
           final prevOffset = _nextMessageOffset;
@@ -7678,12 +7784,11 @@ class _TelegramScreenState extends State<TelegramScreen> {
       _showDownloadHud('正在定位原消息 #$targetMessageId...', state: 'loading');
       final reqAccountId = _activeAccountId;
       try {
-        var res = await widget.appState.api.fetchTelegramMessages(
+        var res = await widget.appState.api.fetchTelegramMessageContext(
           accountId: reqAccountId,
           peer: chat.peer,
-          offsetId: targetMessageId + 20,
+          aroundId: targetMessageId,
           limit: 50,
-          markRead: false,
         );
         if (!res.messages.any((m) => m.id == targetMessageId)) {
           final fallbackRes = await widget.appState.api.fetchTelegramMessages(
@@ -7701,16 +7806,25 @@ class _TelegramScreenState extends State<TelegramScreen> {
           _clearDownloadHud();
           return;
         }
-        if (res.messages.isNotEmpty) {
+        final cachedPinnedMatch = _pinnedMessagesForChat(chat)
+            .where((m) => m.id == targetMessageId)
+            .toList();
+        final combinedIncoming = <TelegramMessage>[
+          ...res.messages,
+          if (!res.messages.any((m) => m.id == targetMessageId) &&
+              cachedPinnedMatch.isNotEmpty)
+            cachedPinnedMatch.first,
+        ];
+        if (combinedIncoming.isNotEmpty) {
           final byId = <int, TelegramMessage>{
             for (final m in _messages) m.id: m,
           };
-          for (final rawM in res.messages) {
+          for (final rawM in combinedIncoming) {
             final norm = _normalizeIncomingMessageSender(
               chat,
               rawM,
               previous: byId[rawM.id],
-              messagePool: res.messages,
+              messagePool: combinedIncoming,
             );
             byId[norm.id] = norm;
             _replyMessagesByPeerAndId['$reqAccountId|${chat.peer}|${norm.id}'] =
@@ -10971,6 +11085,1367 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
   }
 
+  String _pinPeerKey(String peer, {String? accountId}) {
+    final acc = accountId ?? _activeAccountId;
+    final norm = TelegramChat.normalizePeerIdentifier(peer);
+    return '$acc|${norm.isNotEmpty ? norm : peer.trim()}';
+  }
+
+  List<TelegramChat> _applyLocalDialogPinOverrides(
+    String accountId,
+    String folderKey,
+    List<TelegramChat> chats,
+  ) {
+    if (_localDialogPinOverrides.isEmpty) return chats;
+    return chats.map((c) {
+      final norm = TelegramChat.normalizePeerIdentifier(c.peer);
+      final k = '$accountId|$folderKey|${norm.isNotEmpty ? norm : c.peer}';
+      final overrideVal = _localDialogPinOverrides[k];
+      if (overrideVal == null || overrideVal == c.pinned) return c;
+      return c.copyWith(pinned: overrideVal);
+    }).toList();
+  }
+
+  Future<void> _persistLocalDialogPinOverrides() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _prefTgLocalPinnedChatsKey,
+        jsonEncode(_localDialogPinOverrides),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _persistLocalPinnedMessages() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final payload = <String, List<Map<String, dynamic>>>{};
+      _localFallbackPinnedMsgIdsByPeerKey.forEach((peerKey, idSet) {
+        if (idSet.isEmpty) return;
+        final cached = _cachedPinnedMessagesByPeerKey[peerKey] ?? const [];
+        final subset = cached
+            .where((m) => idSet.contains(m.id))
+            .map((m) => m.toPinCacheJson())
+            .toList();
+        if (subset.isNotEmpty) {
+          payload[peerKey] = subset;
+        }
+      });
+      await prefs.setString(
+        _prefTgLocalPinnedMessagesKey,
+        jsonEncode(payload),
+      );
+    } catch (_) {}
+  }
+
+  List<TelegramMessage> _pinnedMessagesForChat(
+    TelegramChat chat, {
+    String? accountId,
+  }) {
+    final key = _pinPeerKey(chat.peer, accountId: accountId);
+    final direct = _cachedPinnedMessagesByPeerKey[key];
+    if (direct != null && direct.isNotEmpty) return direct;
+    final effKey = _pinPeerKey(chat.effectivePeer, accountId: accountId);
+    if (effKey != key) {
+      final alt = _cachedPinnedMessagesByPeerKey[effKey];
+      if (alt != null && alt.isNotEmpty) return alt;
+    }
+    return const <TelegramMessage>[];
+  }
+
+  int _pinnedTotalCountForChat(TelegramChat chat) {
+    final list = _pinnedMessagesForChat(chat);
+    final key = _pinPeerKey(chat.peer);
+    final serverTotal = _cachedPinnedTotalCountByPeerKey[key] ?? 0;
+    return serverTotal > list.length ? serverTotal : list.length;
+  }
+
+  bool _isMessagePinned(TelegramChat chat, int messageId) {
+    if (messageId <= 0) return false;
+    return _pinnedMessagesForChat(chat).any((m) => m.id == messageId);
+  }
+
+  bool _removePinnedMessageIdsFromCache(String peer, Set<int> deletedIds) {
+    if (deletedIds.isEmpty) return false;
+    final key = _pinPeerKey(peer);
+    final existing = _cachedPinnedMessagesByPeerKey[key];
+    if (existing == null || existing.isEmpty) return false;
+    final remaining =
+        existing.where((m) => !deletedIds.contains(m.id)).toList();
+    if (remaining.length == existing.length) return false;
+    if (remaining.isEmpty) {
+      _cachedPinnedMessagesByPeerKey.remove(key);
+      _cachedPinnedTotalCountByPeerKey.remove(key);
+      _activePinnedIndexByPeerKey.remove(key);
+    } else {
+      _cachedPinnedMessagesByPeerKey[key] = remaining;
+      final prevCount = _cachedPinnedTotalCountByPeerKey[key] ?? existing.length;
+      final removedCount = existing.length - remaining.length;
+      _cachedPinnedTotalCountByPeerKey[key] =
+          (prevCount - removedCount).clamp(remaining.length, 100000);
+      final curIdx = _activePinnedIndexByPeerKey[key] ?? remaining.length - 1;
+      _activePinnedIndexByPeerKey[key] =
+          curIdx.clamp(0, remaining.length - 1);
+    }
+    final localSet = _localFallbackPinnedMsgIdsByPeerKey[key];
+    if (localSet != null) {
+      final before = localSet.length;
+      localSet.removeAll(deletedIds);
+      if (localSet.length != before) {
+        unawaited(_persistLocalPinnedMessages());
+      }
+    }
+    return true;
+  }
+
+  bool _applyRealtimePinUpdate(
+    TelegramChat chat, {
+    required List<int> pinnedIds,
+    required bool? pinnedState,
+    TelegramMessage? embeddedMessage,
+  }) {
+    final key = _pinPeerKey(chat.peer);
+    final current = List<TelegramMessage>.from(
+      _cachedPinnedMessagesByPeerKey[key] ?? const <TelegramMessage>[],
+    );
+    bool changed = false;
+
+    if (pinnedIds.isEmpty && pinnedState == false) {
+      // Unpin all messages event
+      if (current.isNotEmpty) {
+        _cachedPinnedMessagesByPeerKey.remove(key);
+        _cachedPinnedTotalCountByPeerKey.remove(key);
+        _activePinnedIndexByPeerKey.remove(key);
+        changed = true;
+      }
+      if (_selectedChat?.peer == chat.peer &&
+          _messages.any((m) => m.pinned)) {
+        _messages = _messages
+            .map((m) => m.pinned ? m.copyWith(pinned: false) : m)
+            .toList();
+        changed = true;
+      }
+      return changed;
+    }
+
+    final idSet = pinnedIds.toSet();
+    final isPinning = pinnedState ?? true;
+    if (!isPinning) {
+      final before = current.length;
+      current.removeWhere((m) => idSet.contains(m.id));
+      if (current.length != before) {
+        if (current.isEmpty) {
+          _cachedPinnedMessagesByPeerKey.remove(key);
+          _cachedPinnedTotalCountByPeerKey.remove(key);
+          _activePinnedIndexByPeerKey.remove(key);
+        } else {
+          _cachedPinnedMessagesByPeerKey[key] = current;
+          _activePinnedIndexByPeerKey[key] = current.length - 1;
+        }
+        changed = true;
+      }
+      if (_selectedChat?.peer == chat.peer) {
+        _messages = _messages
+            .map((m) => idSet.contains(m.id) ? m.copyWith(pinned: false) : m)
+            .toList();
+        changed = true;
+      }
+    } else {
+      for (final pid in idSet) {
+        TelegramMessage? candidate;
+        if (embeddedMessage != null && embeddedMessage.id == pid) {
+          candidate = embeddedMessage.copyWith(pinned: true);
+        } else {
+          final inLoaded = _messages.where((m) => m.id == pid).toList();
+          if (inLoaded.isNotEmpty) {
+            candidate = inLoaded.first.copyWith(pinned: true);
+          } else {
+            candidate =
+                _replyMessagesByPeerAndId['$_activeAccountId|${chat.peer}|$pid']
+                    ?.copyWith(pinned: true);
+          }
+        }
+        if (candidate != null) {
+          final idx = current.indexWhere((m) => m.id == pid);
+          if (idx >= 0) {
+            current[idx] = candidate;
+          } else {
+            current.add(candidate);
+          }
+          changed = true;
+        }
+      }
+      if (changed) {
+        current.sort((a, b) => a.id.compareTo(b.id));
+        _cachedPinnedMessagesByPeerKey[key] = current;
+        _activePinnedIndexByPeerKey[key] = current.length - 1;
+        _hiddenPinnedTopIdByPeerKey.remove(key);
+      }
+      if (_selectedChat?.peer == chat.peer) {
+        _messages = _messages
+            .map((m) => idSet.contains(m.id) ? m.copyWith(pinned: true) : m)
+            .toList();
+        changed = true;
+      }
+      // Refresh authoritative list from server in case a pinned ID wasn't in local memory
+      unawaited(_refreshChatPinnedMessages(chat, force: true));
+    }
+    return changed;
+  }
+
+  void _syncPinnedMessagesFromHistorySlice(
+    TelegramChat chat,
+    List<TelegramMessage> slice, {
+    String? accountId,
+  }) {
+    if (slice.isEmpty) return;
+    final acc = accountId ?? _activeAccountId;
+    final key = _pinPeerKey(chat.peer, accountId: acc);
+    final byId = <int, TelegramMessage>{
+      for (final m in (_cachedPinnedMessagesByPeerKey[key] ?? const []))
+        m.id: m,
+    };
+    bool modified = false;
+    final sliceIds = <int>{for (final m in slice) m.id};
+
+    for (final m in slice) {
+      if (m.pinned && m.id > 0) {
+        byId[m.id] = m;
+        modified = true;
+      } else if (!m.pinned &&
+          _serverPinsLoadedPeers.contains(key) &&
+          sliceIds.contains(m.id) &&
+          byId.containsKey(m.id) &&
+          !(_localFallbackPinnedMsgIdsByPeerKey[key]?.contains(m.id) ??
+              false)) {
+        // Message in history slice is explicitly unpinned on server
+        byId.remove(m.id);
+        modified = true;
+      }
+    }
+
+    // Legacy backend heuristic: if server hasn't exposed /api/telegram/pinned-messages yet,
+    // infer pinned target from `"📌 置顶了一条消息"` service events carrying replyToId.
+    if (!_serverPinsLoadedPeers.contains(key)) {
+      for (final m in slice) {
+        if ((m.actionType == 'pin_message' ||
+                m.text.contains('置顶了一条消息')) &&
+            m.replyToId > 0 &&
+            !byId.containsKey(m.replyToId)) {
+          final target = slice.where((x) => x.id == m.replyToId).toList();
+          final resolved = target.isNotEmpty
+              ? target.first
+              : _replyMessagesByPeerAndId['$acc|${chat.peer}|${m.replyToId}'];
+          if (resolved != null && resolved.id > 0) {
+            byId[resolved.id] = resolved.copyWith(pinned: true);
+            modified = true;
+          }
+        }
+      }
+    }
+
+    if (modified) {
+      final sorted = byId.values.toList()..sort((a, b) => a.id.compareTo(b.id));
+      if (sorted.isEmpty) {
+        _cachedPinnedMessagesByPeerKey.remove(key);
+        _activePinnedIndexByPeerKey.remove(key);
+      } else {
+        _cachedPinnedMessagesByPeerKey[key] = sorted;
+        _activePinnedIndexByPeerKey.putIfAbsent(
+          key,
+          () => sorted.length - 1,
+        );
+      }
+    }
+  }
+
+  Future<void> _refreshChatPinnedMessages(
+    TelegramChat chat, {
+    bool force = false,
+  }) async {
+    final reqAccountId = _activeAccountId;
+    final reqEpoch = _accountSwitchEpoch;
+    final key = _pinPeerKey(chat.peer, accountId: reqAccountId);
+    if (_loadingPinnedPeers.contains(key)) return;
+    if (!force && _serverPinsLoadedPeers.contains(key)) return;
+
+    _loadingPinnedPeers.add(key);
+    try {
+      final res = await widget.appState.api.fetchTelegramPinnedMessages(
+        accountId: reqAccountId,
+        peer: chat.peer,
+        limit: 50,
+      );
+      if (!mounted ||
+          _accountSwitchEpoch != reqEpoch ||
+          _activeAccountId != reqAccountId) {
+        return;
+      }
+      if (!res.supportedByServer) {
+        return;
+      }
+      _serverPinsLoadedPeers.add(key);
+      final normalized = res.messages
+          .map(
+            (m) => _normalizeIncomingMessageSender(
+              chat,
+              m,
+              messagePool: res.messages,
+            ).copyWith(pinned: true),
+          )
+          .toList()
+        ..sort((a, b) => a.id.compareTo(b.id));
+
+      for (final m in normalized) {
+        _rememberReplyMessage('$reqAccountId|${chat.peer}|${m.id}', m);
+      }
+      final pinnedIdSet = normalized.map((m) => m.id).toSet();
+
+      setState(() {
+        if (normalized.isEmpty) {
+          _cachedPinnedMessagesByPeerKey.remove(key);
+          _cachedPinnedTotalCountByPeerKey.remove(key);
+          _activePinnedIndexByPeerKey.remove(key);
+        } else {
+          _cachedPinnedMessagesByPeerKey[key] = normalized;
+          _cachedPinnedTotalCountByPeerKey[key] = res.totalCount;
+          final prevIdx = _activePinnedIndexByPeerKey[key];
+          _activePinnedIndexByPeerKey[key] = prevIdx == null
+              ? normalized.length - 1
+              : prevIdx.clamp(0, normalized.length - 1);
+        }
+        if (_selectedChat != null &&
+            _pinPeerKey(_selectedChat!.peer, accountId: reqAccountId) == key &&
+            _messages.isNotEmpty) {
+          _messages = _messages.map((m) {
+            final shouldPin = pinnedIdSet.contains(m.id);
+            return m.pinned == shouldPin ? m : m.copyWith(pinned: shouldPin);
+          }).toList();
+        }
+      });
+    } catch (_) {
+    } finally {
+      _loadingPinnedPeers.remove(key);
+    }
+  }
+
+  Future<void> _toggleChatDialogPin(TelegramChat rawChat) async {
+    final chat = _reconcileChannelChatIdentity(rawChat);
+    final reqAccountId = _activeAccountId;
+    final reqFolderKey = _selectedFolderKey;
+    final nextPinned = !chat.pinned;
+    final normPeer = TelegramChat.normalizePeerIdentifier(chat.peer);
+    final overrideKey =
+        '$reqAccountId|$reqFolderKey|${normPeer.isNotEmpty ? normPeer : chat.peer}';
+
+    final previousChats = List<TelegramChat>.from(_chats);
+    final updatedChat = chat.copyWith(pinned: nextPinned);
+
+    setState(() {
+      final withoutTarget =
+          _chats.where((c) => c.peer != chat.peer && c.effectivePeer != chat.effectivePeer).toList();
+      if (nextPinned) {
+        // Newly pinned dialog goes to the very top of the pinned section (Official Telegram order)
+        final pinned = withoutTarget.where((c) => c.pinned).toList();
+        final unpinned = withoutTarget.where((c) => !c.pinned).toList();
+        _chats = <TelegramChat>[updatedChat, ...pinned, ...unpinned];
+      } else {
+        _chats = _sortChatsPreservingPinnedOrder(
+          <TelegramChat>[...withoutTarget, updatedChat],
+          previousChats: previousChats,
+        );
+      }
+      if (_selectedChat?.peer == chat.peer) {
+        _selectedChat = _selectedChat!.copyWith(pinned: nextPinned);
+      }
+      _cachedChatsByAccountFolder['$reqAccountId|$reqFolderKey'] = (
+        chats: List<TelegramChat>.from(_chats),
+        nextCursor: _nextChatCursor,
+      );
+    });
+
+    try {
+      final synced = await widget.appState.api.setTelegramDialogPinned(
+        accountId: reqAccountId,
+        peer: chat.peer,
+        pinned: nextPinned,
+        folder: reqFolderKey,
+      );
+      if (!synced) {
+        _localDialogPinOverrides[overrideKey] = nextPinned;
+        unawaited(_persistLocalDialogPinOverrides());
+      } else {
+        _localDialogPinOverrides.remove(overrideKey);
+        unawaited(_persistLocalDialogPinOverrides());
+      }
+      if (mounted) {
+        _showDownloadHud(
+          nextPinned
+              ? '已置顶会话「${_resolveDisplayChatTitle(chat)}」'
+              : '已取消置顶会话「${_resolveDisplayChatTitle(chat)}」',
+          state: 'success',
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _chats = previousChats;
+        if (_selectedChat?.peer == chat.peer) {
+          _selectedChat = _selectedChat!.copyWith(pinned: chat.pinned);
+        }
+        _cachedChatsByAccountFolder['$reqAccountId|$reqFolderKey'] = (
+          chats: List<TelegramChat>.from(_chats),
+          nextCursor: _nextChatCursor,
+        );
+      });
+      _showDownloadHud('会话置顶操作失败：$e', state: 'error');
+    }
+  }
+
+  Future<void> _requestTogglePinMessage(
+    _TgPalette tg,
+    TelegramChat chat,
+    TelegramMessage msg,
+  ) async {
+    if (_isMessagePinned(chat, msg.id)) {
+      await _unpinSingleMessage(chat, msg, fromTopBar: false);
+      return;
+    }
+    if (chat.self) {
+      await _performPinMessage(
+        chat,
+        msg,
+        silent: true,
+        pmOneside: false,
+      );
+      return;
+    }
+    await _showOfficialPinConfirmDialog(tg, chat, msg);
+  }
+
+  Future<void> _showOfficialPinConfirmDialog(
+    _TgPalette tg,
+    TelegramChat chat,
+    TelegramMessage msg,
+  ) async {
+    final isPrivatePeer = chat.peer.startsWith('user:') && !chat.self;
+    final isBroadcast = chat.isBroadcastChannel || chat.broadcast;
+    final displayTitle = _resolveDisplayChatTitle(chat);
+    final preview = msg.resolvedPreviewText(
+      isPrivateUserChat: isPrivatePeer,
+      isBotChat: chat.isBot,
+    );
+
+    bool notifyMembers = !isBroadcast;
+    bool pinForBothSides = true;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            return AlertDialog(
+              key: const ValueKey('tg_pin_confirm_dialog'),
+              backgroundColor: tg.sidebarBg,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+                side: BorderSide(color: tg.borderLine),
+              ),
+              title: Row(
+                children: [
+                  Icon(
+                    Icons.push_pin_rounded,
+                    size: 20,
+                    color: tg.tgBlueBright,
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '置顶消息',
+                    style: TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
+                      color: tg.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+              content: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      isPrivatePeer
+                          ? '确定要在此对话中置顶这条消息吗？'
+                          : (isBroadcast
+                              ? '确定要在频道「$displayTitle」中置顶此消息吗？'
+                              : '确定要在群组「$displayTitle」中置顶此消息吗？'),
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        height: 1.4,
+                        color: tg.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: tg.searchFill,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border(
+                          left: BorderSide(color: tg.tgBlueBright, width: 3),
+                        ),
+                      ),
+                      child: Text(
+                        preview.isNotEmpty ? preview : '媒体消息 #${msg.id}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: tg.textPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    if (isPrivatePeer)
+                      InkWell(
+                        key: const ValueKey('tg_pin_both_sides_checkbox'),
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: () => setDialogState(
+                          () => pinForBothSides = !pinForBothSides,
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          child: Row(
+                            children: [
+                              SizedBox(
+                                width: 22,
+                                height: 22,
+                                child: Checkbox(
+                                  value: pinForBothSides,
+                                  activeColor: tg.tgBlueBright,
+                                  onChanged: (v) => setDialogState(
+                                    () => pinForBothSides = v ?? true,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  '同时为「$displayTitle」置顶',
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    color: tg.textPrimary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    else
+                      InkWell(
+                        key: const ValueKey('tg_pin_notify_checkbox'),
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: () => setDialogState(
+                          () => notifyMembers = !notifyMembers,
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          child: Row(
+                            children: [
+                              SizedBox(
+                                width: 22,
+                                height: 22,
+                                child: Checkbox(
+                                  value: notifyMembers,
+                                  activeColor: tg.tgBlueBright,
+                                  onChanged: (v) => setDialogState(
+                                    () => notifyMembers = v ?? false,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  isBroadcast
+                                      ? '通知所有订阅者（不勾选则静默置顶）'
+                                      : '通知所有群成员',
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    color: tg.textPrimary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(dialogCtx).pop(false),
+                  child: Text(
+                    '取消',
+                    style: TextStyle(color: tg.textSecondary),
+                  ),
+                ),
+                FilledButton.icon(
+                  key: const ValueKey('tg_confirm_pin_btn'),
+                  autofocus: true,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: tg.tgBlueBright,
+                    foregroundColor: Colors.white,
+                  ),
+                  onPressed: () => Navigator.of(dialogCtx).pop(true),
+                  icon: const Icon(Icons.push_pin_rounded, size: 16),
+                  label: const Text('置顶'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    if (confirmed != true || !mounted) return;
+    await _performPinMessage(
+      chat,
+      msg,
+      silent: isPrivatePeer ? false : !notifyMembers,
+      pmOneside: isPrivatePeer ? !pinForBothSides : false,
+    );
+  }
+
+  Future<void> _performPinMessage(
+    TelegramChat chat,
+    TelegramMessage msg, {
+    required bool silent,
+    required bool pmOneside,
+  }) async {
+    final reqAccountId = _activeAccountId;
+    final key = _pinPeerKey(chat.peer, accountId: reqAccountId);
+    final previousPins = List<TelegramMessage>.from(
+      _cachedPinnedMessagesByPeerKey[key] ?? const <TelegramMessage>[],
+    );
+    final prevTotal = _cachedPinnedTotalCountByPeerKey[key] ?? previousPins.length;
+    final prevIdx = _activePinnedIndexByPeerKey[key];
+    final pinnedCopy = msg.copyWith(pinned: true);
+
+    final nextPins = <TelegramMessage>[
+      for (final existing in previousPins)
+        if (existing.id != msg.id) existing,
+      pinnedCopy,
+    ]..sort((a, b) => a.id.compareTo(b.id));
+
+    setState(() {
+      _cachedPinnedMessagesByPeerKey[key] = nextPins;
+      _cachedPinnedTotalCountByPeerKey[key] =
+          nextPins.length > prevTotal ? nextPins.length : prevTotal + 1;
+      _activePinnedIndexByPeerKey[key] =
+          nextPins.indexWhere((m) => m.id == msg.id).clamp(0, nextPins.length - 1);
+      _hiddenPinnedTopIdByPeerKey.remove(key);
+      if (_selectedChat?.peer == chat.peer) {
+        _messages = _messages
+            .map((m) => m.id == msg.id ? m.copyWith(pinned: true) : m)
+            .toList();
+      }
+    });
+    _saveCurrentChatToMemoryCache();
+
+    try {
+      final res = await widget.appState.api.setTelegramMessagePinned(
+        accountId: reqAccountId,
+        peer: chat.peer,
+        messageId: msg.id,
+        pinned: true,
+        silent: silent,
+        pmOneside: pmOneside,
+      );
+      if (!mounted) return;
+      if (res.syncedOnServer) {
+        _serverPinsLoadedPeers.add(key);
+        _localFallbackPinnedMsgIdsByPeerKey[key]?.remove(msg.id);
+        if (res.serviceMessage != null &&
+            res.serviceMessage!.id > 0 &&
+            _selectedChat?.peer == chat.peer &&
+            !_messages.any((m) => m.id == res.serviceMessage!.id)) {
+          final svcNorm = _normalizeIncomingMessageSender(
+            chat,
+            res.serviceMessage!,
+            messagePool: _messages,
+          );
+          setState(() {
+            _messages = [..._messages, svcNorm]
+              ..sort((a, b) => a.id.compareTo(b.id));
+          });
+          _saveCurrentChatToMemoryCache();
+        }
+        _showDownloadHud(
+          silent ? '已静默置顶消息' : '已置顶消息',
+          state: 'success',
+        );
+      } else {
+        _localFallbackPinnedMsgIdsByPeerKey
+            .putIfAbsent(key, () => <int>{})
+            .add(msg.id);
+        unawaited(_persistLocalPinnedMessages());
+        _showDownloadHud('已置顶消息到顶部通知栏', state: 'success');
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        if (previousPins.isEmpty) {
+          _cachedPinnedMessagesByPeerKey.remove(key);
+          _cachedPinnedTotalCountByPeerKey.remove(key);
+          _activePinnedIndexByPeerKey.remove(key);
+        } else {
+          _cachedPinnedMessagesByPeerKey[key] = previousPins;
+          _cachedPinnedTotalCountByPeerKey[key] = prevTotal;
+          if (prevIdx != null) {
+            _activePinnedIndexByPeerKey[key] = prevIdx;
+          }
+        }
+        if (_selectedChat?.peer == chat.peer) {
+          _messages = _messages
+              .map((m) => m.id == msg.id ? m.copyWith(pinned: false) : m)
+              .toList();
+        }
+      });
+      _saveCurrentChatToMemoryCache();
+      _showDownloadHud('置顶失败：$e', state: 'error');
+    }
+  }
+
+  Future<void> _unpinSingleMessage(
+    TelegramChat chat,
+    TelegramMessage msg, {
+    bool fromTopBar = false,
+  }) async {
+    final reqAccountId = _activeAccountId;
+    final key = _pinPeerKey(chat.peer, accountId: reqAccountId);
+    final isLocalOnlyPin =
+        _localFallbackPinnedMsgIdsByPeerKey[key]?.contains(msg.id) ?? false;
+
+    if (fromTopBar && chat.readOnly && !isLocalOnlyPin) {
+      setState(() {
+        _hiddenPinnedTopIdByPeerKey[key] = msg.id;
+      });
+      _showDownloadHud('已隐藏顶部置顶横幅（可点击右上角图钉重新打开）', state: 'success');
+      return;
+    }
+
+    final previousPins = List<TelegramMessage>.from(
+      _cachedPinnedMessagesByPeerKey[key] ?? const <TelegramMessage>[],
+    );
+    final prevTotal = _cachedPinnedTotalCountByPeerKey[key] ?? previousPins.length;
+    final prevIdx = _activePinnedIndexByPeerKey[key];
+    final nextPins = previousPins.where((m) => m.id != msg.id).toList();
+
+    setState(() {
+      if (nextPins.isEmpty) {
+        _cachedPinnedMessagesByPeerKey.remove(key);
+        _cachedPinnedTotalCountByPeerKey.remove(key);
+        _activePinnedIndexByPeerKey.remove(key);
+      } else {
+        _cachedPinnedMessagesByPeerKey[key] = nextPins;
+        _cachedPinnedTotalCountByPeerKey[key] =
+            (prevTotal - 1).clamp(nextPins.length, 100000);
+        _activePinnedIndexByPeerKey[key] = nextPins.length - 1;
+      }
+      if (_selectedChat?.peer == chat.peer) {
+        _messages = _messages
+            .map((m) => m.id == msg.id ? m.copyWith(pinned: false) : m)
+            .toList();
+      }
+    });
+    _saveCurrentChatToMemoryCache();
+
+    try {
+      final res = await widget.appState.api.setTelegramMessagePinned(
+        accountId: reqAccountId,
+        peer: chat.peer,
+        messageId: msg.id,
+        pinned: false,
+      );
+      if (!mounted) return;
+      _localFallbackPinnedMsgIdsByPeerKey[key]?.remove(msg.id);
+      if (!res.syncedOnServer || isLocalOnlyPin) {
+        unawaited(_persistLocalPinnedMessages());
+      }
+      _showDownloadHud('已取消置顶消息', state: 'success');
+    } catch (e) {
+      if (!mounted) return;
+      if (fromTopBar) {
+        // User does not have admin permission to unpin in this group -> gracefully hide banner locally
+        setState(() {
+          _cachedPinnedMessagesByPeerKey[key] = previousPins;
+          _cachedPinnedTotalCountByPeerKey[key] = prevTotal;
+          if (prevIdx != null) _activePinnedIndexByPeerKey[key] = prevIdx;
+          _hiddenPinnedTopIdByPeerKey[key] = msg.id;
+          if (_selectedChat?.peer == chat.peer) {
+            _messages = _messages
+                .map((m) => m.id == msg.id ? m.copyWith(pinned: true) : m)
+                .toList();
+          }
+        });
+        _showDownloadHud('无管理员取消置顶权限，已为您隐藏顶部横幅', state: 'success');
+        return;
+      }
+      setState(() {
+        _cachedPinnedMessagesByPeerKey[key] = previousPins;
+        _cachedPinnedTotalCountByPeerKey[key] = prevTotal;
+        if (prevIdx != null) _activePinnedIndexByPeerKey[key] = prevIdx;
+        if (_selectedChat?.peer == chat.peer) {
+          _messages = _messages
+              .map((m) => m.id == msg.id ? m.copyWith(pinned: true) : m)
+              .toList();
+        }
+      });
+      _saveCurrentChatToMemoryCache();
+      _showDownloadHud('取消置顶失败：$e', state: 'error');
+    }
+  }
+
+  Future<void> _confirmAndUnpinAllMessages(
+    _TgPalette tg,
+    TelegramChat chat,
+  ) async {
+    final pinnedList = _pinnedMessagesForChat(chat);
+    if (pinnedList.isEmpty) return;
+    final count = _pinnedTotalCountForChat(chat);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        backgroundColor: tg.sidebarBg,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(color: tg.borderLine),
+        ),
+        title: Text(
+          '取消置顶全部消息',
+          style: TextStyle(
+            fontSize: 17,
+            fontWeight: FontWeight.w700,
+            color: tg.textPrimary,
+          ),
+        ),
+        content: Text(
+          '确定要取消置顶此会话中的全部 $count 条置顶消息吗？',
+          style: TextStyle(fontSize: 13.5, color: tg.textSecondary),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(false),
+            child: Text('取消', style: TextStyle(color: tg.textSecondary)),
+          ),
+          FilledButton(
+            key: const ValueKey('tg_confirm_unpin_all_btn'),
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFFE54D42),
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(dialogCtx).pop(true),
+            child: const Text('全部取消置顶'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    final reqAccountId = _activeAccountId;
+    final key = _pinPeerKey(chat.peer, accountId: reqAccountId);
+    final prevList = List<TelegramMessage>.from(pinnedList);
+    final prevTotal = count;
+
+    setState(() {
+      _cachedPinnedMessagesByPeerKey.remove(key);
+      _cachedPinnedTotalCountByPeerKey.remove(key);
+      _activePinnedIndexByPeerKey.remove(key);
+      _hiddenPinnedTopIdByPeerKey.remove(key);
+      if (_selectedChat?.peer == chat.peer) {
+        _messages = _messages
+            .map((m) => m.pinned ? m.copyWith(pinned: false) : m)
+            .toList();
+      }
+    });
+    _saveCurrentChatToMemoryCache();
+
+    try {
+      await widget.appState.api.unpinAllTelegramMessages(
+        accountId: reqAccountId,
+        peer: chat.peer,
+      );
+      _localFallbackPinnedMsgIdsByPeerKey.remove(key);
+      unawaited(_persistLocalPinnedMessages());
+      if (mounted) {
+        _showDownloadHud('已取消置顶全部 $count 条消息', state: 'success');
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _cachedPinnedMessagesByPeerKey[key] = prevList;
+        _cachedPinnedTotalCountByPeerKey[key] = prevTotal;
+        _activePinnedIndexByPeerKey[key] = prevList.length - 1;
+      });
+      _showDownloadHud('全部取消置顶失败：$e', state: 'error');
+    }
+  }
+
+  Future<void> _showPinnedMessagesListDialog(
+    _TgPalette tg,
+    TelegramChat chat,
+  ) async {
+    final key = _pinPeerKey(chat.peer);
+    if (_hiddenPinnedTopIdByPeerKey.containsKey(key)) {
+      setState(() => _hiddenPinnedTopIdByPeerKey.remove(key));
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (dialogCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final pinnedList = _pinnedMessagesForChat(chat);
+            final totalCount = _pinnedTotalCountForChat(chat);
+            final reversed = pinnedList.reversed.toList();
+            return Dialog(
+              key: ValueKey('tg_pinned_messages_dialog_${chat.peer}'),
+              backgroundColor: tg.sidebarBg,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+                side: BorderSide(color: tg.borderLine),
+              ),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  maxWidth: 520,
+                  maxHeight: 560,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(18, 14, 10, 12),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.push_pin_rounded,
+                            size: 19,
+                            color: tg.tgBlueBright,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '$totalCount 条置顶消息',
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: tg.textPrimary,
+                              ),
+                            ),
+                          ),
+                          if (!chat.readOnly && pinnedList.isNotEmpty)
+                            TextButton.icon(
+                              key: ValueKey('tg_unpin_all_btn_${chat.peer}'),
+                              onPressed: () async {
+                                Navigator.of(dialogCtx).pop();
+                                await _confirmAndUnpinAllMessages(tg, chat);
+                              },
+                              icon: const Icon(
+                                Icons.layers_clear_outlined,
+                                size: 16,
+                                color: Color(0xFFE54D42),
+                              ),
+                              label: const Text(
+                                '取消全部置顶',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xFFE54D42),
+                                ),
+                              ),
+                            ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () => Navigator.of(dialogCtx).pop(),
+                            icon: Icon(
+                              Icons.close_rounded,
+                              size: 19,
+                              color: tg.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Divider(height: 1, color: tg.borderLine),
+                    if (reversed.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.all(32),
+                        child: Text(
+                          '当前会话暂无置顶消息',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            color: tg.textMuted,
+                          ),
+                        ),
+                      )
+                    else
+                      Flexible(
+                        child: ListView.separated(
+                          shrinkWrap: true,
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          itemCount: reversed.length,
+                          separatorBuilder: (_, __) => Divider(
+                            height: 1,
+                            indent: 16,
+                            endIndent: 16,
+                            color: tg.borderLine.withValues(alpha: 0.5),
+                          ),
+                          itemBuilder: (_, idx) {
+                            final item = reversed[idx];
+                            final chronoNumber = pinnedList.length - idx;
+                            final senderName =
+                                _resolveDisplaySenderName(chat, item);
+                            final preview = item.resolvedPreviewText(
+                              isPrivateUserChat: chat.peer.startsWith('user:'),
+                              isBotChat: chat.isBot,
+                            );
+                            final timeLabel = _formatDialogTime(item.date);
+                            return ListTile(
+                              key: ValueKey(
+                                'tg_pinned_list_item_${chat.peer}_${item.id}',
+                              ),
+                              dense: false,
+                              onTap: () {
+                                Navigator.of(dialogCtx).pop();
+                                setState(() {
+                                  _activePinnedIndexByPeerKey[key] =
+                                      chronoNumber - 1;
+                                });
+                                _jumpToMessageInChat(chat, item.id);
+                              },
+                              leading: Container(
+                                width: 34,
+                                height: 34,
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color:
+                                      tg.tgBlueBright.withValues(alpha: 0.15),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  '#$chronoNumber',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                    color: tg.tgBlueBright,
+                                  ),
+                                ),
+                              ),
+                              title: Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      senderName.isNotEmpty
+                                          ? senderName
+                                          : _resolveDisplayChatTitle(chat),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: tg.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    timeLabel,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: tg.textMuted,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              subtitle: Padding(
+                                padding: const EdgeInsets.only(top: 3),
+                                child: Text(
+                                  preview.isNotEmpty
+                                      ? preview
+                                      : '媒体消息 #${item.id}',
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    color: tg.textSecondary,
+                                  ),
+                                ),
+                              ),
+                              trailing: chat.readOnly
+                                  ? Icon(
+                                      Icons.chevron_right_rounded,
+                                      size: 18,
+                                      color: tg.textMuted,
+                                    )
+                                  : IconButton(
+                                      key: ValueKey(
+                                        'tg_pinned_item_unpin_${item.id}',
+                                      ),
+                                      tooltip: '取消置顶此消息',
+                                      visualDensity: VisualDensity.compact,
+                                      icon: Icon(
+                                        Icons.push_pin_outlined,
+                                        size: 17,
+                                        color: tg.textMuted,
+                                      ),
+                                      onPressed: () async {
+                                        await _unpinSingleMessage(
+                                          chat,
+                                          item,
+                                          fromTopBar: false,
+                                        );
+                                        if (ctx.mounted) {
+                                          setDialogState(() {});
+                                          if (_pinnedMessagesForChat(chat)
+                                              .isEmpty) {
+                                            Navigator.of(dialogCtx).pop();
+                                          }
+                                        }
+                                      },
+                                    ),
+                            );
+                          },
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildPinnedVerticalSegmentsIndicator(
+    _TgPalette tg, {
+    required int count,
+    required int activeIndex,
+  }) {
+    if (count <= 1) {
+      return Container(
+        width: 3,
+        height: 30,
+        decoration: BoxDecoration(
+          color: tg.tgBlueBright,
+          borderRadius: BorderRadius.circular(2),
+        ),
+      );
+    }
+    final maxVisible = count.clamp(2, 4);
+    int windowStart = 0;
+    if (count > maxVisible) {
+      windowStart = (activeIndex - (maxVisible ~/ 2))
+          .clamp(0, count - maxVisible);
+    }
+    return SizedBox(
+      width: 3.5,
+      height: 32,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          for (int i = 0; i < maxVisible; i++)
+            Expanded(
+              child: Container(
+                width: 3,
+                margin: EdgeInsets.only(
+                  top: i == 0 ? 0 : 1.2,
+                  bottom: i == maxVisible - 1 ? 0 : 1.2,
+                ),
+                decoration: BoxDecoration(
+                  color: (windowStart + i) == activeIndex
+                      ? tg.tgBlueBright
+                      : tg.tgBlueBright.withValues(alpha: 0.28),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTopPinnedMessagesBar(
+    _TgPalette tg,
+    TelegramChat chat,
+    bool isMobile,
+  ) {
+    final pinnedList = _pinnedMessagesForChat(chat);
+    if (pinnedList.isEmpty) return const SizedBox.shrink();
+
+    final key = _pinPeerKey(chat.peer);
+    final rawIdx = _activePinnedIndexByPeerKey[key] ?? (pinnedList.length - 1);
+    final activeIdx = rawIdx.clamp(0, pinnedList.length - 1);
+    final pinnedMsg = pinnedList[activeIdx];
+    final latestPinnedId = pinnedList.last.id;
+    if (_hiddenPinnedTopIdByPeerKey[key] == latestPinnedId) {
+      return const SizedBox.shrink();
+    }
+
+    final totalCount = _pinnedTotalCountForChat(chat);
+    final pinnedPreview = pinnedMsg.resolvedPreviewText(
+      isPrivateUserChat: chat.peer.startsWith('user:'),
+      isBotChat: chat.isBot,
+    );
+    final att = pinnedMsg.attachment;
+    final hasInlineThumb =
+        att != null && att.thumbnail.startsWith('data:image/');
+    Uint8List? thumbBytes;
+    if (hasInlineThumb) {
+      final commaIdx = att.thumbnail.indexOf(',');
+      if (commaIdx > 0) {
+        try {
+          thumbBytes = base64Decode(att.thumbnail.substring(commaIdx + 1));
+        } catch (_) {}
+      }
+    }
+
+    return Container(
+      key: ValueKey('tg_pinned_message_bar_${chat.peer}'),
+      height: 46,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      decoration: BoxDecoration(
+        color: tg.headerBg,
+        border: Border(bottom: BorderSide(color: tg.borderLine)),
+      ),
+      child: Row(
+        children: [
+          _buildPinnedVerticalSegmentsIndicator(
+            tg,
+            count: pinnedList.length,
+            activeIndex: activeIdx,
+          ),
+          const SizedBox(width: 10),
+          if (thumbBytes != null && thumbBytes.isNotEmpty) ...[
+            ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: Image.memory(
+                thumbBytes,
+                width: 30,
+                height: 30,
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+              ),
+            ),
+            const SizedBox(width: 9),
+          ],
+          Expanded(
+            child: TvInkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: () {
+                final targetId = pinnedMsg.id;
+                if (pinnedList.length > 1) {
+                  setState(() {
+                    _activePinnedIndexByPeerKey[key] =
+                        (activeIdx - 1 + pinnedList.length) % pinnedList.length;
+                  });
+                }
+                _jumpToMessageInChat(chat, targetId);
+              },
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.push_pin_rounded,
+                        size: 12.5,
+                        color: tg.tgBlueBright,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        pinnedList.length > 1
+                            ? '置顶消息 #${activeIdx + 1}'
+                            : '置顶消息',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: tg.tgBlueBright,
+                        ),
+                      ),
+                      if (totalCount > 1) ...[
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 0.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: tg.tgBlueBright.withValues(alpha: 0.15),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            '${activeIdx + 1}/$totalCount',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color: tg.tgBlueBright,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  Text(
+                    pinnedPreview.isNotEmpty ? pinnedPreview : '媒体消息',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: tg.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (pinnedList.length > 1 || totalCount > 1)
+            IconButton(
+              key: ValueKey('tg_pinned_list_btn_${chat.peer}'),
+              visualDensity: VisualDensity.compact,
+              tooltip: '查看全部 $totalCount 条置顶消息',
+              onPressed: () => _showPinnedMessagesListDialog(tg, chat),
+              icon: Icon(
+                Icons.format_list_bulleted_rounded,
+                size: 17,
+                color: tg.tgBlueBright,
+              ),
+            ),
+          IconButton(
+            key: ValueKey('tg_unpin_btn_${chat.peer}'),
+            visualDensity: VisualDensity.compact,
+            tooltip: chat.readOnly ? '隐藏置顶横幅' : '取消置顶此消息',
+            onPressed: () =>
+                _unpinSingleMessage(chat, pinnedMsg, fromTopBar: true),
+            icon: Icon(
+              Icons.close_rounded,
+              size: 16,
+              color: tg.textMuted,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _showDesktopChatRowContextMenu(
     _TgPalette tg,
     TelegramChat rawChat,
@@ -10993,6 +12468,24 @@ class _TelegramScreenState extends State<TelegramScreen> {
         Offset.zero & overlay.size,
       ),
       items: [
+        PopupMenuItem(
+          key: ValueKey('tg_menu_toggle_chat_pin_${chat.peer}'),
+          value: 'toggle_chat_pin',
+          child: Row(
+            children: [
+              Icon(
+                chat.pinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
+                size: 18,
+                color: tg.tgBlueBright,
+              ),
+              const SizedBox(width: 10),
+              Text(
+                chat.pinned ? '取消置顶会话' : '置顶此会话',
+                style: TextStyle(color: tg.textPrimary),
+              ),
+            ],
+          ),
+        ),
         if (chat.unread > 0)
           PopupMenuItem(
             value: 'read',
@@ -11112,6 +12605,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
     if (!mounted || selected == null) return;
     switch (selected) {
+      case 'toggle_chat_pin':
+        await _toggleChatDialogPin(chat);
+        break;
       case 'read':
         _markChatAsRead(chat);
         break;
@@ -11195,6 +12691,24 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   ),
                 ),
                 Divider(height: 1, color: tg.borderLine),
+                ListTile(
+                  key: ValueKey('tg_sheet_toggle_chat_pin_${chat.peer}'),
+                  focusColor: tg.tgBlueBright.withValues(alpha: 0.24),
+                  leading: Icon(
+                    chat.pinned
+                        ? Icons.push_pin_rounded
+                        : Icons.push_pin_outlined,
+                    color: tg.tgBlueBright,
+                  ),
+                  title: Text(
+                    chat.pinned ? '取消置顶会话' : '置顶此会话',
+                    style: TextStyle(color: tg.textPrimary),
+                  ),
+                  onTap: () async {
+                    Navigator.of(sheetCtx).pop();
+                    await _toggleChatDialogPin(chat);
+                  },
+                ),
                 if (chat.unread > 0)
                   ListTile(
                     focusColor: tg.tgBlueBright.withValues(alpha: 0.24),
@@ -12507,6 +14021,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
                               case 'refresh':
                                 _loadMessages(loadOlder: false);
                                 break;
+                              case 'pins':
+                                await _showPinnedMessagesListDialog(tg, chat);
+                                break;
                               case 'export_md':
                                 _exportCurrentChatHistory(chat, asJson: false);
                                 break;
@@ -12536,6 +14053,28 @@ class _TelegramScreenState extends State<TelegramScreen> {
                             }
                           },
                           itemBuilder: (_) => [
+                            if (_pinnedMessagesForChat(chat).isNotEmpty)
+                              PopupMenuItem(
+                                value: 'pins',
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      Icons.push_pin_rounded,
+                                      size: 18,
+                                      color: tg.tgBlueBright,
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Text(
+                                      '置顶消息 (${_pinnedTotalCountForChat(chat)})',
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: tg.textPrimary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
                             if (isGroupChat)
                               PopupMenuItem(
                                 value: 'members',
@@ -12850,6 +14389,48 @@ class _TelegramScreenState extends State<TelegramScreen> {
                             onPressed: () =>
                                 _openTelegramVoiceCallConsole(tg, chat),
                           ),
+                        if (_pinnedMessagesForChat(chat).isNotEmpty)
+                          IconButton(
+                            key: ValueKey('tg_header_pins_btn_${chat.peer}'),
+                            visualDensity: VisualDensity.compact,
+                            tooltip:
+                                '查看全部置顶消息 (${_pinnedTotalCountForChat(chat)})',
+                            onPressed: () =>
+                                _showPinnedMessagesListDialog(tg, chat),
+                            icon: Stack(
+                              clipBehavior: Clip.none,
+                              children: [
+                                Icon(
+                                  Icons.push_pin_outlined,
+                                  size: 19,
+                                  color: tg.tgBlueBright,
+                                ),
+                                if (_pinnedTotalCountForChat(chat) > 1)
+                                  Positioned(
+                                    right: -6,
+                                    top: -5,
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 3.5,
+                                        vertical: 0.5,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: tg.tgBlueBright,
+                                        borderRadius: BorderRadius.circular(7),
+                                      ),
+                                      child: Text(
+                                        '${_pinnedTotalCountForChat(chat)}',
+                                        style: const TextStyle(
+                                          fontSize: 9,
+                                          fontWeight: FontWeight.w700,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
                         Builder(
                           builder: (_) {
                             final isMuted = _isChatMuted(chat);
@@ -13113,94 +14694,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         if (_playingAudioMessage != null && _playingAudioChat != null)
           _buildTopPinnedAudioPlayerBar(tg, isMobile),
 
-        if (_pinnedMessagesByPeerKey[_peerReadKey(chat.peer)] != null)
-          Builder(
-            builder: (_) {
-              final pinnedMsg =
-                  _pinnedMessagesByPeerKey[_peerReadKey(chat.peer)]!;
-              final pinnedPreview = pinnedMsg.resolvedPreviewText(
-                isPrivateUserChat: chat.peer.startsWith('user:'),
-              );
-              return Container(
-                key: ValueKey('tg_pinned_message_bar_${chat.peer}'),
-                height: 44,
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                decoration: BoxDecoration(
-                  color: tg.headerBg,
-                  border: Border(bottom: BorderSide(color: tg.borderLine)),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 3,
-                      height: 28,
-                      decoration: BoxDecoration(
-                        color: tg.tgBlueBright,
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: TvInkWell(
-                        borderRadius: BorderRadius.circular(6),
-                        onTap: () => _jumpToMessageInChat(chat, pinnedMsg.id),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Icon(
-                                  Icons.push_pin_rounded,
-                                  size: 12.5,
-                                  color: tg.tgBlueBright,
-                                ),
-                                const SizedBox(width: 4),
-                                Text(
-                                  '置顶消息',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: tg.tgBlueBright,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            Text(
-                              pinnedPreview.isNotEmpty ? pinnedPreview : '媒体消息',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: tg.textSecondary,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      key: ValueKey('tg_unpin_btn_${chat.peer}'),
-                      visualDensity: VisualDensity.compact,
-                      tooltip: '取消置顶提示',
-                      onPressed: () {
-                        setState(() {
-                          _pinnedMessagesByPeerKey.remove(
-                            _peerReadKey(chat.peer),
-                          );
-                        });
-                      },
-                      icon: Icon(
-                        Icons.close_rounded,
-                        size: 16,
-                        color: tg.textMuted,
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            },
-          ),
+        _buildTopPinnedMessagesBar(tg, chat, isMobile),
 
         if (_statusIsError && _statusBanner.isNotEmpty)
           Container(
@@ -15821,45 +17315,61 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final label = (rawText.isEmpty || rawText == '[服务消息]')
         ? (chat.isBot ? '🤖 机器人服务通知' : '系统服务通知')
         : rawText;
+    final isPinServiceEvent =
+        msg.actionType == 'pin_message' || rawText.contains('置顶了一条消息');
+    final canJumpToPinnedTarget = isPinServiceEvent && msg.replyToId > 0;
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Center(
         child: GestureDetector(
+          onTap: canJumpToPinnedTarget
+              ? () => _jumpToMessageInChat(chat, msg.replyToId)
+              : null,
           onSecondaryTapDown: (details) =>
               _showMessageContextMenu(tg, chat, msg, details.globalPosition),
           onLongPressStart: (details) =>
               _showMessageContextMenu(tg, chat, msg, details.globalPosition),
-          child: Container(
-            constraints: const BoxConstraints(maxWidth: 460),
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
-            decoration: BoxDecoration(
-              color: tg.datePillBg,
-              borderRadius: BorderRadius.circular(14),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(
-                  Icons.info_outline_rounded,
-                  size: 13.5,
-                  color: Colors.white70,
-                ),
-                const SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                    timeStr.isNotEmpty ? '$label · $timeStr' : label,
-                    textAlign: TextAlign.center,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
+          child: MouseRegion(
+            cursor: canJumpToPinnedTarget
+                ? SystemMouseCursors.click
+                : SystemMouseCursors.basic,
+            child: Container(
+              key: canJumpToPinnedTarget
+                  ? ValueKey('tg_pin_service_pill_${msg.id}')
+                  : null,
+              constraints: const BoxConstraints(maxWidth: 460),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+              decoration: BoxDecoration(
+                color: tg.datePillBg,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    isPinServiceEvent
+                        ? Icons.push_pin_rounded
+                        : Icons.info_outline_rounded,
+                    size: 13.5,
+                    color: Colors.white70,
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      timeStr.isNotEmpty ? '$label · $timeStr' : label,
+                      textAlign: TextAlign.center,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -16003,6 +17513,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         _localEditedMessageTexts.containsKey(
           '$_activeAccountId|${chat.peer}|${msg.id}',
         );
+    final isMsgPinned = msg.pinned || _isMessagePinned(chat, msg.id);
 
     final showSenderHeader =
         !isOutgoing && isFirstInBurst && (!isPrivateChat || chat.broadcast);
@@ -16047,6 +17558,18 @@ class _TelegramScreenState extends State<TelegramScreen> {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  if (isMsgPinned) ...[
+                    Transform.rotate(
+                      angle: 0.55,
+                      child: Icon(
+                        Icons.push_pin_rounded,
+                        key: ValueKey('tg_msg_pin_badge_${msg.id}'),
+                        size: 11,
+                        color: Colors.white70,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                  ],
                   if (isMsgEdited) ...[
                     const Text(
                       '已编辑',
@@ -16389,6 +17912,22 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     ),
                     if (!isPureVisualMedia) ...[
                       const SizedBox(width: 4),
+                      if (isMsgPinned) ...[
+                        Transform.rotate(
+                          angle: 0.55,
+                          child: Icon(
+                            Icons.push_pin_rounded,
+                            key: ValueKey('tg_msg_pin_badge_${msg.id}'),
+                            size: 11.5,
+                            color: isOutgoing
+                                ? (tg.isDark
+                                    ? const Color(0xFF8AB4DF)
+                                    : const Color(0xFF5FA853))
+                                : tg.textMuted,
+                          ),
+                        ),
+                        const SizedBox(width: 3),
+                      ],
                       if (isMsgEdited) ...[
                         Text(
                           '已编辑',
@@ -17172,28 +18711,14 @@ class _TelegramScreenState extends State<TelegramScreen> {
             _saveMessageToSavedMessages(msg);
           },
         ),
-        ContextMenuButtonItem(
-          label:
-              _pinnedMessagesByPeerKey[_peerReadKey(chat.peer)]?.id == msg.id
-                  ? '取消置顶此消息'
-                  : '置顶此消息',
-          onPressed: () {
-            ContextMenuController.removeAny();
-            final peerKey = _peerReadKey(chat.peer);
-            final wasPinned = _pinnedMessagesByPeerKey[peerKey]?.id == msg.id;
-            setState(() {
-              if (wasPinned) {
-                _pinnedMessagesByPeerKey.remove(peerKey);
-              } else {
-                _pinnedMessagesByPeerKey[peerKey] = msg;
-              }
-            });
-            _showDownloadHud(
-              wasPinned ? '已取消置顶消息' : '已置顶消息到顶部通知栏',
-              state: 'success',
-            );
-          },
-        ),
+        if (!chat.readOnly || _isMessagePinned(chat, msg.id))
+          ContextMenuButtonItem(
+            label: _isMessagePinned(chat, msg.id) ? '取消置顶此消息' : '置顶此消息',
+            onPressed: () {
+              ContextMenuController.removeAny();
+              _requestTogglePinMessage(tg, chat, msg);
+            },
+          ),
       ];
 
       return AdaptiveTextSelectionToolbar.buttonItems(
@@ -19858,27 +21383,26 @@ class _TelegramScreenState extends State<TelegramScreen> {
             ],
           ),
         ),
-        PopupMenuItem(
-          value: 'toggle_pin',
-          child: Row(
-            children: [
-              Icon(
-                _pinnedMessagesByPeerKey[_peerReadKey(chat.peer)]?.id == msg.id
-                    ? Icons.push_pin_rounded
-                    : Icons.push_pin_outlined,
-                size: 18,
-                color: tg.tgBlueBright,
-              ),
-              const SizedBox(width: 10),
-              Text(
-                _pinnedMessagesByPeerKey[_peerReadKey(chat.peer)]?.id == msg.id
-                    ? '取消置顶此消息'
-                    : '置顶此消息',
-                style: TextStyle(color: tg.textPrimary),
-              ),
-            ],
+        if (!chat.readOnly || _isMessagePinned(chat, msg.id))
+          PopupMenuItem(
+            value: 'toggle_pin',
+            child: Row(
+              children: [
+                Icon(
+                  _isMessagePinned(chat, msg.id)
+                      ? Icons.push_pin_rounded
+                      : Icons.push_pin_outlined,
+                  size: 18,
+                  color: tg.tgBlueBright,
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  _isMessagePinned(chat, msg.id) ? '取消置顶此消息' : '置顶此消息',
+                  style: TextStyle(color: tg.textPrimary),
+                ),
+              ],
+            ),
           ),
-        ),
         if (att != null && _canPreviewTelegramFile(att))
           PopupMenuItem(
             value: 'preview_file',
@@ -20110,19 +21634,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         _saveMessageToSavedMessages(msg);
         break;
       case 'toggle_pin':
-        final peerKey = _peerReadKey(chat.peer);
-        final wasPinned = _pinnedMessagesByPeerKey[peerKey]?.id == msg.id;
-        setState(() {
-          if (wasPinned) {
-            _pinnedMessagesByPeerKey.remove(peerKey);
-          } else {
-            _pinnedMessagesByPeerKey[peerKey] = msg;
-          }
-        });
-        _showDownloadHud(
-          wasPinned ? '已取消置顶消息' : '已置顶消息到顶部通知栏',
-          state: 'success',
-        );
+        await _requestTogglePinMessage(tg, chat, msg);
         break;
       case 'preview_file':
         _openFilePreviewDialog(chat, msg);

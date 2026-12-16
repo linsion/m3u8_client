@@ -153,11 +153,20 @@ struct PickFilesResultPayload {
 void ComputeWinDirectoryStats(const std::wstring& dir_path,
                               int64_t* out_total_bytes,
                               int* out_file_count,
-                              int max_files = 5000,
+                              bool* out_partial = nullptr,
+                              ULONGLONG deadline_tick = 0,
+                              int max_files = 400,
                               int depth = 0) {
-  if (!out_total_bytes || !out_file_count || dir_path.empty() || depth > 14 ||
-      *out_file_count >= max_files) {
+  if (!out_total_bytes || !out_file_count || dir_path.empty()) {
     return;
+  }
+  if (depth > 32 || *out_file_count >= max_files ||
+      (deadline_tick > 0 && ::GetTickCount64() >= deadline_tick)) {
+    if (out_partial) *out_partial = true;
+    return;
+  }
+  if (deadline_tick == 0) {
+    deadline_tick = ::GetTickCount64() + 25;
   }
   std::wstring pattern = dir_path;
   while (pattern.size() > 3 &&
@@ -175,6 +184,7 @@ void ComputeWinDirectoryStats(const std::wstring& dir_path,
   if (find_handle == INVALID_HANDLE_VALUE) {
     return;
   }
+  int step = 0;
   do {
     if (wcscmp(find_data.cFileName, L".") == 0 ||
         wcscmp(find_data.cFileName, L"..") == 0) {
@@ -183,18 +193,29 @@ void ComputeWinDirectoryStats(const std::wstring& dir_path,
     if ((find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
       continue;
     }
+    if ((++step & 31) == 0 && ::GetTickCount64() >= deadline_tick) {
+      if (out_partial) *out_partial = true;
+      break;
+    }
     std::wstring child_path = dir_prefix + find_data.cFileName;
     if ((find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
       ComputeWinDirectoryStats(child_path, out_total_bytes, out_file_count,
-                               max_files, depth + 1);
+                               out_partial, deadline_tick, max_files,
+                               depth + 1);
+      if (out_partial && *out_partial) {
+        break;
+      }
     } else {
       uint64_t high = static_cast<uint64_t>(find_data.nFileSizeHigh);
       uint64_t low = static_cast<uint64_t>(find_data.nFileSizeLow);
       *out_total_bytes += static_cast<int64_t>((high << 32) | low);
       *out_file_count += 1;
+      if (*out_file_count >= max_files) {
+        if (out_partial) *out_partial = true;
+        break;
+      }
     }
-  } while (*out_file_count < max_files &&
-           ::FindNextFileW(find_handle, &find_data));
+  } while (::FindNextFileW(find_handle, &find_data));
   ::FindClose(find_handle);
 }
 
@@ -230,7 +251,8 @@ void CollectPayloadFromPath(const std::wstring& raw_input_path,
   if ((attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
     int64_t dir_bytes = 0;
     int dir_files = 0;
-    ComputeWinDirectoryStats(raw_path, &dir_bytes, &dir_files);
+    bool dir_partial = false;
+    ComputeWinDirectoryStats(raw_path, &dir_bytes, &dir_files, &dir_partial);
     flutter::EncodableMap item;
     item[flutter::EncodableValue("name")] = flutter::EncodableValue(name_utf8);
     item[flutter::EncodableValue("path")] = flutter::EncodableValue(path_utf8);
@@ -239,6 +261,8 @@ void CollectPayloadFromPath(const std::wstring& raw_input_path,
     item[flutter::EncodableValue("size")] = flutter::EncodableValue(dir_bytes);
     item[flutter::EncodableValue("fileCount")] =
         flutter::EncodableValue(dir_files);
+    item[flutter::EncodableValue("statsPartial")] =
+        flutter::EncodableValue(dir_partial);
     out_items->push_back(flutter::EncodableValue(item));
     return;
   }

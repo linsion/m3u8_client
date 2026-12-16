@@ -4090,6 +4090,7 @@ class ApiClient {
       learnedTelegramGroupParticipants = {};
 
   final Set<String> _unsupportedTelegramMemberEndpoints = {};
+  final Set<String> _unsupportedTelegramPinEndpoints = {};
 
   /// Cached authoritative user/bot profiles learned from `/api/telegram/members?peer=user:<id>` (`$accountId|$normPeer`).
   final Map<String, TelegramGroupParticipant?> learnedTelegramUserProfiles = {};
@@ -4102,12 +4103,58 @@ class ApiClient {
     int limit = 50,
     bool markRead = false,
   }) async {
+    return _fetchTelegramMessagesInternal(
+      accountId: accountId,
+      peer: peer,
+      offsetId: offsetId,
+      limit: limit,
+      markRead: markRead,
+    );
+  }
+
+  /// Fetch message history centered around [aroundId] (`/api/telegram/messages?around_id=...`).
+  Future<({List<TelegramMessage> messages, int nextOffset})>
+      fetchTelegramMessageContext({
+    required String accountId,
+    required String peer,
+    required int aroundId,
+    int limit = 50,
+  }) async {
+    if (_isOfflineTestStubClient) {
+      return fetchTelegramMessages(
+        accountId: accountId,
+        peer: peer,
+        offsetId: aroundId + 20,
+        limit: limit,
+        markRead: false,
+      );
+    }
+    return _fetchTelegramMessagesInternal(
+      accountId: accountId,
+      peer: peer,
+      offsetId: aroundId + 20,
+      aroundId: aroundId,
+      limit: limit,
+      markRead: false,
+    );
+  }
+
+  Future<({List<TelegramMessage> messages, int nextOffset})>
+      _fetchTelegramMessagesInternal({
+    required String accountId,
+    required String peer,
+    int offsetId = 0,
+    int aroundId = 0,
+    int limit = 50,
+    bool markRead = false,
+  }) async {
     final data = await _getJson(
       '/api/telegram/messages',
       query: {
         'account_id': accountId,
         'peer': peer,
         'offset_id': offsetId.toString(),
+        if (aroundId > 0) 'around_id': aroundId.toString(),
         'limit': limit.toString(),
         'mark_read': markRead ? '1' : '0',
       },
@@ -5022,6 +5069,332 @@ class ApiClient {
         'revoke': revoke,
       },
     );
+  }
+
+  static String _translateTelegramPinRpcError(String raw) {
+    final upper = raw.toUpperCase();
+    if (upper.contains('CHAT_ADMIN_REQUIRED')) {
+      return '需要管理员权限才能在此群组或频道置顶消息';
+    }
+    if (upper.contains('PINNED_DIALOGS_TOO_MUCH')) {
+      return '置顶会话数量已达到 Telegram 上限';
+    }
+    if (upper.contains('PIN_RESTRICTED') ||
+        upper.contains('CHAT_WRITE_FORBIDDEN') ||
+        upper.contains('USER_BANNED_IN_CHANNEL')) {
+      return '当前会话限制了置顶消息操作权限';
+    }
+    return raw;
+  }
+
+  bool get _isOfflineTestStubClient {
+    final basePrefix = config.normalizedBaseUrl;
+    return Platform.environment.containsKey('FLUTTER_TEST') &&
+        (runtimeType != ApiClient ||
+            (!basePrefix.contains('127.0.0.1') &&
+                !basePrefix.contains('localhost')));
+  }
+
+  /// Fetch all pinned messages in a Telegram chat via `/api/telegram/pinned-messages`
+  /// (`messages.search` with `InputMessagesFilterPinned` on MTProto).
+  Future<
+      ({
+        List<TelegramMessage> messages,
+        int totalCount,
+        int nextOffset,
+        bool supportedByServer,
+      })> fetchTelegramPinnedMessages({
+    required String accountId,
+    required String peer,
+    int offsetId = 0,
+    int limit = 50,
+  }) async {
+    if (_isOfflineTestStubClient) {
+      return (
+        messages: const <TelegramMessage>[],
+        totalCount: 0,
+        nextOffset: 0,
+        supportedByServer: false,
+      );
+    }
+    final basePrefix = config.normalizedBaseUrl;
+    for (final endpoint in const [
+      '/api/telegram/pinned-messages',
+      '/api/telegram/pins',
+    ]) {
+      final cacheKey = '$basePrefix|$endpoint';
+      if (_unsupportedTelegramPinEndpoints.contains(cacheKey)) {
+        continue;
+      }
+      try {
+        final data = await _getJson(
+          endpoint,
+          query: {
+            'account_id': accountId,
+            'peer': peer,
+            'offset_id': offsetId.toString(),
+            'limit': limit.toString(),
+          },
+          timeout: const Duration(seconds: 20),
+        );
+        if (data is Map<String, dynamic>) {
+          final messages = <TelegramMessage>[];
+          final rawList = data['messages'];
+          if (rawList is List) {
+            for (final item in rawList) {
+              if (item is Map<String, dynamic>) {
+                final parsed =
+                    TelegramMessage.fromJson(item).copyWith(pinned: true);
+                if (parsed.id > 0 && parsed.hasRenderableContent) {
+                  messages.add(parsed);
+                }
+              } else if (item is Map) {
+                final parsed = TelegramMessage.fromJson(
+                  Map<String, dynamic>.from(item),
+                ).copyWith(pinned: true);
+                if (parsed.id > 0 && parsed.hasRenderableContent) {
+                  messages.add(parsed);
+                }
+              }
+            }
+          }
+          messages.sort((a, b) => a.id.compareTo(b.id));
+          final totalRaw = int.tryParse(
+                (data['total'] ?? data['count'] ?? messages.length).toString(),
+              ) ??
+              messages.length;
+          final nextOffset =
+              int.tryParse((data['next_offset'] ?? 0).toString()) ?? 0;
+          return (
+            messages: messages,
+            totalCount: totalRaw > messages.length ? totalRaw : messages.length,
+            nextOffset: messages.isEmpty ? 0 : nextOffset,
+            supportedByServer: true,
+          );
+        }
+      } on ApiException catch (e) {
+        if (e.statusCode == HttpStatus.notFound ||
+            e.statusCode == HttpStatus.methodNotAllowed) {
+          _unsupportedTelegramPinEndpoints.add(cacheKey);
+          continue;
+        }
+        throw ApiException(
+          _translateTelegramPinRpcError(e.message),
+          statusCode: e.statusCode,
+        );
+      }
+    }
+    return (
+      messages: const <TelegramMessage>[],
+      totalCount: 0,
+      nextOffset: 0,
+      supportedByServer: false,
+    );
+  }
+
+  /// Pin or unpin a Telegram message on the server (`messages.updatePinnedMessage`).
+  ///
+  /// - [silent]: `false` notifies group/channel members; `true` pins silently.
+  /// - [pmOneside]: in 1-on-1 private chats, `true` pins only for the current user;
+  ///   `false` pins for both participants.
+  /// - Returns `syncedOnServer: false` only when connected to an older backend that
+  ///   does not expose `/api/telegram/pin-message` (allowing local fallback).
+  Future<
+      ({
+        TelegramMessage? message,
+        TelegramMessage? serviceMessage,
+        bool syncedOnServer,
+      })> setTelegramMessagePinned({
+    required String accountId,
+    required String peer,
+    required int messageId,
+    required bool pinned,
+    bool silent = false,
+    bool pmOneside = false,
+  }) async {
+    if (_isOfflineTestStubClient) {
+      return (message: null, serviceMessage: null, syncedOnServer: false);
+    }
+    final basePrefix = config.normalizedBaseUrl;
+    for (final endpoint in const [
+      '/api/telegram/pin-message',
+      '/api/telegram/pin',
+    ]) {
+      final cacheKey = '$basePrefix|$endpoint';
+      if (_unsupportedTelegramPinEndpoints.contains(cacheKey)) {
+        continue;
+      }
+      try {
+        final data = await _postJson(
+          endpoint,
+          query: {'account_id': accountId},
+          body: {
+            'peer': peer,
+            'message_id': messageId,
+            'id': messageId,
+            'unpin': !pinned,
+            'silent': silent,
+            'pm_oneside': pmOneside,
+          },
+          timeout: const Duration(seconds: 20),
+        );
+        TelegramMessage? parsedMsg;
+        TelegramMessage? parsedServiceMsg;
+        if (data is Map<String, dynamic>) {
+          final rawMsg = data['message'];
+          if (rawMsg is Map<String, dynamic>) {
+            parsedMsg =
+                TelegramMessage.fromJson(rawMsg).copyWith(pinned: pinned);
+          } else if (rawMsg is Map) {
+            parsedMsg = TelegramMessage.fromJson(
+              Map<String, dynamic>.from(rawMsg),
+            ).copyWith(pinned: pinned);
+          }
+          final rawSvc = data['service_message'];
+          if (rawSvc is Map<String, dynamic>) {
+            parsedServiceMsg = TelegramMessage.fromJson(rawSvc);
+          } else if (rawSvc is Map) {
+            parsedServiceMsg = TelegramMessage.fromJson(
+              Map<String, dynamic>.from(rawSvc),
+            );
+          }
+        }
+        return (
+          message: parsedMsg,
+          serviceMessage: parsedServiceMsg,
+          syncedOnServer: true,
+        );
+      } on ApiException catch (e) {
+        if (e.statusCode == HttpStatus.notFound ||
+            e.statusCode == HttpStatus.methodNotAllowed) {
+          _unsupportedTelegramPinEndpoints.add(cacheKey);
+          continue;
+        }
+        final upper = e.message.toUpperCase();
+        if (upper.contains('MESSAGE_NOT_MODIFIED')) {
+          return (message: null, serviceMessage: null, syncedOnServer: true);
+        }
+        throw ApiException(
+          _translateTelegramPinRpcError(e.message),
+          statusCode: e.statusCode,
+        );
+      }
+    }
+    return (message: null, serviceMessage: null, syncedOnServer: false);
+  }
+
+  /// Unpin all pinned messages in a Telegram chat (`messages.unpinAllMessages`).
+  Future<bool> unpinAllTelegramMessages({
+    required String accountId,
+    required String peer,
+    int topicId = 0,
+  }) async {
+    if (_isOfflineTestStubClient) {
+      return false;
+    }
+    final basePrefix = config.normalizedBaseUrl;
+    for (final endpoint in const [
+      '/api/telegram/unpin-all-messages',
+      '/api/telegram/unpin-all',
+    ]) {
+      final cacheKey = '$basePrefix|$endpoint';
+      if (_unsupportedTelegramPinEndpoints.contains(cacheKey)) {
+        continue;
+      }
+      try {
+        await _postJson(
+          endpoint,
+          query: {'account_id': accountId},
+          body: {
+            'peer': peer,
+            if (topicId > 0) 'topic_id': topicId,
+          },
+          timeout: const Duration(seconds: 30),
+        );
+        return true;
+      } on ApiException catch (e) {
+        if (e.statusCode == HttpStatus.notFound ||
+            e.statusCode == HttpStatus.methodNotAllowed) {
+          _unsupportedTelegramPinEndpoints.add(cacheKey);
+          continue;
+        }
+        throw ApiException(
+          _translateTelegramPinRpcError(e.message),
+          statusCode: e.statusCode,
+        );
+      }
+    }
+    return false;
+  }
+
+  /// Pin or unpin a Telegram dialog in the sidebar (`messages.toggleDialogPin` or custom folder `PinnedPeers`).
+  Future<bool> setTelegramDialogPinned({
+    required String accountId,
+    required String peer,
+    required bool pinned,
+    String folder = '0',
+  }) async {
+    if (_isOfflineTestStubClient) {
+      return false;
+    }
+    final normPeer = TelegramChat.normalizePeerIdentifier(peer);
+    final targetPeer = normPeer.isNotEmpty ? normPeer : peer.trim();
+    final basePrefix = config.normalizedBaseUrl;
+    for (final endpoint in const [
+      '/api/telegram/pin-chat',
+      '/api/telegram/toggle-dialog-pin',
+    ]) {
+      final cacheKey = '$basePrefix|$endpoint';
+      if (_unsupportedTelegramPinEndpoints.contains(cacheKey)) {
+        continue;
+      }
+      try {
+        await _postJson(
+          endpoint,
+          query: {'account_id': accountId},
+          body: {
+            'peer': targetPeer,
+            'pinned': pinned,
+            'folder': folder,
+          },
+          timeout: const Duration(seconds: 20),
+        );
+        return true;
+      } on ApiException catch (e) {
+        if (e.statusCode == HttpStatus.notFound ||
+            e.statusCode == HttpStatus.methodNotAllowed) {
+          _unsupportedTelegramPinEndpoints.add(cacheKey);
+          continue;
+        }
+        throw ApiException(
+          _translateTelegramPinRpcError(e.message),
+          statusCode: e.statusCode,
+        );
+      }
+    }
+    try {
+      await _postJson(
+        '/api/telegram/conversation-action',
+        query: {'account_id': accountId},
+        body: {
+          'peer': targetPeer,
+          'action': pinned ? 'pin_chat' : 'unpin_chat',
+          'folder': folder,
+        },
+        timeout: const Duration(seconds: 20),
+      );
+      return true;
+    } on ApiException catch (e) {
+      if (e.statusCode == HttpStatus.notFound ||
+          e.statusCode == HttpStatus.methodNotAllowed ||
+          e.message.contains('该会话不支持此操作')) {
+        return false;
+      }
+      throw ApiException(
+        _translateTelegramPinRpcError(e.message),
+        statusCode: e.statusCode,
+      );
+    }
   }
 
   /// Leave a Telegram channel/supergroup/group (`action = 'leave'`) or

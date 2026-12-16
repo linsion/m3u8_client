@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data' show Endian;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -92,6 +93,8 @@ class _ClipboardTestApiClient extends ApiClient {
   Future<ServerSettings> fetchServerSettings() async =>
       ServerSettings(const {});
 }
+
+class _RealHttpOverrides extends HttpOverrides {}
 
 void main() {
   group('Cross-Device Real-Time Clipboard Sync & History Manager', () {
@@ -803,6 +806,396 @@ void main() {
         await tester.pump();
         expect(dragOutCalls.length, 1);
         expect(dragOutCalls.single, [droppedDoc.path, droppedFolder.path]);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 10));
+      },
+    );
+
+    test(
+      'Background Isolate ZIP64 packer & extractor handle deep nested directories (>25 levels), multi-MB binary files, and emit real-time progress',
+      () async {
+        final tempRoot = await Directory.systemTemp.createTemp(
+          'lg_clip_zip64_isolate_',
+        );
+        addTearDown(() async {
+          if (await tempRoot.exists()) {
+            await tempRoot.delete(recursive: true);
+          }
+        });
+
+        final bigRoot = Directory('${tempRoot.path}/大型工程目录_ZIP64');
+        await bigRoot.create(recursive: true);
+
+        // 1. Deeply nested path (depth 26, beyond the old 20-level limit)
+        var deepDir = bigRoot;
+        for (int level = 1; level <= 26; level++) {
+          deepDir = Directory('${deepDir.path}/L$level');
+        }
+        await deepDir.create(recursive: true);
+        final deepLeaf = File('${deepDir.path}/深层配置.json');
+        await deepLeaf.writeAsString('{"depth":26,"zip64":true}');
+
+        // 2. 65 files across multiple subdirectories + a 2.4 MB binary blob
+        for (int i = 0; i < 64; i++) {
+          final sub = Directory('${bigRoot.path}/module_${i % 8}');
+          if (!sub.existsSync()) sub.createSync(recursive: true);
+          await File('${sub.path}/asset_$i.txt').writeAsString(
+            'asset-content-$i-' * 40,
+          );
+        }
+        final largeBin = Uint8List.fromList(
+          List<int>.generate(2400 * 1024, (i) => (i * 31) & 0xFF),
+        );
+        await File('${bigRoot.path}/dataset_bundle.bin').writeAsBytes(largeBin);
+
+        final zipOut = File('${tempRoot.path}/out_zip64.zip');
+        final packPhases = <String>[];
+        int? reportedTotalFiles;
+
+        await PeerClipboardZipArchive.packPathsToZipFileInIsolate(
+          sourcePaths: [bigRoot.path],
+          destZipFile: zipOut,
+          forceIsolate: true,
+          forceZip64ForTesting: true,
+          onProgress: (p) {
+            packPhases.add(p.phase);
+            if (p.rootStats != null && p.rootStats!.isNotEmpty) {
+              reportedTotalFiles = p.rootStats!.first.fileCount;
+            }
+          },
+        );
+
+        expect(await zipOut.exists(), isTrue);
+        expect(packPhases, contains('packing'));
+        expect(reportedTotalFiles, 66);
+
+        // Verify PKWARE ZIP64 End of Central Directory Record (0x06064b50) & Locator (0x07064b50) exist in archive tail
+        final zipBytes = await zipOut.readAsBytes();
+        final tailStart = zipBytes.length > 160 ? zipBytes.length - 160 : 0;
+        final tailBd = ByteData.sublistView(zipBytes, tailStart);
+        bool foundZip64Eocd = false;
+        bool foundZip64Locator = false;
+        for (int i = 0; i <= tailBd.lengthInBytes - 4; i++) {
+          final sig = tailBd.getUint32(i, Endian.little);
+          if (sig == 0x06064b50) foundZip64Eocd = true;
+          if (sig == 0x07064b50) foundZip64Locator = true;
+        }
+        expect(foundZip64Eocd, isTrue);
+        expect(foundZip64Locator, isTrue);
+
+        // Extract in background Isolate and verify 100% file & deep-folder fidelity
+        final extractDest = Directory('${tempRoot.path}/unpacked_zip64');
+        final extractPhases = <String>[];
+        final topExtracted =
+            await PeerClipboardZipArchive.extractZipFileToDirectoryInIsolate(
+              zipFile: zipOut,
+              destDir: extractDest,
+              forceIsolate: true,
+              onProgress: (p) {
+                extractPhases.add(p.phase);
+              },
+            );
+
+        expect(topExtracted.length, 1);
+        expect(extractPhases, contains('extracting'));
+
+        final extractedBin =
+            await File('${topExtracted.single}/dataset_bundle.bin')
+                .readAsBytes();
+        expect(extractedBin.length, largeBin.length);
+        expect(extractedBin[0], largeBin[0]);
+        expect(extractedBin[1234567], largeBin[1234567]);
+
+        var checkDeep = Directory(topExtracted.single);
+        for (int level = 1; level <= 26; level++) {
+          checkDeep = Directory('${checkDeep.path}/L$level');
+        }
+        expect(
+          await File('${checkDeep.path}/深层配置.json').readAsString(),
+          '{"depth":26,"zip64":true}',
+        );
+      },
+    );
+
+    test(
+      'Large folder (> 4 MB, > 45 files) Tier-2 streaming transfer updates sender & receiver progress in real time and extracts intact',
+      () async {
+        HttpOverrides.global = _RealHttpOverrides();
+        addTearDown(() {
+          HttpOverrides.global = null;
+        });
+        final tempRoot = await Directory.systemTemp.createTemp(
+          'lg_clip_tier2_stream_',
+        );
+        addTearDown(() async {
+          if (await tempRoot.exists()) {
+            await tempRoot.delete(recursive: true);
+          }
+        });
+
+        final mesh = PeerMeshService.instance;
+        await mesh.ensureInitialized();
+        // Default auto-sync file cap must now be 0 (unlimited) out of the box
+        expect(mesh.clipboardAutoSyncMaxFileMb, 0);
+
+        final recvInbox = '${tempRoot.path}/receiver_inbox';
+        await mesh.setCustomReceiveDirectory(recvInbox);
+
+        // Create a > 4.2 MB folder with 46 files so it exceeds Tier-1 inline cap (1.5 MB / 40 files)
+        final srcFolder = Directory('${tempRoot.path}/sender/超清素材工程目录');
+        await Directory('${srcFolder.path}/clips').create(recursive: true);
+        final bigClipBytes = Uint8List.fromList(
+          List<int>.generate(2200 * 1024, (i) => (i * 17) & 0xFF),
+        );
+        await File('${srcFolder.path}/clips/shot_01.mp4').writeAsBytes(
+          bigClipBytes,
+        );
+        await File('${srcFolder.path}/clips/shot_02.mp4').writeAsBytes(
+          bigClipBytes,
+        );
+        for (int i = 0; i < 44; i++) {
+          await File('${srcFolder.path}/meta_$i.json').writeAsString(
+            '{"clip":$i,"ok":true}',
+          );
+        }
+
+        // Spin up a real local loopback HTTP server acting as the remote peer endpoint
+        final incomingControlPayloads = <Map<String, dynamic>>[];
+        final observedStates = <String>{};
+        void listener() {
+          for (final e in mesh.clipboardHistory) {
+            observedStates.add('${e.id}:${e.transferState}');
+          }
+        }
+        mesh.addListener(listener);
+        addTearDown(() => mesh.removeListener(listener));
+
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() async {
+          await server.close(force: true);
+        });
+
+        String remoteEntryId = 'rx_large_folder_1';
+        server.listen((HttpRequest req) async {
+          if (req.uri.path == '/api/peer/file-upload') {
+            await mesh.handleIncomingFileUploadRequestForTesting(req);
+            return;
+          }
+          req.response.statusCode = HttpStatus.notFound;
+          await req.response.close();
+        });
+
+        final loopPeer = PeerDeviceNode(
+          deviceId: 'peer_loopback_rx',
+          deviceName: '剪辑工作站 Mac Pro',
+          platform: 'macos',
+          host: '127.0.0.1',
+          port: server.port,
+          isLanReachable: true,
+          lastSeenAt: DateTime.now(),
+        );
+        mesh.upsertPeerForTesting(loopPeer);
+
+        mesh.customControlInterceptorForTesting = (peer, payload) async {
+          incomingControlPayloads.add(payload);
+          if (payload['action'] == 'sync_clipboard_entry') {
+            // Rewrite id to simulate distinct Receiver entry alongside Sender entry in single-singleton test
+            final rawEntry = Map<String, dynamic>.from(payload['entry'] as Map);
+            rawEntry['id'] = remoteEntryId;
+            rawEntry['contentHash'] = 'rx_hash_distinct_for_loopback';
+            await mesh.simulateIncomingControlCommandForTesting({
+              'action': 'sync_clipboard_entry',
+              'senderId': 'sender_dev',
+              'senderName': '发送端笔记本',
+              'senderPlatform': 'windows',
+              'entry': rawEntry,
+            });
+          }
+          return true;
+        };
+
+        final senderEntry = await mesh.addClipboardFilesFromPaths(
+          [srcFolder.path],
+          copyToSystem: false,
+          broadcast: false,
+        );
+        expect(senderEntry, isNotNull);
+
+        final pushedCount = await mesh.pushClipboardEntryToPeers(
+          senderEntry!,
+          targetPeers: [loopPeer],
+          respectWhitelist: false,
+        );
+        expect(pushedCount, 1);
+        expect(incomingControlPayloads, isNotEmpty);
+
+        // Verify both Sender and Receiver entries progressed through packing/transferring/extracting to ready!
+        expect(
+          observedStates.any((s) => s.endsWith(':packing')),
+          isTrue,
+        );
+        expect(
+          observedStates.any((s) => s.endsWith(':transferring')),
+          isTrue,
+        );
+        expect(
+          observedStates.any((s) => s.endsWith(':extracting')),
+          isTrue,
+        );
+
+        final finalSender = mesh.clipboardHistory.firstWhere(
+          (e) => e.id == senderEntry.id,
+        );
+        expect(finalSender.transferState, 'ready');
+        expect(finalSender.transferProgress, 1.0);
+        expect(finalSender.syncedToPeerNames, contains('剪辑工作站 Mac Pro'));
+
+        final finalReceiver = mesh.clipboardHistory.firstWhere(
+          (e) => e.id == remoteEntryId,
+        );
+        expect(finalReceiver.transferState, 'ready');
+        expect(finalReceiver.transferProgress, 1.0);
+        expect(finalReceiver.totalFileCount, 46);
+
+        final rxLocalPaths = finalReceiver.existingLocalPathsSync();
+        expect(rxLocalPaths.length, 1);
+        expect(
+          await File('${rxLocalPaths.single}/clips/shot_01.mp4').length(),
+          bigClipBytes.length,
+        );
+        expect(
+          await File('${rxLocalPaths.single}/meta_43.json').readAsString(),
+          '{"clip":43,"ok":true}',
+        );
+      },
+    );
+
+    testWidgets(
+      'Clipboard UI renders active transfer summary banner, rich in-card progress metrics, instant Cancel, and Retry Push without freezing on huge text',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1380, 920);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+
+        final api = _ClipboardTestApiClient();
+        final appState = AppState(customApi: api);
+        await appState.setTvMode(false);
+        await appState.updateServerConfig(
+          const ServerConfig(
+            baseUrl: 'https://127.0.0.1:59999',
+            authMode: AuthMode.none,
+          ),
+        );
+        await appState.telegramNotifications.setSystemNotificationsEnabled(
+          false,
+        );
+        await appState.telegramNotifications.setSoundEnabled(false);
+        await appState.telegramNotifications.setInAppNotificationsEnabled(
+          false,
+        );
+        addTearDown(appState.dispose);
+
+        final mesh = PeerMeshService.instance;
+        mesh.upsertPeerForTesting(
+          PeerDeviceNode(
+            deviceId: 'peer_studio_pc',
+            deviceName: '渲染工作站',
+            platform: 'windows',
+            host: '192.168.1.120',
+            port: 19528,
+            lastSeenAt: DateTime.now(),
+          ),
+        );
+
+        // 1. Seed an active large-folder transfer entry AND a huge 300 KB text entry to verify zero UI freeze
+        final hugeText = 'LARGE_LOG_LINE_0123456789_' * 12000; // > 312 KB
+        await mesh.addManualClipboardText(
+          hugeText,
+          copyToSystem: false,
+          broadcast: false,
+        );
+
+        await mesh.simulateIncomingControlCommandForTesting({
+          'action': 'sync_clipboard_entry',
+          'senderId': 'peer_studio_pc',
+          'senderName': '渲染工作站',
+          'senderPlatform': 'windows',
+          'entry': {
+            'id': 'active_big_folder_99',
+            'contentHash': 'hash_big_folder_99',
+            'kind': 'folder',
+            'text': '4K电影工程备份 (文件夹 · 1280 个文件)',
+            'byteSize': 2 * 1024 * 1024 * 1024, // 2 GB
+            'fileItems': [
+              {
+                'name': '4K电影工程备份',
+                'isDirectory': true,
+                'byteSize': 2 * 1024 * 1024 * 1024,
+                'fileCount': 1280,
+              },
+            ],
+            'transferState': 'transferring',
+            'transferPhaseLabel': '正在接收来自 渲染工作站...',
+            'transferProgress': 0.42,
+            'transferTotalBytes': 2 * 1024 * 1024 * 1024,
+            'totalFilesToProcess': 1280,
+            'transferId': 'cliptf_test_active_99',
+          },
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: VideoPlatformTheme.buildTheme(),
+            home: MainShell(appState: appState),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        // Open Quick Clipboard Drawer
+        await tester.tap(
+          find.byKey(const ValueKey('sidebar_quick_clipboard_btn')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+
+        // Verify Top Active Transfer Summary Banner & In-Card Progress Panel
+        expect(
+          find.byKey(const ValueKey('clip_active_transfer_banner')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(
+            const ValueKey('peer_clip_transfer_panel_active_big_folder_99'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('peer_clip_progress_active_big_folder_99')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('42%'), findsWidgets);
+        expect(find.textContaining('1280 个文件'), findsWidgets);
+
+        // Click '取消' inside the card -> immediately cancels transfer and hides active banner!
+        await tester.tap(
+          find.byKey(const ValueKey('peer_clip_cancel_active_big_folder_99')),
+        );
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey('clip_active_transfer_banner')),
+          findsNothing,
+        );
+        expect(
+          mesh.clipboardHistory
+              .firstWhere((e) => e.id == 'active_big_folder_99')
+              .transferState,
+          'cancelled',
+        );
+        expect(find.textContaining('已取消传输'), findsOneWidget);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 10));

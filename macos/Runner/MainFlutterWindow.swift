@@ -632,27 +632,42 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, NSDr
     }
   }
 
-  private static func computeMacDirectoryStats(url: URL, maxEntries: Int = 5000) -> (totalBytes: Int64, fileCount: Int) {
+  private static func computeMacDirectoryStats(
+    url: URL,
+    maxEntries: Int = 400,
+    maxSeconds: CFAbsoluteTime = 0.030
+  ) -> (totalBytes: Int64, fileCount: Int, partial: Bool) {
     var totalBytes: Int64 = 0
     var count: Int = 0
+    var partial = false
+    let deadline = CFAbsoluteTimeGetCurrent() + maxSeconds
     let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
     if let enumerator = FileManager.default.enumerator(
       at: url,
       includingPropertiesForKeys: keys,
-      options: [.skipsPackageDescendants],
+      options: [],
       errorHandler: { _, _ in true }
     ) {
+      var visited = 0
       for case let fileURL as URL in enumerator {
         if fileURL.lastPathComponent == ".DS_Store" { continue }
+        visited += 1
+        if (visited & 31) == 0 && CFAbsoluteTimeGetCurrent() >= deadline {
+          partial = true
+          break
+        }
         if let vals = try? fileURL.resourceValues(forKeys: Set(keys)),
            vals.isRegularFile == true {
           count += 1
           totalBytes += Int64(vals.fileSize ?? 0)
-          if count >= maxEntries { break }
+          if count >= maxEntries {
+            partial = true
+            break
+          }
         }
       }
     }
-    return (totalBytes, count)
+    return (totalBytes, count, partial)
   }
 
   private static func buildDirectoryPayloadItem(for url: URL) -> [String: Any]? {
@@ -662,13 +677,14 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, NSDr
     guard FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir), isDir.boolValue else {
       return nil
     }
-    let stats = computeMacDirectoryStats(url: resolved)
+    let stats = computeMacDirectoryStats(url: resolved, maxEntries: 300, maxSeconds: 0.020)
     return [
       "name": resolved.lastPathComponent,
       "path": resolved.path,
       "isDirectory": true,
       "size": stats.totalBytes,
       "fileCount": stats.fileCount,
+      "statsPartial": stats.partial,
       "bytes": FlutterStandardTypedData(bytes: Data())
     ]
   }
@@ -995,13 +1011,14 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, NSDr
             continue
           }
           if isDir.boolValue {
-            let stats = Self.computeMacDirectoryStats(url: url)
+            let stats = Self.computeMacDirectoryStats(url: url, maxEntries: 400, maxSeconds: 0.030)
             items.append([
               "name": url.lastPathComponent,
               "path": url.path,
               "isDirectory": true,
               "size": stats.totalBytes,
-              "fileCount": stats.fileCount
+              "fileCount": stats.fileCount,
+              "statsPartial": stats.partial
             ])
           } else {
             let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)

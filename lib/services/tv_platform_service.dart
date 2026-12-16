@@ -448,10 +448,45 @@ class NativeUtilsChannelHub {
   ///   when a native system dialog was displayed (an empty list `[]` means the user cancelled the system dialog).
   /// - `null` only if no native system dialog is available on the current platform (e.g., mobile/TV without handler).
   static ({bool exists, bool isDirectory, int size, int fileCount})
-  computeLocalPathStatsSync(String rawPath, {int maxEntries = 5000}) {
+  computeLocalPathStatsSync(
+    String rawPath, {
+    int maxEntries = 450,
+    int maxElapsedMs = 30,
+  }) {
+    final fast = computeLocalPathStatsFastSync(
+      rawPath,
+      maxEntries: maxEntries,
+      maxElapsedMs: maxElapsedMs,
+    );
+    return (
+      exists: fast.exists,
+      isDirectory: fast.isDirectory,
+      size: fast.size,
+      fileCount: fast.fileCount,
+    );
+  }
+
+  static ({
+    bool exists,
+    bool isDirectory,
+    int size,
+    int fileCount,
+    bool partial,
+  })
+  computeLocalPathStatsFastSync(
+    String rawPath, {
+    int maxEntries = 450,
+    int maxElapsedMs = 30,
+  }) {
     var clean = rawPath.trim();
     if (clean.isEmpty) {
-      return (exists: false, isDirectory: false, size: 0, fileCount: 0);
+      return (
+        exists: false,
+        isDirectory: false,
+        size: 0,
+        fileCount: 0,
+        partial: false,
+      );
     }
     while (clean.length > 3 && (clean.endsWith('/') || clean.endsWith('\\'))) {
       clean = clean.substring(0, clean.length - 1);
@@ -460,13 +495,28 @@ class NativeUtilsChannelHub {
       final type = FileSystemEntity.typeSync(clean, followLinks: true);
       if (type == FileSystemEntityType.file) {
         final sz = File(clean).lengthSync();
-        return (exists: true, isDirectory: false, size: sz, fileCount: 1);
+        return (
+          exists: true,
+          isDirectory: false,
+          size: sz,
+          fileCount: 1,
+          partial: false,
+        );
       }
       if (type == FileSystemEntityType.directory) {
         int totalBytes = 0;
         int count = 0;
+        bool partial = false;
+        int visited = 0;
+        final sw = Stopwatch()..start();
         void walk(Directory d, int depth) {
-          if (depth > 14 || count >= maxEntries) return;
+          if (partial) return;
+          if (depth > 32 ||
+              count >= maxEntries ||
+              sw.elapsedMilliseconds >= maxElapsedMs) {
+            partial = true;
+            return;
+          }
           List<FileSystemEntity> children;
           try {
             children = d.listSync(followLinks: false);
@@ -474,7 +524,15 @@ class NativeUtilsChannelHub {
             return;
           }
           for (final child in children) {
-            if (count >= maxEntries) break;
+            if (count >= maxEntries) {
+              partial = true;
+              break;
+            }
+            if ((++visited & 31) == 0 &&
+                sw.elapsedMilliseconds >= maxElapsedMs) {
+              partial = true;
+              break;
+            }
             final base = child.path.split(RegExp(r'[/\\]')).last;
             if (base == '.DS_Store' || base.isEmpty) continue;
             if (child is File) {
@@ -484,6 +542,7 @@ class NativeUtilsChannelHub {
               } catch (_) {}
             } else if (child is Directory) {
               walk(child, depth + 1);
+              if (partial) break;
             }
           }
         }
@@ -494,10 +553,17 @@ class NativeUtilsChannelHub {
           isDirectory: true,
           size: totalBytes,
           fileCount: count,
+          partial: partial,
         );
       }
     } catch (_) {}
-    return (exists: false, isDirectory: false, size: 0, fileCount: 0);
+    return (
+      exists: false,
+      isDirectory: false,
+      size: 0,
+      fileCount: 0,
+      partial: false,
+    );
   }
 
   static Future<List<Map<String, dynamic>>?> pickSystemFiles({
