@@ -1767,6 +1767,7 @@ class TelegramGroupParticipant {
   final int lastActiveDate;
   final bool isOnline;
   final bool isSelf;
+  final bool bot;
   final bool isCreatorOrAdmin;
   final String customTitle;
 
@@ -1780,6 +1781,7 @@ class TelegramGroupParticipant {
     this.lastActiveDate = 0,
     this.isOnline = false,
     this.isSelf = false,
+    this.bot = false,
     this.isCreatorOrAdmin = false,
     this.customTitle = '',
   });
@@ -1965,6 +1967,11 @@ class TelegramGroupParticipant {
           json['is_self'] == true ||
           json['isSelf'] == true ||
           nestedUser['self'] == true,
+      bot: json['bot'] == true ||
+          json['is_bot'] == true ||
+          json['isBot'] == true ||
+          nestedUser['bot'] == true ||
+          nestedUser['is_bot'] == true,
       isCreatorOrAdmin: isAdmin,
       customTitle: rawTitle.isNotEmpty
           ? rawTitle
@@ -2116,6 +2123,7 @@ class TelegramChat {
   final String peer;
   final String title;
   final String kind;
+  final String username;
   final String preview;
   final String avatar;
   final String avatarPhotoId;
@@ -2126,6 +2134,7 @@ class TelegramChat {
   final bool broadcast;
   final bool self;
   final bool contact;
+  final bool bot;
   final bool pinned;
   final bool muted;
   final int topMessageId;
@@ -2137,6 +2146,7 @@ class TelegramChat {
     required this.peer,
     required this.title,
     this.kind = '',
+    this.username = '',
     this.preview = '',
     this.avatar = '',
     this.avatarPhotoId = '',
@@ -2147,6 +2157,7 @@ class TelegramChat {
     this.broadcast = false,
     this.self = false,
     this.contact = false,
+    this.bot = false,
     this.pinned = false,
     this.muted = false,
     this.topMessageId = 0,
@@ -2160,9 +2171,63 @@ class TelegramChat {
       avatarDcId > 0 &&
       avatarDcId <= 10;
 
+  static bool looksLikeBotIdentity({
+    String title = '',
+    String username = '',
+    String preview = '',
+  }) {
+    final cleanUser = username.trim().replaceFirst(RegExp(r'^@+'), '');
+    if (cleanUser.length >= 3 &&
+        RegExp(r'^[a-zA-Z0-9_]+bot$', caseSensitive: false)
+            .hasMatch(cleanUser)) {
+      return true;
+    }
+    final cleanTitle = title.trim();
+    if (cleanTitle.isNotEmpty) {
+      if (cleanTitle.contains('机器人')) return true;
+      if (RegExp(r'^@[a-zA-Z0-9_]{3,}bot$', caseSensitive: false)
+          .hasMatch(cleanTitle)) {
+        return true;
+      }
+      if (RegExp(r'@[a-zA-Z0-9_]{3,}bot\b', caseSensitive: false)
+          .hasMatch(cleanTitle)) {
+        return true;
+      }
+      if (RegExp(
+        r'(?:_bot|\bBotFather\b|[\u4e00-\u9fff0-9\s\-_]Bot|[a-z]Bot)$',
+      ).hasMatch(cleanTitle)) {
+        return true;
+      }
+    }
+    final cleanPreview = preview.trim();
+    if (cleanPreview == '/start' || cleanPreview.startsWith('/start ')) {
+      return true;
+    }
+    return false;
+  }
+
   bool get isBot {
+    if (self || broadcast) return false;
+    if (bot) return true;
     final k = kind.trim().toLowerCase();
-    return k.contains('机器人') || k == 'bot';
+    if (k.contains('机器人') || k == 'bot') return true;
+    final norm = normalizePeerIdentifier(peer);
+    if (norm.startsWith('channel:') || norm.startsWith('chat:')) return false;
+    return looksLikeBotIdentity(
+      title: title,
+      username: username,
+      preview: preview,
+    );
+  }
+
+  String get displayKindLabel {
+    if (self) return '收藏夹';
+    if (isBot) return '机器人';
+    if (kind.trim().isNotEmpty) return kind.trim();
+    if (isBroadcastChannel) return '频道';
+    if (isSupergroup) return '超级群';
+    if (isBasicGroup) return '群组';
+    return '私聊';
   }
 
   bool get isSupergroup {
@@ -2207,7 +2272,7 @@ class TelegramChat {
         memberCount: memberCount,
       );
 
-  /// Action type supported for `/api/telegram/conversation-action` (`'leave'` or `'delete_contact'`).
+  /// Action type supported for conversation management (`'leave'`, `'delete_bot'`, `'delete_chat'`, or `'clear_history'`).
   String get conversationActionType {
     final eff = effectivePeer;
     if (isBroadcastChannel ||
@@ -2217,13 +2282,19 @@ class TelegramChat {
         eff.startsWith('chat:')) {
       return 'leave';
     }
-    if (eff.startsWith('user:') && !self) {
-      return 'delete_contact';
+    if (isBot) {
+      return 'delete_bot';
+    }
+    if (self) {
+      return 'clear_history';
+    }
+    if (eff.startsWith('user:')) {
+      return 'delete_chat';
     }
     return '';
   }
 
-  /// Human-readable label for the conversation action (`退出频道` / `退出超级群` / `退出群组` / `删除好友`).
+  /// Human-readable label for the conversation action (`退出频道` / `退出超级群` / `退出群组` / `删除对话` / `清空记录`).
   String get conversationActionLabel {
     final eff = effectivePeer;
     if (isBroadcastChannel) {
@@ -2235,8 +2306,14 @@ class TelegramChat {
     if (eff.startsWith('chat:') || isBasicGroup) {
       return '退出群组';
     }
-    if (eff.startsWith('user:') && !self) {
-      return '删除好友';
+    if (isBot) {
+      return '删除对话';
+    }
+    if (self) {
+      return '清空记录';
+    }
+    if (eff.startsWith('user:')) {
+      return '删除对话';
     }
     return '';
   }
@@ -2245,6 +2322,7 @@ class TelegramChat {
     String? peer,
     String? title,
     String? kind,
+    String? username,
     String? preview,
     String? avatar,
     String? avatarPhotoId,
@@ -2255,6 +2333,7 @@ class TelegramChat {
     bool? broadcast,
     bool? self,
     bool? contact,
+    bool? bot,
     bool? pinned,
     bool? muted,
     int? topMessageId,
@@ -2266,6 +2345,7 @@ class TelegramChat {
       peer: peer ?? this.peer,
       title: title ?? this.title,
       kind: kind ?? this.kind,
+      username: username ?? this.username,
       preview: preview ?? this.preview,
       avatar: avatar ?? this.avatar,
       avatarPhotoId: avatarPhotoId ?? this.avatarPhotoId,
@@ -2276,6 +2356,7 @@ class TelegramChat {
       broadcast: broadcast ?? this.broadcast,
       self: self ?? this.self,
       contact: contact ?? this.contact,
+      bot: bot ?? this.bot,
       pinned: pinned ?? this.pinned,
       muted: muted ?? this.muted,
       topMessageId: topMessageId ?? this.topMessageId,
@@ -2421,11 +2502,37 @@ class TelegramChat {
       self: isSelf,
       memberCount: parsedMemberCount,
     );
+    final parsedTitle = (json['title'] ?? '未命名会话').toString();
+    final parsedUsername = (json['username'] ?? '')
+        .toString()
+        .trim()
+        .replaceFirst(RegExp(r'^@+'), '');
+    final parsedPreview = (json['preview'] ?? '').toString();
+    final isBotPeer = !isSelf &&
+        !isBroadcast &&
+        !isSupergroup &&
+        !canonicalPeer.startsWith('channel:') &&
+        !canonicalPeer.startsWith('chat:') &&
+        (json['bot'] == true ||
+            json['is_bot'] == true ||
+            typeLower == 'bot' ||
+            kindLower.contains('机器人') ||
+            kindLower == 'bot' ||
+            looksLikeBotIdentity(
+              title: parsedTitle,
+              username: parsedUsername,
+              preview: parsedPreview,
+            ));
+    final normalizedKind =
+        isBotPeer && (kindStr.trim().isEmpty || kindStr.trim() == '私聊')
+            ? '机器人'
+            : kindStr;
     return TelegramChat(
       peer: canonicalPeer,
-      title: (json['title'] ?? '未命名会话').toString(),
-      kind: kindStr,
-      preview: (json['preview'] ?? '').toString(),
+      title: parsedTitle,
+      kind: normalizedKind,
+      username: parsedUsername,
+      preview: parsedPreview,
       avatar: (json['avatar'] ??
               json['photo'] ??
               json['icon'] ??
@@ -2445,6 +2552,7 @@ class TelegramChat {
               canonicalPeer.startsWith('channel:')),
       self: isSelf,
       contact: json['contact'] == true,
+      bot: isBotPeer,
       pinned: json['pinned'] == true || json['is_pinned'] == true,
       muted: parseMutedFromMap(json),
       topMessageId: int.tryParse((json['top_message_id'] ?? 0).toString()) ?? 0,
@@ -2747,6 +2855,8 @@ class TelegramMessageButton {
 
   bool get isUrl => kind == 'url' && url.isNotEmpty;
   bool get isInteractive => kind == 'callback' || kind == 'text';
+  bool get isReplyKeyboardText => kind == 'text';
+  bool get isInlineButton => kind != 'text';
   bool get isSupported => isUrl || isInteractive;
 
   factory TelegramMessageButton.fromJson(Map<String, dynamic> json) {
@@ -2881,7 +2991,43 @@ class TelegramMessage {
     this.edited = false,
   });
 
+  static const String kUnsupportedPlaceholder = '[暂不支持的消息类型]';
+
   bool get hasButtons => buttons.any((row) => row.isNotEmpty);
+
+  bool get hasInlineButtons =>
+      buttons.any((row) => row.any((b) => b.isInlineButton));
+
+  bool get hasReplyKeyboardButtons =>
+      buttons.any((row) => row.any((b) => b.isReplyKeyboardText));
+
+  List<List<TelegramMessageButton>> get inlineButtonRows => [
+        for (final row in buttons)
+          if (row.any((b) => b.isInlineButton))
+            [
+              for (final b in row)
+                if (b.isInlineButton) b,
+            ],
+      ];
+
+  List<List<TelegramMessageButton>> get replyKeyboardRows => [
+        for (final row in buttons)
+          if (row.any((b) => b.isReplyKeyboardText))
+            [
+              for (final b in row)
+                if (b.isReplyKeyboardText) b,
+            ],
+      ];
+
+  bool get isUnsupportedPlaceholderText =>
+      text.trim() == kUnsupportedPlaceholder;
+
+  bool get isStandaloneUnsupportedCard =>
+      isUnsupportedPlaceholderText &&
+      !hasButtons &&
+      links.isEmpty &&
+      textLinks.isEmpty &&
+      (attachment == null || !attachment!.isValid);
 
   static final RegExp _clientForwardHeaderRegex = RegExp(
     r'^📤\s*\[转发自\s+([^\]]+)\]\s*(?:\r?\n|$)',
@@ -2903,6 +3049,20 @@ class TelegramMessage {
       return text.substring(match.end);
     }
     return text;
+  }
+
+  /// Body text safe for bubble rendering: suppresses backend `[暂不支持的消息类型]`
+  /// placeholder whenever the message carries bot buttons, links, or valid media.
+  String get cleanBodyTextForBubble {
+    final raw = bodyTextWithoutForwardPrefix;
+    if (raw.trim() == kUnsupportedPlaceholder &&
+        (hasButtons ||
+            links.isNotEmpty ||
+            textLinks.isNotEmpty ||
+            (attachment != null && attachment!.isValid))) {
+      return '';
+    }
+    return raw;
   }
 
   String get formattedViews {
@@ -3057,9 +3217,15 @@ class TelegramMessage {
   }
 
   /// Human-readable preview text for the dialog sidebar and notifications.
-  String resolvedPreviewText({required bool isPrivateUserChat}) {
+  String resolvedPreviewText({
+    required bool isPrivateUserChat,
+    bool isBotChat = false,
+  }) {
     final t = text.trim();
-    if (isPhoneCall || (t == '[服务消息]' && isPrivateUserChat)) {
+    if (t == '[服务消息]' && isBotChat) {
+      return '🤖 机器人服务通知';
+    }
+    if (isPhoneCall || (t == '[服务消息]' && isPrivateUserChat && !isBotChat)) {
       final icon = isVideoCall ? '📹' : '📞';
       final title = resolvedCallTitle(isPrivateUserChat: isPrivateUserChat);
       if (callDuration > 0) {
@@ -3071,6 +3237,20 @@ class TelegramMessage {
     }
     if (t == '[服务消息]') {
       return '系统服务消息';
+    }
+    if (t == kUnsupportedPlaceholder) {
+      if (hasButtons) {
+        final labels = buttons
+            .expand((r) => r)
+            .map((b) => b.text.trim())
+            .where((s) => s.isNotEmpty)
+            .take(3)
+            .toList();
+        if (labels.isNotEmpty) {
+          return '🤖 ${labels.join(' / ')}';
+        }
+      }
+      return '🤖 互动卡片消息';
     }
     if (t.isNotEmpty) {
       if (t.contains('||')) {
@@ -3087,6 +3267,17 @@ class TelegramMessage {
       if (attachment!.isVoiceMessage) return '[语音消息]';
       if (attachment!.isMusic) return '[音乐] ${attachment!.musicTitle}';
       return '[文件] ${attachment!.displayName}';
+    }
+    if (hasButtons) {
+      final labels = buttons
+          .expand((r) => r)
+          .map((b) => b.text.trim())
+          .where((s) => s.isNotEmpty)
+          .take(3)
+          .toList();
+      if (labels.isNotEmpty) {
+        return '🤖 ${labels.join(' / ')}';
+      }
     }
     return '';
   }

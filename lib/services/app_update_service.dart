@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
@@ -161,14 +163,237 @@ typedef UpdateHttpTextFetcher = Future<({int statusCode, String body, Map<String
 typedef UpdateHttpStreamFetcher = Future<({int statusCode, int contentLength, Stream<List<int>> stream})>
     Function(Uri uri);
 
+typedef UpdateHttpClientFactory = HttpClient Function(String findProxyDirective);
+
 typedef PlatformInstallerOverride = Future<bool> Function(
   String filePath,
   AppReleaseInfo release,
   AppUpdateTargetPlatform platform,
 );
 
-/// Cross-platform automatic update checker, resilient downloader (Direct + Proxy + Mirror
-/// with SHA-256 cryptographic verification), and native self-installer across:
+/// Exact millisecond sliding-window + Exponential Moving Average (EMA) bandwidth & ETA estimator.
+/// Eliminates the wild speed spikes/drops caused by OS socket buffer coalescing,
+/// TLS record framing, and TCP congestion-window sawtooth bursts.
+class UpdateSpeedEstimator {
+  static const int windowDurationMs = 4000; // 4.0-second exact rolling window
+  static const int _coalesceGranularityMs = 20;
+
+  final List<({int timeMs, int bytes})> _samples = <({int timeMs, int bytes})>[];
+  int? _startMs;
+  int _windowBytes = 0;
+  int _totalRecordedBytes = 0;
+  double _emaBytesPerSec = 0.0;
+
+  void reset({int? nowMs}) {
+    _samples.clear();
+    _startMs = nowMs;
+    _windowBytes = 0;
+    _totalRecordedBytes = 0;
+    _emaBytesPerSec = 0.0;
+  }
+
+  void _pruneExpired(int nowMs) {
+    _startMs ??= nowMs;
+    final cutoffMs = nowMs - windowDurationMs;
+    var removeCount = 0;
+    while (removeCount < _samples.length &&
+        _samples[removeCount].timeMs <= cutoffMs) {
+      _windowBytes -= _samples[removeCount].bytes;
+      removeCount++;
+    }
+    if (removeCount > 0) {
+      _samples.removeRange(0, removeCount);
+      if (_windowBytes < 0) _windowBytes = 0;
+    }
+  }
+
+  void recordBytes(int deltaBytes, {int? nowMs}) {
+    if (deltaBytes <= 0) return;
+    final t = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    _pruneExpired(t);
+    if (_samples.isNotEmpty &&
+        (t - _samples.last.timeMs).abs() < _coalesceGranularityMs) {
+      final last = _samples.removeLast();
+      _samples.add((timeMs: last.timeMs, bytes: last.bytes + deltaBytes));
+    } else {
+      _samples.add((timeMs: t, bytes: deltaBytes));
+    }
+    _windowBytes += deltaBytes;
+    _totalRecordedBytes += deltaBytes;
+  }
+
+  int sampleSpeedBytesPerSec({int? nowMs}) {
+    final t = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    _pruneExpired(t);
+    if (_startMs == null || _totalRecordedBytes <= 0) return 0;
+
+    final elapsedTotalMs = math.max(1, t - _startMs!);
+    final activeWindowMs = math.min(elapsedTotalMs, windowDurationMs);
+    final denomMs = math.max(300, activeWindowMs);
+    final windowBps = (_windowBytes * 1000.0) / denomMs;
+
+    if (elapsedTotalMs <= 1200 || _emaBytesPerSec <= 0.0) {
+      _emaBytesPerSec = windowBps;
+    } else if (_windowBytes == 0) {
+      _emaBytesPerSec *= 0.65;
+      if (_emaBytesPerSec < 512.0) {
+        _emaBytesPerSec = 0.0;
+      }
+    } else {
+      _emaBytesPerSec = (_emaBytesPerSec * 0.78) + (windowBps * 0.22);
+    }
+    return _emaBytesPerSec.round();
+  }
+
+  int? estimateRemainingSeconds({
+    required int downloadedBytes,
+    required int totalBytes,
+    int? currentSpeedBps,
+  }) {
+    if (totalBytes <= 0 || downloadedBytes >= totalBytes) return null;
+    final bps = currentSpeedBps ?? _emaBytesPerSec.round();
+    if (bps <= 0) return null;
+    return ((totalBytes - downloadedBytes) / bps).ceil();
+  }
+}
+
+class _UpdateDownloadRoute {
+  final Uri uri;
+  final String findProxyDirective;
+  final String label;
+  final bool isMirror;
+
+  const _UpdateDownloadRoute({
+    required this.uri,
+    required this.findProxyDirective,
+    required this.label,
+    required this.isMirror,
+  });
+}
+
+class _ProbedUpdateRoute {
+  final _UpdateDownloadRoute route;
+  final bool supportsRange;
+  final int totalBytes;
+  final double throughputBps;
+  final int latencyMs;
+  final Uint8List initialBytes;
+
+  const _ProbedUpdateRoute({
+    required this.route,
+    required this.supportsRange,
+    required this.totalBytes,
+    required this.throughputBps,
+    required this.latencyMs,
+    required this.initialBytes,
+  });
+}
+
+class _RouteRuntimeStats {
+  final _ProbedUpdateRoute probed;
+  final HttpClient client;
+  int activeWorkers = 0;
+  int consecutiveFailures = 0;
+  double recentSpeedBps;
+
+  _RouteRuntimeStats({
+    required this.probed,
+    required this.client,
+  }) : recentSpeedBps = math.max(64 * 1024.0, probed.throughputBps);
+
+  double get selectionScore {
+    final loadFactor = 1.0 + (activeWorkers * 0.35);
+    final penaltyFactor = 1.0 + (consecutiveFailures * 2.5);
+    return recentSpeedBps / (loadFactor * penaltyFactor);
+  }
+}
+
+class _DownloadSegment {
+  final int index;
+  final int start; // inclusive
+  final int end; // inclusive
+  bool completed = false;
+  int activeAttempts = 0;
+  int failedAttempts = 0;
+  int inFlightBytes = 0;
+  int startedAtMs = 0;
+
+  _DownloadSegment({
+    required this.index,
+    required this.start,
+    required this.end,
+  });
+
+  int get length => end - start + 1;
+}
+
+class _SerializedRafWriter {
+  final RandomAccessFile _raf;
+  Future<void> _chain = Future<void>.value();
+  bool _closed = false;
+
+  _SerializedRafWriter(this._raf);
+
+  Future<void> writeAt(
+    int offset,
+    Uint8List bytes, {
+    bool Function()? skipIf,
+  }) {
+    if (bytes.isEmpty || _closed) return _chain;
+    final op = _chain.then((_) async {
+      if (_closed) return;
+      if (skipIf != null && skipIf()) return;
+      await _raf.setPosition(offset);
+      await _raf.writeFrom(bytes);
+    });
+    _chain = op.catchError((_) {});
+    return op;
+  }
+
+  Future<bool> completeSegmentAtomically(
+    _DownloadSegment segment,
+    Uint8List fullSegmentBytes,
+  ) {
+    if (_closed) return Future<bool>.value(false);
+    final op = _chain.then<bool>((_) async {
+      if (_closed || segment.completed) return false;
+      segment.completed = true;
+      segment.inFlightBytes = 0;
+      await _raf.setPosition(segment.start);
+      await _raf.writeFrom(fullSegmentBytes);
+      return true;
+    });
+    _chain = op.then((_) {}).catchError((_) {});
+    return op;
+  }
+
+  Future<void> finalizeAndClose(int expectedLength) {
+    final op = _chain.then((_) async {
+      if (_closed) return;
+      _closed = true;
+      await _raf.truncate(expectedLength);
+      await _raf.flush();
+      await _raf.close();
+    });
+    _chain = op.catchError((_) {});
+    return op;
+  }
+
+  Future<void> abortAndClose() {
+    _closed = true;
+    final op = _chain.then((_) async {
+      try {
+        await _raf.close();
+      } catch (_) {}
+    });
+    _chain = op.catchError((_) {});
+    return op;
+  }
+}
+
+/// Cross-platform automatic update checker, resilient high-speed multi-connection
+/// downloader (Parallel Route Racing + Multi-Thread HTTP Range + Smooth EMA Speed
+/// + SHA-256 cryptographic verification), and native self-installer across:
 /// Android, Android TV, macOS, Windows, Linux, and iOS/iPadOS.
 class AppUpdateService extends ChangeNotifier {
   static const String githubOwner = 'linsion';
@@ -185,7 +410,13 @@ class AppUpdateService extends ChangeNotifier {
   static const List<String> builtinGithubMirrors = <String>[
     'https://ghfast.top/',
     'https://gh-proxy.com/',
+    'https://ghproxy.net/',
+    'https://mirror.ghproxy.com/',
   ];
+
+  static const int _kProbeRangeBytes = 65536; // 64 KB bandwidth & magic-header probe
+  static const int _kMinParallelFileBytes = 512 * 1024; // >= 512 KB uses parallel ranges
+  static const int _kDiskWriteBufferBytes = 256 * 1024; // 256 KB buffered disk flush
 
   static const MethodChannel _androidUpdaterChannel =
       MethodChannel('com.linsion.m3u8_client/app_updater');
@@ -202,27 +433,40 @@ class AppUpdateService extends ChangeNotifier {
 
   final UpdateHttpTextFetcher? _customTextFetcher;
   final UpdateHttpStreamFetcher? _customStreamFetcher;
+  final UpdateHttpClientFactory? _httpClientFactory;
   final PlatformInstallerOverride? _customInstaller;
   final String? _overrideCurrentVersion;
   final AppUpdateTargetPlatform? _overridePlatform;
   final List<String>? _overrideAndroidAbis;
   final Future<Directory> Function()? _tempDirProvider;
+  final List<String>? _customMirrors;
+  final int maxParallelConnections;
+  final int? _segmentSizeOverride;
 
   AppUpdateService({
     UpdateHttpTextFetcher? customTextFetcher,
     UpdateHttpStreamFetcher? customStreamFetcher,
+    UpdateHttpClientFactory? httpClientFactory,
     PlatformInstallerOverride? customInstaller,
     String? overrideCurrentVersion,
     AppUpdateTargetPlatform? overridePlatform,
     List<String>? overrideAndroidAbis,
     Future<Directory> Function()? tempDirProvider,
+    List<String>? customMirrors,
+    this.maxParallelConnections = 6,
+    int? segmentSizeOverride,
   })  : _customTextFetcher = customTextFetcher,
         _customStreamFetcher = customStreamFetcher,
+        _httpClientFactory = httpClientFactory,
         _customInstaller = customInstaller,
         _overrideCurrentVersion = overrideCurrentVersion,
         _overridePlatform = overridePlatform,
         _overrideAndroidAbis = overrideAndroidAbis,
-        _tempDirProvider = tempDirProvider;
+        _tempDirProvider = tempDirProvider,
+        _customMirrors = customMirrors,
+        _segmentSizeOverride = segmentSizeOverride;
+
+  List<String> get _effectiveMirrors => _customMirrors ?? builtinGithubMirrors;
 
   ProxyRoutingService? proxyService;
   bool isTvMode = false;
@@ -244,13 +488,18 @@ class AppUpdateService extends ChangeNotifier {
   int _downloadedBytes = 0;
   int _totalBytes = 0;
   int _downloadSpeedBytesPerSec = 0;
+  int? _estimatedRemainingSeconds;
+  String _activeDownloadRouteLabel = '';
+  int _activeDownloadThreads = 1;
   String? _downloadedFilePath;
   bool _sha256Verified = false;
   bool _pendingAndroidInstallOnResume = false;
   bool _hasPromptedThisSession = false;
   DateTime? _lastCheckedAt;
 
-  HttpClient? _activeDownloadClient;
+  final Set<HttpClient> _activeHttpClients = <HttpClient>{};
+  final UpdateSpeedEstimator _speedEstimator = UpdateSpeedEstimator();
+  Timer? _downloadUiTicker;
   bool _downloadCancelled = false;
 
   bool get autoCheckEnabled => _autoCheckEnabled;
@@ -269,6 +518,9 @@ class AppUpdateService extends ChangeNotifier {
   int get downloadedBytes => _downloadedBytes;
   int get totalBytes => _totalBytes;
   int get downloadSpeedBytesPerSec => _downloadSpeedBytesPerSec;
+  int? get estimatedRemainingSeconds => _estimatedRemainingSeconds;
+  String get activeDownloadRouteLabel => _activeDownloadRouteLabel;
+  int get activeDownloadThreads => _activeDownloadThreads;
   String? get downloadedFilePath => _downloadedFilePath;
   bool get sha256Verified => _sha256Verified;
   bool get hasPromptedThisSession => _hasPromptedThisSession;
@@ -641,32 +893,80 @@ class AppUpdateService extends ChangeNotifier {
         .toList();
   }
 
-  List<HttpClient> _buildCandidateClients(Uri uri) {
-    final clients = <HttpClient>[];
-    final proxy = proxyService;
-    String directive = 'DIRECT';
-    if (proxy != null) {
-      try {
-        directive =
-            proxy.resolveFindProxyDirective(RequestScenario.externalWeb, uri);
-      } catch (_) {
-        directive = 'DIRECT';
-      }
-    }
+  HttpClient _createHttpClient(
+    String findProxyStr, {
+    Duration connectionTimeout = const Duration(seconds: 10),
+    Duration idleTimeout = const Duration(seconds: 30),
+    bool autoUncompress = false,
+  }) {
+    final factory = _httpClientFactory;
+    final hc = factory != null ? factory(findProxyStr) : HttpClient();
+    hc
+      ..connectionTimeout = connectionTimeout
+      ..idleTimeout = idleTimeout
+      ..maxConnectionsPerHost = math.max(8, maxParallelConnections + 2)
+      ..autoUncompress = autoUncompress
+      ..userAgent = 'LiuguangVideo-AutoUpdater/1.6'
+      ..findProxy = ((_) => findProxyStr);
+    return hc;
+  }
 
-    HttpClient makeClient(String findProxyStr) {
-      final hc = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 10)
-        ..idleTimeout = const Duration(seconds: 15)
-        ..userAgent = 'LiuguangVideo-AutoUpdater/1.5'
-        ..findProxy = ((_) => findProxyStr);
-      return hc;
+  HttpClient _registerActiveClient(HttpClient client) {
+    _activeHttpClients.add(client);
+    return client;
+  }
+
+  void _releaseActiveClient(HttpClient? client, {bool force = false}) {
+    if (client == null) return;
+    _activeHttpClients.remove(client);
+    try {
+      client.close(force: force);
+    } catch (_) {}
+  }
+
+  void _closeAllActiveClients({bool force = true}) {
+    final snapshot = _activeHttpClients.toList(growable: false);
+    _activeHttpClients.clear();
+    for (final hc in snapshot) {
+      try {
+        hc.close(force: force);
+      } catch (_) {}
     }
+  }
+
+  String _resolveProxyDirective(Uri uri) {
+    final proxy = proxyService;
+    if (proxy == null) return 'DIRECT';
+    try {
+      return proxy.resolveFindProxyDirective(RequestScenario.externalWeb, uri);
+    } catch (_) {
+      return 'DIRECT';
+    }
+  }
+
+  List<HttpClient> _buildCandidateClients(
+    Uri uri, {
+    bool autoUncompress = true,
+  }) {
+    final clients = <HttpClient>[];
+    final directive = _resolveProxyDirective(uri);
 
     if (directive != 'DIRECT') {
-      clients.add(makeClient(directive));
+      clients.add(
+        _createHttpClient(
+          directive,
+          idleTimeout: const Duration(seconds: 15),
+          autoUncompress: autoUncompress,
+        ),
+      );
     }
-    clients.add(makeClient('DIRECT'));
+    clients.add(
+      _createHttpClient(
+        'DIRECT',
+        idleTimeout: const Duration(seconds: 15),
+        autoUncompress: autoUncompress,
+      ),
+    );
     return clients;
   }
 
@@ -922,7 +1222,7 @@ class AppUpdateService extends ChangeNotifier {
     final candidateUrls = <String>[
       githubLatestRedirectUrl,
       if (_useMirrorAcceleration)
-        for (final m in builtinGithubMirrors) '$m$githubLatestRedirectUrl',
+        for (final m in _effectiveMirrors) '$m$githubLatestRedirectUrl',
     ];
 
     String? detectedTag;
@@ -970,33 +1270,123 @@ class AppUpdateService extends ChangeNotifier {
     String targetAssetName,
   ) async {
     final urls = _buildDownloadCandidateUrls(sha256Url);
-    for (final u in urls) {
-      try {
-        final res = await _fetchText(Uri.parse(u));
-        if (res.statusCode >= 200 && res.statusCode < 300) {
-          final sums = parseSha256Sums(res.body);
-          final found = sums[targetAssetName];
-          if (found != null && found.length == 64) {
-            return found;
+    if (_customTextFetcher != null || urls.length <= 1) {
+      for (final u in urls) {
+        try {
+          final res = await _fetchText(Uri.parse(u));
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            final sums = parseSha256Sums(res.body);
+            final found = sums[targetAssetName];
+            if (found != null && found.length == 64) {
+              return found;
+            }
           }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
+      return null;
     }
-    return null;
+
+    // Parallel race across mirrors & GitHub so blocked direct connections never stall update checks
+    final completer = Completer<String?>();
+    var remaining = urls.length;
+    for (final u in urls) {
+      unawaited(() async {
+        try {
+          final res = await _fetchText(Uri.parse(u));
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            final sums = parseSha256Sums(res.body);
+            final found = sums[targetAssetName];
+            if (found != null && found.length == 64 && !completer.isCompleted) {
+              completer.complete(found);
+              return;
+            }
+          }
+        } catch (_) {}
+        remaining--;
+        if (remaining <= 0 && !completer.isCompleted) {
+          completer.complete(null);
+        }
+      }());
+    }
+    return completer.future;
   }
 
+  bool _canMirrorAssetUrl(String originalUrl) =>
+      originalUrl.startsWith('https://github.com/') || _customMirrors != null;
+
   List<String> _buildDownloadCandidateUrls(String originalUrl) {
-    final result = <String>[originalUrl];
-    if (_useMirrorAcceleration &&
-        originalUrl.startsWith('https://github.com/')) {
-      for (final mirror in builtinGithubMirrors) {
+    final result = <String>[];
+    if (_useMirrorAcceleration && _canMirrorAssetUrl(originalUrl)) {
+      for (final mirror in _effectiveMirrors) {
         final mirrored = '$mirror$originalUrl';
         if (!result.contains(mirrored)) {
           result.add(mirrored);
         }
       }
     }
+    if (!result.contains(originalUrl)) {
+      result.add(originalUrl);
+    }
     return result;
+  }
+
+  List<_UpdateDownloadRoute> _buildDownloadRoutes(String originalUrl) {
+    final routes = <_UpdateDownloadRoute>[];
+    final seenKeys = <String>{};
+
+    void addRoute(
+      String rawUrl,
+      String findProxyDirective,
+      String label, {
+      required bool isMirror,
+    }) {
+      final key = '$findProxyDirective|$rawUrl';
+      if (seenKeys.add(key)) {
+        routes.add(
+          _UpdateDownloadRoute(
+            uri: Uri.parse(rawUrl),
+            findProxyDirective: findProxyDirective,
+            label: label,
+            isMirror: isMirror,
+          ),
+        );
+      }
+    }
+
+    final originUri = Uri.parse(originalUrl);
+    final proxyDirective = _resolveProxyDirective(originUri);
+
+    if (_useMirrorAcceleration && _canMirrorAssetUrl(originalUrl)) {
+      for (final mirror in _effectiveMirrors) {
+        final mirroredUrl = '$mirror$originalUrl';
+        final mirrorHost = Uri.tryParse(mirror)?.host ?? '镜像源';
+        // Domestic/CDN mirrors connect directly without detouring through an overseas proxy
+        addRoute(
+          mirroredUrl,
+          'DIRECT',
+          '镜像加速 ($mirrorHost)',
+          isMirror: true,
+        );
+      }
+    }
+
+    if (proxyDirective != 'DIRECT') {
+      addRoute(
+        originalUrl,
+        proxyDirective,
+        '代理通道 (GitHub)',
+        isMirror: false,
+      );
+    }
+
+    addRoute(
+      originalUrl,
+      'DIRECT',
+      '官方直连 (GitHub)',
+      isMirror: false,
+    );
+
+    return routes;
   }
 
   Future<Directory> _resolveUpdateDirectory() async {
@@ -1136,23 +1526,874 @@ class AppUpdateService extends ChangeNotifier {
     }
   }
 
+  void _startDownloadUiTicker() {
+    _stopDownloadUiTicker();
+    _downloadUiTicker = Timer.periodic(
+      const Duration(milliseconds: 250),
+      (_) {
+        if (_status != AppUpdateStatus.downloading || _downloadCancelled) {
+          return;
+        }
+        _downloadSpeedBytesPerSec = _speedEstimator.sampleSpeedBytesPerSec();
+        if (_totalBytes > 0) {
+          _downloadProgress = (_downloadedBytes / _totalBytes).clamp(0.0, 1.0);
+        }
+        _estimatedRemainingSeconds = _speedEstimator.estimateRemainingSeconds(
+          downloadedBytes: _downloadedBytes,
+          totalBytes: _totalBytes,
+          currentSpeedBps: _downloadSpeedBytesPerSec,
+        );
+        notifyListeners();
+      },
+    );
+  }
+
+  void _stopDownloadUiTicker() {
+    _downloadUiTicker?.cancel();
+    _downloadUiTicker = null;
+  }
+
   void cancelDownload() {
     _downloadCancelled = true;
-    try {
-      _activeDownloadClient?.close(force: true);
-    } catch (_) {}
-    _activeDownloadClient = null;
+    _stopDownloadUiTicker();
+    _closeAllActiveClients(force: true);
     if (_status == AppUpdateStatus.downloading ||
         _status == AppUpdateStatus.verifying) {
-      _status = hasUpdate ? AppUpdateStatus.updateAvailable : AppUpdateStatus.idle;
+      _status =
+          hasUpdate ? AppUpdateStatus.updateAvailable : AppUpdateStatus.idle;
       _downloadProgress = 0.0;
       _downloadSpeedBytesPerSec = 0;
+      _estimatedRemainingSeconds = null;
+      _activeDownloadRouteLabel = '';
+      _activeDownloadThreads = 1;
       _statusMessage = '已取消更新包下载';
       notifyListeners();
     }
   }
 
-  /// Downloads the matched release asset with live progress & SHA-256 verification.
+  static ({int start, int end, int? total})? _parseContentRangeHeader(
+    String? raw,
+  ) {
+    if (raw == null || raw.isEmpty) return null;
+    final m = RegExp(
+      r'bytes\s+(\d+)-(\d+)/(\d+|\*)',
+      caseSensitive: false,
+    ).firstMatch(raw);
+    if (m == null) return null;
+    final start = int.tryParse(m.group(1) ?? '');
+    final end = int.tryParse(m.group(2) ?? '');
+    if (start == null || end == null || end < start) return null;
+    final totalGroup = m.group(3) ?? '*';
+    final total = totalGroup == '*' ? null : int.tryParse(totalGroup);
+    return (start: start, end: end, total: total);
+  }
+
+  static bool _isLikelyInvalidMirrorPayload({
+    required Uint8List head,
+    required String? contentType,
+    required String assetName,
+    required int discoveredTotalBytes,
+  }) {
+    final ct = (contentType ?? '').toLowerCase();
+    if (ct.contains('text/html') || ct.contains('application/xhtml')) {
+      return true;
+    }
+    if (head.isEmpty) return true;
+
+    final previewLen = math.min(head.length, 96);
+    final asciiPreview = latin1
+        .decode(head.sublist(0, previewLen), allowInvalid: true)
+        .trimLeft()
+        .toLowerCase();
+    if (asciiPreview.startsWith('<!doctype html') ||
+        asciiPreview.startsWith('<html') ||
+        asciiPreview.startsWith('<head') ||
+        asciiPreview.startsWith('<body') ||
+        asciiPreview.startsWith('<script')) {
+      return true;
+    }
+
+    final lowerName = assetName.toLowerCase();
+    if (lowerName.endsWith('.apk') &&
+        (discoveredTotalBytes <= 0 || discoveredTotalBytes >= 1024) &&
+        head.length >= 4) {
+      if (head[0] != 0x50 ||
+          head[1] != 0x4B ||
+          head[2] != 0x03 ||
+          head[3] != 0x04) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<_ProbedUpdateRoute?> _probeSingleRoute(
+    _UpdateDownloadRoute route,
+    ReleaseAssetInfo asset,
+  ) async {
+    if (_downloadCancelled) return null;
+    final hc = _registerActiveClient(
+      _createHttpClient(
+        route.findProxyDirective,
+        connectionTimeout: const Duration(seconds: 4),
+        idleTimeout: const Duration(seconds: 8),
+        autoUncompress: false,
+      ),
+    );
+    final sw = Stopwatch()..start();
+    try {
+      final probeEnd = _kProbeRangeBytes - 1;
+      final req = await hc
+          .getUrl(route.uri)
+          .timeout(const Duration(milliseconds: 4200));
+      req.followRedirects = true;
+      req.maxRedirects = 8;
+      req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-$probeEnd');
+
+      final resp =
+          await req.close().timeout(const Duration(milliseconds: 4800));
+      final firstByteLatencyMs = math.max(1, sw.elapsedMilliseconds);
+
+      if (resp.statusCode != 206 && resp.statusCode != 200) {
+        return null;
+      }
+
+      var supportsRange = false;
+      var totalBytes = 0;
+      if (resp.statusCode == 206) {
+        final cr = _parseContentRangeHeader(
+          resp.headers.value(HttpHeaders.contentRangeHeader),
+        );
+        if (cr != null && cr.start != 0) {
+          return null;
+        }
+        supportsRange = true;
+        if (cr?.total != null && cr!.total! > 0) {
+          totalBytes = cr.total!;
+        } else if (asset.sizeBytes > 0) {
+          totalBytes = asset.sizeBytes;
+        }
+      } else {
+        // 200 OK on a ranged request: server ignored Range header
+        totalBytes =
+            resp.contentLength > 0 ? resp.contentLength : asset.sizeBytes;
+        supportsRange = false;
+      }
+
+      // Disqualify mirrors serving outdated caches or truncated error pages of wrong length
+      if (asset.sizeBytes > 0 &&
+          totalBytes > 0 &&
+          totalBytes != asset.sizeBytes) {
+        return null;
+      }
+
+      final builder = BytesBuilder(copy: false);
+      final iterator = StreamIterator<List<int>>(resp);
+      try {
+        while (builder.length < _kProbeRangeBytes) {
+          if (_downloadCancelled) return null;
+          final hasMore = await iterator
+              .moveNext()
+              .timeout(const Duration(milliseconds: 4500));
+          if (!hasMore) break;
+          final chunk = iterator.current;
+          if (chunk.isEmpty) continue;
+          final needed = _kProbeRangeBytes - builder.length;
+          if (chunk.length <= needed) {
+            builder.add(chunk);
+          } else {
+            builder.add(chunk.sublist(0, needed));
+            break;
+          }
+        }
+      } finally {
+        unawaited(iterator.cancel().catchError((_) {}));
+      }
+
+      final initialBytes = builder.takeBytes();
+      if (_isLikelyInvalidMirrorPayload(
+        head: initialBytes,
+        contentType: resp.headers.contentType?.mimeType,
+        assetName: asset.name,
+        discoveredTotalBytes: totalBytes,
+      )) {
+        return null;
+      }
+
+      final elapsedMs = math.max(1, sw.elapsedMilliseconds);
+      final throughputBps = (initialBytes.length * 1000.0) / elapsedMs;
+
+      return _ProbedUpdateRoute(
+        route: route,
+        supportsRange: supportsRange,
+        totalBytes: totalBytes,
+        throughputBps: throughputBps,
+        latencyMs: firstByteLatencyMs,
+        initialBytes: initialBytes,
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      _releaseActiveClient(hc, force: true);
+    }
+  }
+
+  /// Concurrently probes all candidate routes (mirrors + proxy + direct),
+  /// returning healthy routes ranked by Range capability and real measured throughput.
+  Future<List<_ProbedUpdateRoute>> _raceAndProbeRoutes(
+    List<_UpdateDownloadRoute> routes,
+    ReleaseAssetInfo asset,
+  ) async {
+    if (routes.isEmpty) return const <_ProbedUpdateRoute>[];
+    if (routes.length == 1) {
+      final single = await _probeSingleRoute(routes.first, asset);
+      return single != null ? <_ProbedUpdateRoute>[single] : const [];
+    }
+
+    final valid = <_ProbedUpdateRoute>[];
+    final doneCompleter = Completer<void>();
+    Timer? graceTimer;
+    var pendingCount = routes.length;
+
+    void finishIfReady() {
+      if (!doneCompleter.isCompleted) {
+        doneCompleter.complete();
+      }
+    }
+
+    for (final route in routes) {
+      unawaited(() async {
+        final res = await _probeSingleRoute(route, asset);
+        if (res != null && !doneCompleter.isCompleted) {
+          valid.add(res);
+          // Once a fast Range-capable route wins, allow a short 380ms window to collect
+          // top backup mirrors for multi-source cooperative load sharing, then proceed!
+          if (res.supportsRange && graceTimer == null) {
+            graceTimer = Timer(
+              const Duration(milliseconds: 380),
+              finishIfReady,
+            );
+          }
+        }
+        pendingCount--;
+        if (pendingCount <= 0) {
+          finishIfReady();
+        }
+      }());
+    }
+
+    try {
+      await doneCompleter.future;
+    } finally {
+      graceTimer?.cancel();
+    }
+
+    valid.sort((a, b) {
+      if (a.supportsRange != b.supportsRange) {
+        return a.supportsRange ? -1 : 1;
+      }
+      final speedCmp = b.throughputBps.compareTo(a.throughputBps);
+      if (speedCmp != 0) return speedCmp;
+      return a.latencyMs.compareTo(b.latencyMs);
+    });
+    return valid;
+  }
+
+  int _selectOptimalSegmentSize(int totalBytes, int concurrency) {
+    final override = _segmentSizeOverride;
+    if (override != null && override > 0) {
+      return override;
+    }
+    final targetSegments = math.max(concurrency * 3, 6);
+    final raw = (totalBytes / targetSegments).ceil();
+    const minSeg = 512 * 1024; // 512 KB
+    const maxSeg = 4 * 1024 * 1024; // 4 MB
+    const align = 256 * 1024;
+    final clamped = raw.clamp(minSeg, maxSeg);
+    return ((clamped + align - 1) ~/ align) * align;
+  }
+
+  _RouteRuntimeStats _pickBestHealthyRoute(List<_RouteRuntimeStats> pool) {
+    var best = pool.first;
+    var bestScore = best.selectionScore;
+    for (var i = 1; i < pool.length; i++) {
+      final candidate = pool[i];
+      final score = candidate.selectionScore;
+      if (score > bestScore) {
+        best = candidate;
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
+  Future<void> _downloadViaParallelRanges({
+    required List<_ProbedUpdateRoute> rangeRoutes,
+    required int totalBytes,
+    required ReleaseAssetInfo asset,
+    required File partFile,
+  }) async {
+    if (await partFile.exists()) {
+      await partFile.delete();
+    }
+
+    final primaryProbe = rangeRoutes.first;
+    final seededBytes = primaryProbe.initialBytes;
+    final seededLen = math.min(seededBytes.length, totalBytes);
+
+    final segSize = _selectOptimalSegmentSize(
+      totalBytes,
+      math.max(1, maxParallelConnections),
+    );
+    final segments = <_DownloadSegment>[];
+    var cursor = seededLen;
+    var segIdx = 0;
+    while (cursor < totalBytes) {
+      final end = math.min(cursor + segSize - 1, totalBytes - 1);
+      segments.add(_DownloadSegment(index: segIdx++, start: cursor, end: end));
+      cursor = end + 1;
+    }
+
+    final workerCount = segments.isEmpty
+        ? 1
+        : math.min(math.max(1, maxParallelConnections), segments.length);
+
+    _totalBytes = totalBytes;
+    _activeDownloadThreads = workerCount;
+    _activeDownloadRouteLabel = rangeRoutes.length > 1
+        ? '${primaryProbe.route.label} 等多源并发'
+        : primaryProbe.route.label;
+    _statusMessage =
+        '正在高速下载 ${asset.name}（$_activeDownloadRouteLabel · $workerCount 线程）...';
+
+    final raf = await partFile.open(mode: FileMode.write);
+    final writer = _SerializedRafWriter(raf);
+
+    // Keep persistent keep-alive clients per healthy Range route so consecutive chunks
+    // reuse warm TLS sockets with expanded TCP congestion windows (zero handshake stalls).
+    final routePool = <_RouteRuntimeStats>[
+      for (final r in rangeRoutes.take(3))
+        _RouteRuntimeStats(
+          probed: r,
+          client: _registerActiveClient(
+            _createHttpClient(
+              r.route.findProxyDirective,
+              connectionTimeout: const Duration(seconds: 8),
+              idleTimeout: const Duration(seconds: 30),
+              autoUncompress: false,
+            ),
+          ),
+        ),
+    ];
+
+    void syncMonotonicProgress() {
+      var sumBytes = seededLen;
+      for (final s in segments) {
+        sumBytes +=
+            s.completed ? s.length : math.min(s.length, s.inFlightBytes);
+      }
+      if (sumBytes > _downloadedBytes) {
+        final delta = sumBytes - _downloadedBytes;
+        _downloadedBytes = sumBytes;
+        _speedEstimator.recordBytes(delta);
+        if (_totalBytes > 0) {
+          _downloadProgress = (_downloadedBytes / _totalBytes).clamp(0.0, 1.0);
+        }
+      }
+    }
+
+    try {
+      if (seededLen > 0) {
+        await writer.writeAt(
+          0,
+          seededLen == seededBytes.length
+              ? seededBytes
+              : Uint8List.sublistView(seededBytes, 0, seededLen),
+        );
+        syncMonotonicProgress();
+        notifyListeners();
+      }
+
+      if (segments.isEmpty) {
+        await writer.finalizeAndClose(totalBytes);
+        return;
+      }
+
+      final pendingQueue = List<_DownloadSegment>.of(segments);
+      Object? fatalError;
+
+      bool allSegmentsCompleted() {
+        for (final s in segments) {
+          if (!s.completed) return false;
+        }
+        return true;
+      }
+
+      _DownloadSegment? findHedgeableStraggler() {
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        _DownloadSegment? candidate;
+        var maxRemaining = 0;
+        for (final s in segments) {
+          if (s.completed || s.activeAttempts != 1) continue;
+          final runningMs = nowMs - s.startedAtMs;
+          final remainingBytes = s.length - s.inFlightBytes;
+          if (runningMs >= 2500 &&
+              remainingBytes >= 64 * 1024 &&
+              remainingBytes > maxRemaining) {
+            candidate = s;
+            maxRemaining = remainingBytes;
+          }
+        }
+        return candidate;
+      }
+
+      Future<void> executeSegment(
+        _DownloadSegment seg, {
+        required bool isHedgedDuplicate,
+      }) async {
+        final routeStat = _pickBestHealthyRoute(routePool);
+        routeStat.activeWorkers++;
+        final segSw = Stopwatch()..start();
+
+        try {
+          final req = await routeStat.client
+              .getUrl(routeStat.probed.route.uri)
+              .timeout(const Duration(seconds: 8));
+          req.followRedirects = true;
+          req.maxRedirects = 8;
+          req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+          req.headers.set(
+            HttpHeaders.rangeHeader,
+            'bytes=${seg.start}-${seg.end}',
+          );
+
+          final resp =
+              await req.close().timeout(const Duration(seconds: 12));
+          if (resp.statusCode != 206) {
+            throw HttpException(
+              '分段下载返回非 206 状态码 (${resp.statusCode})',
+              uri: routeStat.probed.route.uri,
+            );
+          }
+          final cr = _parseContentRangeHeader(
+            resp.headers.value(HttpHeaders.contentRangeHeader),
+          );
+          if (cr != null && cr.start != seg.start) {
+            throw HttpException(
+              'Content-Range 起始偏移不匹配 (${cr.start} != ${seg.start})',
+              uri: routeStat.probed.route.uri,
+            );
+          }
+
+          final expectedLen = seg.length;
+          var attemptReceived = 0;
+          var nextDiskOffset = seg.start;
+          final writeBuffer = BytesBuilder(copy: false);
+          final hedgedFullBuffer =
+              isHedgedDuplicate ? BytesBuilder(copy: false) : null;
+
+          final iterator = StreamIterator<List<int>>(resp);
+          try {
+            while (attemptReceived < expectedLen) {
+              if (_downloadCancelled || fatalError != null || seg.completed) {
+                return;
+              }
+              final hasNext = await iterator
+                  .moveNext()
+                  .timeout(const Duration(seconds: 10));
+              if (!hasNext) break;
+              final chunk = iterator.current;
+              if (chunk.isEmpty) continue;
+
+              final remainingNeeded = expectedLen - attemptReceived;
+              final slice = chunk.length <= remainingNeeded
+                  ? chunk
+                  : chunk.sublist(0, remainingNeeded);
+
+              attemptReceived += slice.length;
+              if (attemptReceived > seg.inFlightBytes) {
+                seg.inFlightBytes = attemptReceived;
+              }
+              syncMonotonicProgress();
+
+              if (isHedgedDuplicate) {
+                hedgedFullBuffer!.add(slice);
+              } else {
+                writeBuffer.add(slice);
+                if (writeBuffer.length >= _kDiskWriteBufferBytes) {
+                  final flushBytes = writeBuffer.takeBytes();
+                  final flushOffset = nextDiskOffset;
+                  nextDiskOffset += flushBytes.length;
+                  await writer.writeAt(
+                    flushOffset,
+                    flushBytes,
+                    skipIf: () => seg.completed || _downloadCancelled,
+                  );
+                }
+              }
+            }
+          } finally {
+            unawaited(iterator.cancel().catchError((_) {}));
+          }
+
+          if (_downloadCancelled || fatalError != null || seg.completed) {
+            return;
+          }
+          if (attemptReceived != expectedLen) {
+            throw HttpException(
+              '分段数据未完整接收 ($attemptReceived / $expectedLen)',
+              uri: routeStat.probed.route.uri,
+            );
+          }
+
+          if (isHedgedDuplicate) {
+            await writer.completeSegmentAtomically(
+              seg,
+              hedgedFullBuffer!.takeBytes(),
+            );
+          } else {
+            if (writeBuffer.length > 0) {
+              final tailBytes = writeBuffer.takeBytes();
+              await writer.writeAt(
+                nextDiskOffset,
+                tailBytes,
+                skipIf: () => seg.completed || _downloadCancelled,
+              );
+            }
+            seg.completed = true;
+            seg.inFlightBytes = 0;
+          }
+
+          syncMonotonicProgress();
+          final elapsedMs = math.max(1, segSw.elapsedMilliseconds);
+          final segSpeedBps = (expectedLen * 1000.0) / elapsedMs;
+          routeStat.consecutiveFailures = 0;
+          routeStat.recentSpeedBps =
+              (routeStat.recentSpeedBps * 0.6) + (segSpeedBps * 0.4);
+        } catch (e) {
+          routeStat.consecutiveFailures++;
+          routeStat.recentSpeedBps =
+              math.max(32 * 1024.0, routeStat.recentSpeedBps * 0.55);
+          rethrow;
+        } finally {
+          routeStat.activeWorkers = math.max(0, routeStat.activeWorkers - 1);
+        }
+      }
+
+      final maxRetriesPerSegment = math.max(4, routePool.length * 2);
+
+      Future<void> runWorker(int workerId) async {
+        while (!_downloadCancelled && fatalError == null) {
+          if (pendingQueue.isNotEmpty) {
+            final seg = pendingQueue.removeAt(0);
+            if (seg.completed) continue;
+            seg.activeAttempts++;
+            seg.startedAtMs = DateTime.now().millisecondsSinceEpoch;
+            try {
+              await executeSegment(seg, isHedgedDuplicate: false);
+            } catch (e) {
+              if (_downloadCancelled || seg.completed) continue;
+              seg.failedAttempts++;
+              if (seg.failedAttempts > maxRetriesPerSegment) {
+                fatalError ??= e;
+                return;
+              }
+              pendingQueue.add(seg);
+              await Future<void>.delayed(
+                Duration(milliseconds: 120 * math.min(4, seg.failedAttempts)),
+              );
+            } finally {
+              seg.activeAttempts = math.max(0, seg.activeAttempts - 1);
+            }
+            continue;
+          }
+
+          if (allSegmentsCompleted()) {
+            return;
+          }
+
+          // Dynamic tail-acceleration: help slow straggler segments finish fast
+          final straggler = findHedgeableStraggler();
+          if (straggler != null) {
+            straggler.activeAttempts++;
+            try {
+              await executeSegment(straggler, isHedgedDuplicate: true);
+            } catch (_) {
+              // Primary worker is still running or will retry on its own
+            } finally {
+              straggler.activeAttempts =
+                  math.max(0, straggler.activeAttempts - 1);
+            }
+            continue;
+          }
+
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+        }
+      }
+
+      await Future.wait(
+        List<Future<void>>.generate(workerCount, runWorker),
+      );
+
+      if (_downloadCancelled) {
+        await writer.abortAndClose();
+        return;
+      }
+      if (fatalError != null || !allSegmentsCompleted()) {
+        throw fatalError ?? Exception('多线程分段下载未能完成所有数据块');
+      }
+
+      await writer.finalizeAndClose(totalBytes);
+    } catch (_) {
+      await writer.abortAndClose();
+      rethrow;
+    } finally {
+      for (final rs in routePool) {
+        _releaseActiveClient(rs.client, force: false);
+      }
+    }
+  }
+
+  Future<void> _downloadSingleRouteWithResume({
+    required _UpdateDownloadRoute route,
+    required ReleaseAssetInfo asset,
+    required File partFile,
+    Uint8List? preSeededBytes,
+    int knownTotalBytes = 0,
+  }) async {
+    if (await partFile.exists()) {
+      await partFile.delete();
+    }
+
+    _activeDownloadThreads = 1;
+    _activeDownloadRouteLabel = route.label;
+    _statusMessage = '正在下载 ${asset.name}（${route.label}）...';
+
+    var currentOffset = 0;
+    var expectedTotal = knownTotalBytes > 0 ? knownTotalBytes : asset.sizeBytes;
+    if (expectedTotal > 0) {
+      _totalBytes = expectedTotal;
+    }
+
+    final raf = await partFile.open(mode: FileMode.write);
+    try {
+      if (preSeededBytes != null && preSeededBytes.isNotEmpty) {
+        await raf.setPosition(0);
+        await raf.writeFrom(preSeededBytes);
+        currentOffset = preSeededBytes.length;
+        if (currentOffset > _downloadedBytes) {
+          final delta = currentOffset - _downloadedBytes;
+          _downloadedBytes = currentOffset;
+          _speedEstimator.recordBytes(delta);
+        }
+      }
+
+      const maxResumeAttempts = 3;
+      var resumeAttempt = 0;
+
+      while (!_downloadCancelled) {
+        if (expectedTotal > 0 && currentOffset >= expectedTotal) {
+          break;
+        }
+        final hc = _registerActiveClient(
+          _createHttpClient(
+            route.findProxyDirective,
+            connectionTimeout: const Duration(seconds: 12),
+            idleTimeout: const Duration(seconds: 25),
+            autoUncompress: false,
+          ),
+        );
+        try {
+          final req = await hc
+              .getUrl(route.uri)
+              .timeout(const Duration(seconds: 12));
+          req.followRedirects = true;
+          req.maxRedirects = 8;
+          req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+          if (currentOffset > 0) {
+            req.headers.set(HttpHeaders.rangeHeader, 'bytes=$currentOffset-');
+          }
+
+          final resp =
+              await req.close().timeout(const Duration(seconds: 20));
+          if (resp.statusCode < 200 || resp.statusCode >= 300) {
+            throw HttpException('HTTP ${resp.statusCode}', uri: route.uri);
+          }
+
+          if (currentOffset > 0 && resp.statusCode == 200) {
+            // Server ignored Range resume; restart cleanly from offset 0
+            currentOffset = 0;
+            await raf.setPosition(0);
+            await raf.truncate(0);
+          } else {
+            await raf.setPosition(currentOffset);
+          }
+
+          if (resp.statusCode == 206) {
+            final cr = _parseContentRangeHeader(
+              resp.headers.value(HttpHeaders.contentRangeHeader),
+            );
+            if (cr?.total != null && cr!.total! > 0) {
+              expectedTotal = cr.total!;
+              _totalBytes = expectedTotal;
+            }
+          } else if (resp.contentLength > 0) {
+            expectedTotal = resp.contentLength;
+            _totalBytes = expectedTotal;
+          }
+
+          final buffer = BytesBuilder(copy: false);
+          final iterator = StreamIterator<List<int>>(resp);
+          var checkedHeader = currentOffset > 0;
+          try {
+            while (!_downloadCancelled) {
+              final hasMore = await iterator
+                  .moveNext()
+                  .timeout(const Duration(seconds: 12));
+              if (!hasMore) break;
+              final chunk = iterator.current;
+              if (chunk.isEmpty) continue;
+
+              if (!checkedHeader) {
+                checkedHeader = true;
+                if (_isLikelyInvalidMirrorPayload(
+                  head: Uint8List.fromList(chunk),
+                  contentType: resp.headers.contentType?.mimeType,
+                  assetName: asset.name,
+                  discoveredTotalBytes: expectedTotal,
+                )) {
+                  throw HttpException('镜像源返回了无效错误页', uri: route.uri);
+                }
+              }
+
+              buffer.add(chunk);
+              currentOffset += chunk.length;
+              if (currentOffset > _downloadedBytes) {
+                final delta = currentOffset - _downloadedBytes;
+                _downloadedBytes = currentOffset;
+                _speedEstimator.recordBytes(delta);
+                if (_totalBytes > 0) {
+                  _downloadProgress =
+                      (_downloadedBytes / _totalBytes).clamp(0.0, 1.0);
+                }
+              }
+
+              if (buffer.length >= _kDiskWriteBufferBytes) {
+                await raf.writeFrom(buffer.takeBytes());
+              }
+            }
+          } finally {
+            unawaited(iterator.cancel().catchError((_) {}));
+          }
+
+          if (buffer.length > 0) {
+            await raf.writeFrom(buffer.takeBytes());
+          }
+
+          if (_downloadCancelled) return;
+          if (expectedTotal > 0 && currentOffset < expectedTotal) {
+            throw HttpException(
+              '下载连接中断（已接收 $currentOffset / $expectedTotal 字节）',
+              uri: route.uri,
+            );
+          }
+          break;
+        } catch (e) {
+          if (_downloadCancelled) return;
+          resumeAttempt++;
+          if (resumeAttempt >= maxResumeAttempts || currentOffset <= 0) {
+            rethrow;
+          }
+          await Future<void>.delayed(
+            Duration(milliseconds: 250 * resumeAttempt),
+          );
+        } finally {
+          _releaseActiveClient(hc, force: false);
+        }
+      }
+
+      if (currentOffset <= 0) {
+        throw Exception('下载的数据包为空');
+      }
+      await raf.truncate(currentOffset);
+      await raf.flush();
+    } finally {
+      try {
+        await raf.close();
+      } catch (_) {}
+    }
+  }
+
+  Future<String> _verifyAndFinalizePartFile({
+    required File partFile,
+    required String targetPath,
+    required AppReleaseInfo release,
+    required ReleaseAssetInfo asset,
+  }) async {
+    final actualLen = await partFile.length();
+    if (actualLen <= 0) {
+      throw Exception('下载的数据包为空');
+    }
+
+    _status = AppUpdateStatus.verifying;
+    _downloadProgress = 1.0;
+    _downloadSpeedBytesPerSec = 0;
+    _estimatedRemainingSeconds = null;
+    _statusMessage = '正在进行 SHA-256 完整性安全校验...';
+    notifyListeners();
+
+    if (release.expectedSha256 != null && release.expectedSha256!.isNotEmpty) {
+      final digest = await sha256.bind(partFile.openRead()).first;
+      final actualHex = digest.toString().toLowerCase();
+      final expectedHex = release.expectedSha256!.toLowerCase();
+      if (actualHex != expectedHex) {
+        try {
+          if (await partFile.exists()) await partFile.delete();
+        } catch (_) {}
+        throw Exception(
+          'SHA-256 校验不匹配（期望 ${expectedHex.substring(0, 8)}...，实际 ${actualHex.substring(0, 8)}...）',
+        );
+      }
+      _sha256Verified = true;
+    } else if (asset.sizeBytes > 0 && actualLen != asset.sizeBytes) {
+      try {
+        if (await partFile.exists()) await partFile.delete();
+      } catch (_) {}
+      throw Exception(
+        '下载文件长度不完整（已接收 $actualLen / ${asset.sizeBytes} 字节）',
+      );
+    }
+
+    if (asset.name.toLowerCase().endsWith('.apk')) {
+      final apkStructErr = await validateApkStructure(partFile);
+      if (apkStructErr != null) {
+        try {
+          if (await partFile.exists()) await partFile.delete();
+        } catch (_) {}
+        throw Exception(apkStructErr);
+      }
+    }
+
+    final finalFile = File(targetPath);
+    if (await finalFile.exists()) {
+      await finalFile.delete();
+    }
+    await partFile.rename(targetPath);
+
+    _downloadedBytes = actualLen;
+    _totalBytes = actualLen;
+    _downloadedFilePath = targetPath;
+    _status = AppUpdateStatus.readyToInstall;
+    _statusMessage = _sha256Verified
+        ? '下载完成并通过 SHA-256 校验，可立即安装'
+        : '安装包下载完成，可立即安装';
+    notifyListeners();
+    return targetPath;
+  }
+
+  /// Downloads the matched release asset using parallel route probing, multi-connection
+  /// HTTP Range acceleration, smoothed EMA speed estimation, and SHA-256 verification.
   Future<String?> downloadLatestUpdate() async {
     final release = _latestRelease;
     final asset = release?.matchedAsset;
@@ -1187,238 +2428,198 @@ class AppUpdateService extends ChangeNotifier {
     _downloadedBytes = 0;
     _totalBytes = asset.sizeBytes;
     _downloadSpeedBytesPerSec = 0;
+    _estimatedRemainingSeconds = null;
+    _activeDownloadRouteLabel = '';
+    _activeDownloadThreads = 1;
     _sha256Verified = false;
-    _statusMessage = '正在下载 ${asset.name}...';
+    _speedEstimator.reset(nowMs: DateTime.now().millisecondsSinceEpoch);
+    _statusMessage = _useMirrorAcceleration
+        ? '正在智能测速并优选高速下载节点...'
+        : '正在下载 ${asset.name}...';
     notifyListeners();
 
     final updateDir = await _resolveUpdateDirectory();
     final targetPath =
         '${updateDir.path}${Platform.pathSeparator}${asset.name}';
     final partFile = File('$targetPath.part');
-
-    final candidateUrls = _buildDownloadCandidateUrls(asset.downloadUrl);
     Object? lastError;
 
-    for (final urlStr in candidateUrls) {
-      if (_downloadCancelled) return null;
-      final uri = Uri.parse(urlStr);
-
+    _startDownloadUiTicker();
+    try {
+      // 1. Custom test stream fetcher path (deterministic unit tests)
       if (_customStreamFetcher != null) {
-        IOSink? sink;
-        try {
-          if (partFile.existsSync()) {
-            partFile.deleteSync();
-          }
-          final res = await _customStreamFetcher(uri);
-          if (res.statusCode < 200 || res.statusCode >= 300) {
-            throw HttpException('HTTP ${res.statusCode}', uri: uri);
-          }
-          _totalBytes =
-              res.contentLength > 0 ? res.contentLength : asset.sizeBytes;
-          _downloadedBytes = 0;
-          sink = partFile.openWrite();
-          await for (final chunk in res.stream) {
-            if (_downloadCancelled) throw Exception('cancelled');
-            sink.add(chunk);
-            _downloadedBytes += chunk.length;
-            if (_totalBytes > 0) {
-              _downloadProgress =
-                  (_downloadedBytes / _totalBytes).clamp(0.0, 1.0);
-            }
-            notifyListeners();
-          }
-          await sink.flush();
-          await sink.close();
-          sink = null;
-
-          if (_downloadedBytes <= 0) {
-            throw Exception('下载的数据包为空');
-          }
-
-          _status = AppUpdateStatus.verifying;
-          _downloadProgress = 1.0;
-          _statusMessage = '正在进行 SHA-256 完整性安全校验...';
-          notifyListeners();
-
-          if (release.expectedSha256 != null &&
-              release.expectedSha256!.isNotEmpty) {
-            final digest = await sha256.bind(partFile.openRead()).first;
-            final actualHex = digest.toString().toLowerCase();
-            final expectedHex = release.expectedSha256!.toLowerCase();
-            if (actualHex != expectedHex) {
-              if (partFile.existsSync()) partFile.deleteSync();
-              throw Exception(
-                'SHA-256 校验不匹配（期望 ${expectedHex.substring(0, 8)}...，实际 ${actualHex.substring(0, 8)}...）',
-              );
-            }
-            _sha256Verified = true;
-          }
-
-          final finalFile = File(targetPath);
-          if (finalFile.existsSync()) finalFile.deleteSync();
-          await partFile.rename(targetPath);
-
-          _downloadedFilePath = targetPath;
-          _status = AppUpdateStatus.readyToInstall;
-          _statusMessage = _sha256Verified
-              ? '下载完成并通过 SHA-256 校验，可立即安装'
-              : '安装包下载完成，可立即安装';
-          notifyListeners();
-          return targetPath;
-        } catch (e) {
-          lastError = e;
+        final candidateUrls = _buildDownloadCandidateUrls(asset.downloadUrl);
+        for (final urlStr in candidateUrls) {
+          if (_downloadCancelled) return null;
+          final uri = Uri.parse(urlStr);
+          IOSink? sink;
           try {
-            await sink?.close();
-          } catch (_) {}
-          continue;
-        }
-      }
-
-      final clients = _buildCandidateClients(uri);
-
-      for (final hc in clients) {
-        if (_downloadCancelled) {
-          hc.close(force: true);
-          return null;
-        }
-        _activeDownloadClient = hc;
-        IOSink? sink;
-        try {
-          if (await partFile.exists()) {
-            await partFile.delete();
-          }
-          final req = await hc
-              .getUrl(uri)
-              .timeout(const Duration(seconds: 15));
-          req.followRedirects = true;
-          req.maxRedirects = 8;
-          req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
-          final resp =
-              await req.close().timeout(const Duration(seconds: 25));
-          if (resp.statusCode < 200 || resp.statusCode >= 300) {
-            throw HttpException('HTTP ${resp.statusCode}', uri: uri);
-          }
-
-          final contentLen = resp.contentLength;
-          _totalBytes =
-              contentLen > 0 ? contentLen : asset.sizeBytes;
-          _downloadedBytes = 0;
-
-          sink = partFile.openWrite();
-          var windowBytes = 0;
-          var lastTick = DateTime.now();
-
-          await for (final chunk in resp) {
-            if (_downloadCancelled) {
-              throw Exception('cancelled');
+            if (partFile.existsSync()) {
+              partFile.deleteSync();
             }
-            sink.add(chunk);
-            _downloadedBytes += chunk.length;
-            windowBytes += chunk.length;
-
-            final now = DateTime.now();
-            final elapsedMs = now.difference(lastTick).inMilliseconds;
-            if (elapsedMs >= 180) {
+            final res = await _customStreamFetcher(uri);
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+              throw HttpException('HTTP ${res.statusCode}', uri: uri);
+            }
+            _totalBytes =
+                res.contentLength > 0 ? res.contentLength : asset.sizeBytes;
+            _downloadedBytes = 0;
+            sink = partFile.openWrite();
+            await for (final chunk in res.stream) {
+              if (_downloadCancelled) throw Exception('cancelled');
+              sink.add(chunk);
+              _downloadedBytes += chunk.length;
+              _speedEstimator.recordBytes(chunk.length);
               _downloadSpeedBytesPerSec =
-                  ((windowBytes * 1000) / elapsedMs).round();
-              windowBytes = 0;
-              lastTick = now;
+                  _speedEstimator.sampleSpeedBytesPerSec();
               if (_totalBytes > 0) {
                 _downloadProgress =
                     (_downloadedBytes / _totalBytes).clamp(0.0, 1.0);
               }
               notifyListeners();
             }
-          }
-          await sink.flush();
-          await sink.close();
-          sink = null;
+            await sink.flush();
+            await sink.close();
+            sink = null;
 
-          if (_downloadedBytes <= 0) {
-            throw Exception('下载的数据包为空');
-          }
-          if (contentLen > 0 && _downloadedBytes != contentLen) {
-            try {
-              await partFile.delete();
-            } catch (_) {}
-            throw Exception(
-              '下载连接被提前中断（已接收 $_downloadedBytes / $contentLen 字节）',
+            return await _verifyAndFinalizePartFile(
+              partFile: partFile,
+              targetPath: targetPath,
+              release: release,
+              asset: asset,
             );
-          }
-
-          // Verify SHA-256 integrity if SHA256SUMS.txt provided an expected digest
-          _status = AppUpdateStatus.verifying;
-          _downloadProgress = 1.0;
-          _downloadSpeedBytesPerSec = 0;
-          _statusMessage = '正在进行 SHA-256 完整性安全校验...';
-          notifyListeners();
-
-          if (release.expectedSha256 != null &&
-              release.expectedSha256!.isNotEmpty) {
-            final digest = await sha256.bind(partFile.openRead()).first;
-            final actualHex = digest.toString().toLowerCase();
-            final expectedHex = release.expectedSha256!.toLowerCase();
-            if (actualHex != expectedHex) {
-              try {
-                await partFile.delete();
-              } catch (_) {}
-              throw Exception(
-                'SHA-256 校验不匹配（期望 ${expectedHex.substring(0, 8)}...，实际 ${actualHex.substring(0, 8)}...）',
-              );
-            }
-            _sha256Verified = true;
-          } else if (asset.sizeBytes > 0 && _downloadedBytes != asset.sizeBytes) {
+          } catch (e) {
+            lastError = e;
             try {
-              await partFile.delete();
+              await sink?.close();
             } catch (_) {}
-            throw Exception(
-              '下载文件长度不完整（已接收 $_downloadedBytes / ${asset.sizeBytes} 字节）',
-            );
-          }
-
-          if (asset.name.toLowerCase().endsWith('.apk')) {
-            final apkStructErr = await validateApkStructure(partFile);
-            if (apkStructErr != null) {
+            if (_downloadCancelled) {
               try {
-                await partFile.delete();
+                if (partFile.existsSync()) partFile.deleteSync();
               } catch (_) {}
-              throw Exception(apkStructErr);
+              return null;
             }
           }
+        }
+      } else {
+        // 2. Production high-speed multi-route & parallel multi-range engine
+        final candidateRoutes = _buildDownloadRoutes(asset.downloadUrl);
+        final probedRoutes =
+            await _raceAndProbeRoutes(candidateRoutes, asset);
+        if (_downloadCancelled) return null;
 
-          final finalFile = File(targetPath);
-          if (await finalFile.exists()) {
-            await finalFile.delete();
-          }
-          await partFile.rename(targetPath);
+        final minParallelBytes = _segmentSizeOverride != null
+            ? math.max(1024, _segmentSizeOverride * 2)
+            : _kMinParallelFileBytes;
 
-          _downloadedFilePath = targetPath;
-          _status = AppUpdateStatus.readyToInstall;
-          _statusMessage = _sha256Verified
-              ? '下载完成并通过 SHA-256 校验，可立即安装'
-              : '安装包下载完成，可立即安装';
-          notifyListeners();
-          return targetPath;
-        } catch (e) {
-          lastError = e;
+        final rangeCapable =
+            probedRoutes.where((p) => p.supportsRange && p.totalBytes > 0).toList();
+        if (rangeCapable.isNotEmpty &&
+            rangeCapable.first.totalBytes >= minParallelBytes &&
+            maxParallelConnections > 1) {
+          final targetTotal = rangeCapable.first.totalBytes;
+          final compatibleRangeRoutes = rangeCapable
+              .where((p) => p.totalBytes == targetTotal)
+              .toList(growable: false);
           try {
-            await sink?.close();
-          } catch (_) {}
-          if (_downloadCancelled) {
-            try {
-              if (await partFile.exists()) await partFile.delete();
-            } catch (_) {}
-            return null;
+            await _downloadViaParallelRanges(
+              rangeRoutes: compatibleRangeRoutes,
+              totalBytes: targetTotal,
+              asset: asset,
+              partFile: partFile,
+            );
+            if (_downloadCancelled) {
+              try {
+                if (await partFile.exists()) await partFile.delete();
+              } catch (_) {}
+              return null;
+            }
+            return await _verifyAndFinalizePartFile(
+              partFile: partFile,
+              targetPath: targetPath,
+              release: release,
+              asset: asset,
+            );
+          } catch (e) {
+            lastError = e;
+            if (_downloadCancelled) {
+              try {
+                if (await partFile.exists()) await partFile.delete();
+              } catch (_) {}
+              return null;
+            }
+            // Fall through to resilient single-stream with Range resume across backup routes
+            _downloadedBytes = 0;
+            _downloadProgress = 0.0;
+            _status = AppUpdateStatus.downloading;
           }
-        } finally {
-          _activeDownloadClient = null;
-          hc.close(force: false);
+        }
+
+        // 3. Resilient single-stream fallback (supports servers without HTTP 206 + Range resume)
+        final orderedFallbacks = <({
+          _UpdateDownloadRoute route,
+          Uint8List? seed,
+          int total,
+        })>[
+          for (final p in probedRoutes)
+            (
+              route: p.route,
+              seed: p.initialBytes,
+              total: p.totalBytes,
+            ),
+          for (final r in candidateRoutes)
+            if (!probedRoutes.any(
+              (p) =>
+                  p.route.uri == r.uri &&
+                  p.route.findProxyDirective == r.findProxyDirective,
+            ))
+              (route: r, seed: null, total: asset.sizeBytes),
+        ];
+
+        for (final item in orderedFallbacks) {
+          if (_downloadCancelled) return null;
+          try {
+            _downloadedBytes = 0;
+            _downloadProgress = 0.0;
+            _status = AppUpdateStatus.downloading;
+            await _downloadSingleRouteWithResume(
+              route: item.route,
+              asset: asset,
+              partFile: partFile,
+              preSeededBytes: item.seed,
+              knownTotalBytes: item.total,
+            );
+            if (_downloadCancelled) {
+              try {
+                if (await partFile.exists()) await partFile.delete();
+              } catch (_) {}
+              return null;
+            }
+            return await _verifyAndFinalizePartFile(
+              partFile: partFile,
+              targetPath: targetPath,
+              release: release,
+              asset: asset,
+            );
+          } catch (e) {
+            lastError = e;
+            if (_downloadCancelled) {
+              try {
+                if (await partFile.exists()) await partFile.delete();
+              } catch (_) {}
+              return null;
+            }
+          }
         }
       }
+    } finally {
+      _stopDownloadUiTicker();
+      _closeAllActiveClients(force: false);
     }
 
     _status = AppUpdateStatus.error;
     _downloadSpeedBytesPerSec = 0;
+    _estimatedRemainingSeconds = null;
     _errorMessage = (lastError ?? '网络连接中断')
         .toString()
         .replaceFirst('Exception: ', '');
@@ -1859,8 +3060,9 @@ rm -f "\$0" 2>/dev/null || true
   Future<bool> launchIosSideloaderScheme(String installerKind) async {
     final asset = _latestRelease?.matchedAsset;
     if (asset == null || asset.downloadUrl.isEmpty) return false;
-    final ipaUrl = _useMirrorAcceleration
-        ? '${builtinGithubMirrors.first}${asset.downloadUrl}'
+    final mirrors = _effectiveMirrors;
+    final ipaUrl = (_useMirrorAcceleration && mirrors.isNotEmpty)
+        ? '${mirrors.first}${asset.downloadUrl}'
         : asset.downloadUrl;
     final encoded = Uri.encodeComponent(ipaUrl);
 
@@ -1892,5 +3094,12 @@ rm -f "\$0" 2>/dev/null || true
     } catch (_) {
       return false;
     }
+  }
+
+  @override
+  void dispose() {
+    _stopDownloadUiTicker();
+    _closeAllActiveClients(force: true);
+    super.dispose();
   }
 }

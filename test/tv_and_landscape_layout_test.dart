@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -624,6 +625,93 @@ void main() {
 
       await musicCtrl.stopAndClose(clearPersistedQueue: true);
       await tester.pump(const Duration(milliseconds: 500));
+    },
+  );
+
+  test(
+    'NVIDIA SHIELD TV / Android TV OpenGL ES & SurfaceTexture pipeline guards against Impeller Vulkan black video and swapchain flicker',
+    () {
+      final manifest =
+          File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
+      expect(
+        manifest,
+        contains('io.flutter.embedding.android.EnableImpeller'),
+      );
+      expect(
+        RegExp(
+          r'android:name="io\.flutter\.embedding\.android\.EnableImpeller"\s+android:value="false"',
+        ).hasMatch(manifest),
+        isTrue,
+      );
+
+      final mainActivity = File(
+        'android/app/src/main/kotlin/com/linsion/m3u8_client/MainActivity.kt',
+      ).readAsStringSync();
+      expect(
+        mainActivity,
+        contains('FlutterRenderer.debugForceSurfaceProducerGlTextures = true'),
+      );
+      expect(mainActivity, contains('--enable-impeller=false'));
+      expect(mainActivity, contains('RenderMode.surface'));
+    },
+  );
+
+  testWidgets(
+    'TV M3u8ClientApp (with _TvRemoteKeyInterceptor on 960x540 TV) horizontal D-Pad poster switching never ping-pongs vertical scroll on any frame',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({'m3u8_tv_mode': true});
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.binding.setSurfaceSize(const Size(960, 540));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final appState = AppState(customApi: _StubApiClient());
+      addTearDown(appState.dispose);
+      appState.setTvMode(true);
+      await appState.connectAndBootstrap();
+
+      await tester.pumpWidget(M3u8VideoClientApp(appState: appState));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final scrollableState = tester.state<ScrollableState>(
+        find.descendant(
+          of: find.byType(CustomScrollView),
+          matching: find.byType(Scrollable),
+        ),
+      );
+      // Scroll Poster Row #1 comfortably into the 960x540 TV viewport
+      scrollableState.position.jumpTo(200.0);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      final firstPosterFinder = find.text('测试大片 1').last;
+      final firstPosterFocus = Focus.of(tester.element(firstPosterFinder));
+      firstPosterFocus.requestFocus();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      final settledOffset = scrollableState.position.pixels;
+
+      // Step Right, Right, Left, Left and inspect EVERY single 16ms frame to ensure
+      // zero 1-frame vertical scroll jump / ping-pong oscillation!
+      for (final key in <LogicalKeyboardKey>[
+        LogicalKeyboardKey.arrowRight,
+        LogicalKeyboardKey.arrowRight,
+        LogicalKeyboardKey.arrowLeft,
+        LogicalKeyboardKey.arrowLeft,
+      ]) {
+        await tester.sendKeyEvent(key);
+        for (var frame = 0; frame < 12; frame++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          expect(
+            scrollableState.position.pixels,
+            closeTo(settledOffset, 0.01),
+            reason:
+                'Horizontal D-Pad move ($key, frame $frame) must never jump or ping-pong vertical scroll',
+          );
+        }
+      }
     },
   );
 }

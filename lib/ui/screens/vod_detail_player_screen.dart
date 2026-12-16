@@ -1104,6 +1104,8 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                           ('native', '原生多声道'),
                         ])
                           TvInkWell(
+                            autofocus: tracks.isEmpty &&
+                                _vodAudioChannelMode == item.$1,
                             borderRadius: BorderRadius.circular(10),
                             onTap: () async {
                               await _applyVodAudioChannelMode(item.$1);
@@ -1372,6 +1374,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                         shrinkWrap: true,
                         children: [
                           TvInkWell(
+                            autofocus: isOff,
                             borderRadius: BorderRadius.circular(12),
                             onTap: () async {
                               await _player.setSubtitleTrack(SubtitleTrack.no());
@@ -1553,6 +1556,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                   children: [
                     for (final s in speeds)
                       TvInkWell(
+                        autofocus: _playbackSpeed == s,
                         borderRadius: BorderRadius.circular(12),
                         onTap: () {
                           setState(() => _playbackSpeed = s);
@@ -4232,7 +4236,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                 padding: EdgeInsets.symmetric(
                                   horizontal: isNarrow ? 6 : 10,
                                 ),
-                              ),
+                              ).withTvFocusBorder(),
                               onPressed: _showCrossSiteSourceSwitchDialog,
                               icon: Icon(
                                 Icons.swap_horiz_rounded,
@@ -4264,16 +4268,20 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                               IconButton(
                                 visualDensity: VisualDensity.compact,
                                 tooltip: '使用内嵌 ExoPlayer 零拷贝硬解全屏播放',
-                                onPressed: _activeStreamUrl.isEmpty
-                                    ? null
-                                    : _openCurrentStreamInNativeExoPlayer,
+                                onPressed: () {
+                                  if (_activeStreamUrl.isEmpty) {
+                                    _showAdToast('正在解析视频流地址，请稍候...');
+                                    return;
+                                  }
+                                  _openCurrentStreamInNativeExoPlayer();
+                                },
                                 icon: const Icon(
                                   Icons.bolt_rounded,
                                   size: 19,
                                   color: Color(0xFF38BDF8),
                                 ),
                               ),
-                            if (isWide)
+                            if (isWide && !widget.appState.tvMode)
                               IconButton(
                                 visualDensity: VisualDensity.compact,
                                 tooltip: _isEpisodeSidebarCollapsed
@@ -4723,6 +4731,10 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                       // Big TV Remote Action Bar
                       SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.symmetric(
+                          vertical: 5,
+                          horizontal: 3,
+                        ),
                         child: Row(
                           children: [
                             _buildTvFocusableControlBtn(
@@ -4740,9 +4752,13 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                 icon: Icons.bolt_rounded,
                                 label: 'Exo硬解全屏',
                                 tooltip: '使用内嵌 ExoPlayer 零拷贝硬解全屏播放',
-                                onPressed: _activeStreamUrl.isEmpty
-                                    ? null
-                                    : _openCurrentStreamInNativeExoPlayer,
+                                onPressed: () {
+                                  if (_activeStreamUrl.isEmpty) {
+                                    _showAdToast('正在解析视频流地址，请稍候...');
+                                    return;
+                                  }
+                                  _openCurrentStreamInNativeExoPlayer();
+                                },
                               ),
                             ],
                             const SizedBox(width: 10),
@@ -4793,19 +4809,21 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                   ? Icons.star_rounded
                                   : Icons.star_border_rounded,
                               label: isFav ? '已收藏' : '收藏',
-                              onPressed: detail == null
-                                  ? null
-                                  : () async {
-                                      await widget.appState.toggleFavorite(
-                                        source: _activeSource,
-                                        detail: detail,
-                                        currentEpisode:
-                                            _currentEpisode?.title ?? '',
-                                        currentLine:
-                                            _currentEpisode?.groupName ?? '',
-                                      );
-                                      if (mounted) setState(() {});
-                                    },
+                              onPressed: () async {
+                                if (detail == null) {
+                                  _showAdToast('正在加载影片信息，请稍候...');
+                                  return;
+                                }
+                                await widget.appState.toggleFavorite(
+                                  source: _activeSource,
+                                  detail: detail,
+                                  currentEpisode:
+                                      _currentEpisode?.title ?? '',
+                                  currentLine:
+                                      _currentEpisode?.groupName ?? '',
+                                );
+                                if (mounted) setState(() {});
+                              },
                             ),
                             const SizedBox(width: 10),
                             Video115AccelerateButton(
@@ -5310,7 +5328,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
       },
       child: Builder(
         builder: (ctx) {
-          final hasFocus = Focus.of(ctx).hasPrimaryFocus;
+          final hasFocus = Focus.of(ctx).hasFocus;
           if (hasFocus && VideoPlatformTheme.isTvMode) {
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (!ctx.mounted) return;
@@ -5337,93 +5355,99 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                   : (overlayStyle
                       ? Colors.white
                       : VideoPlatformTheme.textPrimary));
-          return Tooltip(
-            message: tooltip ?? label,
-            child: TvInkWell(
-              canRequestFocus: false,
-              borderRadius: BorderRadius.circular(6),
-              onTap: onPressed == null
-                  ? null
-                  : () {
-                      if (_isFullscreenMode) {
-                        _pokeFullscreenControls();
-                      } else if (overlayStyle) {
-                        _pokeWindowedStageOsd();
-                      }
-                      onPressed();
-                    },
-              child: Container(
-                padding: EdgeInsets.symmetric(
-                  horizontal: showLabel ? 10 : 8,
-                  vertical: 6,
-                ),
-                decoration: BoxDecoration(
-                  color: hasFocus
-                      ? Color.lerp(
-                          const Color(0xFF172030),
-                          VideoPlatformTheme.accent,
-                          0.58,
-                        )!
-                      : (isPrimary
-                          ? VideoPlatformTheme.accent
-                              .withValues(alpha: overlayStyle ? 0.22 : 0.16)
-                          : (overlayStyle
-                              ? const Color(0x8C0B121D)
-                              : VideoPlatformTheme.bgCard)),
-                  borderRadius: BorderRadius.circular(6),
-                  border: Border.all(
+          return AnimatedScale(
+            scale: (hasFocus && VideoPlatformTheme.isTvMode) ? 1.05 : 1.0,
+            duration: const Duration(milliseconds: 120),
+            curve: Curves.easeOutCubic,
+            child: Tooltip(
+              message: tooltip ?? label,
+              child: TvInkWell(
+                canRequestFocus: false,
+                borderRadius: BorderRadius.circular(7),
+                onTap: onPressed == null
+                    ? null
+                    : () {
+                        if (_isFullscreenMode) {
+                          _pokeFullscreenControls();
+                        } else if (overlayStyle) {
+                          _pokeWindowedStageOsd();
+                        }
+                        onPressed();
+                      },
+                child: Container(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: showLabel ? 11 : 8,
+                    vertical: 6.5,
+                  ),
+                  decoration: BoxDecoration(
                     color: hasFocus
-                        ? VideoPlatformTheme.tvFocusBorderColor
+                        ? Color.lerp(
+                            const Color(0xFF1E293B),
+                            VideoPlatformTheme.accent,
+                            0.68,
+                          )!
                         : (isPrimary
                             ? VideoPlatformTheme.accent
+                                .withValues(alpha: overlayStyle ? 0.22 : 0.16)
                             : (overlayStyle
-                                ? Colors.white24
-                                : VideoPlatformTheme.borderSubtle)),
-                    width: 1.0,
-                  ),
-                  boxShadow: hasFocus
-                      ? [
-                          BoxShadow(
-                            color: VideoPlatformTheme.tvFocusBorderColor
-                                .withValues(alpha: 0.42),
-                            blurRadius: 10,
-                            spreadRadius: 0.5,
-                          ),
-                        ]
-                      : null,
-                ),
-                foregroundDecoration: hasFocus
-                    ? BoxDecoration(
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(
-                          color: VideoPlatformTheme.tvFocusBorderColor,
-                          width: 2.2,
-                        ),
-                      )
-                    : null,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      icon,
-                      size: 18,
+                                ? const Color(0x8C0B121D)
+                                : VideoPlatformTheme.bgCard)),
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(
                       color: hasFocus
                           ? VideoPlatformTheme.tvFocusBorderColor
-                          : fgColor,
+                          : (isPrimary
+                              ? VideoPlatformTheme.accent
+                              : (overlayStyle
+                                  ? Colors.white24
+                                  : VideoPlatformTheme.borderSubtle)),
+                      width: 1.0,
                     ),
-                    if (showLabel) ...[
-                      const SizedBox(width: 5),
-                      Text(
-                        label,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight:
-                              hasFocus || isPrimary ? FontWeight.w700 : FontWeight.w500,
-                          color: fgColor,
-                        ),
+                    boxShadow: hasFocus
+                        ? [
+                            BoxShadow(
+                              color: VideoPlatformTheme.tvFocusBorderColor
+                                  .withValues(alpha: 0.55),
+                              blurRadius: 12,
+                              spreadRadius: 1.0,
+                            ),
+                          ]
+                        : null,
+                  ),
+                  foregroundDecoration: hasFocus
+                      ? BoxDecoration(
+                          borderRadius: BorderRadius.circular(7),
+                          border: Border.all(
+                            color: VideoPlatformTheme.tvFocusBorderColor,
+                            width: 2.5,
+                          ),
+                        )
+                      : null,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        icon,
+                        size: 18,
+                        color: hasFocus
+                            ? VideoPlatformTheme.tvFocusBorderColor
+                            : fgColor,
                       ),
+                      if (showLabel) ...[
+                        const SizedBox(width: 5),
+                        Text(
+                          label,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: hasFocus || isPrimary
+                                ? FontWeight.w800
+                                : FontWeight.w500,
+                            color: fgColor,
+                          ),
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -5850,9 +5874,13 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                                   icon: Icons.bolt_rounded,
                                   label: 'Exo硬解',
                                   tooltip: '使用内嵌 ExoPlayer 零拷贝硬解全屏播放',
-                                  onPressed: _activeStreamUrl.isEmpty
-                                      ? null
-                                      : _openCurrentStreamInNativeExoPlayer,
+                                  onPressed: () {
+                                    if (_activeStreamUrl.isEmpty) {
+                                      _showAdToast('正在解析视频流地址，请稍候...');
+                                      return;
+                                    }
+                                    _openCurrentStreamInNativeExoPlayer();
+                                  },
                                 ),
                               ],
                               const SizedBox(width: 8),
@@ -9412,6 +9440,7 @@ class _VodDetailPlayerScreenState extends State<VodDetailPlayerScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     SwitchListTile(
+                      autofocus: true,
                       contentPadding: EdgeInsets.zero,
                       title: Text(
                         'M3U8 切片级智能去广告',

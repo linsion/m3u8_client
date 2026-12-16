@@ -185,7 +185,7 @@ class _TvInkWellState extends State<TvInkWell> {
       );
     }
 
-    return InkWell(
+    final inkWell = InkWell(
       onTap: widget.onTap,
       onTapDown: widget.onTapDown,
       onTapUp: widget.onTapUp,
@@ -210,7 +210,7 @@ class _TvInkWellState extends State<TvInkWell> {
       customBorder: widget.customBorder,
       enableFeedback: widget.enableFeedback,
       excludeFromSemantics: widget.excludeFromSemantics,
-      focusNode: _effectiveFocusNode,
+      focusNode: widget.canRequestFocus ? _effectiveFocusNode : null,
       canRequestFocus: widget.canRequestFocus,
       onFocusChange: (focused) {
         final nextPrimary = _effectiveFocusNode.hasPrimaryFocus;
@@ -219,10 +219,22 @@ class _TvInkWellState extends State<TvInkWell> {
         }
         widget.onFocusChange?.call(focused);
       },
-      autofocus: widget.autofocus,
+      autofocus: widget.canRequestFocus && widget.autofocus,
       statesController: widget.statesController,
       child: content,
     );
+
+    // Flutter's InkWell hardcodes `_canRequestFocus => true` when
+    // `MediaQuery.navigationMode == NavigationMode.directional` (Android TV),
+    // ignoring `canRequestFocus: false`! Wrap in ExcludeFocus so outer Focus
+    // wrappers never lose primaryFocus to the inner InkWell on Android TV.
+    if (!widget.canRequestFocus) {
+      return ExcludeFocus(
+        excluding: true,
+        child: inkWell,
+      );
+    }
+    return inkWell;
   }
 }
 

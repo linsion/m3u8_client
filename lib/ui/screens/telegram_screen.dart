@@ -360,6 +360,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _replacedOldMessageIds.clear();
     _localEditedMessageTexts.clear();
     _savedLocalPathsByKey.clear();
+    _blockedBotPeerKeys.clear();
+    _deletedDialogTopMsgIds.clear();
     _syncedArchivedMuteAccounts.clear();
     _TelegramAttachmentImage._bytesCache.clear();
     _TelegramAttachmentImage._intrinsicSizeCache.clear();
@@ -505,6 +507,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
   int _selectedMentionCandidateIndex = 0;
   bool _mentionPopupDismissedAtCurrentAt = false;
   int _lastDismissedMentionAtOffset = -1;
+
+  // Official Telegram Bot State (Blocked Bots, Locally Deleted Empty Dialogs, Persistent Reply Keyboard)
+  static const String _prefTgBlockedPeersKey = 'm3u8_tg_blocked_peers_v1';
+  static const String _prefTgDeletedDialogsKey = 'm3u8_tg_deleted_dialogs_v1';
+  static final Set<String> _blockedBotPeerKeys = {};
+  static final Map<String, int> _deletedDialogTopMsgIds = {};
+  bool _showBotReplyKeyboardDock = true;
 
   final Set<int> _selectedMessageIds = {};
   bool _selectionMode = false;
@@ -1063,6 +1072,22 @@ class _TelegramScreenState extends State<TelegramScreen> {
             ? result.memberCount
             : learned.memberCount,
       );
+    } else if (learnedExact != null &&
+        result.peer.startsWith('user:') &&
+        !result.self &&
+        (learnedExact.isBot || learnedExact.username.isNotEmpty)) {
+      final mergedBot = result.isBot || learnedExact.isBot;
+      final mergedUsername = result.username.isNotEmpty
+          ? result.username
+          : learnedExact.username;
+      result = result.copyWith(
+        bot: mergedBot,
+        username: mergedUsername,
+        kind: mergedBot &&
+                (result.kind.trim().isEmpty || result.kind.trim() == '私聊')
+            ? '机器人'
+            : result.kind,
+      );
     }
     if (result.peer.startsWith('user:') && numId.isNotEmpty) {
       for (final c in _chats) {
@@ -1080,6 +1105,135 @@ class _TelegramScreenState extends State<TelegramScreen> {
       }
     }
     return result;
+  }
+
+  String _peerBlockKey(String peer) {
+    final norm = TelegramChat.normalizePeerIdentifier(peer);
+    return '$_activeAccountId|${norm.isNotEmpty ? norm : peer.trim()}';
+  }
+
+  bool _isPeerBlocked(TelegramChat chat) {
+    final eff = chat.effectivePeer.isNotEmpty ? chat.effectivePeer : chat.peer;
+    return _blockedBotPeerKeys.contains(_peerBlockKey(eff));
+  }
+
+  Future<void> _persistBlockedAndDeletedPeers() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(
+        _prefTgBlockedPeersKey,
+        _blockedBotPeerKeys.toList(),
+      );
+      await prefs.setString(
+        _prefTgDeletedDialogsKey,
+        jsonEncode(_deletedDialogTopMsgIds),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _setPeerBlocked(
+    TelegramChat rawChat, {
+    required bool blocked,
+    bool sendStartOnUnblock = false,
+    bool showHud = true,
+  }) async {
+    final chat = _reconcileChannelChatIdentity(rawChat);
+    final eff = chat.effectivePeer.isNotEmpty
+        ? chat.effectivePeer
+        : TelegramChat.normalizePeerIdentifier(chat.peer);
+    final key = _peerBlockKey(eff);
+    setState(() {
+      if (blocked) {
+        _blockedBotPeerKeys.add(key);
+      } else {
+        _blockedBotPeerKeys.remove(key);
+        _deletedDialogTopMsgIds.remove(key);
+      }
+    });
+    unawaited(_persistBlockedAndDeletedPeers());
+    unawaited(
+      widget.appState.api.setTelegramBotBlocked(
+        accountId: _activeAccountId,
+        peer: eff,
+        blocked: blocked,
+      ),
+    );
+    if (blocked) {
+      widget.appState.telegramNotifications.dismissByPeer(
+        _activeAccountId,
+        eff,
+      );
+      unawaited(
+        widget.appState.telegramNotifications.setLocalPeerMuted(
+          _activeAccountId,
+          eff,
+          muted: true,
+        ),
+      );
+    }
+    if (showHud && mounted) {
+      final displayTitle = _resolveDisplayChatTitle(chat);
+      _showDownloadHud(
+        blocked
+            ? '已屏蔽${chat.isBot ? '机器人' : '此会话'}：$displayTitle'
+            : '已解除屏蔽：$displayTitle',
+        state: 'success',
+      );
+    }
+    if (!blocked && sendStartOnUnblock && chat.isBot && mounted) {
+      await _sendMessage(overrideText: '/start', targetChat: chat);
+    }
+  }
+
+  void _recordDialogDeletedLocally(TelegramChat chat, {int extraMaxMsgId = 0}) {
+    final eff = chat.effectivePeer.isNotEmpty
+        ? chat.effectivePeer
+        : TelegramChat.normalizePeerIdentifier(chat.peer);
+    final key = _peerBlockKey(eff);
+    final topId =
+        chat.topMessageId > extraMaxMsgId ? chat.topMessageId : extraMaxMsgId;
+    _deletedDialogTopMsgIds[key] = topId;
+    unawaited(_persistBlockedAndDeletedPeers());
+  }
+
+  void _clearDialogDeletedLocally(TelegramChat chat) {
+    final eff = chat.effectivePeer.isNotEmpty
+        ? chat.effectivePeer
+        : TelegramChat.normalizePeerIdentifier(chat.peer);
+    final key = _peerBlockKey(eff);
+    if (_deletedDialogTopMsgIds.remove(key) != null) {
+      unawaited(_persistBlockedAndDeletedPeers());
+    }
+  }
+
+  Future<TelegramChat> _ensureUserPeerBotProfileResolved(
+    TelegramChat rawChat,
+  ) async {
+    var chat = _reconcileChannelChatIdentity(rawChat);
+    if (!chat.peer.startsWith('user:') || chat.self) return chat;
+    final profile = await widget.appState.api.fetchTelegramUserPeerProfile(
+      accountId: _activeAccountId,
+      peer: chat.peer,
+    );
+    if (profile == null) return chat;
+    final updated = _reconcileChannelChatIdentity(chat);
+    if (mounted &&
+        (updated.isBot != chat.isBot || updated.username != chat.username)) {
+      setState(() {
+        final idx = _chats.indexWhere(
+          (c) => c.peer == chat.peer || c.effectivePeer == updated.effectivePeer,
+        );
+        if (idx >= 0) {
+          _chats[idx] = _reconcileChannelChatIdentity(_chats[idx]);
+        }
+        if (_selectedChat != null &&
+            (_selectedChat!.peer == chat.peer ||
+                _selectedChat!.effectivePeer == updated.effectivePeer)) {
+          _selectedChat = _reconcileChannelChatIdentity(_selectedChat!);
+        }
+      });
+    }
+    return updated;
   }
 
   bool _isChatMuted(TelegramChat chat) {
@@ -1232,6 +1386,14 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final msg = event.message;
     final activeChat = _selectedChat;
     final normEventPeer = TelegramChat.normalizePeerIdentifier(event.peer);
+    if (normEventPeer.isNotEmpty &&
+        _blockedBotPeerKeys.contains('$_activeAccountId|$normEventPeer')) {
+      widget.appState.telegramNotifications.dismissByPeer(
+        _activeAccountId,
+        normEventPeer,
+      );
+      return;
+    }
 
     // 0a. Sync official Telegram per-peer mute state from SSE event without clobbering local unmute override
     if (normEventPeer.isNotEmpty &&
@@ -1709,6 +1871,23 @@ class _TelegramScreenState extends State<TelegramScreen> {
             if (p.isNotEmpty) {
               _savedLocalPathsByKey[k.toString()] = p;
             }
+          });
+        }
+      }
+      final savedBlocked = prefs.getStringList(_prefTgBlockedPeersKey);
+      if (savedBlocked != null) {
+        _blockedBotPeerKeys
+          ..clear()
+          ..addAll(savedBlocked.where((s) => s.trim().isNotEmpty));
+      }
+      final rawDeletedDialogs = prefs.getString(_prefTgDeletedDialogsKey);
+      if (rawDeletedDialogs != null && rawDeletedDialogs.isNotEmpty) {
+        final decodedDeleted = jsonDecode(rawDeletedDialogs);
+        if (decodedDeleted is Map) {
+          _deletedDialogTopMsgIds.clear();
+          decodedDeleted.forEach((k, v) {
+            final topId = int.tryParse(v.toString()) ?? 0;
+            _deletedDialogTopMsgIds[k.toString()] = topId;
           });
         }
       }
@@ -3323,7 +3502,30 @@ class _TelegramScreenState extends State<TelegramScreen> {
     List<TelegramChat> rawChats, {
     String? activeSelectedPeer,
   }) {
-    return rawChats.map((rawChat) {
+    final filtered = <TelegramChat>[];
+    var deletedMapChanged = false;
+    for (final rawItem in rawChats) {
+      final candidate = _reconcileChannelChatIdentity(rawItem);
+      final blockKey = _peerBlockKey(candidate.peer);
+      final isActivelyOpen =
+          activeSelectedPeer != null && candidate.peer == activeSelectedPeer;
+      final deletedTopId = _deletedDialogTopMsgIds[blockKey];
+      if (deletedTopId != null && !isActivelyOpen) {
+        if (_blockedBotPeerKeys.contains(blockKey)) {
+          continue;
+        }
+        if (candidate.topMessageId <= deletedTopId) {
+          continue;
+        }
+        _deletedDialogTopMsgIds.remove(blockKey);
+        deletedMapChanged = true;
+      }
+      filtered.add(rawItem);
+    }
+    if (deletedMapChanged) {
+      unawaited(_persistBlockedAndDeletedPeers());
+    }
+    return filtered.map((rawChat) {
       var chat = _reconcileChannelChatIdentity(rawChat);
       final peerKey = _peerReadKey(chat.peer);
       final cachedOutboxMax = _outboxReadMaxIdByPeer[peerKey] ?? 0;
@@ -3373,6 +3575,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         if (cachedMsgs != null && cachedMsgs.messages.isNotEmpty) {
           final fallbackPreview = cachedMsgs.messages.last.resolvedPreviewText(
             isPrivateUserChat: chat.peer.startsWith('user:'),
+            isBotChat: chat.isBot,
           );
           if (fallbackPreview.isNotEmpty) {
             chat = chat.copyWith(
@@ -5223,6 +5426,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
           );
           if (shouldAutoSelectFirst && _chats.isNotEmpty) {
             _selectedChat = _chats.first;
+            if (_selectedChat!.peer.startsWith('user:') &&
+                !_selectedChat!.self) {
+              unawaited(_ensureUserPeerBotProfileResolved(_selectedChat!));
+            }
             final autoPeerKey = _peerReadKey(_selectedChat!.peer);
             if (autoSelectRawUnread > 0) {
               _pendingOpenUnreadCountByPeerKey[autoPeerKey] =
@@ -5392,6 +5599,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
           unawaited(_fetchAuthoritativeGroupMembersOnly(cleanChat));
           _scheduleAutoGroupMemberHistoryScan(cleanChat);
         }
+      } else if (cleanChat.peer.startsWith('user:') && !cleanChat.self) {
+        unawaited(_ensureUserPeerBotProfileResolved(cleanChat));
       }
       return;
     }
@@ -5407,6 +5616,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
     });
     _cachedSelectedChatByAccount[_activeAccountId] = cleanChat;
     _syncReadingContext();
+    if (cleanChat.peer.startsWith('user:') && !cleanChat.self) {
+      unawaited(_ensureUserPeerBotProfileResolved(cleanChat));
+    }
     await _loadMessages(loadOlder: false);
     if (mounted && _showRightInfoPanel && _isGroupConversation(cleanChat)) {
       unawaited(_ensureGroupMembersPopulated(cleanChat));
@@ -5541,10 +5753,33 @@ class _TelegramScreenState extends State<TelegramScreen> {
               );
             }
           }
+          if (reconciledChat.peer.startsWith('user:') &&
+              !reconciledChat.self &&
+              !reconciledChat.isBot &&
+              _messages.any(
+                (m) =>
+                    (!m.outgoing && m.hasButtons) ||
+                    (m.outgoing &&
+                        (m.text.trim() == '/start' ||
+                            m.text.trim().startsWith('/start '))),
+              )) {
+            reconciledChat = reconciledChat.copyWith(
+              bot: true,
+              kind: reconciledChat.kind.trim().isEmpty ||
+                      reconciledChat.kind.trim() == '私聊'
+                  ? '机器人'
+                  : reconciledChat.kind,
+            );
+            widget.appState.api.learnedTelegramChatMeta[
+                    '$reqAccountId|${reconciledChat.effectivePeer}'] =
+                reconciledChat;
+          }
           if (_selectedChat?.peer == chat.peer &&
               (reconciledChat.peer != _selectedChat!.peer ||
                   reconciledChat.broadcast != _selectedChat!.broadcast ||
                   reconciledChat.readOnly != _selectedChat!.readOnly ||
+                  reconciledChat.isBot != _selectedChat!.isBot ||
+                  reconciledChat.username != _selectedChat!.username ||
                   reconciledChat.kind != _selectedChat!.kind)) {
             _selectedChat = reconciledChat.copyWith(
               muted: _isChatMuted(reconciledChat),
@@ -5562,6 +5797,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
           }
           final fallbackPreview = lastMsg.resolvedPreviewText(
             isPrivateUserChat: normChatPeer.startsWith('user:'),
+            isBotChat: reconciledChat.isBot,
           );
           final chatIdx = _chats.indexWhere(
             (c) =>
@@ -5571,15 +5807,22 @@ class _TelegramScreenState extends State<TelegramScreen> {
           if (chatIdx >= 0 &&
               (_chats[chatIdx].preview.trim().isEmpty ||
                   lastMsg.id >= _chats[chatIdx].topMessageId ||
+                  _chats[chatIdx].isBot != reconciledChat.isBot ||
                   _chats[chatIdx].peer != reconciledChat.peer)) {
             final baseRow = _reconcileChannelChatIdentity(_chats[chatIdx]);
             _chats[chatIdx] = baseRow.copyWith(
               peer: reconciledChat.peer,
               broadcast: baseRow.broadcast || reconciledChat.broadcast,
               readOnly: baseRow.readOnly || reconciledChat.readOnly,
-              kind: baseRow.kind.isNotEmpty && baseRow.kind != '联系人'
-                  ? baseRow.kind
-                  : reconciledChat.kind,
+              bot: baseRow.isBot || reconciledChat.isBot,
+              username: baseRow.username.isNotEmpty
+                  ? baseRow.username
+                  : reconciledChat.username,
+              kind: (baseRow.isBot || reconciledChat.isBot)
+                  ? '机器人'
+                  : (baseRow.kind.isNotEmpty && baseRow.kind != '联系人'
+                      ? baseRow.kind
+                      : reconciledChat.kind),
               preview: fallbackPreview.isNotEmpty
                   ? fallbackPreview.characters.take(120).toString()
                   : baseRow.preview,
@@ -5888,6 +6131,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
         chat.readOnly ||
         (text.isEmpty && files.isEmpty)) {
       return;
+    }
+    _clearDialogDeletedLocally(chat);
+    if (_isPeerBlocked(chat)) {
+      await _setPeerBlocked(chat, blocked: false, showHud: false);
     }
 
     // If currently editing an already-sent message, update & resend in place (never 2 messages!)
@@ -10127,81 +10374,467 @@ class _TelegramScreenState extends State<TelegramScreen> {
     );
   }
 
+  IconData _conversationActionIcon(TelegramChat chat) {
+    switch (chat.conversationActionType) {
+      case 'leave':
+        return Icons.logout_rounded;
+      case 'clear_history':
+        return Icons.cleaning_services_outlined;
+      case 'delete_bot':
+      case 'delete_chat':
+      default:
+        return Icons.delete_outline_rounded;
+    }
+  }
+
   Future<void> _confirmAndPerformConversationAction(
     _TgPalette tg,
     TelegramChat rawChat,
   ) async {
-    final chat = _reconcileChannelChatIdentity(rawChat);
+    var chat = _reconcileChannelChatIdentity(rawChat);
+    if (chat.peer.startsWith('user:') && !chat.self && !chat.isBot) {
+      chat = await _ensureUserPeerBotProfileResolved(chat).timeout(
+        const Duration(milliseconds: 1200),
+        onTimeout: () => chat,
+      );
+      if (!mounted) return;
+    }
     final action = chat.conversationActionType;
     final label = chat.conversationActionLabel;
     if (action.isEmpty || label.isEmpty) return;
 
-    final isDeleteContact = action == 'delete_contact';
+    final isBotDelete = action == 'delete_bot';
+    final isPrivateDelete = action == 'delete_chat';
+    final isClearHistory = action == 'clear_history';
+    final isLeave = action == 'leave';
     final displayTitle = _resolveDisplayChatTitle(chat);
+
+    bool blockBotChecked = isBotDelete;
+    bool revokeForBothChecked = true;
+    bool deleteContactChecked = false;
+
+    final optionFocusNode = FocusNode(debugLabel: 'TgConfirmOption');
+    final option2FocusNode = FocusNode(debugLabel: 'TgConfirmOption2');
     final cancelFocusNode = FocusNode(debugLabel: 'TgConfirmCancel');
     final confirmFocusNode = FocusNode(debugLabel: 'TgConfirmOk');
+
+    Widget buildOfficialTelegramCheckRow({
+      required Key key,
+      required FocusNode focusNode,
+      FocusNode? upNode,
+      FocusNode? downNode,
+      required bool checked,
+      required String text,
+      required VoidCallback onToggle,
+    }) {
+      return StatefulBuilder(
+        builder: (rowCtx, setRowState) {
+          return Focus(
+            focusNode: focusNode,
+            onFocusChange: (_) {
+              if (rowCtx.mounted) setRowState(() {});
+            },
+            onKeyEvent: (_, event) {
+              if (event is! KeyDownEvent) return KeyEventResult.ignored;
+              if (event.logicalKey == LogicalKeyboardKey.arrowDown &&
+                  downNode != null) {
+                downNode.requestFocus();
+                return KeyEventResult.handled;
+              }
+              if (event.logicalKey == LogicalKeyboardKey.arrowUp &&
+                  upNode != null) {
+                upNode.requestFocus();
+                return KeyEventResult.handled;
+              }
+              if (event.logicalKey == LogicalKeyboardKey.select ||
+                  event.logicalKey == LogicalKeyboardKey.enter ||
+                  event.logicalKey == LogicalKeyboardKey.numpadEnter ||
+                  event.logicalKey == LogicalKeyboardKey.space ||
+                  event.logicalKey == LogicalKeyboardKey.gameButtonA) {
+                onToggle();
+                return KeyEventResult.handled;
+              }
+              return KeyEventResult.ignored;
+            },
+            child: Builder(
+              builder: (innerCtx) {
+                final hasFocus = Focus.of(innerCtx).hasPrimaryFocus;
+                return GestureDetector(
+                  key: key,
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onToggle,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: hasFocus
+                          ? const Color(0xFF28C840).withValues(alpha: 0.14)
+                          : Colors.transparent,
+                      borderRadius: BorderRadius.circular(12),
+                      border: hasFocus
+                          ? Border.all(
+                              color: const Color(0xFFFFE066),
+                              width: 1.8,
+                            )
+                          : null,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        AnimatedContainer(
+                          duration: const Duration(milliseconds: 140),
+                          width: 24,
+                          height: 24,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: checked
+                                ? const Color(0xFF28C840)
+                                : Colors.transparent,
+                            border: Border.all(
+                              color: checked
+                                  ? const Color(0xFF28C840)
+                                  : tg.textMuted.withValues(alpha: 0.7),
+                              width: 2.0,
+                            ),
+                          ),
+                          alignment: Alignment.center,
+                          child: checked
+                              ? const Icon(
+                                  Icons.check_rounded,
+                                  size: 16,
+                                  color: Colors.white,
+                                )
+                              : null,
+                        ),
+                        const SizedBox(width: 10),
+                        Flexible(
+                          child: Text(
+                            text,
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w500,
+                              color: tg.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          );
+        },
+      );
+    }
+
+    Widget buildOfficialTelegramPillBtn({
+      required Key key,
+      required FocusNode focusNode,
+      FocusNode? leftNode,
+      FocusNode? rightNode,
+      FocusNode? upNode,
+      required bool autofocus,
+      required String text,
+      required Color bgColor,
+      required Color textColor,
+      required VoidCallback onTap,
+    }) {
+      return StatefulBuilder(
+        builder: (btnCtx, setBtnState) {
+          return Focus(
+            focusNode: focusNode,
+            autofocus: autofocus,
+            onFocusChange: (_) {
+              if (btnCtx.mounted) setBtnState(() {});
+            },
+            onKeyEvent: (_, event) {
+              if (event is! KeyDownEvent) return KeyEventResult.ignored;
+              if (event.logicalKey == LogicalKeyboardKey.arrowLeft &&
+                  leftNode != null) {
+                leftNode.requestFocus();
+                return KeyEventResult.handled;
+              }
+              if (event.logicalKey == LogicalKeyboardKey.arrowRight &&
+                  rightNode != null) {
+                rightNode.requestFocus();
+                return KeyEventResult.handled;
+              }
+              if (event.logicalKey == LogicalKeyboardKey.arrowUp &&
+                  upNode != null) {
+                upNode.requestFocus();
+                return KeyEventResult.handled;
+              }
+              if (event.logicalKey == LogicalKeyboardKey.select ||
+                  event.logicalKey == LogicalKeyboardKey.enter ||
+                  event.logicalKey == LogicalKeyboardKey.numpadEnter ||
+                  event.logicalKey == LogicalKeyboardKey.space ||
+                  event.logicalKey == LogicalKeyboardKey.gameButtonA) {
+                onTap();
+                return KeyEventResult.handled;
+              }
+              return KeyEventResult.ignored;
+            },
+            child: Builder(
+              builder: (innerCtx) {
+                final hasFocus = Focus.of(innerCtx).hasPrimaryFocus;
+                return GestureDetector(
+                  key: key,
+                  onTap: onTap,
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 140),
+                    height: 44,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: bgColor,
+                      borderRadius: BorderRadius.circular(22),
+                      border: Border.all(
+                        color: hasFocus
+                            ? const Color(0xFFFFE066)
+                            : tg.borderLine.withValues(alpha: 0.45),
+                        width: hasFocus ? 2.2 : 1.0,
+                      ),
+                    ),
+                    child: Text(
+                      text,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: textColor,
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          );
+        },
+      );
+    }
+
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (dlgCtx) => AlertDialog(
-        backgroundColor: tg.sidebarBg,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-        title: Row(
-          children: [
-            Icon(
-              isDeleteContact
-                  ? Icons.person_remove_outlined
-                  : Icons.logout_rounded,
-              color: const Color(0xFFE54D42),
-              size: 22,
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                label,
-                style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                  color: tg.textPrimary,
+      builder: (dlgCtx) {
+        if (!isLeave) {
+          return StatefulBuilder(
+            builder: (stateCtx, setModalState) {
+              final hasOption1 = isBotDelete || isPrivateDelete;
+              final hasOption2 = isPrivateDelete && chat.contact;
+              final topAboveButtons = hasOption2
+                  ? option2FocusNode
+                  : (hasOption1 ? optionFocusNode : null);
+              final primaryColor = isBotDelete
+                  ? const Color(0xFF28C840)
+                  : const Color(0xFFE54D42);
+              return Dialog(
+                backgroundColor: tg.sidebarBg,
+                surfaceTintColor: Colors.transparent,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(22),
+                  side: BorderSide(color: tg.borderLine),
+                ),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 340),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'Telegram',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.w700,
+                            color: tg.textPrimary,
+                          ),
+                        ),
+                        if (displayTitle.isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            isBotDelete
+                                ? '🤖 $displayTitle${chat.username.isNotEmpty ? ' (@${chat.username})' : ''}'
+                                : displayTitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: tg.tgBlueBright,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 10),
+                        Text(
+                          isBotDelete
+                              ? '您确定要删除此对话吗？'
+                              : (isClearHistory
+                                  ? '您确定要清空收藏夹中的所有消息吗？'
+                                  : '您确定要删除与「$displayTitle」的对话吗？'),
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            height: 1.45,
+                            color: tg.textSecondary,
+                          ),
+                        ),
+                        if (isBotDelete) ...[
+                          const SizedBox(height: 14),
+                          buildOfficialTelegramCheckRow(
+                            key: const ValueKey(
+                              'tg_delete_dialog_block_bot_checkbox',
+                            ),
+                            focusNode: optionFocusNode,
+                            downNode: confirmFocusNode,
+                            checked: blockBotChecked,
+                            text: '屏蔽机器人',
+                            onToggle: () => setModalState(
+                              () => blockBotChecked = !blockBotChecked,
+                            ),
+                          ),
+                        ] else if (isPrivateDelete) ...[
+                          const SizedBox(height: 14),
+                          buildOfficialTelegramCheckRow(
+                            key: const ValueKey(
+                              'tg_delete_dialog_revoke_checkbox',
+                            ),
+                            focusNode: optionFocusNode,
+                            downNode: hasOption2
+                                ? option2FocusNode
+                                : confirmFocusNode,
+                            checked: revokeForBothChecked,
+                            text: '同时为对方删除',
+                            onToggle: () => setModalState(
+                              () =>
+                                  revokeForBothChecked = !revokeForBothChecked,
+                            ),
+                          ),
+                          if (hasOption2) ...[
+                            const SizedBox(height: 4),
+                            buildOfficialTelegramCheckRow(
+                              key: const ValueKey(
+                                'tg_delete_dialog_delete_contact_checkbox',
+                              ),
+                              focusNode: option2FocusNode,
+                              upNode: optionFocusNode,
+                              downNode: confirmFocusNode,
+                              checked: deleteContactChecked,
+                              text: '同时删除联系人',
+                              onToggle: () => setModalState(
+                                () => deleteContactChecked =
+                                    !deleteContactChecked,
+                              ),
+                            ),
+                          ],
+                        ],
+                        const SizedBox(height: 18),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: buildOfficialTelegramPillBtn(
+                                key: const ValueKey(
+                                  'tg_delete_dialog_cancel_btn',
+                                ),
+                                focusNode: cancelFocusNode,
+                                rightNode: confirmFocusNode,
+                                upNode: topAboveButtons,
+                                autofocus: false,
+                                text: '取消',
+                                bgColor: tg.searchFill,
+                                textColor: tg.textPrimary,
+                                onTap: () => Navigator.of(dlgCtx).pop(false),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: buildOfficialTelegramPillBtn(
+                                key: const ValueKey(
+                                  'tg_delete_dialog_confirm_btn',
+                                ),
+                                focusNode: confirmFocusNode,
+                                leftNode: cancelFocusNode,
+                                upNode: topAboveButtons,
+                                autofocus: true,
+                                text: isClearHistory ? '清空' : '删除',
+                                bgColor: primaryColor,
+                                textColor: Colors.white,
+                                onTap: () => Navigator.of(dlgCtx).pop(true),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
+          );
+        }
+
+        return AlertDialog(
+          backgroundColor: tg.sidebarBg,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+          ),
+          title: Row(
+            children: [
+              const Icon(
+                Icons.logout_rounded,
+                color: Color(0xFFE54D42),
+                size: 22,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: tg.textPrimary,
+                  ),
                 ),
               ),
+            ],
+          ),
+          content: Text(
+            '确定$label「$displayTitle」？\n退出后将从会话列表中移除，且无法继续接收新消息（重新加入可能需要邀请链接）。',
+            style: TextStyle(
+              fontSize: 13.5,
+              height: 1.5,
+              color: tg.textSecondary,
+            ),
+          ),
+          actions: [
+            _buildTvFocusableActionChip(
+              focusNode: cancelFocusNode,
+              rightFocusNode: confirmFocusNode,
+              label: '取消',
+              icon: Icons.close_rounded,
+              textColor: tg.textPrimary,
+              bgColor: tg.searchFill,
+              onTap: () => Navigator.of(dlgCtx).pop(false),
+            ),
+            _buildTvFocusableActionChip(
+              focusNode: confirmFocusNode,
+              autofocus: true,
+              leftFocusNode: cancelFocusNode,
+              label: '确认$label',
+              icon: Icons.logout_rounded,
+              textColor: Colors.white,
+              bgColor: const Color(0xFFE54D42),
+              onTap: () => Navigator.of(dlgCtx).pop(true),
             ),
           ],
-        ),
-        content: Text(
-          isDeleteContact
-              ? '确定删除好友「$displayTitle」？\n删除后将从您的联系人列表中移除（历史聊天记录仍会保留）。'
-              : '确定$label「$displayTitle」？\n退出后将从会话列表中移除，且无法继续接收新消息（重新加入可能需要邀请链接）。',
-          style: TextStyle(
-            fontSize: 13.5,
-            height: 1.5,
-            color: tg.textSecondary,
-          ),
-        ),
-        actions: [
-          _buildTvFocusableActionChip(
-            focusNode: cancelFocusNode,
-            rightFocusNode: confirmFocusNode,
-            label: '取消',
-            icon: Icons.close_rounded,
-            textColor: tg.textPrimary,
-            bgColor: tg.searchFill,
-            onTap: () => Navigator.of(dlgCtx).pop(false),
-          ),
-          _buildTvFocusableActionChip(
-            focusNode: confirmFocusNode,
-            autofocus: true,
-            leftFocusNode: cancelFocusNode,
-            label: '确认$label',
-            icon: isDeleteContact
-                ? Icons.person_remove_outlined
-                : Icons.logout_rounded,
-            textColor: Colors.white,
-            bgColor: const Color(0xFFE54D42),
-            onTap: () => Navigator.of(dlgCtx).pop(true),
-          ),
-        ],
-      ),
+        );
+      },
     );
+    optionFocusNode.dispose();
+    option2FocusNode.dispose();
     cancelFocusNode.dispose();
     confirmFocusNode.dispose();
 
@@ -10228,19 +10861,74 @@ class _TelegramScreenState extends State<TelegramScreen> {
       return false;
     }
 
+    final knownMessageIds = <int>{};
+    if (_selectedChat != null && matchesRemovedChat(_selectedChat!)) {
+      for (final m in _messages) {
+        if (m.id > 0 && !_isOptimisticMsgId(m.id)) {
+          knownMessageIds.add(m.id);
+        }
+      }
+    }
+    final cachedForTarget = _cachedMessagesByPeer[_peerReadKey(targetPeer)] ??
+        _cachedMessagesByPeer[_peerReadKey(rawChat.peer)];
+    if (cachedForTarget != null) {
+      for (final m in cachedForTarget.messages) {
+        if (m.id > 0 && !_isOptimisticMsgId(m.id)) {
+          knownMessageIds.add(m.id);
+        }
+      }
+    }
+    final maxKnownId = knownMessageIds.fold<int>(
+      chat.topMessageId,
+      (prev, id) => id > prev ? id : prev,
+    );
+
     _showDownloadHud('正在执行$label「$displayTitle」...', state: 'loading');
     try {
-      await widget.appState.api.performTelegramConversationAction(
-        accountId: _activeAccountId,
-        peer: targetPeer,
-        action: action,
-      );
+      if (isLeave) {
+        await widget.appState.api.performTelegramConversationAction(
+          accountId: _activeAccountId,
+          peer: targetPeer,
+          action: 'leave',
+        );
+      } else {
+        await widget.appState.api.deleteTelegramConversation(
+          accountId: _activeAccountId,
+          peer: targetPeer,
+          revoke: isBotDelete ? true : revokeForBothChecked,
+          blockBot: isBotDelete && blockBotChecked,
+          deleteContact: isPrivateDelete && deleteContactChecked,
+          knownMessageIds: knownMessageIds.toList(),
+        );
+        if (isBotDelete && blockBotChecked) {
+          await _setPeerBlocked(chat, blocked: true, showHud: false);
+        }
+      }
       if (!mounted) return;
 
       widget.appState.telegramNotifications.dismissByPeer(
         _activeAccountId,
         targetPeer,
       );
+      if (isClearHistory) {
+        setState(() {
+          if (_selectedChat != null && matchesRemovedChat(_selectedChat!)) {
+            _messages = [];
+            _selectionMode = false;
+            _selectedMessageIds.clear();
+          }
+          final sIdx = _chats.indexWhere(matchesRemovedChat);
+          if (sIdx >= 0) {
+            _chats[sIdx] = _chats[sIdx].copyWith(preview: '', unread: 0);
+          }
+        });
+        _cachedMessagesByPeer.remove(_peerReadKey(rawChat.peer));
+        _cachedMessagesByPeer.remove(_peerReadKey(targetPeer));
+        _showDownloadHud('已清空聊天记录：$displayTitle', state: 'success');
+        return;
+      }
+
+      _recordDialogDeletedLocally(chat, extraMaxMsgId: maxKnownId);
       setState(() {
         _chats.removeWhere(matchesRemovedChat);
         if (_selectedChat != null && matchesRemovedChat(_selectedChat!)) {
@@ -10271,7 +10959,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
       if (_selectedChat != null) {
         _loadMessages(loadOlder: false);
       }
-      _showDownloadHud('已成功$label：$displayTitle', state: 'success');
+      _showDownloadHud(
+        isBotDelete && blockBotChecked
+            ? '已删除对话并屏蔽机器人：$displayTitle'
+            : '已成功$label：$displayTitle',
+        state: 'success',
+      );
     } catch (e) {
       if (!mounted) return;
       _showDownloadHud('$label失败：$e', state: 'error');
@@ -10289,7 +10982,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final chat = _reconcileChannelChatIdentity(rawChat);
     final isMuted = _isChatMuted(chat);
     final actionLabel = chat.conversationActionLabel;
-    final isDeleteContact = chat.conversationActionType == 'delete_contact';
+    final actionIcon = _conversationActionIcon(chat);
+    final isBlocked = _isPeerBlocked(chat);
 
     final selected = await showMenu<String>(
       context: context,
@@ -10350,6 +11044,46 @@ class _TelegramScreenState extends State<TelegramScreen> {
             ],
           ),
         ),
+        if (chat.isBot) ...[
+          PopupMenuItem(
+            value: 'restart_bot',
+            child: Row(
+              children: [
+                Icon(
+                  Icons.restart_alt_rounded,
+                  size: 18,
+                  color: tg.tgBlueBright,
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  '重新启动机器人 (/start)',
+                  style: TextStyle(color: tg.textPrimary),
+                ),
+              ],
+            ),
+          ),
+          PopupMenuItem(
+            value: 'toggle_block_bot',
+            child: Row(
+              children: [
+                Icon(
+                  isBlocked
+                      ? Icons.check_circle_outline_rounded
+                      : Icons.block_rounded,
+                  size: 18,
+                  color: isBlocked
+                      ? const Color(0xFF28C840)
+                      : const Color(0xFFFF9800),
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  isBlocked ? '解除屏蔽机器人' : '屏蔽并停止机器人',
+                  style: TextStyle(color: tg.textPrimary),
+                ),
+              ],
+            ),
+          ),
+        ],
         if (actionLabel.isNotEmpty) ...[
           const PopupMenuDivider(),
           PopupMenuItem(
@@ -10357,9 +11091,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
             child: Row(
               children: [
                 Icon(
-                  isDeleteContact
-                      ? Icons.person_remove_outlined
-                      : Icons.logout_rounded,
+                  actionIcon,
                   size: 18,
                   color: const Color(0xFFE54D42),
                 ),
@@ -10395,6 +11127,20 @@ class _TelegramScreenState extends State<TelegramScreen> {
           }
         }
         break;
+      case 'restart_bot':
+        await _selectChat(chat);
+        if (mounted) {
+          await _setPeerBlocked(
+            chat,
+            blocked: false,
+            sendStartOnUnblock: true,
+            showHud: false,
+          );
+        }
+        break;
+      case 'toggle_block_bot':
+        await _setPeerBlocked(chat, blocked: !isBlocked);
+        break;
       case 'leave_or_delete':
         await _confirmAndPerformConversationAction(tg, chat);
         break;
@@ -10405,7 +11151,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final chat = _reconcileChannelChatIdentity(rawChat);
     final isMuted = _isChatMuted(chat);
     final actionLabel = chat.conversationActionLabel;
-    final isDeleteContact = chat.conversationActionType == 'delete_contact';
+    final actionIcon = _conversationActionIcon(chat);
+    final isBlocked = _isPeerBlocked(chat);
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: tg.sidebarBg,
@@ -10503,15 +11250,57 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     }
                   },
                 ),
+                if (chat.isBot) ...[
+                  ListTile(
+                    focusColor: tg.tgBlueBright.withValues(alpha: 0.24),
+                    leading: Icon(
+                      Icons.restart_alt_rounded,
+                      color: tg.tgBlueBright,
+                    ),
+                    title: Text(
+                      '重新启动机器人 (/start)',
+                      style: TextStyle(color: tg.textPrimary),
+                    ),
+                    onTap: () async {
+                      Navigator.of(sheetCtx).pop();
+                      await _selectChat(chat);
+                      if (mounted) {
+                        await _setPeerBlocked(
+                          chat,
+                          blocked: false,
+                          sendStartOnUnblock: true,
+                          showHud: false,
+                        );
+                      }
+                    },
+                  ),
+                  ListTile(
+                    focusColor: tg.tgBlueBright.withValues(alpha: 0.24),
+                    leading: Icon(
+                      isBlocked
+                          ? Icons.check_circle_outline_rounded
+                          : Icons.block_rounded,
+                      color: isBlocked
+                          ? const Color(0xFF28C840)
+                          : const Color(0xFFFF9800),
+                    ),
+                    title: Text(
+                      isBlocked ? '解除屏蔽机器人' : '屏蔽并停止机器人',
+                      style: TextStyle(color: tg.textPrimary),
+                    ),
+                    onTap: () async {
+                      Navigator.of(sheetCtx).pop();
+                      await _setPeerBlocked(chat, blocked: !isBlocked);
+                    },
+                  ),
+                ],
                 if (actionLabel.isNotEmpty) ...[
                   Divider(height: 1, color: tg.borderLine),
                   ListTile(
                     autofocus: true,
                     focusColor: const Color(0xFFE54D42).withValues(alpha: 0.24),
                     leading: Icon(
-                      isDeleteContact
-                          ? Icons.person_remove_outlined
-                          : Icons.logout_rounded,
+                      actionIcon,
                       color: const Color(0xFFE54D42),
                     ),
                     title: Text(
@@ -11600,12 +12389,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                         const SizedBox(height: 2),
                                         Text(
                                           [
-                                            if (chat.kind.isNotEmpty)
-                                              chat.kind
-                                            else if (chat.broadcast)
-                                              '频道广播'
-                                            else
-                                              '会话',
+                                            chat.displayKindLabel,
+                                            if (chat.username.isNotEmpty)
+                                              '@${chat.username}',
                                             if (isGroupChat &&
                                                 effectiveGroupMemberCount > 0)
                                               onlineMemberCount > 0
@@ -11644,7 +12430,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (!chat.broadcast)
+                    if (!chat.broadcast && !chat.isBot && !chat.self)
                       IconButton(
                         key: const ValueKey('tg_voice_call_btn_mobile'),
                         visualDensity: VisualDensity.compact,
@@ -11726,6 +12512,20 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 break;
                               case 'export_json':
                                 _exportCurrentChatHistory(chat, asJson: true);
+                                break;
+                              case 'restart_bot':
+                                await _setPeerBlocked(
+                                  chat,
+                                  blocked: false,
+                                  sendStartOnUnblock: true,
+                                  showHud: false,
+                                );
+                                break;
+                              case 'toggle_block_bot':
+                                await _setPeerBlocked(
+                                  chat,
+                                  blocked: !_isPeerBlocked(chat),
+                                );
                                 break;
                               case 'leave_or_delete':
                                 await _confirmAndPerformConversationAction(
@@ -11885,6 +12685,55 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 ],
                               ),
                             ),
+                            if (chat.isBot) ...[
+                              const PopupMenuDivider(),
+                              PopupMenuItem(
+                                value: 'restart_bot',
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      Icons.restart_alt_rounded,
+                                      size: 18,
+                                      color: tg.tgBlueBright,
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Text(
+                                      '重新启动机器人 (/start)',
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        color: tg.textPrimary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              PopupMenuItem(
+                                value: 'toggle_block_bot',
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      _isPeerBlocked(chat)
+                                          ? Icons.check_circle_outline_rounded
+                                          : Icons.block_rounded,
+                                      size: 18,
+                                      color: _isPeerBlocked(chat)
+                                          ? const Color(0xFF28C840)
+                                          : const Color(0xFFFF9800),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Text(
+                                      _isPeerBlocked(chat)
+                                          ? '解除屏蔽机器人'
+                                          : '屏蔽并停止机器人',
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        color: tg.textPrimary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
                             if (chat.conversationActionLabel.isNotEmpty) ...[
                               const PopupMenuDivider(),
                               PopupMenuItem(
@@ -11892,10 +12741,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 child: Row(
                                   children: [
                                     Icon(
-                                      chat.conversationActionType ==
-                                              'delete_contact'
-                                          ? Icons.person_remove_outlined
-                                          : Icons.logout_rounded,
+                                      _conversationActionIcon(chat),
                                       size: 18,
                                       color: const Color(0xFFE54D42),
                                     ),
@@ -11983,7 +12829,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
                           ),
                         ],
                         const SizedBox(width: 6),
-                        if (!chat.isBroadcastChannel)
+                        if (!chat.isBroadcastChannel &&
+                            !chat.isBot &&
+                            !chat.self)
                           IconButton(
                             key: const ValueKey('tg_voice_call_btn'),
                             visualDensity: VisualDensity.compact,
@@ -12152,12 +13000,37 @@ class _TelegramScreenState extends State<TelegramScreen> {
                               ),
                             )
                           else ...[
+                            if (chat.isBot) ...[
+                              _buildTvFocusableActionChip(
+                                icon: _isPeerBlocked(chat)
+                                    ? Icons.check_circle_outline_rounded
+                                    : Icons.block_rounded,
+                                label: _isPeerBlocked(chat) ? '解除屏蔽' : '屏蔽机器人',
+                                tooltip: _isPeerBlocked(chat)
+                                    ? '解除屏蔽机器人'
+                                    : '屏蔽并停止机器人',
+                                textColor: _isPeerBlocked(chat)
+                                    ? const Color(0xFF28C840)
+                                    : const Color(0xFFFFB74D),
+                                bgColor: _isPeerBlocked(chat)
+                                    ? const Color(0x2428C840)
+                                    : const Color(0x28FF9800),
+                                compact: true,
+                                onTap: () {
+                                  setState(
+                                    () => _isHeaderDangerActionExpanded = false,
+                                  );
+                                  _setPeerBlocked(
+                                    chat,
+                                    blocked: !_isPeerBlocked(chat),
+                                  );
+                                },
+                              ),
+                              const SizedBox(width: 4),
+                            ],
                             _buildTvFocusableActionChip(
                               focusNode: _headerConversationActionFocusNode,
-                              icon: chat.conversationActionType ==
-                                      'delete_contact'
-                                  ? Icons.person_remove_outlined
-                                  : Icons.logout_rounded,
+                              icon: _conversationActionIcon(chat),
                               label: chat.conversationActionLabel,
                               tooltip: chat.conversationActionLabel,
                               textColor: const Color(0xFFFF6B6B),
@@ -14730,7 +15603,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
   ) {
     final isOutgoing = msg.outgoing && !chat.broadcast;
     final isSelected = _selectedMessageIds.contains(msg.id);
-    final isPrivateChat = chat.peer.startsWith('user:');
+    final isPrivateChat =
+        chat.peer.startsWith('user:') && !chat.isBot && !chat.self;
     final callTitle = msg.resolvedCallTitle(isPrivateUserChat: isPrivateChat);
     final callSubtitle = msg.resolvedCallSubtitle(
       isPrivateUserChat: isPrivateChat,
@@ -14936,7 +15810,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     );
   }
 
-  /// Official Telegram Centered System / Service Event Pill (Pin, Join, Leave, Title Change, etc.)
+  /// Official Telegram Centered System / Service Event Pill (Pin, Join, Leave, Title Change, Bot Event, etc.)
   Widget _buildTelegramServicePill(
     _TgPalette tg,
     TelegramChat chat,
@@ -14945,7 +15819,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final timeStr = _formatBubbleTime(msg.date);
     final rawText = msg.text.trim();
     final label = (rawText.isEmpty || rawText == '[服务消息]')
-        ? '系统服务通知'
+        ? (chat.isBot ? '🤖 机器人服务通知' : '系统服务通知')
         : rawText;
 
     return Padding(
@@ -14993,6 +15867,106 @@ class _TelegramScreenState extends State<TelegramScreen> {
     );
   }
 
+  Widget _buildUnsupportedInteractiveCard(
+    _TgPalette tg,
+    TelegramChat chat,
+    TelegramMessage msg,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Container(
+        key: ValueKey('tg_unsupported_card_${msg.id}'),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: tg.tgBlueBright.withValues(alpha: tg.isDark ? 0.14 : 0.09),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: tg.tgBlueBright.withValues(alpha: 0.30),
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  chat.isBot
+                      ? Icons.smart_toy_outlined
+                      : Icons.widgets_outlined,
+                  size: 16,
+                  color: tg.tgBlueBright,
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    chat.isBot ? '机器人互动卡片 / 小程序消息' : 'Telegram 互动卡片消息',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: tg.textPrimary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              chat.isBot
+                  ? '该消息包含 Telegram 小程序、投票或内联卡片。可点击下方发送 /start 获取机器人完整菜单。'
+                  : '该消息包含投票、名片或特殊互动组件，可在消息列表刷新或使用指令交互。',
+              style: TextStyle(
+                fontSize: 11.5,
+                height: 1.38,
+                color: tg.textSecondary,
+              ),
+            ),
+            if (chat.isBot && !chat.readOnly) ...[
+              const SizedBox(height: 6),
+              TvInkWell(
+                borderRadius: BorderRadius.circular(6),
+                onTap: () => _sendMessage(
+                  overrideText: '/start',
+                  targetChat: chat,
+                ),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: tg.tgBlueBright.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.play_arrow_rounded,
+                        size: 14,
+                        color: tg.tgBlueBright,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '发送 /start 获取菜单',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: tg.tgBlueBright,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   /// Authentic Telegram Message Bubble (Left for incoming/channel, Right for outgoing)
   Widget _buildTelegramMessageBubble(
     _TgPalette tg,
@@ -15002,9 +15976,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
     bool isLastInBurst = true,
   }) {
     final isPrivateChat = chat.peer.startsWith('user:');
+    final isHumanPrivateChat = isPrivateChat && !chat.isBot && !chat.self;
     if (msg.isPhoneCall ||
         (msg.text.trim() == '[服务消息]' &&
-            isPrivateChat &&
+            isHumanPrivateChat &&
             msg.attachment == null)) {
       return _buildTelegramCallBubble(tg, chat, msg);
     }
@@ -15019,7 +15994,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final senderColor = _TgPalette.peerNameColor(senderName);
     final timeStr = _formatBubbleTime(msg.date);
     final forwardedFrom = msg.effectiveForwardedFrom;
-    final displayBodyText = msg.bodyTextWithoutForwardPrefix;
+    final isStandaloneUnsupported = msg.isStandaloneUnsupportedCard;
+    final displayBodyText =
+        isStandaloneUnsupported ? '' : msg.cleanBodyTextForBubble;
     final isMsgEdited =
         msg.edited ||
         _editedMessageIds.contains(msg.id) ||
@@ -15226,6 +16203,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (isStandaloneUnsupported)
+                _buildUnsupportedInteractiveCard(tg, chat, msg),
               if (displayBodyText.isNotEmpty) ...[
                 if (att == null)
                   StatefulBuilder(
@@ -15486,11 +16465,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
         ),
 
         // Interactive selection / inline keyboard buttons
-        if (msg.hasButtons) _buildTelegramInlineKeyboard(tg, chat, msg),
+        if (msg.hasInlineButtons ||
+            (msg.hasReplyKeyboardButtons && !_showBotReplyKeyboardDock))
+          _buildTelegramInlineKeyboard(tg, chat, msg),
       ],
     );
 
-    if (att == null && !msg.hasButtons) {
+    if (att == null && !msg.hasButtons && !isStandaloneUnsupported) {
       innerColumn = IntrinsicWidth(child: innerColumn);
     }
 
@@ -16925,6 +17906,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final stateKey = _buttonActionStateKey(chat, msg);
     final state =
         _buttonActionStates.putIfAbsent(stateKey, _TelegramButtonActionState.new);
+    final hideReplyButtonsHere =
+        _showBotReplyKeyboardDock && msg.hasInlineButtons;
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(8, 2, 8, 8),
@@ -16932,27 +17915,31 @@ class _TelegramScreenState extends State<TelegramScreen> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
         children: [
-          for (var r = 0; r < msg.buttons.length; r++) ...[
-            if (r > 0) const SizedBox(height: 5),
-            Row(
-              children: [
-                for (var c = 0; c < msg.buttons[r].length; c++) ...[
-                  if (c > 0) const SizedBox(width: 5),
-                  Expanded(
-                    child: _buildTelegramChoiceButton(
-                      tg,
-                      chat,
-                      msg,
-                      state,
-                      r,
-                      c,
-                      msg.buttons[r][c],
-                    ),
-                  ),
+          for (var r = 0; r < msg.buttons.length; r++)
+            if (!hideReplyButtonsHere ||
+                msg.buttons[r].any((b) => b.isInlineButton)) ...[
+              if (r > 0) const SizedBox(height: 5),
+              Row(
+                children: [
+                  for (var c = 0; c < msg.buttons[r].length; c++)
+                    if (!hideReplyButtonsHere ||
+                        msg.buttons[r][c].isInlineButton) ...[
+                      if (c > 0) const SizedBox(width: 5),
+                      Expanded(
+                        child: _buildTelegramChoiceButton(
+                          tg,
+                          chat,
+                          msg,
+                          state,
+                          r,
+                          c,
+                          msg.buttons[r][c],
+                        ),
+                      ),
+                    ],
                 ],
-              ],
-            ),
-          ],
+              ),
+            ],
           if (state.notice.isNotEmpty || state.answerUrl.isNotEmpty) ...[
             const SizedBox(height: 6),
             Container(
@@ -17065,9 +18052,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
   ) {
     final btnKey = '$row/$column';
     final isThisBusy = state.busy && state.activeButtonKey == btnKey;
-    final disabled = state.busy ||
-        !btn.isSupported ||
-        (btn.kind == 'text' && chat.readOnly);
+    final disabled = state.busy || (btn.kind == 'text' && chat.readOnly);
 
     return Material(
       color: Colors.transparent,
@@ -17130,6 +18115,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   Icons.open_in_new_rounded,
                   size: 12,
                   color: tg.tgBlueBright,
+                ),
+              ] else if (!btn.isSupported) ...[
+                const SizedBox(width: 4),
+                Icon(
+                  Icons.extension_outlined,
+                  size: 12,
+                  color: tg.tgBlueBright.withValues(alpha: 0.85),
                 ),
               ],
             ],
@@ -17224,6 +18216,65 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
   }
 
+  void _showBotCallbackAlertModal({
+    required String notice,
+    required String answerUrl,
+  }) {
+    if (!mounted || notice.trim().isEmpty) return;
+    final tg = _TgPalette(VideoPlatformTheme.isDark);
+    showDialog<void>(
+      context: context,
+      builder: (dlgCtx) => AlertDialog(
+        backgroundColor: tg.sidebarBg,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Row(
+          children: [
+            Icon(Icons.smart_toy_outlined, size: 20, color: tg.tgBlueBright),
+            const SizedBox(width: 8),
+            Text(
+              'Telegram 机器人提示',
+              style: TextStyle(
+                fontSize: 15.5,
+                fontWeight: FontWeight.w700,
+                color: tg.textPrimary,
+              ),
+            ),
+          ],
+        ),
+        content: SelectableText(
+          notice,
+          style: TextStyle(
+            fontSize: 13.5,
+            height: 1.48,
+            color: tg.textPrimary,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Clipboard.setData(ClipboardData(text: notice));
+              _showDownloadHud('已复制提示内容', state: 'success');
+            },
+            child: const Text('复制内容'),
+          ),
+          if (answerUrl.trim().isNotEmpty)
+            TextButton(
+              onPressed: () {
+                Navigator.of(dlgCtx).pop();
+                _openButtonUrl(answerUrl);
+              },
+              child: const Text('打开链接'),
+            ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: tg.tgBlueBright),
+            onPressed: () => Navigator.of(dlgCtx).pop(),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _handleTelegramMessageButtonTap(
     TelegramChat chat,
     TelegramMessage msg,
@@ -17231,11 +18282,30 @@ class _TelegramScreenState extends State<TelegramScreen> {
     int column,
     TelegramMessageButton btn,
   ) async {
-    if (btn.isUrl) {
+    if (btn.isUrl || btn.url.trim().isNotEmpty) {
       await _openButtonUrl(btn.url);
       return;
     }
-    if (!btn.isInteractive) return;
+    if (!btn.isInteractive) {
+      final cleanLabel = btn.text.trim();
+      final urlMatch = RegExp(r'https?://[^\s]+').firstMatch(cleanLabel);
+      if (urlMatch != null) {
+        await _openButtonUrl(urlMatch.group(0)!);
+        return;
+      }
+      if (cleanLabel.startsWith('/') && !chat.readOnly) {
+        await _sendMessage(overrideText: cleanLabel, targetChat: chat);
+        return;
+      }
+      if (cleanLabel.isNotEmpty) {
+        await Clipboard.setData(ClipboardData(text: cleanLabel));
+        _showDownloadHud(
+          '该按钮为小程序/内联扩展按钮，已复制「$cleanLabel」',
+          state: 'success',
+        );
+      }
+      return;
+    }
     if (btn.kind == 'text' && chat.readOnly) return;
 
     final stateKey = _buttonActionStateKey(chat, msg);
@@ -17310,7 +18380,14 @@ class _TelegramScreenState extends State<TelegramScreen> {
       });
       _saveCurrentChatToMemoryCache();
       if (result.notice.isNotEmpty) {
-        _showDownloadHud(result.notice, state: 'success');
+        if (result.alert) {
+          _showBotCallbackAlertModal(
+            notice: result.notice,
+            answerUrl: result.url,
+          );
+        } else {
+          _showDownloadHud(result.notice, state: 'success');
+        }
         if (!result.alert && result.url.isEmpty) {
           Future<void>.delayed(const Duration(seconds: 3), () {
             if (mounted && state.notice == result.notice) {
@@ -17318,6 +18395,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
             }
           });
         }
+      } else if (result.url.isNotEmpty && _isTelegramLink(result.url)) {
+        unawaited(_openButtonUrl(result.url));
       }
       // Refresh messages and chats so any new bot reply or keyboard update appears immediately
       unawaited(_loadMessages(loadOlder: false, silent: true));
@@ -19354,6 +20433,98 @@ class _TelegramScreenState extends State<TelegramScreen> {
       );
     }
 
+    // 2b. Official Telegram Blocked Bot / Peer Bottom Bar
+    if (_isPeerBlocked(chat)) {
+      return Container(
+        key: const ValueKey('tg_blocked_bot_bar'),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        decoration: BoxDecoration(
+          color: tg.composeBg,
+          border: Border(top: BorderSide(color: tg.borderLine)),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(
+              Icons.block_rounded,
+              size: 17,
+              color: Color(0xFFFF6B6B),
+            ),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                chat.isBot ? '您已屏蔽并停止此机器人' : '您已屏蔽此会话',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                  color: tg.textSecondary,
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            TvInkWell(
+              key: const ValueKey('tg_unblock_restart_bot_btn'),
+              borderRadius: BorderRadius.circular(18),
+              onTap: () => _setPeerBlocked(
+                chat,
+                blocked: false,
+                sendStartOnUnblock: chat.isBot,
+              ),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF28C840),
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      chat.isBot
+                          ? Icons.restart_alt_rounded
+                          : Icons.lock_open_rounded,
+                      size: 15,
+                      color: Colors.white,
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      chat.isBot ? '解除屏蔽并重新启动' : '解除屏蔽',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final botReplyRows = _latestBotReplyKeyboardRows();
+    final botCommands = chat.isBot ? _collectBotCommands() : const <String>[];
+    final rawCompose = _composeController.text;
+    final slashPrefix = (chat.isBot &&
+            rawCompose.startsWith('/') &&
+            !rawCompose.contains(' ') &&
+            !rawCompose.contains('\n'))
+        ? rawCompose.toLowerCase()
+        : null;
+    final matchingSlashCommands = slashPrefix == null
+        ? const <String>[]
+        : botCommands
+            .where((cmd) => cmd.toLowerCase().startsWith(slashPrefix))
+            .take(8)
+            .toList();
+
     final canSendNow =
         _composeController.text.trim().isNotEmpty || _stagedFiles.isNotEmpty;
 
@@ -19372,6 +20543,106 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
           // B. Optional Text Formatting Toolbar (Bold / Italic / Code / Spoiler / Link)
           if (_showFormattingBar) _buildFormattingToolbar(tg),
+
+          // B1. Bot Slash Command Autocomplete Bar (`/` commands)
+          if (matchingSlashCommands.isNotEmpty)
+            Container(
+              key: const ValueKey('tg_bot_command_autocomplete_bar'),
+              height: 38,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                color: tg.sidebarBg,
+                border: Border(bottom: BorderSide(color: tg.borderLine)),
+              ),
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: matchingSlashCommands.length,
+                separatorBuilder: (_, __) => const SizedBox(width: 6),
+                itemBuilder: (_, idx) {
+                  final cmd = matchingSlashCommands[idx];
+                  return Center(
+                    child: TvInkWell(
+                      borderRadius: BorderRadius.circular(14),
+                      onTap: () {
+                        _composeController.clear();
+                        _saveCurrentDraft();
+                        _sendMessage(overrideText: cmd, targetChat: chat);
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: tg.tgBlueBright.withValues(alpha: 0.15),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: tg.tgBlueBright.withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: Text(
+                          cmd,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: tg.tgBlueBright,
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+
+          // B1b. Empty / New Bot Quick `/start` Bar
+          if (chat.isBot &&
+              _messages.isEmpty &&
+              !_isLoadingMessages &&
+              _composeController.text.isEmpty &&
+              _stagedFiles.isEmpty)
+            Container(
+              padding: const EdgeInsets.fromLTRB(12, 7, 12, 5),
+              decoration: BoxDecoration(
+                border: Border(bottom: BorderSide(color: tg.borderLine)),
+              ),
+              child: SizedBox(
+                width: double.infinity,
+                child: TvInkWell(
+                  key: const ValueKey('tg_bot_start_banner_btn'),
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: () =>
+                      _sendMessage(overrideText: '/start', targetChat: chat),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: tg.tgBlueBright,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.play_arrow_rounded,
+                          size: 18,
+                          color: Colors.white,
+                        ),
+                        SizedBox(width: 4),
+                        Text(
+                          '开始使用机器人 (/start)',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
 
           // B2. Active @Mention Member Autocomplete Popup
           if (_activeMentionQuery != null)
@@ -19483,11 +20754,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                       .resolvedPreviewText(
                                         isPrivateUserChat:
                                             chat.peer.startsWith('user:'),
+                                        isBotChat: chat.isBot,
                                       )
                                       .isNotEmpty
                                   ? _replyingToMessage!.resolvedPreviewText(
                                       isPrivateUserChat:
                                           chat.peer.startsWith('user:'),
+                                      isBotChat: chat.isBot,
                                     )
                                   : (_replyingToMessage!
                                           .attachment?.displayName ??
@@ -19533,7 +20806,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  // 1. Emoji picker button on left (Official Telegram Android/iOS style)
+                  // 1. Bot Commands Menu (`☰ 菜单`) on Mobile Bot Chats, plus Emoji picker
+                  if (chat.isBot && botCommands.isNotEmpty)
+                    _buildBotCommandsMenuButton(tg, chat, botCommands),
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     onPressed: () =>
@@ -19549,20 +20824,40 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     ),
                   ),
 
-                  // 1b. @ Mention Quick Button (Mobile)
-                  IconButton(
-                    key: const ValueKey('tg_compose_mention_btn_mobile'),
-                    visualDensity: VisualDensity.compact,
-                    tooltip: '@提及成员',
-                    onPressed: _triggerComposeMentionButton,
-                    icon: Icon(
-                      Icons.alternate_email_rounded,
-                      size: 21,
-                      color: _activeMentionQuery != null
-                          ? tg.tgBlueBright
-                          : tg.textSecondary,
+                  // 1b. Reply Keyboard Toggle (Mobile Bot Chats) or @ Mention Quick Button
+                  if (botReplyRows.isNotEmpty)
+                    IconButton(
+                      key: const ValueKey('tg_reply_keyboard_toggle_btn_mobile'),
+                      visualDensity: VisualDensity.compact,
+                      tooltip: _showBotReplyKeyboardDock
+                          ? '收起机器人底部菜单键盘'
+                          : '展开机器人底部菜单键盘',
+                      onPressed: () => setState(
+                        () => _showBotReplyKeyboardDock =
+                            !_showBotReplyKeyboardDock,
+                      ),
+                      icon: Icon(
+                        Icons.grid_view_rounded,
+                        size: 21,
+                        color: _showBotReplyKeyboardDock
+                            ? tg.tgBlueBright
+                            : tg.textSecondary,
+                      ),
+                    )
+                  else
+                    IconButton(
+                      key: const ValueKey('tg_compose_mention_btn_mobile'),
+                      visualDensity: VisualDensity.compact,
+                      tooltip: '@提及成员',
+                      onPressed: _triggerComposeMentionButton,
+                      icon: Icon(
+                        Icons.alternate_email_rounded,
+                        size: 21,
+                        color: _activeMentionQuery != null
+                            ? tg.tgBlueBright
+                            : tg.textSecondary,
+                      ),
                     ),
-                  ),
 
                   // 2. Rounded pill text field
                   Expanded(
@@ -20182,7 +21477,30 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   ),
                 ),
 
-                // 3b. @ Mention Quick Button (`@`)
+                // 3b. Bot Commands Menu (`☰ 菜单`) & Reply Keyboard Toggle (`🎹`)
+                if (chat.isBot && botCommands.isNotEmpty)
+                  _buildBotCommandsMenuButton(tg, chat, botCommands),
+                if (botReplyRows.isNotEmpty)
+                  IconButton(
+                    key: const ValueKey('tg_reply_keyboard_toggle_btn'),
+                    visualDensity: VisualDensity.compact,
+                    tooltip: _showBotReplyKeyboardDock
+                        ? '收起机器人底部菜单键盘'
+                        : '展开机器人底部菜单键盘',
+                    onPressed: () => setState(
+                      () => _showBotReplyKeyboardDock =
+                          !_showBotReplyKeyboardDock,
+                    ),
+                    icon: Icon(
+                      Icons.grid_view_rounded,
+                      size: 20,
+                      color: _showBotReplyKeyboardDock
+                          ? tg.tgBlueBright
+                          : tg.textSecondary,
+                    ),
+                  ),
+
+                // 3c. @ Mention Quick Button (`@`)
                 IconButton(
                   key: const ValueKey('tg_compose_mention_btn'),
                   visualDensity: VisualDensity.compact,
@@ -20289,7 +21607,177 @@ class _TelegramScreenState extends State<TelegramScreen> {
               ],
             ),
           ),
+
+          // F. Official Telegram Persistent Bot Reply Keyboard Dock (`ReplyKeyboardMarkup`)
+          if (botReplyRows.isNotEmpty && _showBotReplyKeyboardDock)
+            _buildBotReplyKeyboardDock(tg, chat, botReplyRows),
         ],
+      ),
+    );
+  }
+
+  List<List<TelegramMessageButton>> _latestBotReplyKeyboardRows() {
+    for (int i = _messages.length - 1; i >= 0; i--) {
+      final m = _messages[i];
+      if (!m.outgoing && m.hasReplyKeyboardButtons) {
+        return m.replyKeyboardRows;
+      }
+    }
+    return const [];
+  }
+
+  List<String> _collectBotCommands() {
+    final seen = <String>{'/start', '/help', '/settings'};
+    final ordered = <String>['/start', '/help', '/settings'];
+    final cmdReg = RegExp(r'(?:^|[\s(（【])(/[a-zA-Z][a-zA-Z0-9_]{1,31})\b');
+    for (int i = _messages.length - 1; i >= 0; i--) {
+      final t = _messages[i].text;
+      if (!t.contains('/')) continue;
+      for (final match in cmdReg.allMatches(t)) {
+        final rawCmd = (match.group(1) ?? '').trim();
+        if (rawCmd.isNotEmpty && seen.add(rawCmd)) {
+          ordered.add(rawCmd);
+          if (ordered.length >= 24) return ordered;
+        }
+      }
+    }
+    return ordered;
+  }
+
+  Widget _buildBotCommandsMenuButton(
+    _TgPalette tg,
+    TelegramChat chat,
+    List<String> commands,
+  ) {
+    return PopupMenuButton<String>(
+      key: const ValueKey('tg_bot_commands_menu_btn'),
+      color: tg.sidebarBg,
+      tooltip: '机器人指令菜单 (/)',
+      offset: const Offset(0, -220),
+      onSelected: (cmd) {
+        _sendMessage(overrideText: cmd, targetChat: chat);
+      },
+      itemBuilder: (_) => [
+        for (final cmd in commands)
+          PopupMenuItem<String>(
+            value: cmd,
+            height: 36,
+            child: Row(
+              children: [
+                Icon(
+                  cmd == '/start'
+                      ? Icons.play_circle_outline_rounded
+                      : Icons.terminal_rounded,
+                  size: 16,
+                  color: tg.tgBlueBright,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  cmd,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: tg.textPrimary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+      child: Container(
+        margin: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+        decoration: BoxDecoration(
+          color: tg.tgBlueBright,
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: const Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.menu_rounded, size: 15, color: Colors.white),
+            SizedBox(width: 3),
+            Text(
+              '菜单',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: Colors.white,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBotReplyKeyboardDock(
+    _TgPalette tg,
+    TelegramChat chat,
+    List<List<TelegramMessageButton>> rows,
+  ) {
+    return Container(
+      key: const ValueKey('tg_reply_keyboard_dock'),
+      constraints: const BoxConstraints(maxHeight: 190),
+      padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
+      decoration: BoxDecoration(
+        color: tg.sidebarBg,
+        border: Border(top: BorderSide(color: tg.borderLine)),
+      ),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var r = 0; r < rows.length; r++) ...[
+              if (r > 0) const SizedBox(height: 6),
+              Row(
+                children: [
+                  for (var c = 0; c < rows[r].length; c++) ...[
+                    if (c > 0) const SizedBox(width: 6),
+                    Expanded(
+                      child: Material(
+                        color: Colors.transparent,
+                        child: TvInkWell(
+                          key: ValueKey('tg_reply_kb_btn_${r}_$c'),
+                          borderRadius: BorderRadius.circular(9),
+                          onTap: _isSendingMessage
+                              ? null
+                              : () => _sendMessage(
+                                    overrideText: rows[r][c].text,
+                                    targetChat: chat,
+                                  ),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 9,
+                            ),
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: tg.searchFill,
+                              borderRadius: BorderRadius.circular(9),
+                              border: Border.all(
+                                color: tg.borderLine.withValues(alpha: 0.7),
+                              ),
+                            ),
+                            child: Text(
+                              rows[r][c].text,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: tg.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }
@@ -22657,20 +24145,58 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 const SizedBox(height: 4),
                 Text(
                   isGroupChat
-                      ? '${chat.kind.isNotEmpty ? chat.kind : "群组"} · $effectiveGroupMemberCount 位成员${onlineCount > 0 ? " ($onlineCount 人在线)" : ""}'
-                      : '${chat.kind.isNotEmpty ? chat.kind : "Telegram 会话"} · ID: ${chat.peer}',
+                      ? '${chat.displayKindLabel} · $effectiveGroupMemberCount 位成员${onlineCount > 0 ? " ($onlineCount 人在线)" : ""}'
+                      : '${chat.displayKindLabel}${chat.username.isNotEmpty ? " · @${chat.username}" : ""} · ID: ${chat.peer}',
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 12, color: tg.textSecondary),
                 ),
+                if (chat.isBot) ...[
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _buildTvFocusableActionChip(
+                          icon: Icons.restart_alt_rounded,
+                          label: '重启机器人',
+                          textColor: Colors.white,
+                          bgColor: tg.tgBlueBright,
+                          onTap: () => _setPeerBlocked(
+                            chat,
+                            blocked: false,
+                            sendStartOnUnblock: true,
+                            showHud: false,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _buildTvFocusableActionChip(
+                          icon: _isPeerBlocked(chat)
+                              ? Icons.check_circle_outline_rounded
+                              : Icons.block_rounded,
+                          label: _isPeerBlocked(chat) ? '解除屏蔽' : '屏蔽机器人',
+                          textColor: _isPeerBlocked(chat)
+                              ? const Color(0xFF28C840)
+                              : const Color(0xFFFFB74D),
+                          bgColor: _isPeerBlocked(chat)
+                              ? const Color(0x2428C840)
+                              : const Color(0x28FF9800),
+                          onTap: () => _setPeerBlocked(
+                            chat,
+                            blocked: !_isPeerBlocked(chat),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
                 if (chat.conversationActionLabel.isNotEmpty) ...[
                   const SizedBox(height: 10),
                   SizedBox(
                     width: double.infinity,
                     child: _buildTvFocusableActionChip(
                       autofocus: true,
-                      icon: chat.conversationActionType == 'delete_contact'
-                          ? Icons.person_remove_outlined
-                          : Icons.logout_rounded,
+                      icon: _conversationActionIcon(chat),
                       label: chat.conversationActionLabel,
                       textColor: const Color(0xFFFF6B6B),
                       bgColor: const Color(0x28E54D42),

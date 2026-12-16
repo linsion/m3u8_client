@@ -17,6 +17,7 @@ import '../../services/open_music_sources_service.dart';
 import '../../services/proxy_routing_service.dart';
 import '../../services/remote_storage_service.dart';
 import '../../services/smb_client_service.dart';
+import '../../services/tv_platform_service.dart';
 import '../../state/app_state.dart';
 import '../theme.dart';
 import 'video_115_accelerate_button.dart';
@@ -806,6 +807,8 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     final futures = <Future<void>>[];
     if (shared._isPlaying ||
         shared._isLoadingTrack ||
+        shared._isScanningFolders ||
+        shared._player != null ||
         (shared._player?.state.playing ?? false) ||
         shared._activeStreamUrl.isNotEmpty ||
         shared._isSessionDocked) {
@@ -824,6 +827,34 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     if (futures.isNotEmpty) {
       await Future.wait(futures);
     }
+  }
+
+  /// Stops and disposes all active audio/music players (`CloudMusicController`,
+  /// external audio players like Telegram voice/music, and MiniPlayer), cancels
+  /// in-flight track loads/folder scans, and releases native `MediaSession` &
+  /// wake locks when the app exits or leaves foreground on Android TV.
+  static Future<void> stopAllAudioForAppExit({AppState? appState}) async {
+    shared._isAppExiting = true;
+    final futures = <Future<void>>[
+      shared.stopAndClose(clearPersistedQueue: false, disposePlayer: true),
+    ];
+    for (final stopper in List<FutureOr<void> Function()>.from(
+      _externalAudioStoppers,
+    )) {
+      try {
+        final res = stopper();
+        if (res is Future<void>) {
+          futures.add(res);
+        }
+      } catch (_) {}
+    }
+    try {
+      (appState ?? shared._boundAppState)?.closeMiniPlayer();
+    } catch (_) {}
+    await Future.wait(futures).timeout(
+      const Duration(milliseconds: 1800),
+      onTimeout: () => const [],
+    );
   }
 
   CloudEndpointResolver? _customEndpointResolver;
@@ -883,6 +914,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   bool _isLoadingTrack = false;
   bool _isSessionDocked = false;
   bool _isScanningFolders = false;
+  bool _isAppExiting = false;
   bool _trackHasStartedPlaying = false;
   bool _needsFreshOpenAfterBackground = false;
   DateTime? _backgroundedAt;
@@ -962,10 +994,18 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     switch (state) {
-      case AppLifecycleState.paused:
-      case AppLifecycleState.hidden:
       case AppLifecycleState.detached:
         _backgroundedAt ??= DateTime.now();
+        unawaited(stopAllAudioForAppExit());
+        break;
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+        _backgroundedAt ??= DateTime.now();
+        if ((_boundAppState?.isHardwareTv ?? false) &&
+            Platform.isAndroid &&
+            !TvPlatformService.isInternalActivityInFlight) {
+          unawaited(stopAllAudioForAppExit());
+        }
         break;
       case AppLifecycleState.inactive:
         if (Platform.isIOS || Platform.isAndroid) {
@@ -973,6 +1013,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
         }
         break;
       case AppLifecycleState.resumed:
+        _isAppExiting = false;
         final bgAt = _backgroundedAt;
         _backgroundedAt = null;
         final bgDuration =
@@ -1058,6 +1099,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           break;
         case 'stop':
           await stopAndClose();
+          break;
+        case 'appExit':
+        case 'tvBackgroundStop':
+          await stopAllAudioForAppExit();
           break;
         case 'seek':
           if (positionMs != null && positionMs >= 0) {
@@ -1358,6 +1403,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     bool autoPlay = false,
     bool shuffle = false,
   }) async {
+    if (autoPlay) _isAppExiting = false;
     await _initialLoad;
     final cleanName = name.trim().isEmpty ? '新建播放列表' : name.trim();
     final now = DateTime.now();
@@ -1431,6 +1477,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     bool autoPlay = true,
     bool shuffle = false,
   }) async {
+    if (autoPlay) _isAppExiting = false;
     await _initialLoad;
     final playlist =
         _savedPlaylists.where((p) => p.id == playlistId).firstOrNull;
@@ -3268,6 +3315,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     bool includeArchives = true,
   }) async {
     if (sources.isEmpty) return 0;
+    _isAppExiting = false;
     final scan = ++_scanSeq;
     await refreshAvailableMounts();
     if (scan != _scanSeq) return 0;
@@ -3463,6 +3511,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     FileEntry? startWithInnerTrack,
     List<StorageMount>? mounts,
   }) async {
+    _isAppExiting = false;
     await _initialLoad;
     final scan = ++_scanSeq;
     if (mounts != null && mounts.isNotEmpty) {
@@ -3816,7 +3865,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     return '${entry.mountId}::$parent';
   }
 
-  void _resetPlayerInstance() {
+  Future<void> _resetPlayerInstance() async {
     _openWatchdogTimer?.cancel();
     _openWatchdogTimer = null;
     _speedSampleTimer?.cancel();
@@ -3837,12 +3886,18 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     final oldPlayer = _player;
     _player = null;
     if (oldPlayer != null) {
-      unawaited(
-        oldPlayer
+      try {
+        await oldPlayer
             .stop()
-            .catchError((_) {})
-            .whenComplete(() => oldPlayer.dispose().catchError((_) {})),
-      );
+            .timeout(const Duration(milliseconds: 900), onTimeout: () {})
+            .catchError((_) {});
+      } catch (_) {}
+      try {
+        await oldPlayer
+            .dispose()
+            .timeout(const Duration(milliseconds: 900), onTimeout: () {})
+            .catchError((_) {});
+      } catch (_) {}
     }
   }
 
@@ -4132,6 +4187,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     required List<StorageMount> mounts,
     bool shuffle = false,
   }) async {
+    _isAppExiting = false;
     await _initialLoad;
     registerDirectoryContext(
       mounts: mounts,
@@ -4165,6 +4221,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Shuffles the current queue and starts playing a random track immediately!
   Future<void> shuffleCurrentQueue() async {
+    _isAppExiting = false;
     await _initialLoad;
     if (_queue.isEmpty) return;
     _playMode = 'shuffle';
@@ -4237,6 +4294,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> playQueueIndex(int index) async {
+    _isAppExiting = false;
     await _initialLoad;
     if (index < 0 || index >= _queue.length) return;
     final isSameTrack = index == _currentIndex;
@@ -4397,7 +4455,9 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     bool isRetry = false,
     bool isAutoSkip = false,
   }) async {
+    if (_isAppExiting) return;
     await _initialLoad;
+    if (_isAppExiting) return;
     final track = currentTrack;
     if (track == null) return;
     _autoSkipTimer?.cancel();
@@ -4517,14 +4577,14 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           }
         }
       }
-      if (seq != _openSeq) return;
+      if (seq != _openSeq || _isAppExiting) return;
 
       _activeStreamUrl = playUrl;
       _activeSubtitle = subtitle;
       final testHook = customPlayUrlForTesting;
       if (testHook != null) {
         await testHook(track, playUrl, playHeaders);
-        if (seq != _openSeq) return;
+        if (seq != _openSeq || _isAppExiting) return;
         _isLoadingTrack = false;
         _isPlaying = true;
         _trackHasStartedPlaying = true;
@@ -4547,7 +4607,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
           playUrl.contains('://127.0.0.1:') ||
           playUrl.contains('://localhost:');
       await _configureMusicPlayer(_player!, isLocalRelay: isLocalRelay);
-      if (seq != _openSeq) return;
+      if (seq != _openSeq || _isAppExiting) return;
 
       await _player!
           .open(
@@ -4555,7 +4615,10 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
             play: true,
           )
           .timeout(const Duration(seconds: 15));
-      if (seq != _openSeq) return;
+      if (seq != _openSeq || _isAppExiting) {
+        unawaited(_player?.stop().catchError((_) {}));
+        return;
+      }
       if (_speed != 1.0) {
         await _player!
             .setRate(_speed)
@@ -5300,6 +5363,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> togglePlayPause() async {
+    _isAppExiting = false;
     await _initialLoad;
     if (currentTrack == null) {
       if (_queue.isNotEmpty) {
@@ -5400,6 +5464,7 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> stepTrack(int delta) async {
+    _isAppExiting = false;
     await _initialLoad;
     if (_queue.isEmpty) return;
     if (delta < 0 && _position.inSeconds >= 5 && _isPlaying) {
@@ -5516,20 +5581,23 @@ class CloudMusicController extends ChangeNotifier with WidgetsBindingObserver {
     _scanningStatusText = '';
   }
 
-  Future<void> stopAndClose({bool clearPersistedQueue = false}) async {
+  Future<void> stopAndClose({
+    bool clearPersistedQueue = false,
+    bool disposePlayer = false,
+  }) async {
     _openSeq++;
     _openWatchdogTimer?.cancel();
     _resetFailureStreak();
     _cancelFolderScan();
-    final shouldStopPlayer =
-        _isPlaying || _isLoadingTrack || _activeStreamUrl.isNotEmpty;
-    final stopped =
-        shouldStopPlayer
-            ? _player
-                ?.stop()
-                .timeout(const Duration(seconds: 2), onTimeout: () {})
-                .catchError((_) {})
-            : null;
+    Future<void>? stopped;
+    if (disposePlayer) {
+      stopped = _resetPlayerInstance();
+    } else if (_player != null) {
+      stopped = _player!
+          .stop()
+          .timeout(const Duration(seconds: 2), onTimeout: () {})
+          .catchError((_) {});
+    }
     if (clearPersistedQueue) {
       _queue = [];
       _currentIndex = -1;

@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
@@ -350,5 +352,256 @@ b4e6d9f2e0c1357924680ce013579bdf24680ce013579bdf24680ce013579bdf *dist/LiuguangV
         ..writeAsBytesSync(<int>[...payload, ...cd, ...eocd]);
       expect(await AppUpdateService.validateApkStructure(validApk), isNull);
     });
+  });
+
+  group('AppUpdateService High-Speed Parallel Range Racing & Smooth Speed Estimator', () {
+    test('UpdateSpeedEstimator eliminates bursty socket speed swings and computes accurate ETA', () {
+      final estimator = UpdateSpeedEstimator();
+      const baseTime = 1000000;
+      estimator.reset(nowMs: baseTime);
+
+      // Simulate extreme bursty network: 512 KB arrives every 500ms, with 0 B on alternate 250ms ticks
+      // True average throughput = 1024 KB/s (1,048,576 B/s).
+      final sampledSpeeds = <int>[];
+      for (var step = 1; step <= 24; step++) {
+        final now = baseTime + (step * 250);
+        if (step.isEven) {
+          estimator.recordBytes(512 * 1024, nowMs: now);
+        }
+        final bps = estimator.sampleSpeedBytesPerSec(nowMs: now);
+        if (step >= 8) {
+          // After 2s warm-up, every single 250ms sample (both burst ticks and 0-byte ticks!)
+          // must stay tightly around 1.0 MB/s without 0 <-> 2.8 MB/s oscillation.
+          sampledSpeeds.add(bps);
+        }
+      }
+
+      const targetBps = 1024 * 1024;
+      for (final s in sampledSpeeds) {
+        expect(s, greaterThan((targetBps * 0.88).round()));
+        expect(s, lessThan((targetBps * 1.12).round()));
+      }
+
+      final minSample = sampledSpeeds.reduce((a, b) => a < b ? a : b);
+      final maxSample = sampledSpeeds.reduce((a, b) => a > b ? a : b);
+      // Peak-to-trough fluctuation across burst & quiet ticks is < 10%
+      expect((maxSample - minSample) / targetBps, lessThan(0.10));
+
+      final eta = estimator.estimateRemainingSeconds(
+        downloadedBytes: 10 * 1024 * 1024,
+        totalBytes: 20 * 1024 * 1024,
+      );
+      expect(eta, inInclusiveRange(9, 11));
+    });
+
+    test(
+      'races candidate mirrors concurrently, rejects HTML error mirror, downloads via 6 parallel HTTP 206 Ranges, recovers from mid-range fault, and verifies SHA-256',
+      () async {
+        final prevOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+        addTearDown(() {
+          HttpOverrides.global = prevOverrides;
+        });
+
+        final tempDir =
+            Directory.systemTemp.createTempSync('liuguang_parallel_upd_');
+        addTearDown(() {
+          if (tempDir.existsSync()) {
+            tempDir.deleteSync(recursive: true);
+          }
+        });
+
+        // Build deterministic 768 KB binary archive payload
+        const totalSize = 768 * 1024;
+        final payload = Uint8List(totalSize);
+        payload[0] = 0x50; // 'P'
+        payload[1] = 0x4B; // 'K'
+        payload[2] = 0x03;
+        payload[3] = 0x04;
+        for (var i = 4; i < totalSize; i++) {
+          payload[i] = (i * 31 + (i >> 8)) & 0xFF;
+        }
+        final expectedSha = sha256.convert(payload).toString();
+        const pkgName = 'LiuguangVideo-macOS-universal-v1.7.0.zip';
+
+        // 1. Slow origin server (1.5s latency per request)
+        var originDownloadHits = 0;
+        final slowOrigin =
+            await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => slowOrigin.close(force: true));
+        slowOrigin.listen((req) async {
+          originDownloadHits++;
+          await Future<void>.delayed(const Duration(milliseconds: 1500));
+          try {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.contentLength = payload.length;
+            req.response.add(payload);
+            await req.response.close();
+          } catch (_) {}
+        });
+
+        // 2. Broken HTML gateway mirror (returns HTTP 200 text/html 502 page)
+        final brokenMirror =
+            await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => brokenMirror.close(force: true));
+        brokenMirror.listen((req) async {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.contentType = ContentType.html;
+          req.response.write('<!DOCTYPE html><html><body>502 Bad Gateway</body></html>');
+          await req.response.close();
+        });
+
+        // 3. Fast CDN mirror supporting HTTP 206 Partial Content + concurrent connections
+        var fastMirrorRangeRequests = 0;
+        var activeInFlight = 0;
+        var peakConcurrentInFlight = 0;
+        var injectedTransientDrop = false;
+
+        final fastMirror =
+            await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => fastMirror.close(force: true));
+        fastMirror.listen((req) async {
+          final rangeHdr = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+          final m = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHdr);
+          if (m == null) {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.contentLength = payload.length;
+            req.response.add(payload);
+            await req.response.close();
+            return;
+          }
+
+          final start = int.parse(m.group(1)!);
+          final endStr = m.group(2) ?? '';
+          final end = endStr.isEmpty
+              ? payload.length - 1
+              : int.parse(endStr).clamp(start, payload.length - 1);
+
+          if (start > 0) {
+            fastMirrorRangeRequests++;
+          }
+          activeInFlight++;
+          if (activeInFlight > peakConcurrentInFlight) {
+            peakConcurrentInFlight = activeInFlight;
+          }
+
+          try {
+            // Simulate one mid-segment TCP drop on a non-probe worker range to test retry resilience
+            if (start >= 128 * 1024 && !injectedTransientDrop) {
+              injectedTransientDrop = true;
+              req.response.statusCode = HttpStatus.internalServerError;
+              await req.response.close();
+              return;
+            }
+
+            final slice = Uint8List.sublistView(payload, start, end + 1);
+            req.response.statusCode = HttpStatus.partialContent;
+            req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+            req.response.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes $start-$end/${payload.length}',
+            );
+            req.response.contentLength = slice.length;
+
+            // Stream in 2 halves with slight async yield so concurrent workers overlap in flight
+            final mid = slice.length ~/ 2;
+            req.response.add(Uint8List.sublistView(slice, 0, mid));
+            await req.response.flush();
+            await Future<void>.delayed(const Duration(milliseconds: 18));
+            req.response.add(Uint8List.sublistView(slice, mid));
+            await req.response.close();
+          } catch (_) {
+          } finally {
+            activeInFlight--;
+          }
+        });
+
+        final originAssetUrl =
+            'http://127.0.0.1:${slowOrigin.port}/releases/download/v1.7.0/$pkgName';
+        final brokenMirrorPrefix =
+            'http://127.0.0.1:${brokenMirror.port}/mirror/';
+        final fastMirrorPrefix =
+            'http://127.0.0.1:${fastMirror.port}/fastcdn/';
+
+        final progressHistory = <double>[];
+        final updater = AppUpdateService(
+          overrideCurrentVersion: '1.6.0',
+          overridePlatform: AppUpdateTargetPlatform.macos,
+          tempDirProvider: () async => tempDir,
+          customMirrors: <String>[brokenMirrorPrefix, fastMirrorPrefix],
+          maxParallelConnections: 6,
+          segmentSizeOverride: 64 * 1024, // 64 KB segments -> 11 worker segments after 64 KB probe
+          customTextFetcher: (uri, {bool followRedirects = true, Map<String, String>? headers}) async {
+            if (uri.toString().contains('api.github.com')) {
+              return (
+                statusCode: 200,
+                body: jsonEncode({
+                  'tag_name': 'v1.7.0',
+                  'name': '流光视频 v1.7.0',
+                  'body': '多线程并发加速更新测试',
+                  'assets': [
+                    {
+                      'name': pkgName,
+                      'browser_download_url': originAssetUrl,
+                      'size': payload.length,
+                    },
+                    {
+                      'name': 'SHA256SUMS.txt',
+                      'browser_download_url':
+                          'https://github.com/linsion/m3u8_client/releases/download/v1.7.0/SHA256SUMS.txt',
+                      'size': 96,
+                    },
+                  ],
+                }),
+                headers: <String, String>{},
+              );
+            }
+            if (uri.toString().endsWith('SHA256SUMS.txt')) {
+              return (
+                statusCode: 200,
+                body: '$expectedSha  $pkgName\n',
+                headers: <String, String>{},
+              );
+            }
+            return (statusCode: 404, body: '', headers: <String, String>{});
+          },
+        );
+        addTearDown(updater.dispose);
+
+        updater.addListener(() {
+          if (updater.status == AppUpdateStatus.downloading) {
+            progressHistory.add(updater.downloadProgress);
+          }
+        });
+
+        final rel = await updater.checkForUpdates(manual: true);
+        expect(rel, isNotNull);
+        expect(rel!.expectedSha256, expectedSha);
+
+        final savedPath = await updater.downloadLatestUpdate();
+        expect(savedPath, isNotNull);
+        expect(updater.status, AppUpdateStatus.readyToInstall);
+        expect(updater.sha256Verified, isTrue);
+        expect(updater.activeDownloadThreads, 6);
+        expect(updater.activeDownloadRouteLabel, contains('镜像加速'));
+
+        // Confirmed multi-connection concurrency & segment retry on transient failure
+        expect(fastMirrorRangeRequests, greaterThanOrEqualTo(11));
+        expect(peakConcurrentInFlight, greaterThan(1));
+        expect(injectedTransientDrop, isTrue);
+        // Slow origin was probed at most once and aborted in favor of the fast mirror
+        expect(originDownloadHits, lessThanOrEqualTo(1));
+
+        // Progress was strictly monotonic (never jumped backward even on segment retry!)
+        for (var i = 1; i < progressHistory.length; i++) {
+          expect(progressHistory[i], greaterThanOrEqualTo(progressHistory[i - 1]));
+        }
+
+        // Verify byte-for-byte integrity of assembled multi-part file
+        final downloadedBytes = File(savedPath!).readAsBytesSync();
+        expect(downloadedBytes.length, payload.length);
+        expect(sha256.convert(downloadedBytes).toString(), expectedSha);
+      },
+    );
   });
 }

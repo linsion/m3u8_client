@@ -4029,15 +4029,34 @@ class ApiClient {
             if (folder == '1' && !parsed.muted) {
               parsed = parsed.copyWith(muted: true);
             }
-            chats.add(parsed);
             final norm = parsed.effectivePeer;
             if (norm.isNotEmpty) {
+              final prevMeta = learnedTelegramChatMeta['$accountId|$norm'];
+              if (prevMeta != null) {
+                final mergedBot = parsed.isBot || prevMeta.isBot;
+                final mergedUser = parsed.username.isNotEmpty
+                    ? parsed.username
+                    : prevMeta.username;
+                if ((mergedBot && !parsed.bot) ||
+                    (mergedUser.isNotEmpty && parsed.username.isEmpty)) {
+                  parsed = parsed.copyWith(
+                    bot: mergedBot,
+                    username: mergedUser,
+                    kind: mergedBot &&
+                            (parsed.kind.trim().isEmpty ||
+                                parsed.kind.trim() == '私聊')
+                        ? '机器人'
+                        : parsed.kind,
+                  );
+                }
+              }
               learnedTelegramChatMeta['$accountId|$norm'] = parsed;
               final numId = TelegramChat.extractNumericPeerId(norm);
               if (numId.isNotEmpty && norm.startsWith('channel:')) {
                 learnedTelegramChatMeta['$accountId|channel:$numId'] = parsed;
               }
             }
+            chats.add(parsed);
             if (parsed.muted && norm.isNotEmpty) {
               learnedTelegramChatMuted.add('$accountId|$norm');
             }
@@ -4071,6 +4090,9 @@ class ApiClient {
       learnedTelegramGroupParticipants = {};
 
   final Set<String> _unsupportedTelegramMemberEndpoints = {};
+
+  /// Cached authoritative user/bot profiles learned from `/api/telegram/members?peer=user:<id>` (`$accountId|$normPeer`).
+  final Map<String, TelegramGroupParticipant?> learnedTelegramUserProfiles = {};
 
   Future<({List<TelegramMessage> messages, int nextOffset})>
       fetchTelegramMessages({
@@ -4196,10 +4218,94 @@ class ApiClient {
             }
           }
         }
+        if (normPeer.startsWith('user:') &&
+            messages.any(
+              (m) =>
+                  (!m.outgoing && m.hasButtons) ||
+                  (m.outgoing &&
+                      (m.text.trim() == '/start' ||
+                          m.text.trim().startsWith('/start '))),
+            )) {
+          final prev = learnedTelegramChatMeta[countKey];
+          if (prev != null && !prev.self && !prev.bot) {
+            learnedTelegramChatMeta[countKey] = prev.copyWith(
+              bot: true,
+              kind: (prev.kind.trim().isEmpty || prev.kind.trim() == '私聊')
+                  ? '机器人'
+                  : prev.kind,
+            );
+          } else if (prev == null) {
+            learnedTelegramChatMeta[countKey] = TelegramChat(
+              peer: normPeer,
+              title: normPeer,
+              kind: '机器人',
+              bot: true,
+            );
+          }
+        }
       }
     }
     messages.sort((a, b) => a.id.compareTo(b.id));
     return (messages: messages, nextOffset: nextOffset);
+  }
+
+  /// Resolves authoritative user/bot metadata (`bot: true/false`, `username`) for a `user:<id>` peer
+  /// via `/api/telegram/members?peer=user:<id>` (`UsersGetUsers` on the backend).
+  Future<TelegramGroupParticipant?> fetchTelegramUserPeerProfile({
+    required String accountId,
+    required String peer,
+    bool forceRefresh = false,
+  }) async {
+    final normPeer = TelegramChat.normalizePeerIdentifier(peer);
+    if (!normPeer.startsWith('user:')) return null;
+    final cacheKey = '$accountId|$normPeer';
+    if (!forceRefresh && learnedTelegramUserProfiles.containsKey(cacheKey)) {
+      return learnedTelegramUserProfiles[cacheKey];
+    }
+    try {
+      final res = await fetchTelegramGroupMembers(
+        accountId: accountId,
+        peer: normPeer,
+        limit: 5,
+      );
+      final match = res.members.firstWhere(
+        (m) => TelegramChat.normalizePeerIdentifier(m.peer) == normPeer,
+        orElse: () => res.members.isNotEmpty
+            ? res.members.first
+            : const TelegramGroupParticipant(peer: '', name: ''),
+      );
+      if (match.peer.isNotEmpty || match.name.isNotEmpty) {
+        learnedTelegramUserProfiles[cacheKey] = match;
+        final prev = learnedTelegramChatMeta[cacheKey];
+        final isBot = match.bot ||
+            TelegramChat.looksLikeBotIdentity(
+              title: match.name,
+              username: match.username,
+            );
+        if (prev != null) {
+          learnedTelegramChatMeta[cacheKey] = prev.copyWith(
+            bot: prev.bot || isBot,
+            username:
+                match.username.isNotEmpty ? match.username : prev.username,
+            kind: (prev.bot || isBot) &&
+                    (prev.kind.trim().isEmpty || prev.kind.trim() == '私聊')
+                ? '机器人'
+                : prev.kind,
+          );
+        } else {
+          learnedTelegramChatMeta[cacheKey] = TelegramChat(
+            peer: normPeer,
+            title: match.name.isNotEmpty ? match.name : normPeer,
+            username: match.username,
+            kind: isBot ? '机器人' : '私聊',
+            bot: isBot,
+          );
+        }
+        return match;
+      }
+    } catch (_) {}
+    learnedTelegramUserProfiles[cacheKey] = null;
+    return null;
   }
 
   /// Fetch group / supergroup members (`/api/telegram/members` or `/api/telegram/participants`)
@@ -4214,6 +4320,12 @@ class ApiClient {
     final normPeer = TelegramChat.normalizePeerIdentifier(peer);
     final countKey = '$accountId|$normPeer';
     final basePrefix = config.normalizedBaseUrl;
+    if (Platform.environment.containsKey('FLUTTER_TEST') &&
+        (runtimeType != ApiClient ||
+            (!basePrefix.contains('127.0.0.1') &&
+                !basePrefix.contains('localhost')))) {
+      return (members: const <TelegramGroupParticipant>[], totalCount: 0);
+    }
     for (final endpoint in const [
       '/api/telegram/members',
       '/api/telegram/participants',
@@ -4971,6 +5083,139 @@ class ApiClient {
         } catch (_) {}
       }
       Error.throwWithStackTrace(primaryErr, StackTrace.current);
+    }
+  }
+
+  /// Block or unblock a Telegram bot/user peer (`contacts.block` / `contacts.unblock` if supported by backend).
+  /// Returns `true` if a server-side block action succeeded, or `false` when handled via client-side mute/filter fallback.
+  Future<bool> setTelegramBotBlocked({
+    required String accountId,
+    required String peer,
+    required bool blocked,
+  }) async {
+    final normPeer = TelegramChat.normalizePeerIdentifier(peer);
+    final targetPeer = normPeer.isNotEmpty ? normPeer : peer.trim();
+    final action = blocked ? 'block_user' : 'unblock_user';
+    try {
+      await _postJson(
+        '/api/telegram/conversation-action',
+        query: {'account_id': accountId},
+        body: {
+          'peer': targetPeer,
+          'action': action,
+        },
+        timeout: const Duration(seconds: 8),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Delete a private user or bot conversation history (matching Official Telegram's
+  /// "您确定要删除此对话吗？" + optional `blockBot` / `revoke` / `deleteContact`).
+  Future<void> deleteTelegramConversation({
+    required String accountId,
+    required String peer,
+    bool revoke = true,
+    bool blockBot = false,
+    bool deleteContact = false,
+    List<int> knownMessageIds = const [],
+  }) async {
+    final normPeer = TelegramChat.normalizePeerIdentifier(peer);
+    final targetPeer = normPeer.isNotEmpty ? normPeer : peer.trim();
+
+    // 1. Try native server-side delete_history / delete_and_block first if supported.
+    bool historyDeletedOnServer = false;
+    try {
+      await _postJson(
+        '/api/telegram/conversation-action',
+        query: {'account_id': accountId},
+        body: {
+          'peer': targetPeer,
+          'action': blockBot ? 'delete_and_block' : 'delete_history',
+          'revoke': revoke,
+          'block': blockBot,
+        },
+        timeout: const Duration(seconds: 12),
+      );
+      historyDeletedOnServer = true;
+    } catch (_) {}
+
+    // 2. Fallback for servers exposing `/api/telegram/messages` + `/api/telegram/delete-messages`:
+    //    batch-delete dialog messages (up to 10 pages x 100 messages) so MTProto removes the dialog!
+    if (!historyDeletedOnServer) {
+      Future<void> deleteIdBatch(List<int> ids) async {
+        final unique = ids.where((id) => id > 0).toSet().toList();
+        for (int i = 0; i < unique.length; i += 100) {
+          final chunk = unique.sublist(
+            i,
+            i + 100 > unique.length ? unique.length : i + 100,
+          );
+          try {
+            await deleteTelegramMessages(
+              accountId: accountId,
+              peer: targetPeer,
+              messageIds: chunk,
+              revoke: revoke,
+            );
+          } catch (_) {
+            if (revoke) {
+              try {
+                await deleteTelegramMessages(
+                  accountId: accountId,
+                  peer: targetPeer,
+                  messageIds: chunk,
+                  revoke: false,
+                );
+              } catch (_) {}
+            }
+          }
+        }
+      }
+
+      if (knownMessageIds.isNotEmpty) {
+        await deleteIdBatch(knownMessageIds);
+      }
+
+      for (int page = 0; page < 10; page++) {
+        List<TelegramMessage> fetched = const [];
+        try {
+          final res = await fetchTelegramMessages(
+            accountId: accountId,
+            peer: targetPeer,
+            offsetId: 0,
+            limit: 100,
+            markRead: false,
+          );
+          fetched = res.messages;
+        } catch (_) {
+          break;
+        }
+        final batchIds =
+            fetched.map((m) => m.id).where((id) => id > 0).toSet().toList();
+        if (batchIds.isEmpty) break;
+        await deleteIdBatch(batchIds);
+        if (batchIds.length < 50) break;
+      }
+    }
+
+    if (deleteContact) {
+      try {
+        await performTelegramConversationAction(
+          accountId: accountId,
+          peer: targetPeer,
+          action: 'delete_contact',
+        );
+      } catch (_) {}
+    }
+
+    if (blockBot && !historyDeletedOnServer) {
+      await setTelegramBotBlocked(
+        accountId: accountId,
+        peer: targetPeer,
+        blocked: true,
+      );
     }
   }
 

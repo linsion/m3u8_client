@@ -1,11 +1,13 @@
 import 'dart:convert';
-import 'dart:typed_data';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:m3u8_client/models/models.dart';
 import 'package:m3u8_client/services/api_client.dart';
 import 'package:m3u8_client/services/peer_mesh_service.dart';
+import 'package:m3u8_client/services/tv_platform_service.dart';
 import 'package:m3u8_client/state/app_state.dart';
 import 'package:m3u8_client/ui/main_shell.dart';
 import 'package:m3u8_client/ui/theme.dart';
@@ -434,6 +436,374 @@ void main() {
         expect(find.text('自定义常用命令 ssh root@10.0.0.1'), findsOneWidget);
 
         // Unmount and drain transient HUD & WAN fallback timers cleanly before teardown
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 10));
+      },
+    );
+
+    test(
+      'PeerClipboardZipArchive packs and extracts UTF-8 nested folders, empty subdirectories, and binary files cleanly',
+      () async {
+        final tempRoot = await Directory.systemTemp.createTemp(
+          'lg_clip_zip_test_',
+        );
+        addTearDown(() async {
+          if (await tempRoot.exists()) {
+            await tempRoot.delete(recursive: true);
+          }
+        });
+
+        final srcFolder = Directory('${tempRoot.path}/设计工程_v2');
+        final subDir = Directory('${srcFolder.path}/子模块A/文档');
+        final emptyDir = Directory('${srcFolder.path}/空备份目录');
+        await subDir.create(recursive: true);
+        await emptyDir.create(recursive: true);
+
+        final readmeFile = File('${subDir.path}/架构说明.md');
+        await readmeFile.writeAsString('# 跨设备文件夹剪贴板测试\n支持多级目录树与 UTF-8 文件名！');
+        final pngFile = File('${srcFolder.path}/logo.png');
+        await pngFile.writeAsBytes(_kSamplePng1x1);
+        final standaloneTxt = File('${tempRoot.path}/独立清单.txt');
+        await standaloneTxt.writeAsString('standalone-payload-123');
+
+        // 1. Pack folder + standalone file via streaming file packer
+        final zipFile = File('${tempRoot.path}/bundle.zip');
+        await PeerClipboardZipArchive.packPathsToZipFile(
+          sourcePaths: [srcFolder.path, standaloneTxt.path],
+          destZipFile: zipFile,
+        );
+        expect(await zipFile.exists(), isTrue);
+        expect(await zipFile.length(), greaterThan(100));
+
+        // 2. Extract into clean destination directory and verify exact tree parity
+        final extractDir = Directory('${tempRoot.path}/extracted_out');
+        final topPaths = await PeerClipboardZipArchive.extractZipFileToDirectory(
+          zipFile: zipFile,
+          destDir: extractDir,
+        );
+        expect(topPaths.length, 2);
+        expect(
+          Directory('${extractDir.path}/设计工程_v2/空备份目录').existsSync(),
+          isTrue,
+        );
+        expect(
+          await File('${extractDir.path}/设计工程_v2/子模块A/文档/架构说明.md').readAsString(),
+          '# 跨设备文件夹剪贴板测试\n支持多级目录树与 UTF-8 文件名！',
+        );
+        expect(
+          await File('${extractDir.path}/设计工程_v2/logo.png').readAsBytes(),
+          _kSamplePng1x1,
+        );
+        expect(
+          await File('${extractDir.path}/独立清单.txt').readAsString(),
+          'standalone-payload-123',
+        );
+      },
+    );
+
+    test(
+      'Captures OS-copied files & recursive folders, syncs & extracts directory trees on remote peer, writes CF_HDROP/NSURL paths, and suppresses path-independent echo loops',
+      () async {
+        final tempRoot = await Directory.systemTemp.createTemp(
+          'lg_clip_folder_sync_',
+        );
+        addTearDown(() async {
+          if (await tempRoot.exists()) {
+            await tempRoot.delete(recursive: true);
+          }
+        });
+
+        final mesh = PeerMeshService.instance;
+        await mesh.ensureInitialized();
+        await mesh.setCustomReceiveDirectory('${tempRoot.path}/receiver_inbox');
+
+        // Build a nested folder on "Sender" disk
+        final senderFolder = Directory('${tempRoot.path}/sender_disk/跨端共享文件夹');
+        await Directory('${senderFolder.path}/configs').create(recursive: true);
+        await File('${senderFolder.path}/configs/app.json').writeAsString(
+          '{"sync":true,"port":18190}',
+        );
+        await File('${senderFolder.path}/notes.txt').writeAsString(
+          '文件夹实时互传验证成功',
+        );
+
+        final macPeer = PeerDeviceNode(
+          deviceId: 'peer_mac_target',
+          deviceName: '设计部 Mac Studio',
+          platform: 'macos',
+          host: '192.168.1.88',
+          port: 18190,
+          lastSeenAt: DateTime.now(),
+        );
+        mesh.upsertPeerForTesting(macPeer);
+
+        final pushedPayloads = <Map<String, dynamic>>[];
+        mesh.customControlInterceptorForTesting = (peer, payload) async {
+          pushedPayloads.add(payload);
+          return true;
+        };
+
+        List<String> simulatedOsFileClipboardPaths = [senderFolder.path];
+        mesh.customClipboardFilesReaderForTesting = () async {
+          return [
+            for (final p in simulatedOsFileClipboardPaths)
+              (
+                name: p.split(Platform.pathSeparator).last,
+                path: p,
+                isDirectory: Directory(p).existsSync(),
+                size: NativeUtilsChannelHub.computeLocalPathStatsSync(p).size,
+                fileCount:
+                    NativeUtilsChannelHub.computeLocalPathStatsSync(p).fileCount,
+              ),
+          ];
+        };
+        mesh.customClipboardFilesWriterForTesting = (paths) async {
+          simulatedOsFileClipboardPaths = List<String>.from(paths);
+        };
+
+        // 1. Poll local OS clipboard -> detects copied folder and broadcasts zipped folder payload!
+        final capturedFolderEntry = await mesh.pollLocalClipboardOnce(
+          allowBroadcast: true,
+        );
+        expect(capturedFolderEntry, isNotNull);
+        expect(capturedFolderEntry!.kind, 'folder');
+        expect(capturedFolderEntry.isFolder, isTrue);
+        expect(capturedFolderEntry.totalFileCount, 2);
+
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(pushedPayloads.length, 1);
+        final wireEntry = Map<String, dynamic>.from(
+          pushedPayloads.single['entry'] as Map,
+        );
+        expect(wireEntry['kind'], 'folder');
+        expect(wireEntry['inlineArchiveKind'], 'zip');
+        expect((wireEntry['inlineFileBase64'] as String).isNotEmpty, isTrue);
+
+        // 2. Simulate receiving that folder sync payload on Device B -> extracts directory tree & writes to OS clipboard!
+        pushedPayloads.clear();
+        mesh.clipboardHistory; // reset local state to emulate clean receiver
+        mesh.debugResetClipboardForTest();
+        await mesh.setCustomReceiveDirectory('${tempRoot.path}/receiver_inbox');
+
+        List<String> receiverOsClipboardPaths = [];
+        mesh.customClipboardFilesWriterForTesting = (paths) async {
+          receiverOsClipboardPaths = List<String>.from(paths);
+        };
+        mesh.customClipboardFilesReaderForTesting = () async {
+          return [
+            for (final p in receiverOsClipboardPaths)
+              (
+                name: p.split(Platform.pathSeparator).last,
+                path: p,
+                isDirectory: Directory(p).existsSync(),
+                size: NativeUtilsChannelHub.computeLocalPathStatsSync(p).size,
+                fileCount:
+                    NativeUtilsChannelHub.computeLocalPathStatsSync(p).fileCount,
+              ),
+          ];
+        };
+        mesh.customControlInterceptorForTesting = (peer, payload) async {
+          pushedPayloads.add(payload);
+          return true;
+        };
+
+        final rxResp = await mesh.simulateIncomingControlCommandForTesting({
+          'action': 'sync_clipboard_entry',
+          'senderId': macPeer.deviceId,
+          'senderName': macPeer.deviceName,
+          'senderPlatform': 'macos',
+          'entry': wireEntry,
+        });
+        expect(rxResp['ok'], isTrue);
+        expect(receiverOsClipboardPaths.length, 1);
+
+        final extractedFolderPath = receiverOsClipboardPaths.single;
+        expect(extractedFolderPath, isNot(equals(senderFolder.path)));
+        expect(Directory(extractedFolderPath).existsSync(), isTrue);
+        expect(
+          await File('$extractedFolderPath/configs/app.json').readAsString(),
+          '{"sync":true,"port":18190}',
+        );
+        expect(
+          await File('$extractedFolderPath/notes.txt').readAsString(),
+          '文件夹实时互传验证成功',
+        );
+
+        // 3. Anti-Echo verification: even though extractedFolderPath is a brand-new local path on Receiver,
+        //    polling local OS clipboard MUST recognize its file-set signature and NOT re-broadcast!
+        final echoResult = await mesh.pollLocalClipboardOnce(
+          allowBroadcast: true,
+        );
+        expect(echoResult, isNull);
+        expect(pushedPayloads, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'Dragging files & folders into Clipboard Quick Drawer shows hover overlay, ingests items, filters by 文件/文件夹, and supports按住拖出 native file drag',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1380, 920);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+
+        final tempDir = Directory.systemTemp.createTempSync(
+          'lg_clip_ui_drop_',
+        );
+        addTearDown(() {
+          if (tempDir.existsSync()) {
+            tempDir.deleteSync(recursive: true);
+          }
+        });
+
+        final droppedDoc = File('${tempDir.path}/产品规格书.pdf');
+        droppedDoc.writeAsBytesSync(List<int>.filled(2048, 0x42));
+        final droppedFolder = Directory('${tempDir.path}/素材包');
+        droppedFolder.createSync(recursive: true);
+        File('${droppedFolder.path}/icon.png').writeAsBytesSync(
+          _kSamplePng1x1,
+        );
+
+        final dragOutCalls = <List<String>>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(NativeUtilsChannelHub.channel, (
+              MethodCall call,
+            ) async {
+              if (call.method == 'startFileDrag') {
+                final args = call.arguments as Map;
+                final paths =
+                    (args['paths'] as List).map((e) => e.toString()).toList();
+                dragOutCalls.add(paths);
+                return true;
+              }
+              return null;
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(NativeUtilsChannelHub.channel, null);
+        });
+
+        final api = _ClipboardTestApiClient();
+        final appState = AppState(customApi: api);
+        await appState.setTvMode(false);
+        await appState.updateServerConfig(
+          const ServerConfig(
+            baseUrl: 'https://127.0.0.1:59999',
+            authMode: AuthMode.none,
+          ),
+        );
+        await appState.telegramNotifications.setSystemNotificationsEnabled(
+          false,
+        );
+        await appState.telegramNotifications.setSoundEnabled(false);
+        await appState.telegramNotifications.setInAppNotificationsEnabled(
+          false,
+        );
+        addTearDown(appState.dispose);
+
+        final mesh = PeerMeshService.instance;
+        List<String> writtenOsFiles = [];
+        mesh.customClipboardFilesWriterForTesting = (paths) async {
+          writtenOsFiles = List<String>.from(paths);
+        };
+        final pushedPayloads = <Map<String, dynamic>>[];
+        mesh.customControlInterceptorForTesting = (peer, payload) async {
+          pushedPayloads.add(payload);
+          return true;
+        };
+        mesh.upsertPeerForTesting(
+          PeerDeviceNode(
+            deviceId: 'peer_office_win',
+            deviceName: '办公桌 Windows',
+            platform: 'windows',
+            host: '192.168.1.99',
+            port: 18190,
+            lastSeenAt: DateTime.now(),
+          ),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: VideoPlatformTheme.buildTheme(),
+            home: MainShell(appState: appState),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        // Open Global Clipboard Quick Drawer
+        await tester.tap(
+          find.byKey(const ValueKey('sidebar_quick_clipboard_btn')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(
+          find.byKey(const ValueKey('global_peer_clipboard_dialog')),
+          findsOneWidget,
+        );
+        expect(mesh.isClipboardDropTargetActive, isTrue);
+
+        // 1. Drag hover over window while Clipboard Drawer is open -> shows Clipboard Drag Overlay!
+        await NativeUtilsChannelHub.dispatchTestMethodCall(
+          const MethodCall('onFileDragUpdated', {'active': true}),
+        );
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('clipboard_file_drag_overlay')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('global_file_drag_overlay')),
+          findsNothing,
+        );
+
+        // 2. Drop file + folder onto Clipboard Drawer -> stays in drawer, creates bundle card & syncs!
+        await NativeUtilsChannelHub.dispatchTestMethodCall(
+          MethodCall('onFilesDropped', [
+            {
+              'name': '产品规格书.pdf',
+              'path': droppedDoc.path,
+              'isDirectory': false,
+              'size': 2048,
+              'fileCount': 1,
+            },
+            {
+              'name': '素材包',
+              'path': droppedFolder.path,
+              'isDirectory': true,
+              'size': _kSamplePng1x1.length,
+              'fileCount': 1,
+            },
+          ]),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(
+          find.byKey(const ValueKey('global_peer_clipboard_dialog')),
+          findsOneWidget,
+        );
+        expect(writtenOsFiles, [droppedDoc.path, droppedFolder.path]);
+        expect(pushedPayloads.length, 1);
+        expect(find.text('产品规格书.pdf'), findsOneWidget);
+        expect(find.text('素材包'), findsOneWidget);
+
+        // 3. Filter by '文件/文件夹' pill
+        await tester.tap(find.byKey(const ValueKey('clip_filter_file')));
+        await tester.pump();
+        expect(find.text('产品规格书.pdf'), findsOneWidget);
+
+        // 4. Drag out from card ('按住拖出') -> invokes native OS outbound file drag with both paths!
+        final topEntry = mesh.clipboardHistory.first;
+        final dragHandle = find.byKey(
+          ValueKey('peer_clip_drag_out_${topEntry.id}'),
+        );
+        expect(dragHandle, findsOneWidget);
+        await tester.drag(dragHandle, const Offset(40, 20));
+        await tester.pump();
+        expect(dragOutCalls.length, 1);
+        expect(dragOutCalls.single, [droppedDoc.path, droppedFolder.path]);
+
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 10));
       },

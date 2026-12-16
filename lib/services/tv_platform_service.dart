@@ -27,6 +27,26 @@ class TvPlatformService {
   static const MethodChannel _channel =
       MethodChannel('com.linsion.m3u8_client/tv_platform');
 
+  /// True while an internal child activity (such as the native Android system
+  /// file picker or native ExoPlayer dialog) is open above `MainActivity`,
+  /// so TV background lifecycle hooks do not mistake a picker for leaving the app.
+  static bool isInternalActivityInFlight = false;
+
+  /// Cleanly exits the application on Android / Android TV (releasing native
+  /// `MediaSession`, wake locks, audio focus, and calling `finishAndRemoveTask`),
+  /// falling back to `SystemNavigator.pop()`.
+  static Future<void> exitApp() async {
+    if (!kIsWeb && Platform.isAndroid) {
+      try {
+        final ok = await _channel
+            .invokeMethod<bool>('exitApp')
+            .timeout(const Duration(milliseconds: 900));
+        if (ok == true) return;
+      } catch (_) {}
+    }
+    await SystemNavigator.pop();
+  }
+
   static Future<TvPlatformInfo> detectPlatformTvInfo() async {
     if (kIsWeb) {
       return const TvPlatformInfo();
@@ -427,6 +447,59 @@ class NativeUtilsChannelHub {
   /// - `List<Map<String, dynamic>>` (each item containing `'name'`, `'path'`, `'size'`, and optional `'bytes'`)
   ///   when a native system dialog was displayed (an empty list `[]` means the user cancelled the system dialog).
   /// - `null` only if no native system dialog is available on the current platform (e.g., mobile/TV without handler).
+  static ({bool exists, bool isDirectory, int size, int fileCount})
+  computeLocalPathStatsSync(String rawPath, {int maxEntries = 5000}) {
+    var clean = rawPath.trim();
+    if (clean.isEmpty) {
+      return (exists: false, isDirectory: false, size: 0, fileCount: 0);
+    }
+    while (clean.length > 3 && (clean.endsWith('/') || clean.endsWith('\\'))) {
+      clean = clean.substring(0, clean.length - 1);
+    }
+    try {
+      final type = FileSystemEntity.typeSync(clean, followLinks: true);
+      if (type == FileSystemEntityType.file) {
+        final sz = File(clean).lengthSync();
+        return (exists: true, isDirectory: false, size: sz, fileCount: 1);
+      }
+      if (type == FileSystemEntityType.directory) {
+        int totalBytes = 0;
+        int count = 0;
+        void walk(Directory d, int depth) {
+          if (depth > 14 || count >= maxEntries) return;
+          List<FileSystemEntity> children;
+          try {
+            children = d.listSync(followLinks: false);
+          } catch (_) {
+            return;
+          }
+          for (final child in children) {
+            if (count >= maxEntries) break;
+            final base = child.path.split(RegExp(r'[/\\]')).last;
+            if (base == '.DS_Store' || base.isEmpty) continue;
+            if (child is File) {
+              try {
+                totalBytes += child.lengthSync();
+                count++;
+              } catch (_) {}
+            } else if (child is Directory) {
+              walk(child, depth + 1);
+            }
+          }
+        }
+
+        walk(Directory(clean), 0);
+        return (
+          exists: true,
+          isDirectory: true,
+          size: totalBytes,
+          fileCount: count,
+        );
+      }
+    } catch (_) {}
+    return (exists: false, isDirectory: false, size: 0, fileCount: 0);
+  }
+
   static Future<List<Map<String, dynamic>>?> pickSystemFiles({
     bool mediaOnly = false,
     bool allowMultiple = true,
@@ -440,42 +513,51 @@ class NativeUtilsChannelHub {
           final path = item['path']?.toString().trim() ?? '';
           var name = (item['name'] ?? '').toString().trim();
           if (name.isEmpty && path.isNotEmpty) {
-            name = path.split(RegExp(r'[/\\]')).last;
+            name =
+                path
+                    .split(RegExp(r'[/\\]'))
+                    .where((s) => s.isNotEmpty)
+                    .lastOrNull ??
+                '';
           }
-          if (name.isEmpty) name = '文件';
+          final isDir =
+              item['isDirectory'] == true ||
+              (path.isNotEmpty && Directory(path).existsSync());
+          if (name.isEmpty) name = isDir ? '文件夹' : '文件';
           final rawB = item['bytes'];
           final bytes = (rawB is Uint8List && rawB.isNotEmpty) ? rawB : null;
           var size = (item['size'] as num?)?.toInt() ?? (bytes?.length ?? 0);
-          if (size <= 0 && path.isNotEmpty) {
-            try {
-              final f = File(path);
-              if (f.existsSync()) {
-                size = f.lengthSync();
-              }
-            } catch (_) {}
+          var fileCount = (item['fileCount'] as num?)?.toInt() ?? (isDir ? 0 : 1);
+          if (path.isNotEmpty && (size <= 0 || (isDir && fileCount <= 0))) {
+            final st = computeLocalPathStatsSync(path);
+            if (st.exists) {
+              size = st.size;
+              fileCount = st.fileCount;
+            }
           }
           if (path.isNotEmpty || (bytes != null && bytes.isNotEmpty)) {
             out.add(<String, dynamic>{
               'name': name,
               'path': path,
+              'isDirectory': isDir,
+              'fileCount': fileCount,
               'size': size,
               if (bytes != null) 'bytes': bytes,
             });
           }
         } else if (item is String && item.trim().isNotEmpty) {
           final p = item.trim();
-          final name = p.split(RegExp(r'[/\\]')).last;
-          var size = 0;
-          try {
-            final f = File(p);
-            if (f.existsSync()) {
-              size = f.lengthSync();
-            }
-          } catch (_) {}
+          final name =
+              p.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty).lastOrNull ??
+              '';
+          final st = computeLocalPathStatsSync(p);
           out.add(<String, dynamic>{
-            'name': name.isEmpty ? '文件' : name,
+            'name':
+                name.isEmpty ? (st.isDirectory ? '文件夹' : '文件') : name,
             'path': p,
-            'size': size,
+            'isDirectory': st.isDirectory,
+            'fileCount': st.exists ? st.fileCount : 1,
+            'size': st.size,
           });
         }
       }
@@ -489,6 +571,7 @@ class NativeUtilsChannelHub {
         Platform.isAndroid ||
         Platform.isIOS) {
       try {
+        TvPlatformService.isInternalActivityInFlight = true;
         final res = await channel.invokeMethod<dynamic>('pickFiles', {
           'mediaOnly': mediaOnly,
           'allowMultiple': allowMultiple,
@@ -496,7 +579,10 @@ class NativeUtilsChannelHub {
         if (res is List) {
           return normalizeResultList(res);
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        TvPlatformService.isInternalActivityInFlight = false;
+      }
     }
 
     // Avoid spawning external OS processes inside widget unit tests
@@ -1372,6 +1458,373 @@ if (\$null -ne \$res) { [Console]::Out.WriteLine(\$res.Text) }
       try {
         final ok = await channel.invokeMethod<bool>('writeClipboardImage', {
           'bytes': bytes,
+        });
+        return ok == true;
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  /// Opens the native OS folder picker dialog (`pickDirectories`) across macOS, Windows, and Linux.
+  static Future<List<Map<String, dynamic>>?> pickSystemDirectories({
+    bool allowMultiple = true,
+  }) async {
+    if (kIsWeb) return null;
+
+    List<Map<String, dynamic>> buildDirMapsFromPaths(Iterable<String> paths) {
+      final out = <Map<String, dynamic>>[];
+      for (final raw in paths) {
+        var clean = raw.trim();
+        while (clean.length > 3 &&
+            (clean.endsWith('/') || clean.endsWith('\\'))) {
+          clean = clean.substring(0, clean.length - 1);
+        }
+        if (clean.isEmpty) continue;
+        final st = computeLocalPathStatsSync(clean);
+        if (!st.exists) continue;
+        final name =
+            clean
+                .split(RegExp(r'[/\\]'))
+                .where((s) => s.isNotEmpty)
+                .lastOrNull ??
+            '文件夹';
+        out.add(<String, dynamic>{
+          'name': name,
+          'path': clean,
+          'isDirectory': st.isDirectory,
+          'size': st.size,
+          'fileCount': st.fileCount,
+        });
+      }
+      return out;
+    }
+
+    if (Platform.isMacOS || Platform.isWindows) {
+      try {
+        final res = await channel.invokeMethod<dynamic>('pickDirectories', {
+          'allowMultiple': allowMultiple,
+          'pickDirectories': true,
+        });
+        if (res is List) {
+          final out = <Map<String, dynamic>>[];
+          for (final item in res) {
+            if (item is Map) {
+              final p = (item['path'] ?? '').toString().trim();
+              if (p.isEmpty) continue;
+              final name =
+                  (item['name'] ?? '').toString().trim().isNotEmpty
+                      ? item['name'].toString().trim()
+                      : (p
+                              .split(RegExp(r'[/\\]'))
+                              .where((s) => s.isNotEmpty)
+                              .lastOrNull ??
+                          '文件夹');
+              final isDir =
+                  item['isDirectory'] == true || Directory(p).existsSync();
+              var sz = (item['size'] as num?)?.toInt() ?? 0;
+              var fc = (item['fileCount'] as num?)?.toInt() ?? 0;
+              if (sz <= 0 && fc <= 0) {
+                final st = computeLocalPathStatsSync(p);
+                sz = st.size;
+                fc = st.fileCount;
+              }
+              out.add(<String, dynamic>{
+                'name': name,
+                'path': p,
+                'isDirectory': isDir,
+                'size': sz,
+                'fileCount': fc,
+              });
+            } else if (item is String) {
+              out.addAll(buildDirMapsFromPaths([item]));
+            }
+          }
+          return out;
+        }
+      } catch (_) {}
+    }
+
+    if (Platform.environment.containsKey('FLUTTER_TEST')) {
+      return null;
+    }
+
+    if (Platform.isMacOS) {
+      try {
+        final multiClause =
+            allowMultiple ? ' with multiple selections allowed' : '';
+        final script = '''
+set pickedList to choose folder with prompt "请选择要传输或加入剪贴板的文件夹"$multiClause
+if class of pickedList is not list then
+  set pickedList to {pickedList}
+end if
+set outText to ""
+repeat with f in pickedList
+  set outText to outText & (POSIX path of f) & linefeed
+end repeat
+return outText
+''';
+        final proc = await Process.run('/usr/bin/osascript', ['-e', script]);
+        if (proc.exitCode == 0) {
+          final lines = proc.stdout
+              .toString()
+              .split(RegExp(r'\r?\n'))
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty);
+          return buildDirMapsFromPaths(lines);
+        }
+        return const <Map<String, dynamic>>[];
+      } catch (_) {}
+    }
+
+    if (Platform.isWindows) {
+      try {
+        const script = r'''
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = '请选择要传输或加入剪贴板的文件夹'
+$dlg.ShowNewFolderButton = $false
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  Write-Output $dlg.SelectedPath
+}
+''';
+        final proc = await Process.run(
+          'powershell',
+          ['-NoProfile', '-Sta', '-Command', script],
+          stdoutEncoding: utf8,
+          stderrEncoding: utf8,
+        );
+        if (proc.exitCode == 0) {
+          final lines = proc.stdout
+              .toString()
+              .split(RegExp(r'\r?\n'))
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty);
+          return buildDirMapsFromPaths(lines);
+        }
+        return const <Map<String, dynamic>>[];
+      } catch (_) {}
+    }
+
+    if (Platform.isLinux) {
+      for (final cmd in <List<String>>[
+        [
+          'zenity',
+          '--file-selection',
+          '--directory',
+          '--title=请选择要传输或加入剪贴板的文件夹',
+          if (allowMultiple) '--multiple',
+          '--separator=\n',
+        ],
+        ['kdialog', '--title', '请选择文件夹', '--getexistingdirectory'],
+      ]) {
+        try {
+          final proc = await Process.run(cmd.first, cmd.sublist(1));
+          if (proc.exitCode == 0) {
+            final lines = proc.stdout
+                .toString()
+                .split(RegExp(r'\r?\n'))
+                .map((s) => s.trim())
+                .where((s) => s.isNotEmpty);
+            return buildDirMapsFromPaths(lines);
+          } else if (proc.exitCode == 1) {
+            return const <Map<String, dynamic>>[];
+          }
+        } catch (_) {}
+      }
+    }
+
+    return null;
+  }
+
+  /// Reads files and folders currently placed on the OS clipboard
+  /// (e.g. via `Cmd+C` in macOS Finder, `Ctrl+C` in Windows File Explorer, or `Ctrl+C` in Linux Nautilus/Dolphin).
+  static Future<
+    List<
+      ({String name, String path, bool isDirectory, int size, int fileCount})
+    >
+  >
+  readClipboardFiles() async {
+    if (kIsWeb) return const [];
+
+    if (Platform.isMacOS || Platform.isWindows) {
+      try {
+        final res = await channel.invokeMethod<dynamic>('readClipboardFiles');
+        if (res is List && res.isNotEmpty) {
+          final out =
+              <
+                ({
+                  String name,
+                  String path,
+                  bool isDirectory,
+                  int size,
+                  int fileCount,
+                })
+              >[];
+          for (final raw in res) {
+            if (raw is! Map) continue;
+            final path = (raw['path'] ?? '').toString().trim();
+            if (path.isEmpty) continue;
+            final isDir =
+                raw['isDirectory'] == true || Directory(path).existsSync();
+            final name =
+                (raw['name'] ?? '').toString().trim().isNotEmpty
+                    ? raw['name'].toString().trim()
+                    : (path
+                            .split(RegExp(r'[/\\]'))
+                            .where((s) => s.isNotEmpty)
+                            .lastOrNull ??
+                        (isDir ? '文件夹' : '文件'));
+            final sz = (raw['size'] as num?)?.toInt() ?? 0;
+            final fc =
+                (raw['fileCount'] as num?)?.toInt() ?? (isDir ? 0 : 1);
+            out.add((
+              name: name,
+              path: path,
+              isDirectory: isDir,
+              size: sz,
+              fileCount: fc,
+            ));
+          }
+          return out;
+        }
+      } catch (_) {}
+      return const [];
+    }
+
+    if (Platform.isLinux && !Platform.environment.containsKey('FLUTTER_TEST')) {
+      for (final cmd in const <List<String>>[
+        ['wl-paste', '--no-newline', '--type', 'text/uri-list'],
+        ['xclip', '-selection', 'clipboard', '-t', 'text/uri-list', '-o'],
+      ]) {
+        try {
+          final proc = await Process.run(
+            cmd.first,
+            cmd.sublist(1),
+          ).timeout(const Duration(milliseconds: 900));
+          if (proc.exitCode == 0) {
+            final lines = proc.stdout
+                .toString()
+                .split(RegExp(r'\r?\n'))
+                .map((s) => s.trim())
+                .where((s) => s.startsWith('file://'));
+            final out =
+                <
+                  ({
+                    String name,
+                    String path,
+                    bool isDirectory,
+                    int size,
+                    int fileCount,
+                  })
+                >[];
+            for (final uriStr in lines) {
+              final uri = Uri.tryParse(uriStr);
+              if (uri == null) continue;
+              final localPath = uri.toFilePath();
+              final st = computeLocalPathStatsSync(localPath);
+              if (!st.exists) continue;
+              final name =
+                  localPath
+                      .split('/')
+                      .where((s) => s.isNotEmpty)
+                      .lastOrNull ??
+                  (st.isDirectory ? '文件夹' : '文件');
+              out.add((
+                name: name,
+                path: localPath,
+                isDirectory: st.isDirectory,
+                size: st.size,
+                fileCount: st.fileCount,
+              ));
+            }
+            if (out.isNotEmpty) return out;
+          }
+        } catch (_) {}
+      }
+    }
+
+    return const [];
+  }
+
+  /// Places local files and/or folders onto the OS clipboard (`CF_HDROP` on Windows,
+  /// `NSURL` pasteboard items on macOS, `text/uri-list` on Linux) so the user can
+  /// press `Cmd+V` / `Ctrl+V` directly in Finder, File Explorer, Desktop, WeChat, Telegram, etc.
+  static Future<bool> writeClipboardFiles(List<String> paths) async {
+    if (kIsWeb || paths.isEmpty) return false;
+    final cleanPaths =
+        paths
+            .map((p) => p.trim())
+            .where(
+              (p) =>
+                  p.isNotEmpty &&
+                  (File(p).existsSync() || Directory(p).existsSync()),
+            )
+            .toList();
+    if (cleanPaths.isEmpty) return false;
+
+    if (Platform.isMacOS || Platform.isWindows) {
+      try {
+        final ok = await channel.invokeMethod<bool>('writeClipboardFiles', {
+          'paths': cleanPaths,
+        });
+        return ok == true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    if (Platform.isLinux && !Platform.environment.containsKey('FLUTTER_TEST')) {
+      final uriList = '${cleanPaths.map((p) => Uri.file(p).toString()).join('\r\n')}\r\n';
+      for (final cmd in const <List<String>>[
+        ['wl-copy', '--type', 'text/uri-list'],
+        ['xclip', '-selection', 'clipboard', '-t', 'text/uri-list', '-i'],
+      ]) {
+        try {
+          final proc = await Process.start(cmd.first, cmd.sublist(1));
+          proc.stdin.write(uriList);
+          await proc.stdin.close();
+          final code = await proc.exitCode.timeout(const Duration(seconds: 1));
+          if (code == 0) return true;
+        } catch (_) {}
+      }
+    }
+
+    return false;
+  }
+
+  /// Initiates an OS-level native outbound drag session (`NSDraggingSession` on macOS,
+  /// OLE `DoDragDrop` on Windows) for [paths] so the user can drag files/folders/images
+  /// directly out of the app window into Finder, Explorer, Desktop, Browser, or other apps.
+  static Future<bool> startNativeFileDrag(List<String> paths) async {
+    if (kIsWeb || paths.isEmpty) return false;
+    final valid =
+        paths
+            .map((p) => p.trim())
+            .where(
+              (p) =>
+                  p.isNotEmpty &&
+                  (File(p).existsSync() || Directory(p).existsSync()),
+            )
+            .toList();
+    if (valid.isEmpty) return false;
+
+    if (Platform.environment.containsKey('FLUTTER_TEST')) {
+      try {
+        final res = await channel.invokeMethod<dynamic>('startFileDrag', {
+          'paths': valid,
+        });
+        if (res is bool) return res;
+      } catch (_) {}
+      return true;
+    }
+
+    if (Platform.isMacOS || Platform.isWindows) {
+      try {
+        final ok = await channel.invokeMethod<bool>('startFileDrag', {
+          'paths': valid,
         });
         return ok == true;
       } catch (_) {

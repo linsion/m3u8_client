@@ -46,7 +46,28 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
   String _lastSearchKeyword = '';
   int _lastItemCount = 0;
   int _heroBannerIndex = 0;
-  VodItem? _tvFocusedHeroItem;
+  final ValueNotifier<VodItem?> _tvFocusedHeroNotifier =
+      ValueNotifier<VodItem?>(null);
+  Timer? _tvHeroFocusDebounceTimer;
+
+  void _scheduleTvFocusedHeroUpdate(VodItem item) {
+    if (_tvFocusedHeroNotifier.value?.vodId == item.vodId) return;
+    _tvHeroFocusDebounceTimer?.cancel();
+    // Skip hero stage repaint altogether when user has scrolled far down the poster wall
+    if (_scrollController.hasClients && _scrollController.offset > 280.0) {
+      return;
+    }
+    if (Platform.environment.containsKey('FLUTTER_TEST')) {
+      _tvFocusedHeroNotifier.value = item;
+      return;
+    }
+    _tvHeroFocusDebounceTimer = Timer(const Duration(milliseconds: 70), () {
+      if (!mounted) return;
+      if (_tvFocusedHeroNotifier.value?.vodId != item.vodId) {
+        _tvFocusedHeroNotifier.value = item;
+      }
+    });
+  }
 
   String _viewCacheKey({
     String? sourceId,
@@ -96,6 +117,8 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
 
   @override
   void dispose() {
+    _tvHeroFocusDebounceTimer?.cancel();
+    _tvFocusedHeroNotifier.dispose();
     widget.appState.unregisterTabBackHandler(0, _handleBackPress);
     widget.appState.removeListener(_onAppStateChanged);
     _scrollController.removeListener(_onScroll);
@@ -188,7 +211,8 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
       _categoryFilterQuery = '';
       _selectedCategoryGroupTab = '全部';
       _heroBannerIndex = 0;
-      _tvFocusedHeroItem = null;
+      _tvHeroFocusDebounceTimer?.cancel();
+      _tvFocusedHeroNotifier.value = null;
       _categoryFilterCtrl.clear();
       if (_categoryScrollController.hasClients) {
         _categoryScrollController.jumpTo(0);
@@ -1524,62 +1548,68 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
 
     if (isTv) {
       final isCompactTv = viewportHeight < 580;
-      final heroItem = _tvFocusedHeroItem ?? items.first;
-      final metaTags = <String>[
-        if (state.selectedSource != null) state.selectedSource!.name,
-        if (heroItem.typeName.isNotEmpty) heroItem.typeName,
-        if (heroItem.vodYear.isNotEmpty && heroItem.vodYear != '0')
-          heroItem.vodYear,
-        if (heroItem.vodClass.isNotEmpty &&
-            heroItem.vodClass != heroItem.typeName)
-          heroItem.vodClass,
-      ];
       return SliverToBoxAdapter(
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            isCompactTv ? 16 : 20,
-            isCompactTv ? 8 : 14,
-            isCompactTv ? 16 : 20,
-            4,
-          ),
-          child: Container(
-            height: isCompactTv ? 162 : 214,
-            decoration: BoxDecoration(
-              color: VideoPlatformTheme.bgElevated,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(
-                color: Colors.white.withValues(alpha: 0.08),
-              ),
-              boxShadow: const [
-                BoxShadow(
-                  color: Color(0x55000000),
-                  blurRadius: 18,
-                  offset: Offset(0, 6),
+        child: RepaintBoundary(
+          child: ValueListenableBuilder<VodItem?>(
+            valueListenable: _tvFocusedHeroNotifier,
+            builder: (context, focusedHero, _) {
+              final heroItem = focusedHero ?? items.first;
+              final metaTags = <String>[
+                if (state.selectedSource != null) state.selectedSource!.name,
+                if (heroItem.typeName.isNotEmpty) heroItem.typeName,
+                if (heroItem.vodYear.isNotEmpty && heroItem.vodYear != '0')
+                  heroItem.vodYear,
+                if (heroItem.vodClass.isNotEmpty &&
+                    heroItem.vodClass != heroItem.typeName)
+                  heroItem.vodClass,
+              ];
+              return Padding(
+                padding: EdgeInsets.fromLTRB(
+                  isCompactTv ? 16 : 20,
+                  isCompactTv ? 8 : 14,
+                  isCompactTv ? 16 : 20,
+                  4,
                 ),
-              ],
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                // Right-side cinematic poster backdrop
-                Positioned(
-                  right: 0,
-                  top: 0,
-                  bottom: 0,
-                  width: 460,
-                  child: Opacity(
-                    opacity: 0.55,
-                    child: VodCachedPosterImage(
-                      rawPicUrl: heroItem.vodPic,
-                      api: state.api,
-                      fit: BoxFit.cover,
-                      cacheWidth: 720,
-                      placeholderBuilder: (_) =>
-                          Container(color: VideoPlatformTheme.bgCard),
+                child: Container(
+                  height: isCompactTv ? 162 : 214,
+                  decoration: BoxDecoration(
+                    color: VideoPlatformTheme.bgElevated,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.08),
                     ),
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Color(0x55000000),
+                        blurRadius: 18,
+                        offset: Offset(0, 6),
+                      ),
+                    ],
                   ),
-                ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      // Right-side cinematic poster backdrop (reuses cacheWidth: 360 texture
+                      // already decoded by poster grid cards + preserves previous frame to prevent flash)
+                      Positioned(
+                        right: 0,
+                        top: 0,
+                        bottom: 0,
+                        width: 460,
+                        child: Opacity(
+                          opacity: 0.55,
+                          child: VodCachedPosterImage(
+                            rawPicUrl: heroItem.vodPic,
+                            api: state.api,
+                            fit: BoxFit.cover,
+                            cacheWidth: 360,
+                            keepPreviousImageWhileLoading: true,
+                            placeholderBuilder: (_) =>
+                                Container(color: VideoPlatformTheme.bgCard),
+                          ),
+                        ),
+                      ),
                 // Smooth cinema gradient blending right image into left stage
                 Positioned.fill(
                   child: DecoratedBox(
@@ -1720,11 +1750,8 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                               children: [
                                 TvInkWell(
                                   showFocusOverlay: false,
-                                  autofocus: _tvFocusedHeroItem == null,
+                                  autofocus: focusedHero == null,
                                   borderRadius: BorderRadius.circular(22),
-                                  onFocusChange: (_) {
-                                    if (mounted) setState(() {});
-                                  },
                                   onTap: () => _openVodItem(heroItem),
                                   child: Builder(
                                     builder: (ctx) {
@@ -1791,9 +1818,6 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                                 TvInkWell(
                                   showFocusOverlay: false,
                                   borderRadius: BorderRadius.circular(22),
-                                  onFocusChange: (_) {
-                                    if (mounted) setState(() {});
-                                  },
                                   onTap: () {
                                     SourcePickerDialog.show(
                                       context,
@@ -1886,6 +1910,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                           rawPicUrl: heroItem.vodPic,
                           api: state.api,
                           fit: BoxFit.cover,
+                          keepPreviousImageWhileLoading: true,
                           placeholderBuilder: (_) =>
                               Container(color: VideoPlatformTheme.bgCard),
                         ),
@@ -1895,6 +1920,9 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                 ),
               ],
             ),
+          ),
+        );
+            },
           ),
         ),
       );
@@ -2267,14 +2295,12 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                       ? '看到 ${mins.toString().padLeft(2, "0")}:${secs.toString().padLeft(2, "0")}'
                       : '继续观看';
 
-                  return TvInkWell(
-                    showFocusOverlay: false,
-                    borderRadius: BorderRadius.circular(10),
-                    onFocusChange: (_) {
-                      if (mounted) setState(() {});
-                    },
-                    onTap: () => _openHistoryItem(hist),
-                    child: Builder(
+                  return RepaintBoundary(
+                    child: TvInkWell(
+                      showFocusOverlay: false,
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: () => _openHistoryItem(hist),
+                      child: Builder(
                       builder: (ctx) {
                         final isFocused = Focus.of(ctx).hasPrimaryFocus;
                         if (isFocused) {
@@ -2444,6 +2470,7 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                           ),
                         );
                       },
+                    ),
                     ),
                   );
                 },
@@ -2780,9 +2807,8 @@ class _VodHomeScreenState extends State<VodHomeScreen> {
                             showSourceBadge: state.searchKeyword.isNotEmpty &&
                                 state.aggregatedSearch,
                             onFocused: () {
-                              if (effectiveTvMode &&
-                                  _tvFocusedHeroItem?.vodId != item.vodId) {
-                                setState(() => _tvFocusedHeroItem = item);
+                              if (effectiveTvMode) {
+                                _scheduleTvFocusedHeroUpdate(item);
                               }
                               if (index >= items.length - 8 &&
                                   state.hasMoreVod &&

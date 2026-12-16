@@ -313,7 +313,9 @@ class _Video115AccelerateButtonState extends State<Video115AccelerateButton> {
             }
             return KeyEventResult.ignored;
           },
-          child: Tooltip(
+          child: ExcludeFocus(
+            excluding: true,
+            child: Tooltip(
             message: active
                 ? '当前视频来自 115 网盘 (MP4 直连)'
                 : (running
@@ -389,6 +391,7 @@ class _Video115AccelerateButtonState extends State<Video115AccelerateButton> {
                 ),
               ),
             ),
+          ),
           ),
         );
       },

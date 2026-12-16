@@ -249,6 +249,16 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor>
   FocusOnKeyEventCallback? _previousEditableOnKeyEvent;
   late final FocusOnKeyEventCallback _editableLeafKeyHook =
       _handleEditableLeafKeyEvent;
+  TraversalDirection? _lastTvTraversalDirection;
+  int _lastTvTraversalAtMs = 0;
+
+  TraversalDirection? _activeRecentTvTraversalDirection() {
+    final dir = _lastTvTraversalDirection;
+    if (dir == null) return null;
+    final ageMs = DateTime.now().millisecondsSinceEpoch - _lastTvTraversalAtMs;
+    if (ageMs < 0 || ageMs > 450) return null;
+    return dir;
+  }
 
   @override
   void initState() {
@@ -386,11 +396,13 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor>
 
       // Ensure focused widget is scrolled into view on TV in BOTH directions (Up/Left & Down/Right)
       if (ctx != null && ctx.mounted) {
-        _ensureFocusedWidgetVisible(ctx);
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || !ctx.mounted) return;
-          _ensureFocusedWidgetVisible(ctx);
-        });
+        final settledImmediately = _ensureFocusedWidgetVisible(ctx);
+        if (!settledImmediately) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || !ctx.mounted) return;
+            _ensureFocusedWidgetVisible(ctx);
+          });
+        }
         WidgetsBinding.instance.ensureVisualUpdate();
       }
     } else {
@@ -408,22 +420,30 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor>
   }
 
   /// Ensures [ctx] is scrolled into view across all ancestor vertical and horizontal
-  /// [ScrollableState] viewports, supporting BOTH backward (Up/Left) and forward (Down/Right) movement.
-  void _ensureFocusedWidgetVisible(BuildContext ctx) {
+  /// [ScrollableState] viewports, supporting BOTH backward (Up/Left) and forward (Down/Right)
+  /// movement while guaranteeing zero cross-axis jump or frame-to-frame ping-pong oscillation.
+  bool _ensureFocusedWidgetVisible(BuildContext ctx) {
     try {
       final renderObj = ctx.findRenderObject();
       if (renderObj is! RenderBox || !renderObj.hasSize || !renderObj.attached) {
-        return;
+        return false;
       }
       final screenSize = MediaQuery.maybeSizeOf(ctx);
       if (screenSize != null &&
           renderObj.size.height >= screenSize.height * 0.65 &&
           renderObj.size.width >= screenSize.width * 0.65) {
-        return;
+        return true;
       }
 
       final itemTopLeft = renderObj.localToGlobal(Offset.zero);
       final itemRect = itemTopLeft & renderObj.size;
+      final recentDir = _activeRecentTvTraversalDirection();
+      final recentAxis = recentDir == null
+          ? null
+          : ((recentDir == TraversalDirection.left ||
+                  recentDir == TraversalDirection.right)
+              ? Axis.horizontal
+              : Axis.vertical);
       bool handledAnyScrollable = false;
 
       ctx.visitAncestorElements((ancestor) {
@@ -440,54 +460,130 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor>
             final axis = axisDirectionToAxis(scrollable.axisDirection);
 
             if (axis == Axis.vertical &&
-                renderObj.size.height < vpRect.height * 0.85) {
+                renderObj.size.height < vpRect.height * 0.92) {
               handledAnyScrollable = true;
-              final peekMargin = math.min(
-                math.max(58.0, renderObj.size.height * 1.15),
-                vpRect.height * 0.28,
-              );
               final pos = scrollable.position;
-              if (itemRect.top < vpRect.top + peekMargin &&
+
+              // 1. Cross-axis freeze: when navigating Left/Right within a row of posters/cards
+              //    that is already visible (or >=65% visible) on screen, NEVER shift vertical scroll!
+              if (recentAxis == Axis.horizontal) {
+                final visibleTop = math.max(itemRect.top, vpRect.top);
+                final visibleBottom = math.min(itemRect.bottom, vpRect.bottom);
+                final visibleHeight = math.max(0.0, visibleBottom - visibleTop);
+                final alreadyVisible =
+                    (itemRect.top >= vpRect.top - 8.0 &&
+                        itemRect.bottom <= vpRect.bottom + 8.0) ||
+                    visibleHeight >=
+                        math.min(itemRect.height * 0.65, vpRect.height * 0.50);
+                if (alreadyVisible) {
+                  return true;
+                }
+              }
+
+              // 2. Non-overlapping margin: guarantee topLimit and bottomLimit always leave
+              //    room for the item + AnimatedScale expansion, preventing 2-frame ping-pong!
+              final expandedAllowance = itemRect.height * 1.08 + 20.0;
+              final maxSafeMargin = math.max(
+                0.0,
+                (vpRect.height - expandedAllowance) * 0.5,
+              );
+              final isCompactRow = itemRect.height <= 96.0;
+              final desiredMargin = recentAxis == Axis.horizontal
+                  ? 8.0
+                  : (isCompactRow
+                      ? math.min(
+                          math.max(58.0, itemRect.height * 1.15),
+                          vpRect.height * 0.28,
+                        )
+                      : math.min(22.0, vpRect.height * 0.05));
+              final peekMargin = math.min(desiredMargin, maxSafeMargin);
+
+              final allowScrollUp = recentDir != TraversalDirection.down;
+              final allowScrollDown = recentDir != TraversalDirection.up;
+
+              if (allowScrollUp &&
+                  itemRect.top < vpRect.top + peekMargin &&
                   pos.pixels > pos.minScrollExtent) {
                 final delta = (vpRect.top + peekMargin) - itemRect.top;
                 final target = (pos.pixels - delta).clamp(
                   pos.minScrollExtent,
                   pos.maxScrollExtent,
                 );
-                pos.jumpTo(target);
-              } else if (itemRect.bottom > vpRect.bottom - peekMargin &&
+                if ((target - pos.pixels).abs() > 0.5) {
+                  pos.jumpTo(target);
+                }
+              } else if (allowScrollDown &&
+                  itemRect.bottom > vpRect.bottom - peekMargin &&
                   pos.pixels < pos.maxScrollExtent) {
                 final delta = itemRect.bottom - (vpRect.bottom - peekMargin);
                 final target = (pos.pixels + delta).clamp(
                   pos.minScrollExtent,
                   pos.maxScrollExtent,
                 );
-                pos.jumpTo(target);
+                if ((target - pos.pixels).abs() > 0.5) {
+                  pos.jumpTo(target);
+                }
               }
             } else if (axis == Axis.horizontal &&
-                renderObj.size.width < vpRect.width * 0.85) {
+                renderObj.size.width < vpRect.width * 0.92) {
               handledAnyScrollable = true;
-              final peekMargin = math.min(
-                math.max(64.0, renderObj.size.width * 0.9),
-                vpRect.width * 0.25,
-              );
               final pos = scrollable.position;
-              if (itemRect.left < vpRect.left + peekMargin &&
+
+              if (recentAxis == Axis.vertical) {
+                final visibleLeft = math.max(itemRect.left, vpRect.left);
+                final visibleRight = math.min(itemRect.right, vpRect.right);
+                final visibleWidth = math.max(0.0, visibleRight - visibleLeft);
+                final alreadyVisible =
+                    (itemRect.left >= vpRect.left - 8.0 &&
+                        itemRect.right <= vpRect.right + 8.0) ||
+                    visibleWidth >=
+                        math.min(itemRect.width * 0.65, vpRect.width * 0.50);
+                if (alreadyVisible) {
+                  return true;
+                }
+              }
+
+              final expandedAllowance = itemRect.width * 1.08 + 20.0;
+              final maxSafeMargin = math.max(
+                0.0,
+                (vpRect.width - expandedAllowance) * 0.5,
+              );
+              final isCompactChip = itemRect.width <= 180.0;
+              final desiredMargin = recentAxis == Axis.vertical
+                  ? 8.0
+                  : (isCompactChip
+                      ? math.min(
+                          math.max(64.0, itemRect.width * 0.9),
+                          vpRect.width * 0.25,
+                        )
+                      : math.min(28.0, vpRect.width * 0.06));
+              final peekMargin = math.min(desiredMargin, maxSafeMargin);
+
+              final allowScrollLeft = recentDir != TraversalDirection.right;
+              final allowScrollRight = recentDir != TraversalDirection.left;
+
+              if (allowScrollLeft &&
+                  itemRect.left < vpRect.left + peekMargin &&
                   pos.pixels > pos.minScrollExtent) {
                 final delta = (vpRect.left + peekMargin) - itemRect.left;
                 final target = (pos.pixels - delta).clamp(
                   pos.minScrollExtent,
                   pos.maxScrollExtent,
                 );
-                pos.jumpTo(target);
-              } else if (itemRect.right > vpRect.right - peekMargin &&
+                if ((target - pos.pixels).abs() > 0.5) {
+                  pos.jumpTo(target);
+                }
+              } else if (allowScrollRight &&
+                  itemRect.right > vpRect.right - peekMargin &&
                   pos.pixels < pos.maxScrollExtent) {
                 final delta = itemRect.right - (vpRect.right - peekMargin);
                 final target = (pos.pixels + delta).clamp(
                   pos.minScrollExtent,
                   pos.maxScrollExtent,
                 );
-                pos.jumpTo(target);
+                if ((target - pos.pixels).abs() > 0.5) {
+                  pos.jumpTo(target);
+                }
               }
             }
           }
@@ -503,7 +599,10 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor>
           alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
         );
       }
-    } catch (_) {}
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   Rect? _globalRectForFocusNode(FocusNode node) {
@@ -687,6 +786,8 @@ class _TvRemoteKeyInterceptorState extends State<_TvRemoteKeyInterceptor>
   /// Spatial 2D D-Pad focus mover for TV mode that eliminates cross-FocusTraversalGroup
   /// corner jumps, stale column history jumps, and clipped horizontal ScrollView focus leaks.
   bool _moveTvFocusSpatially(FocusNode primary, TraversalDirection dir) {
+    _lastTvTraversalDirection = dir;
+    _lastTvTraversalAtMs = DateTime.now().millisecondsSinceEpoch;
     final originRect = _globalRectForFocusNode(primary);
     final scope = primary.enclosingScope ?? FocusManager.instance.rootScope;
     if (originRect == null) {

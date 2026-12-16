@@ -42,6 +42,14 @@ class AppUpdateDialog extends StatelessWidget {
     return '${(bytesPerSec / 1024).toStringAsFixed(0)} KB/s';
   }
 
+  static String _formatEta(int? seconds) {
+    if (seconds == null || seconds <= 0) return '';
+    if (seconds < 60) return '剩余 ${seconds}s';
+    final mins = seconds ~/ 60;
+    final secs = seconds % 60;
+    return '剩余 ${mins}m ${secs.toString().padLeft(2, '0')}s';
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -85,6 +93,7 @@ class AppUpdateDialog extends StatelessWidget {
             ? release.releaseNotes
             : '包含性能优化、多平台兼容性增强与问题修复。';
         final speedStr = _formatSpeed(service.downloadSpeedBytesPerSec);
+        final etaStr = _formatEta(service.estimatedRemainingSeconds);
 
         return Dialog(
           backgroundColor: VideoPlatformTheme.bgCard,
@@ -297,11 +306,16 @@ class AppUpdateDialog extends StatelessWidget {
                               ),
                               if (isDownloading && speedStr.isNotEmpty)
                                 Text(
-                                  speedStr,
+                                  etaStr.isNotEmpty
+                                      ? '$speedStr · $etaStr'
+                                      : speedStr,
                                   style: TextStyle(
                                     fontSize: 11.5,
                                     fontWeight: FontWeight.w700,
                                     color: VideoPlatformTheme.accent,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
                                   ),
                                 ),
                               if (isReady && service.sha256Verified)
@@ -343,14 +357,32 @@ class AppUpdateDialog extends StatelessWidget {
                               ),
                             ),
                             const SizedBox(height: 4),
-                            Text(
-                              service.totalBytes > 0
-                                  ? '${_formatBytes(service.downloadedBytes)} / ${_formatBytes(service.totalBytes)} (${(service.downloadProgress * 100).toStringAsFixed(0)}%)'
-                                  : '已下载 ${_formatBytes(service.downloadedBytes)}',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: VideoPlatformTheme.textMuted,
-                              ),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    service.totalBytes > 0
+                                        ? '${_formatBytes(service.downloadedBytes)} / ${_formatBytes(service.totalBytes)} (${(service.downloadProgress * 100).toStringAsFixed(0)}%)'
+                                        : '已下载 ${_formatBytes(service.downloadedBytes)}',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: VideoPlatformTheme.textMuted,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                if (service.activeDownloadThreads > 1)
+                                  Text(
+                                    '${service.activeDownloadThreads} 线程并发加速',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: VideoPlatformTheme.textSecondary,
+                                    ),
+                                  ),
+                              ],
                             ),
                           ],
                         ],

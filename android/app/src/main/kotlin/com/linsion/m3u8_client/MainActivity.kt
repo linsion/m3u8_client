@@ -25,6 +25,7 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.Camera
+import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -99,7 +100,10 @@ import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.RenderMode
+import io.flutter.embedding.android.TransparencyMode
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.renderer.FlutterRenderer
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
@@ -134,6 +138,32 @@ class MainActivity : FlutterActivity() {
     private var musicWakeLock: PowerManager.WakeLock? = null
     private var cachedAlbumArtBitmap: Bitmap? = null
     private var cachedTrackTitle: String = ""
+    private var isActivityStarted: Boolean = false
+    private var internalChildActivityLaunchedAtMs: Long = 0L
+
+    private fun markLaunchingInternalChildActivity() {
+        internalChildActivityLaunchedAtMs = SystemClock.elapsedRealtime()
+    }
+
+    private fun stopAllPlaybackOnExitOrTvBackground(command: String) {
+        dismissNativeExoPlayerDialog()
+        clearLockScreenMediaSession()
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            @Suppress("DEPRECATION")
+            am?.abandonAudioFocus(null)
+        } catch (_: Exception) {}
+        try {
+            val payload = mapOf("action" to command)
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                mediaSessionChannel?.invokeMethod("onMediaCommand", payload)
+            } else {
+                runOnUiThread {
+                    mediaSessionChannel?.invokeMethod("onMediaCommand", payload)
+                }
+            }
+        } catch (_: Exception) {}
+    }
 
     companion object {
         private const val ACTION_MEDIA_PREV = "com.linsion.m3u8_client.MEDIA_PREV"
@@ -142,7 +172,24 @@ class MainActivity : FlutterActivity() {
         private const val ACTION_MEDIA_STOP = "com.linsion.m3u8_client.MEDIA_STOP"
     }
 
+    override fun getRenderMode(): RenderMode = RenderMode.surface
+
+    override fun getTransparencyMode(): TransparencyMode = TransparencyMode.opaque
+
+    override fun getFlutterEngineFlags(): MutableList<String> {
+        val flags = ArrayList(super.getFlutterEngineFlags())
+        flags.removeAll {
+            it.startsWith("--enable-impeller") || it.startsWith("--impeller-backend")
+        }
+        flags.add("--enable-impeller=false")
+        return flags
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Force OpenGL ES SurfaceTexture (`GL_TEXTURE_EXTERNAL_OES`) for TextureRegistry.createSurfaceProducer()
+        // instead of ImageReaderSurfaceProducer (`AHardwareBuffer`), fixing 100% black video playback
+        // on NVIDIA SHIELD TV (Tegra X1 / Gralloc 2) and Android TV hardware decoders.
+        FlutterRenderer.debugForceSurfaceProducerGlTextures = true
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         ensureTelegramNotificationChannel()
@@ -151,16 +198,50 @@ class MainActivity : FlutterActivity() {
         extractNotificationTapIntent(intent)
     }
 
-    override fun onDestroy() {
-        dismissNativeExoPlayerDialog()
-        clearLockScreenMediaSession()
-        unregisterMediaControlReceiver()
-        super.onDestroy()
+    override fun onStart() {
+        super.onStart()
+        isActivityStarted = true
     }
 
     override fun onResume() {
         super.onResume()
+        isActivityStarted = true
+        internalChildActivityLaunchedAtMs = 0L
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    override fun onPause() {
+        if (isFinishing) {
+            stopAllPlaybackOnExitOrTvBackground("appExit")
+        }
+        super.onPause()
+    }
+
+    override fun onStop() {
+        isActivityStarted = false
+        if (isFinishing) {
+            stopAllPlaybackOnExitOrTvBackground("appExit")
+        } else if (isAndroidTvDevice() && !isChangingConfigurations) {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val isScreenOff = pm?.isInteractive == false
+            val hasPendingInternalChild =
+                pendingPickFilesResult != null ||
+                    pendingQrScanResult != null ||
+                    pendingPermissionResult != null ||
+                    (internalChildActivityLaunchedAtMs > 0L &&
+                        SystemClock.elapsedRealtime() - internalChildActivityLaunchedAtMs < 4500L)
+            if (isScreenOff || !hasPendingInternalChild) {
+                stopAllPlaybackOnExitOrTvBackground("tvBackgroundStop")
+            }
+        }
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        isActivityStarted = false
+        stopAllPlaybackOnExitOrTvBackground("appExit")
+        unregisterMediaControlReceiver()
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -199,6 +280,21 @@ class MainActivity : FlutterActivity() {
                             }
                         }
                         showNativeExoPlayerDialog(url, fallbackUrl, title, headers, startPosMs, result)
+                    }
+                    "exitApp" -> {
+                        stopAllPlaybackOnExitOrTvBackground("appExit")
+                        result.success(true)
+                        window.decorView.post {
+                            try {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                                    finishAndRemoveTask()
+                                } else {
+                                    finish()
+                                }
+                            } catch (_: Exception) {
+                                finish()
+                            }
+                        }
                     }
                     else -> result.notImplemented()
                 }
@@ -365,6 +461,7 @@ class MainActivity : FlutterActivity() {
                             )
                         }
                     }
+                    markLaunchingInternalChildActivity()
                     startActivity(installIntent)
                     result.success(mapOf("ok" to true))
                 } catch (e: Exception) {
@@ -910,9 +1007,11 @@ class MainActivity : FlutterActivity() {
                     if (showChooser) {
                         val chooser = Intent.createChooser(viewIntent, "选择关联软件打开")
                         chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        markLaunchingInternalChildActivity()
                         startActivity(chooser)
                     } else {
                         try {
+                            markLaunchingInternalChildActivity()
                             startActivity(viewIntent)
                         } catch (_: Exception) {
                             val fallbackIntent = Intent(Intent.ACTION_VIEW).apply {
@@ -920,6 +1019,7 @@ class MainActivity : FlutterActivity() {
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
+                            markLaunchingInternalChildActivity()
                             startActivity(Intent.createChooser(fallbackIntent, "选择关联软件打开"))
                         }
                     }
@@ -1229,6 +1329,11 @@ class MainActivity : FlutterActivity() {
     private fun handleMediaSessionMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "updateMediaSession" -> {
+                if (isFinishing || isDestroyed || (isAndroidTvDevice() && !isActivityStarted)) {
+                    clearLockScreenMediaSession()
+                    result.success(false)
+                    return
+                }
                 val title = call.argument<String>("title") ?: "流光云端音乐"
                 val artist = call.argument<String>("artist") ?: "流光播放器"
                 val album = call.argument<String>("album") ?: ""

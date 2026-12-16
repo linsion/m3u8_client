@@ -44,6 +44,7 @@ constexpr UINT kWmPickFilesDone = WM_APP + 0x43;
 constexpr UINT kWmLocalPtyOutput = WM_APP + 0x44;
 constexpr UINT kWmLocalPtyExit = WM_APP + 0x45;
 constexpr UINT kWmDesktopCaptureDone = WM_APP + 0x46;
+constexpr UINT kWmStartOutboundFileDrag = WM_APP + 0x47;
 
 struct DesktopCaptureResultPayload {
   std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result;
@@ -142,19 +143,71 @@ void CloseAllWinLocalPtySessions() {
 WNDPROC g_prev_child_wndproc = nullptr;
 HWND g_hooked_child_hwnd = nullptr;
 FlutterWindow* g_active_flutter_window = nullptr;
+std::atomic<bool> g_internal_outbound_drag_active{false};
 
 struct PickFilesResultPayload {
   std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result;
   flutter::EncodableList items;
 };
 
-void CollectPayloadFromPath(const std::wstring& raw_path,
-                            flutter::EncodableList* out_items,
-                            size_t max_items,
-                            int depth = 0) {
-  if (!out_items || out_items->size() >= max_items || raw_path.empty() ||
-      depth > 3) {
+void ComputeWinDirectoryStats(const std::wstring& dir_path,
+                              int64_t* out_total_bytes,
+                              int* out_file_count,
+                              int max_files = 5000,
+                              int depth = 0) {
+  if (!out_total_bytes || !out_file_count || dir_path.empty() || depth > 14 ||
+      *out_file_count >= max_files) {
     return;
+  }
+  std::wstring pattern = dir_path;
+  while (pattern.size() > 3 &&
+         (pattern.back() == L'\\' || pattern.back() == L'/')) {
+    pattern.pop_back();
+  }
+  if (pattern.back() != L'\\' && pattern.back() != L'/') {
+    pattern.push_back(L'\\');
+  }
+  std::wstring dir_prefix = pattern;
+  pattern.push_back(L'*');
+
+  WIN32_FIND_DATAW find_data = {};
+  HANDLE find_handle = ::FindFirstFileW(pattern.c_str(), &find_data);
+  if (find_handle == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  do {
+    if (wcscmp(find_data.cFileName, L".") == 0 ||
+        wcscmp(find_data.cFileName, L"..") == 0) {
+      continue;
+    }
+    if ((find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      continue;
+    }
+    std::wstring child_path = dir_prefix + find_data.cFileName;
+    if ((find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+      ComputeWinDirectoryStats(child_path, out_total_bytes, out_file_count,
+                               max_files, depth + 1);
+    } else {
+      uint64_t high = static_cast<uint64_t>(find_data.nFileSizeHigh);
+      uint64_t low = static_cast<uint64_t>(find_data.nFileSizeLow);
+      *out_total_bytes += static_cast<int64_t>((high << 32) | low);
+      *out_file_count += 1;
+    }
+  } while (*out_file_count < max_files &&
+           ::FindNextFileW(find_handle, &find_data));
+  ::FindClose(find_handle);
+}
+
+void CollectPayloadFromPath(const std::wstring& raw_input_path,
+                            flutter::EncodableList* out_items,
+                            size_t max_items) {
+  if (!out_items || out_items->size() >= max_items || raw_input_path.empty()) {
+    return;
+  }
+  std::wstring raw_path = raw_input_path;
+  while (raw_path.size() > 3 &&
+         (raw_path.back() == L'\\' || raw_path.back() == L'/')) {
+    raw_path.pop_back();
   }
 
   WIN32_FILE_ATTRIBUTE_DATA attr = {};
@@ -162,55 +215,47 @@ void CollectPayloadFromPath(const std::wstring& raw_path,
     return;
   }
 
-  if ((attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-    std::wstring pattern = raw_path;
-    if (pattern.back() != L'\\' && pattern.back() != L'/') {
-      pattern.push_back(L'\\');
-    }
-    std::wstring dir_prefix = pattern;
-    pattern.push_back(L'*');
+  size_t sep = raw_path.find_last_of(L"\\/");
+  std::wstring base_name =
+      (sep == std::wstring::npos) ? raw_path : raw_path.substr(sep + 1);
+  if (base_name.empty()) {
+    base_name = raw_path;
+  }
+  std::string name_utf8 = Utf8FromUtf16(base_name.c_str());
+  std::string path_utf8 = Utf8FromUtf16(raw_path.c_str());
+  if (path_utf8.empty()) {
+    return;
+  }
 
-    WIN32_FIND_DATAW find_data = {};
-    HANDLE find_handle = ::FindFirstFileW(pattern.c_str(), &find_data);
-    if (find_handle == INVALID_HANDLE_VALUE) {
-      return;
-    }
-    do {
-      if (wcscmp(find_data.cFileName, L".") == 0 ||
-          wcscmp(find_data.cFileName, L"..") == 0) {
-        continue;
-      }
-      if ((find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        std::wstring child_path = dir_prefix + find_data.cFileName;
-        CollectPayloadFromPath(child_path, out_items, max_items, depth + 1);
-      }
-    } while (out_items->size() < max_items &&
-             ::FindNextFileW(find_handle, &find_data));
-    ::FindClose(find_handle);
+  if ((attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    int64_t dir_bytes = 0;
+    int dir_files = 0;
+    ComputeWinDirectoryStats(raw_path, &dir_bytes, &dir_files);
+    flutter::EncodableMap item;
+    item[flutter::EncodableValue("name")] = flutter::EncodableValue(name_utf8);
+    item[flutter::EncodableValue("path")] = flutter::EncodableValue(path_utf8);
+    item[flutter::EncodableValue("isDirectory")] =
+        flutter::EncodableValue(true);
+    item[flutter::EncodableValue("size")] = flutter::EncodableValue(dir_bytes);
+    item[flutter::EncodableValue("fileCount")] =
+        flutter::EncodableValue(dir_files);
+    out_items->push_back(flutter::EncodableValue(item));
     return;
   }
 
   uint64_t high = static_cast<uint64_t>(attr.nFileSizeHigh);
   uint64_t low = static_cast<uint64_t>(attr.nFileSizeLow);
   int64_t file_size = static_cast<int64_t>((high << 32) | low);
-  if (file_size <= 0) {
-    return;
-  }
-
-  size_t sep = raw_path.find_last_of(L"\\/");
-  std::wstring file_name =
-      (sep == std::wstring::npos) ? raw_path : raw_path.substr(sep + 1);
-
-  std::string name_utf8 = Utf8FromUtf16(file_name.c_str());
-  std::string path_utf8 = Utf8FromUtf16(raw_path.c_str());
-  if (path_utf8.empty()) {
+  if (file_size < 0) {
     return;
   }
 
   flutter::EncodableMap item;
   item[flutter::EncodableValue("name")] = flutter::EncodableValue(name_utf8);
   item[flutter::EncodableValue("path")] = flutter::EncodableValue(path_utf8);
+  item[flutter::EncodableValue("isDirectory")] = flutter::EncodableValue(false);
   item[flutter::EncodableValue("size")] = flutter::EncodableValue(file_size);
+  item[flutter::EncodableValue("fileCount")] = flutter::EncodableValue(1);
   out_items->push_back(flutter::EncodableValue(item));
 }
 
@@ -220,7 +265,7 @@ std::vector<std::wstring> ExtractPathsFromHdrop(HDROP hdrop) {
     return paths;
   }
   UINT count = ::DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
-  for (UINT i = 0; i < count && paths.size() < 10; ++i) {
+  for (UINT i = 0; i < count && paths.size() < 50; ++i) {
     UINT len = ::DragQueryFileW(hdrop, i, nullptr, 0);
     if (len > 0) {
       std::wstring path(static_cast<size_t>(len) + 1, L'\0');
@@ -291,6 +336,11 @@ class WinFileDropTarget final : public IDropTarget {
                          DWORD /*key_state*/,
                          POINTL /*pt*/,
                          DWORD* effect) override {
+    if (g_internal_outbound_drag_active.load()) {
+      has_files_ = false;
+      if (effect) *effect = DROPEFFECT_NONE;
+      return S_OK;
+    }
     has_files_ = HasSupportedFileData(data_object);
     if (effect) {
       *effect = ChooseDropEffect(has_files_, *effect);
@@ -307,6 +357,10 @@ class WinFileDropTarget final : public IDropTarget {
   STDMETHODIMP DragOver(DWORD /*key_state*/,
                         POINTL /*pt*/,
                         DWORD* effect) override {
+    if (g_internal_outbound_drag_active.load()) {
+      if (effect) *effect = DROPEFFECT_NONE;
+      return S_OK;
+    }
     if (effect) {
       *effect = ChooseDropEffect(has_files_, *effect);
     }
@@ -328,6 +382,11 @@ class WinFileDropTarget final : public IDropTarget {
                     DWORD /*key_state*/,
                     POINTL /*pt*/,
                     DWORD* effect) override {
+    if (g_internal_outbound_drag_active.load()) {
+      has_files_ = false;
+      if (effect) *effect = DROPEFFECT_NONE;
+      return S_OK;
+    }
     if (is_entered_) {
       is_entered_ = false;
       if (owner_) {
@@ -509,6 +568,7 @@ std::vector<std::wstring> ShowWinGetOpenFileNameFallback(bool media_only,
 }
 
 std::vector<std::wstring> ShowWinFileOpenDialog(bool media_only,
+                                                bool pick_directories,
                                                 HWND reference_hwnd) {
   HWND owner_hwnd = CreateTopmostDialogOwnerWindow(reference_hwnd);
   std::vector<std::wstring> selected_paths;
@@ -516,7 +576,9 @@ std::vector<std::wstring> ShowWinFileOpenDialog(bool media_only,
   HRESULT hr = ::CoCreateInstance(CLSID_FileOpenDialog, nullptr,
                                   CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
   if (FAILED(hr) || !dialog) {
-    selected_paths = ShowWinGetOpenFileNameFallback(media_only, owner_hwnd);
+    if (!pick_directories) {
+      selected_paths = ShowWinGetOpenFileNameFallback(media_only, owner_hwnd);
+    }
     if (owner_hwnd) {
       ::DestroyWindow(owner_hwnd);
     }
@@ -525,23 +587,30 @@ std::vector<std::wstring> ShowWinFileOpenDialog(bool media_only,
 
   DWORD options = 0;
   if (SUCCEEDED(dialog->GetOptions(&options))) {
-    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT |
-                       FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST |
-                       FOS_NOCHANGEDIR | FOS_DONTADDTORECENT);
+    DWORD flags = options | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT |
+                  FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT;
+    if (pick_directories) {
+      flags |= FOS_PICKFOLDERS;
+    } else {
+      flags |= FOS_FILEMUSTEXIST;
+    }
+    dialog->SetOptions(flags);
   }
 
-  if (media_only) {
-    const COMDLG_FILTERSPEC filters[] = {
-        {L"Images & Videos",
-         L"*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.mp4;*.mov;*.mkv;*.webm;*.avi;*.m4v"},
-        {L"All Files", L"*.*"},
-    };
-    dialog->SetFileTypes(2, filters);
-  } else {
-    const COMDLG_FILTERSPEC filters[] = {
-        {L"All Files", L"*.*"},
-    };
-    dialog->SetFileTypes(1, filters);
+  if (!pick_directories) {
+    if (media_only) {
+      const COMDLG_FILTERSPEC filters[] = {
+          {L"Images & Videos",
+           L"*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.mp4;*.mov;*.mkv;*.webm;*.avi;*.m4v"},
+          {L"All Files", L"*.*"},
+      };
+      dialog->SetFileTypes(2, filters);
+    } else {
+      const COMDLG_FILTERSPEC filters[] = {
+          {L"All Files", L"*.*"},
+      };
+      dialog->SetFileTypes(1, filters);
+    }
   }
 
   HRESULT show_hr = dialog->Show(owner_hwnd);
@@ -550,7 +619,7 @@ std::vector<std::wstring> ShowWinFileOpenDialog(bool media_only,
     if (SUCCEEDED(dialog->GetResults(&items)) && items) {
       DWORD count = 0;
       items->GetCount(&count);
-      for (DWORD i = 0; i < count && selected_paths.size() < 10; ++i) {
+      for (DWORD i = 0; i < count && selected_paths.size() < 30; ++i) {
         IShellItem* item = nullptr;
         if (SUCCEEDED(items->GetItemAt(i, &item)) && item) {
           PWSTR psz_path = nullptr;
@@ -564,7 +633,7 @@ std::vector<std::wstring> ShowWinFileOpenDialog(bool media_only,
       }
       items->Release();
     }
-  } else if (show_hr != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+  } else if (!pick_directories && show_hr != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
     dialog->Release();
     selected_paths = ShowWinGetOpenFileNameFallback(media_only, owner_hwnd);
     if (owner_hwnd) {
@@ -764,6 +833,202 @@ bool WriteWinClipboardImageBytes(HWND owner_hwnd,
   }
   ::CloseClipboard();
   return ok;
+}
+
+void ReadWinClipboardFiles(HWND owner_hwnd, flutter::EncodableList* out_items) {
+  if (!out_items) return;
+  out_items->clear();
+  if (!::IsClipboardFormatAvailable(CF_HDROP)) {
+    return;
+  }
+  if (!::OpenClipboard(owner_hwnd)) {
+    return;
+  }
+  std::vector<std::wstring> paths;
+  HANDLE hdata = ::GetClipboardData(CF_HDROP);
+  if (hdata) {
+    HDROP hdrop = static_cast<HDROP>(::GlobalLock(hdata));
+    if (hdrop) {
+      paths = ExtractPathsFromHdrop(hdrop);
+      ::GlobalUnlock(hdata);
+    }
+  }
+  ::CloseClipboard();
+  for (const auto& p : paths) {
+    if (out_items->size() >= 50) break;
+    CollectPayloadFromPath(p, out_items, 50);
+  }
+}
+
+bool WriteWinClipboardFiles(HWND owner_hwnd,
+                            const std::vector<std::wstring>& raw_paths) {
+  std::vector<std::wstring> valid_paths;
+  for (auto p : raw_paths) {
+    for (auto& ch : p) {
+      if (ch == L'/') ch = L'\\';
+    }
+    while (p.size() > 3 && p.back() == L'\\') {
+      p.pop_back();
+    }
+    if (!p.empty() && ::GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      valid_paths.push_back(std::move(p));
+    }
+  }
+  if (valid_paths.empty()) {
+    return false;
+  }
+
+  size_t total_wchars = 1;  // Final trailing null for double-null termination
+  for (const auto& p : valid_paths) {
+    total_wchars += p.size() + 1;
+  }
+  const SIZE_T total_bytes =
+      sizeof(DROPFILES) + total_wchars * sizeof(wchar_t);
+  HGLOBAL hdrop_mem =
+      ::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes);
+  if (!hdrop_mem) {
+    return false;
+  }
+  uint8_t* base_ptr = static_cast<uint8_t*>(::GlobalLock(hdrop_mem));
+  if (!base_ptr) {
+    ::GlobalFree(hdrop_mem);
+    return false;
+  }
+  auto* df = reinterpret_cast<DROPFILES*>(base_ptr);
+  df->pFiles = sizeof(DROPFILES);
+  df->fWide = TRUE;
+  wchar_t* dst = reinterpret_cast<wchar_t*>(base_ptr + sizeof(DROPFILES));
+  for (const auto& p : valid_paths) {
+    std::memcpy(dst, p.c_str(), (p.size() + 1) * sizeof(wchar_t));
+    dst += p.size() + 1;
+  }
+  *dst = L'\0';
+  ::GlobalUnlock(hdrop_mem);
+
+  if (!::OpenClipboard(owner_hwnd)) {
+    ::GlobalFree(hdrop_mem);
+    return false;
+  }
+  ::EmptyClipboard();
+  bool ok = (::SetClipboardData(CF_HDROP, hdrop_mem) != nullptr);
+  if (!ok) {
+    ::GlobalFree(hdrop_mem);
+  } else {
+    static UINT drop_effect_fmt =
+        ::RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+    if (drop_effect_fmt != 0) {
+      HGLOBAL heffect = ::GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+      if (heffect) {
+        DWORD* peff = static_cast<DWORD*>(::GlobalLock(heffect));
+        if (peff) {
+          *peff = DROPEFFECT_COPY;
+          ::GlobalUnlock(heffect);
+          if (!::SetClipboardData(drop_effect_fmt, heffect)) {
+            ::GlobalFree(heffect);
+          }
+        } else {
+          ::GlobalFree(heffect);
+        }
+      }
+    }
+  }
+  ::CloseClipboard();
+  return ok;
+}
+
+class WinSimpleDropSource final : public IDropSource {
+ public:
+  WinSimpleDropSource() : ref_count_(1) {}
+  virtual ~WinSimpleDropSource() = default;
+
+  STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IDropSource)) {
+      *ppv = static_cast<IDropSource*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  STDMETHODIMP_(ULONG) AddRef() override {
+    return static_cast<ULONG>(::InterlockedIncrement(&ref_count_));
+  }
+
+  STDMETHODIMP_(ULONG) Release() override {
+    LONG c = ::InterlockedDecrement(&ref_count_);
+    if (c == 0) {
+      delete this;
+      return 0;
+    }
+    return static_cast<ULONG>(c);
+  }
+
+  STDMETHODIMP QueryContinueDrag(BOOL escape_pressed,
+                                 DWORD key_state) override {
+    if (escape_pressed) {
+      return DRAGDROP_S_CANCEL;
+    }
+    if ((key_state & (MK_LBUTTON | MK_RBUTTON)) == 0) {
+      return DRAGDROP_S_DROP;
+    }
+    return S_OK;
+  }
+
+  STDMETHODIMP GiveFeedback(DWORD /*effect*/) override {
+    return DRAGDROP_S_USEDEFAULTCURSORS;
+  }
+
+ private:
+  LONG ref_count_;
+};
+
+void ExecuteWinNativeOutboundFileDrag(const std::vector<std::wstring>& paths) {
+  std::vector<PCIDLIST_ABSOLUTE> raw_pidls;
+  std::vector<PIDLIST_ABSOLUTE> owned_pidls;
+  for (auto p : paths) {
+    for (auto& ch : p) {
+      if (ch == L'/') ch = L'\\';
+    }
+    while (p.size() > 3 && p.back() == L'\\') {
+      p.pop_back();
+    }
+    if (p.empty() || ::GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) {
+      continue;
+    }
+    PIDLIST_ABSOLUTE pidl = ::ILCreateFromPathW(p.c_str());
+    if (pidl) {
+      owned_pidls.push_back(pidl);
+      raw_pidls.push_back(pidl);
+    }
+  }
+  if (raw_pidls.empty()) {
+    return;
+  }
+
+  IShellItemArray* item_array = nullptr;
+  HRESULT hr = ::SHCreateShellItemArrayFromIDLists(
+      static_cast<UINT>(raw_pidls.size()), raw_pidls.data(), &item_array);
+  if (SUCCEEDED(hr) && item_array) {
+    IDataObject* data_obj = nullptr;
+    if (SUCCEEDED(item_array->BindToHandler(nullptr, BHID_DataObject,
+                                            IID_PPV_ARGS(&data_obj))) &&
+        data_obj) {
+      auto* drop_src = new WinSimpleDropSource();
+      DWORD effect = DROPEFFECT_NONE;
+      g_internal_outbound_drag_active.store(true);
+      ::DoDragDrop(data_obj, drop_src, DROPEFFECT_COPY, &effect);
+      g_internal_outbound_drag_active.store(false);
+      drop_src->Release();
+      data_obj->Release();
+    }
+    item_array->Release();
+  }
+
+  for (auto pidl : owned_pidls) {
+    ::ILFree(pidl);
+  }
 }
 
 bool GetJpegEncoderClsid(CLSID* out_clsid) {
@@ -1663,10 +1928,10 @@ void FlutterWindow::NotifyFilesDropped(
   }
   flutter::EncodableList items;
   for (const auto& path : paths) {
-    if (items.size() >= 10) {
+    if (items.size() >= 50) {
       break;
     }
-    CollectPayloadFromPath(path, &items, 10);
+    CollectPayloadFromPath(path, &items, 50);
   }
   if (!items.empty()) {
     utils_channel_->InvokeMethod(
@@ -1704,14 +1969,22 @@ bool FlutterWindow::OnCreate() {
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
                  result) {
-        if (call.method_name() == "pickFiles") {
+        if (call.method_name() == "pickFiles" ||
+            call.method_name() == "pickDirectories") {
           bool media_only = false;
+          bool pick_directories = (call.method_name() == "pickDirectories");
           if (const auto* map =
                   std::get_if<flutter::EncodableMap>(call.arguments())) {
             auto it = map->find(flutter::EncodableValue("mediaOnly"));
             if (it != map->end()) {
               if (const auto* b = std::get_if<bool>(&it->second)) {
                 media_only = *b;
+              }
+            }
+            auto it_dir = map->find(flutter::EncodableValue("pickDirectories"));
+            if (it_dir != map->end()) {
+              if (const auto* b = std::get_if<bool>(&it_dir->second)) {
+                if (*b) pick_directories = true;
               }
             }
           }
@@ -1728,16 +2001,17 @@ bool FlutterWindow::OnCreate() {
           auto* payload = new PickFilesResultPayload();
           payload->result = std::move(result);
 
-          std::thread([this, target_hwnd, media_only, alive_flag, payload]() {
+          std::thread([this, target_hwnd, media_only, pick_directories,
+                       alive_flag, payload]() {
             HRESULT hr_com =
                 ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             std::vector<std::wstring> paths =
-                ShowWinFileOpenDialog(media_only, target_hwnd);
+                ShowWinFileOpenDialog(media_only, pick_directories, target_hwnd);
             for (const auto& p : paths) {
-              if (payload->items.size() >= 10) {
+              if (payload->items.size() >= 30) {
                 break;
               }
-              CollectPayloadFromPath(p, &payload->items, 10);
+              CollectPayloadFromPath(p, &payload->items, 30);
             }
             if (SUCCEEDED(hr_com)) {
               ::CoUninitialize();
@@ -2457,6 +2731,64 @@ bool FlutterWindow::OnCreate() {
               static_cast<int64_t>(::GetClipboardSequenceNumber())));
           return;
         }
+        if (call.method_name() == "readClipboardFiles") {
+          flutter::EncodableList items;
+          ReadWinClipboardFiles(GetHandle(), &items);
+          result->Success(flutter::EncodableValue(std::move(items)));
+          return;
+        }
+        if (call.method_name() == "writeClipboardFiles") {
+          std::vector<std::wstring> wpaths;
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it_p = map->find(flutter::EncodableValue("paths"));
+            if (it_p != map->end()) {
+              if (const auto* list =
+                      std::get_if<flutter::EncodableList>(&it_p->second)) {
+                for (const auto& elem : *list) {
+                  if (const auto* s = std::get_if<std::string>(&elem)) {
+                    std::wstring wp = WideFromUtf8String(*s);
+                    if (!wp.empty()) wpaths.push_back(std::move(wp));
+                  }
+                }
+              }
+            }
+          }
+          bool ok = WriteWinClipboardFiles(GetHandle(), wpaths);
+          result->Success(flutter::EncodableValue(ok));
+          return;
+        }
+        if (call.method_name() == "startFileDrag") {
+          std::vector<std::wstring> wpaths;
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it_p = map->find(flutter::EncodableValue("paths"));
+            if (it_p != map->end()) {
+              if (const auto* list =
+                      std::get_if<flutter::EncodableList>(&it_p->second)) {
+                for (const auto& elem : *list) {
+                  if (const auto* s = std::get_if<std::string>(&elem)) {
+                    std::wstring wp = WideFromUtf8String(*s);
+                    if (!wp.empty()) wpaths.push_back(std::move(wp));
+                  }
+                }
+              }
+            }
+          }
+          HWND hwnd = GetHandle();
+          bool posted = false;
+          if (!wpaths.empty() && hwnd && ::IsWindow(hwnd)) {
+            auto* heap_paths = new std::vector<std::wstring>(std::move(wpaths));
+            if (::PostMessageW(hwnd, kWmStartOutboundFileDrag, 0,
+                               reinterpret_cast<LPARAM>(heap_paths))) {
+              posted = true;
+            } else {
+              delete heap_paths;
+            }
+          }
+          result->Success(flutter::EncodableValue(posted));
+          return;
+        }
         if (call.method_name() == "readClipboardImage") {
           std::vector<uint8_t> png_bytes;
           int w = 0;
@@ -2637,6 +2969,17 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     if (heap_paths) {
       if (!heap_paths->empty()) {
         NotifyFilesDropped(*heap_paths);
+      }
+      delete heap_paths;
+    }
+    return 0;
+  }
+
+  if (message == kWmStartOutboundFileDrag) {
+    auto* heap_paths = reinterpret_cast<std::vector<std::wstring>*>(lparam);
+    if (heap_paths) {
+      if (!heap_paths->empty()) {
+        ExecuteWinNativeOutboundFileDrag(*heap_paths);
       }
       delete heap_paths;
     }

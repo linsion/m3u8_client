@@ -234,12 +234,13 @@ final class MacScreenCaptureKitManager {
   }
 }
 
-class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUserNotificationCenterDelegate {
+class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, NSDraggingSource, UNUserNotificationCenterDelegate {
   private let channelName = "com.linsion.m3u8_client/tv_platform"
   private var notificationsChannel: FlutterMethodChannel?
   private var utilsChannel: FlutterMethodChannel?
   private var mediaSessionChannel: FlutterMethodChannel?
   private var dropOverlayView: MacFileDropOverlayView?
+  private var isInternalOutboundDragActive = false
   private var remoteCommandsConfigured = false
   private var cachedNowPlayingArtwork: MPMediaItemArtwork?
   private var cachedNowPlayingTrackTitle: String = ""
@@ -316,7 +317,29 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
       case "pickFiles":
         let args = call.arguments as? [String: Any]
         let mediaOnly = (args?["mediaOnly"] as? Bool) ?? false
-        self?.presentMacFilePicker(mediaOnly: mediaOnly, result: result)
+        let pickDirectoriesOnly = (args?["pickDirectories"] as? Bool) ?? false
+        let allowDirectories = (args?["allowDirectories"] as? Bool) ?? pickDirectoriesOnly
+        self?.presentMacFilePicker(
+          mediaOnly: mediaOnly,
+          pickDirectoriesOnly: pickDirectoriesOnly,
+          allowDirectories: allowDirectories,
+          result: result
+        )
+      case "pickDirectories":
+        self?.presentMacFilePicker(
+          mediaOnly: false,
+          pickDirectoriesOnly: true,
+          allowDirectories: true,
+          result: result
+        )
+      case "readClipboardFiles":
+        self?.readMacClipboardFiles(result: result)
+      case "writeClipboardFiles":
+        let args = call.arguments as? [String: Any]
+        self?.writeMacClipboardFiles(args: args, result: result)
+      case "startFileDrag":
+        let args = call.arguments as? [String: Any]
+        self?.startMacNativeFileDrag(args: args, result: result)
       case "readClipboardImage":
         let args = call.arguments as? [String: Any]
         let imageOnly = (args?["imageOnly"] as? Bool) ?? false
@@ -609,7 +632,48 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
     }
   }
 
-  private static func buildFilePayloadItem(for url: URL) -> [String: Any]? {
+  private static func computeMacDirectoryStats(url: URL, maxEntries: Int = 5000) -> (totalBytes: Int64, fileCount: Int) {
+    var totalBytes: Int64 = 0
+    var count: Int = 0
+    let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
+    if let enumerator = FileManager.default.enumerator(
+      at: url,
+      includingPropertiesForKeys: keys,
+      options: [.skipsPackageDescendants],
+      errorHandler: { _, _ in true }
+    ) {
+      for case let fileURL as URL in enumerator {
+        if fileURL.lastPathComponent == ".DS_Store" { continue }
+        if let vals = try? fileURL.resourceValues(forKeys: Set(keys)),
+           vals.isRegularFile == true {
+          count += 1
+          totalBytes += Int64(vals.fileSize ?? 0)
+          if count >= maxEntries { break }
+        }
+      }
+    }
+    return (totalBytes, count)
+  }
+
+  private static func buildDirectoryPayloadItem(for url: URL) -> [String: Any]? {
+    let resolved = (url as NSURL).filePathURL ?? url
+    guard resolved.isFileURL else { return nil }
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir), isDir.boolValue else {
+      return nil
+    }
+    let stats = computeMacDirectoryStats(url: resolved)
+    return [
+      "name": resolved.lastPathComponent,
+      "path": resolved.path,
+      "isDirectory": true,
+      "size": stats.totalBytes,
+      "fileCount": stats.fileCount,
+      "bytes": FlutterStandardTypedData(bytes: Data())
+    ]
+  }
+
+  private static func buildFilePayloadItem(for url: URL, includeInlineBytes: Bool = true) -> [String: Any]? {
     let resolved = (url as NSURL).filePathURL ?? url
     guard resolved.isFileURL else { return nil }
     var isDir: ObjCBool = false
@@ -617,12 +681,18 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
       return nil
     }
     let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path)
-    let fileSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+    let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
     guard fileSize >= 0 else { return nil }
-    if fileSize > 0, fileSize <= 8 * 1024 * 1024, let data = try? Data(contentsOf: resolved), !data.isEmpty {
+    if includeInlineBytes,
+       fileSize > 0,
+       fileSize <= 8 * 1024 * 1024,
+       let data = try? Data(contentsOf: resolved),
+       !data.isEmpty {
       return [
         "name": resolved.lastPathComponent,
         "path": resolved.path,
+        "isDirectory": false,
+        "fileCount": 1,
         "size": fileSize,
         "bytes": FlutterStandardTypedData(bytes: data)
       ]
@@ -630,12 +700,14 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
     return [
       "name": resolved.lastPathComponent,
       "path": resolved.path,
+      "isDirectory": false,
+      "fileCount": 1,
       "size": fileSize,
       "bytes": FlutterStandardTypedData(bytes: Data())
     ]
   }
 
-  private static func buildFilePayloadItems(for url: URL, limit: Int = 10) -> [[String: Any]] {
+  private static func buildFilePayloadItems(for url: URL, limit: Int = 50) -> [[String: Any]] {
     let resolved = (url as NSURL).filePathURL ?? url
     guard resolved.isFileURL else { return [] }
     var isDir: ObjCBool = false
@@ -648,20 +720,10 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
       }
       return []
     }
-    var results: [[String: Any]] = []
-    if let children = try? FileManager.default.contentsOfDirectory(
-      at: resolved,
-      includingPropertiesForKeys: [.isRegularFileKey],
-      options: [.skipsHiddenFiles]
-    ) {
-      for child in children {
-        if results.count >= limit { break }
-        if let item = buildFilePayloadItem(for: child) {
-          results.append(item)
-        }
-      }
+    if let dirItem = buildDirectoryPayloadItem(for: resolved) {
+      return [dirItem]
     }
-    return results
+    return []
   }
 
   private static func extractFileURLs(from pb: NSPasteboard) -> [URL] {
@@ -720,6 +782,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
   }
 
   private func hasValidDragContent(_ sender: NSDraggingInfo) -> Bool {
+    if isInternalOutboundDragActive { return false }
     let pb = sender.draggingPasteboard
     if !Self.extractFileURLs(from: pb).isEmpty {
       return true
@@ -744,6 +807,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
   }
 
   @objc func draggingExited(_ sender: NSDraggingInfo?) {
+    if isInternalOutboundDragActive { return }
     DispatchQueue.main.async { [weak self] in
       self?.utilsChannel?.invokeMethod("onFileDragUpdated", arguments: ["active": false])
     }
@@ -760,6 +824,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
   }
 
   @objc func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    if isInternalOutboundDragActive { return false }
     let pb = sender.draggingPasteboard
     var items: [[String: Any]] = []
     let urls = Self.extractFileURLs(from: pb)
@@ -789,14 +854,99 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
     return !items.isEmpty
   }
 
-  private func presentMacFilePicker(mediaOnly: Bool, result: @escaping FlutterResult) {
+  func draggingSession(
+    _ session: NSDraggingSession,
+    sourceOperationMaskFor context: NSDraggingContext
+  ) -> NSDragOperation {
+    return .copy
+  }
+
+  func draggingSession(
+    _ session: NSDraggingSession,
+    endedAt screenPoint: NSPoint,
+    operation: NSDragOperation
+  ) {
+    isInternalOutboundDragActive = false
+  }
+
+  private func startMacNativeFileDrag(args: [String: Any]?, result: @escaping FlutterResult) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self,
+            let hostView = self.contentViewController?.view,
+            let rawPaths = args?["paths"] as? [String],
+            !rawPaths.isEmpty else {
+        result(false)
+        return
+      }
+      var dragItems: [NSDraggingItem] = []
+      let mouseScreen = NSEvent.mouseLocation
+      let mouseWindow = self.convertPoint(fromScreen: mouseScreen)
+      let localPt = hostView.convert(mouseWindow, from: nil)
+
+      for (idx, raw) in rawPaths.prefix(30).enumerated() {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, FileManager.default.fileExists(atPath: trimmed) else {
+          continue
+        }
+        let fileURL = URL(fileURLWithPath: trimmed)
+        let item = NSDraggingItem(pasteboardWriter: fileURL as NSURL)
+        let icon = NSWorkspace.shared.icon(forFile: trimmed)
+        icon.size = NSSize(width: 44, height: 44)
+        let offset = CGFloat(idx * 4)
+        let frame = NSRect(x: localPt.x - 22 + offset, y: localPt.y - 22 - offset, width: 44, height: 44)
+        item.setDraggingFrame(frame, contents: icon)
+        dragItems.append(item)
+      }
+
+      guard !dragItems.isEmpty else {
+        result(false)
+        return
+      }
+
+      let baseEvent: NSEvent
+      if let cur = NSApp.currentEvent,
+         cur.type == .leftMouseDragged || cur.type == .leftMouseDown {
+        baseEvent = cur
+      } else if let synth = NSEvent.mouseEvent(
+        with: .leftMouseDown,
+        location: mouseWindow,
+        modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: self.windowNumber,
+        context: nil,
+        eventNumber: 0,
+        clickCount: 1,
+        pressure: 1.0
+      ) {
+        baseEvent = synth
+      } else {
+        result(false)
+        return
+      }
+
+      self.isInternalOutboundDragActive = true
+      hostView.beginDraggingSession(with: dragItems, event: baseEvent, source: self)
+      result(true)
+    }
+  }
+
+  private func presentMacFilePicker(
+    mediaOnly: Bool,
+    pickDirectoriesOnly: Bool = false,
+    allowDirectories: Bool = false,
+    result: @escaping FlutterResult
+  ) {
     DispatchQueue.main.async {
       let panel = NSOpenPanel()
-      panel.canChooseFiles = true
-      panel.canChooseDirectories = false
+      panel.canChooseFiles = !pickDirectoriesOnly
+      panel.canChooseDirectories = pickDirectoriesOnly || allowDirectories
       panel.allowsMultipleSelection = true
-      panel.title = mediaOnly ? "选择图片或视频发送" : "选择要发送的文件"
-      if mediaOnly {
+      if pickDirectoriesOnly {
+        panel.title = "选择要传输或加入剪贴板的文件夹"
+      } else {
+        panel.title = mediaOnly ? "选择图片或视频发送" : "选择要发送的文件"
+      }
+      if mediaOnly && !pickDirectoriesOnly {
         panel.allowedFileTypes = [
           "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic",
           "mp4", "mov", "mkv", "webm", "avi", "m4v"
@@ -807,14 +957,92 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
           result([])
           return
         }
-        var items: [[String: Any]] = []
-        for url in panel.urls.prefix(10) {
-          if let item = Self.buildFilePayloadItem(for: url) {
-            items.append(item)
+        let selectedURLs = Array(panel.urls.prefix(30))
+        DispatchQueue.global(qos: .userInitiated).async {
+          var items: [[String: Any]] = []
+          for url in selectedURLs {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+              if let dirItem = Self.buildDirectoryPayloadItem(for: url) {
+                items.append(dirItem)
+              }
+            } else if let fileItem = Self.buildFilePayloadItem(for: url) {
+              items.append(fileItem)
+            }
+          }
+          DispatchQueue.main.async {
+            result(items)
           }
         }
-        result(items)
       }
+    }
+  }
+
+  private func readMacClipboardFiles(result: @escaping FlutterResult) {
+    DispatchQueue.main.async {
+      let pb = NSPasteboard.general
+      let urls = Self.extractFileURLs(from: pb)
+      guard !urls.isEmpty else {
+        result([])
+        return
+      }
+      let capped = Array(urls.prefix(50))
+      DispatchQueue.global(qos: .userInitiated).async {
+        var items: [[String: Any]] = []
+        for url in capped {
+          var isDir: ObjCBool = false
+          guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+            continue
+          }
+          if isDir.boolValue {
+            let stats = Self.computeMacDirectoryStats(url: url)
+            items.append([
+              "name": url.lastPathComponent,
+              "path": url.path,
+              "isDirectory": true,
+              "size": stats.totalBytes,
+              "fileCount": stats.fileCount
+            ])
+          } else {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let sz = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            items.append([
+              "name": url.lastPathComponent,
+              "path": url.path,
+              "isDirectory": false,
+              "size": sz,
+              "fileCount": 1
+            ])
+          }
+        }
+        DispatchQueue.main.async {
+          result(items)
+        }
+      }
+    }
+  }
+
+  private func writeMacClipboardFiles(args: [String: Any]?, result: @escaping FlutterResult) {
+    DispatchQueue.main.async {
+      guard let rawPaths = args?["paths"] as? [String], !rawPaths.isEmpty else {
+        result(false)
+        return
+      }
+      var nsUrls: [NSURL] = []
+      for raw in rawPaths {
+        let p = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !p.isEmpty && FileManager.default.fileExists(atPath: p) {
+          nsUrls.append(URL(fileURLWithPath: p) as NSURL)
+        }
+      }
+      guard !nsUrls.isEmpty else {
+        result(false)
+        return
+      }
+      let pb = NSPasteboard.general
+      pb.clearContents()
+      let ok = pb.writeObjects(nsUrls)
+      result(ok)
     }
   }
 

@@ -726,6 +726,13 @@ void main() {
         await tester.pumpWidget(
           MaterialApp(
             theme: VideoPlatformTheme.buildTheme('ocean_dark', true),
+            builder: (ctx, child) {
+              final mq = MediaQuery.of(ctx);
+              return MediaQuery(
+                data: mq.copyWith(navigationMode: NavigationMode.directional),
+                child: child ?? const SizedBox.shrink(),
+              );
+            },
             home: VodDetailPlayerScreen(
               appState: appState,
               source: src,
@@ -810,10 +817,27 @@ void main() {
           reason: '"全屏观看" must clear gold focus highlight after focus moves right',
         );
 
-        // Step right across: 字幕 -> 下一集 -> 同片换源 -> 跳广告+30s -> 片头/去广告 -> 收藏 -> 115加速播放 -> 代理 -> 代理监控
-        for (var step = 0; step < 6; step++) {
+        // Step right across EVERY button and assert #FFE066 gold focus highlight on each one under NavigationMode.directional!
+        for (final expectedLabel in <String>[
+          '字幕',
+          '下一集',
+          '同片换源',
+          '跳广告+30s',
+          '片头/去广告',
+          '收藏',
+        ]) {
           await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
           await tester.pump(const Duration(milliseconds: 60));
+          final btnFinder = find.ancestor(
+            of: find.textContaining(expectedLabel),
+            matching: find.byType(Tooltip),
+          );
+          expect(
+            _subtreeHasTvGoldFocusBorder(tester, btnFinder),
+            isTrue,
+            reason:
+                '"$expectedLabel" button must display #FFE066 gold focus highlight under NavigationMode.directional',
+          );
         }
         // Now on `收藏`!
         expect(_subtreeHasTvGoldFocusBorder(tester, favBtn), isTrue);

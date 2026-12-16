@@ -10179,7 +10179,7 @@ final class TvAppState: ObservableObject {
         platform: (map["platform"] as? String) ?? "Unknown",
         host: host,
         port: port,
-        version: (map["version"] as? String) ?? "1.5.4",
+        version: (map["version"] as? String) ?? "1.5.5",
         activeRoute: (map["activeRoute"] as? String) ?? (map["activeTabName"] as? String) ?? "",
         nowPlaying: (map["nowPlaying"] as? String) ?? (map["nowPlayingTitle"] as? String) ?? "",
         isManual: existing?.isManual ?? false,
@@ -10293,7 +10293,7 @@ final class TvAppState: ObservableObject {
           platform: nodeMap["platform"] as? String ?? "Unknown",
           host: host,
           port: (nodeMap["port"] as? NSNumber)?.intValue ?? 18190,
-          version: nodeMap["version"] as? String ?? "1.5.4",
+          version: nodeMap["version"] as? String ?? "1.5.5",
           activeRoute: (nodeMap["activeRoute"] as? String) ?? (nodeMap["activeTabName"] as? String) ?? "",
           nowPlaying: (nodeMap["nowPlaying"] as? String) ?? (nodeMap["nowPlayingTitle"] as? String) ?? "",
           isManual: false,
@@ -10391,7 +10391,7 @@ final class TvAppState: ObservableObject {
         platform: nodeMap["platform"] as? String ?? "Unknown",
         host: host,
         port: port,
-        version: nodeMap["version"] as? String ?? "1.5.4",
+        version: nodeMap["version"] as? String ?? "1.5.5",
         activeRoute: (nodeMap["activeRoute"] as? String) ?? (nodeMap["activeTabName"] as? String) ?? "",
         nowPlaying: (nodeMap["nowPlaying"] as? String) ?? (nodeMap["nowPlayingTitle"] as? String) ?? "",
         isManual: isManual,
@@ -11058,7 +11058,7 @@ final class TvAppState: ObservableObject {
       let clean = Self.normalizeSemanticVersion(raw)
       if !clean.isEmpty { return clean }
     }
-    return "1.5.4"
+    return "1.5.5"
   }
 
   static func normalizeSemanticVersion(_ raw: String) -> String {

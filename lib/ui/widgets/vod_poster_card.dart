@@ -259,6 +259,7 @@ class VodCachedPosterImage extends StatefulWidget {
   final ApiClient api;
   final BoxFit fit;
   final int cacheWidth;
+  final bool keepPreviousImageWhileLoading;
   final Widget Function(BuildContext context) placeholderBuilder;
 
   const VodCachedPosterImage({
@@ -267,6 +268,7 @@ class VodCachedPosterImage extends StatefulWidget {
     required this.api,
     this.fit = BoxFit.cover,
     this.cacheWidth = 360,
+    this.keepPreviousImageWhileLoading = false,
     required this.placeholderBuilder,
   });
 
@@ -283,18 +285,18 @@ class _VodCachedPosterImageState extends State<VodCachedPosterImage> {
   void initState() {
     super.initState();
     VodPosterImageCache.ensureFlutterImageCacheConfigured();
-    _resolvePoster();
+    _resolvePoster(isUpdate: false);
   }
 
   @override
   void didUpdateWidget(covariant VodCachedPosterImage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.rawPicUrl.trim() != widget.rawPicUrl.trim()) {
-      _resolvePoster();
+      _resolvePoster(isUpdate: true);
     }
   }
 
-  void _resolvePoster() {
+  void _resolvePoster({required bool isUpdate}) {
     final key = widget.rawPicUrl.trim();
     if (key.isEmpty) {
       _bytes = null;
@@ -312,15 +314,24 @@ class _VodCachedPosterImageState extends State<VodCachedPosterImage> {
       return;
     }
 
-    _bytes = null;
+    final preservePrevious =
+        isUpdate && widget.keepPreviousImageWhileLoading && _bytes != null;
+    if (!preservePrevious) {
+      _bytes = null;
+    }
     _loading = true;
     _failed = false;
     VodPosterImageCache.loadPosterBytes(key, api: widget.api).then((loaded) {
       if (!mounted || widget.rawPicUrl.trim() != key) return;
       setState(() {
-        _bytes = loaded;
+        if (loaded != null && loaded.isNotEmpty) {
+          _bytes = loaded;
+          _failed = false;
+        } else if (!preservePrevious) {
+          _bytes = null;
+          _failed = true;
+        }
         _loading = false;
-        _failed = loaded == null || loaded.isEmpty;
       });
     });
   }
@@ -429,18 +440,53 @@ class _VodPosterCardState extends State<VodPosterCard> {
     _prewarmTimer = Timer(const Duration(milliseconds: 180), _triggerPrewarmNow);
   }
 
+  void _ensureVisibleOnlyWhenClipped() {
+    if (!mounted) return;
+    final scrollable = Scrollable.maybeOf(context);
+    if (scrollable == null) return;
+    final cardObj = context.findRenderObject();
+    final scrollObj = scrollable.context.findRenderObject();
+    if (cardObj is RenderBox &&
+        scrollObj is RenderBox &&
+        cardObj.hasSize &&
+        scrollObj.hasSize) {
+      final topLeft = cardObj.localToGlobal(Offset.zero, ancestor: scrollObj);
+      final bottomRight = cardObj.localToGlobal(
+        Offset(cardObj.size.width, cardObj.size.height),
+        ancestor: scrollObj,
+      );
+      final visibleTop = topLeft.dy < 0.0 ? 0.0 : topLeft.dy;
+      final visibleBottom = bottomRight.dy > scrollObj.size.height
+          ? scrollObj.size.height
+          : bottomRight.dy;
+      final visibleHeight =
+          (visibleBottom - visibleTop).clamp(0.0, cardObj.size.height);
+      final substantiallyVisibleVertically =
+          (topLeft.dy >= -8.0 &&
+              bottomRight.dy <= (scrollObj.size.height + 8.0)) ||
+          visibleHeight >= cardObj.size.height * 0.72;
+      if (substantiallyVisibleVertically) {
+        // Already visible inside the scroll viewport (e.g. Left/Right D-Pad
+        // navigation within the same poster row) — skip unnecessary scroll animations
+        // that would fight _TvRemoteKeyInterceptor or force full-viewport repaints on 4K TV displays.
+        return;
+      }
+    }
+    Scrollable.ensureVisible(
+      context,
+      alignment: 0.35,
+      duration: const Duration(milliseconds: 160),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
   void _handleFocusChanged(bool focused) {
     if (_focused == focused) return;
     setState(() => _focused = focused);
     _scheduleSettledPrewarm(focused || _hovered);
     if (focused && mounted) {
       widget.onFocused?.call();
-      Scrollable.ensureVisible(
-        context,
-        alignment: 0.35,
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOutCubic,
-      );
+      _ensureVisibleOnlyWhenClipped();
     }
   }
 
@@ -456,234 +502,237 @@ class _VodPosterCardState extends State<VodPosterCard> {
     ];
     final subtitle = subtitleParts.join(' · ');
 
-    return FocusableActionDetector(
-      autofocus: widget.autofocus,
-      mouseCursor: SystemMouseCursors.click,
-      onShowHoverHighlight: (v) {
-        setState(() => _hovered = v);
-        _scheduleSettledPrewarm(v || _focused);
-      },
-      onShowFocusHighlight: _handleFocusChanged,
-      onFocusChange: _handleFocusChanged,
-      actions: <Type, Action<Intent>>{
-        ActivateIntent: CallbackAction<ActivateIntent>(
-          onInvoke: (_) {
-            _triggerPrewarmNow();
-            widget.onTap();
-            return null;
-          },
-        ),
-        ButtonActivateIntent: CallbackAction<ButtonActivateIntent>(
-          onInvoke: (_) {
-            _triggerPrewarmNow();
-            widget.onTap();
-            return null;
-          },
-        ),
-      },
-      child: GestureDetector(
-        onTapDown: (_) => _triggerPrewarmNow(),
-        onTap: widget.onTap,
-        child: AnimatedScale(
-          scale: _focused ? 1.06 : (_hovered ? 1.02 : 1.0),
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 160),
-                  decoration: BoxDecoration(
-                    color: VideoPlatformTheme.bgCard,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                      color: _focused
-                          ? VideoPlatformTheme.tvFocusBorderColor
-                          : (activeHighlight
-                              ? VideoPlatformTheme.accent
-                              : Colors.white.withValues(alpha: 0.07)),
-                      width: 1.0,
-                    ),
-                    boxShadow: _focused
-                        ? [
-                            BoxShadow(
-                              color: VideoPlatformTheme.tvFocusBorderColor
-                                  .withValues(alpha: 0.50),
-                              blurRadius: 16,
-                              spreadRadius: 1.5,
-                            ),
-                            const BoxShadow(
-                              color: Color(0x66000000),
-                              blurRadius: 10,
-                              offset: Offset(0, 4),
-                            ),
-                          ]
-                        : const [
-                            BoxShadow(
-                              color: Color(0x33000000),
-                              blurRadius: 6,
-                              offset: Offset(0, 2),
-                            ),
-                          ],
-                  ),
-                  foregroundDecoration: _focused
-                      ? BoxDecoration(
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(
-                            color: VideoPlatformTheme.tvFocusBorderColor,
-                            width: 2.4,
-                          ),
-                        )
-                      : null,
-                  clipBehavior: Clip.antiAlias,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      _buildPosterImage(item),
-                      // Top-right Theme-Colored Remarks / Quality Badge ("更新至xxx集")
-                      if (item.vodRemarks.isNotEmpty)
-                        Positioned(
-                          top: 6,
-                          right: 6,
-                          child: Container(
-                            constraints: const BoxConstraints(maxWidth: 96),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2.5,
-                            ),
-                            decoration: BoxDecoration(
-                              color: const Color(0xD9101218),
-                              borderRadius: BorderRadius.circular(5),
-                              border: Border.all(
-                                color: VideoPlatformTheme.accent
-                                    .withValues(alpha: 0.45),
-                                width: 0.7,
-                              ),
-                            ),
-                            child: Text(
-                              item.vodRemarks,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: VideoPlatformTheme.accent,
-                                fontSize: 10,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: 0.1,
-                              ),
-                            ),
-                          ),
-                        ),
-                      // Bottom subtle cinema gradient for depth & year/type pill on focus
-                      Positioned(
-                        left: 0,
-                        right: 0,
-                        bottom: 0,
-                        child: IgnorePointer(
-                          child: Container(
-                            height: 40,
-                            decoration: const BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.bottomCenter,
-                                end: Alignment.topCenter,
-                                colors: [
-                                  Color(0xCC08090C),
-                                  Color(0x0008090C),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
+    return RepaintBoundary(
+      child: FocusableActionDetector(
+        autofocus: widget.autofocus,
+        mouseCursor: SystemMouseCursors.click,
+        onShowHoverHighlight: (v) {
+          if (_hovered == v) return;
+          setState(() => _hovered = v);
+          _scheduleSettledPrewarm(v || _focused);
+        },
+        onFocusChange: _handleFocusChanged,
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              _triggerPrewarmNow();
+              widget.onTap();
+              return null;
+            },
+          ),
+          ButtonActivateIntent: CallbackAction<ButtonActivateIntent>(
+            onInvoke: (_) {
+              _triggerPrewarmNow();
+              widget.onTap();
+              return null;
+            },
+          ),
+        },
+        child: GestureDetector(
+          onTapDown: (_) => _triggerPrewarmNow(),
+          onTap: widget.onTap,
+          child: AnimatedScale(
+            scale: _focused ? 1.06 : (_hovered ? 1.02 : 1.0),
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: VideoPlatformTheme.bgCard,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: _focused
+                            ? VideoPlatformTheme.tvFocusBorderColor
+                            : (activeHighlight
+                                ? VideoPlatformTheme.accent
+                                : Colors.white.withValues(alpha: 0.07)),
+                        width: 1.0,
                       ),
-                      // Top-left source badge when displaying aggregated search results
-                      if (widget.showSourceBadge && item.source != null)
-                        Positioned(
-                          top: 6,
-                          left: 6,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2.5,
-                            ),
-                            decoration: BoxDecoration(
-                              color: const Color(0xD914161E),
-                              borderRadius: BorderRadius.circular(5),
-                              border: Border.all(
-                                color: VideoPlatformTheme.borderStrong,
-                                width: 0.6,
+                      boxShadow: _focused
+                          ? [
+                              BoxShadow(
+                                color: VideoPlatformTheme.tvFocusBorderColor
+                                    .withValues(alpha: 0.50),
+                                blurRadius: 14,
+                                spreadRadius: 1.2,
                               ),
-                            ),
-                            child: Text(
-                              item.source!.name,
-                              style: TextStyle(
-                                color: VideoPlatformTheme.textPrimary,
-                                fontSize: 10,
-                                fontWeight: FontWeight.w600,
+                              const BoxShadow(
+                                color: Color(0x66000000),
+                                blurRadius: 10,
+                                offset: Offset(0, 4),
                               ),
+                            ]
+                          : const [
+                              BoxShadow(
+                                color: Color(0x33000000),
+                                blurRadius: 6,
+                                offset: Offset(0, 2),
+                              ),
+                            ],
+                    ),
+                    foregroundDecoration: _focused
+                        ? BoxDecoration(
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: VideoPlatformTheme.tvFocusBorderColor,
+                              width: 2.4,
                             ),
-                          ),
-                        ),
-                      // Hover / TV Remote Focus play overlay
-                      if (activeHighlight)
-                        Container(
-                          color: const Color(0x2E000000),
-                          alignment: Alignment.center,
-                          child: Container(
-                            width: 42,
-                            height: 42,
-                            decoration: BoxDecoration(
-                              color: VideoPlatformTheme.accent
-                                  .withValues(alpha: 0.92),
-                              shape: BoxShape.circle,
-                              boxShadow: const [
-                                BoxShadow(
-                                  color: Color(0x55000000),
-                                  blurRadius: 8,
+                          )
+                        : null,
+                    clipBehavior: Clip.antiAlias,
+                    child: RepaintBoundary(
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          _buildPosterImage(item),
+                          // Top-right Theme-Colored Remarks / Quality Badge ("更新至xxx集")
+                          if (item.vodRemarks.isNotEmpty)
+                            Positioned(
+                              top: 6,
+                              right: 6,
+                              child: Container(
+                                constraints: const BoxConstraints(maxWidth: 96),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2.5,
                                 ),
-                              ],
+                                decoration: BoxDecoration(
+                                  color: const Color(0xD9101218),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color: VideoPlatformTheme.accent
+                                        .withValues(alpha: 0.45),
+                                    width: 0.7,
+                                  ),
+                                ),
+                                child: Text(
+                                  item.vodRemarks,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: VideoPlatformTheme.accent,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 0.1,
+                                  ),
+                                ),
+                              ),
                             ),
-                            child: Icon(
-                              item.isAlistDirectory
-                                  ? Icons.folder_open_rounded
-                                  : Icons.play_arrow_rounded,
-                              color: Colors.white,
-                              size: 26,
+                          // Bottom subtle cinema gradient for depth & year/type pill on focus
+                          Positioned(
+                            left: 0,
+                            right: 0,
+                            bottom: 0,
+                            child: IgnorePointer(
+                              child: Container(
+                                height: 40,
+                                decoration: const BoxDecoration(
+                                  gradient: LinearGradient(
+                                    begin: Alignment.bottomCenter,
+                                    end: Alignment.topCenter,
+                                    colors: [
+                                      Color(0xCC08090C),
+                                      Color(0x0008090C),
+                                    ],
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
-                        ),
-                    ],
+                          // Top-left source badge when displaying aggregated search results
+                          if (widget.showSourceBadge && item.source != null)
+                            Positioned(
+                              top: 6,
+                              left: 6,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xD914161E),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color: VideoPlatformTheme.borderStrong,
+                                    width: 0.6,
+                                  ),
+                                ),
+                                child: Text(
+                                  item.source!.name,
+                                  style: TextStyle(
+                                    color: VideoPlatformTheme.textPrimary,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          // Hover / TV Remote Focus play overlay
+                          if (activeHighlight)
+                            Container(
+                              color: const Color(0x2E000000),
+                              alignment: Alignment.center,
+                              child: Container(
+                                width: 42,
+                                height: 42,
+                                decoration: BoxDecoration(
+                                  color: VideoPlatformTheme.accent
+                                      .withValues(alpha: 0.92),
+                                  shape: BoxShape.circle,
+                                  boxShadow: const [
+                                    BoxShadow(
+                                      color: Color(0x55000000),
+                                      blurRadius: 8,
+                                    ),
+                                  ],
+                                ),
+                                child: Icon(
+                                  item.isAlistDirectory
+                                      ? Icons.folder_open_rounded
+                                      : Icons.play_arrow_rounded,
+                                  color: Colors.white,
+                                  size: 26,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 7),
-              Text(
-                item.vodName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: activeHighlight
-                      ? VideoPlatformTheme.accent
-                      : VideoPlatformTheme.textPrimary,
-                  fontSize: 13,
-                  fontWeight:
-                      activeHighlight ? FontWeight.w700 : FontWeight.w600,
-                  height: 1.22,
+                const SizedBox(height: 7),
+                Text(
+                  item.vodName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: activeHighlight
+                        ? VideoPlatformTheme.accent
+                        : VideoPlatformTheme.textPrimary,
+                    fontSize: 13,
+                    fontWeight:
+                        activeHighlight ? FontWeight.w700 : FontWeight.w600,
+                    height: 1.22,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                subtitle.isNotEmpty
-                    ? subtitle
-                    : (item.isAlistDirectory ? '目录文件夹' : '影视媒体'),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: VideoPlatformTheme.textMuted,
-                  fontSize: 11,
-                  height: 1.2,
+                const SizedBox(height: 2),
+                Text(
+                  subtitle.isNotEmpty
+                      ? subtitle
+                      : (item.isAlistDirectory ? '目录文件夹' : '影视媒体'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: VideoPlatformTheme.textMuted,
+                    fontSize: 11,
+                    height: 1.2,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

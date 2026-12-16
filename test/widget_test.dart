@@ -2140,16 +2140,16 @@ proxies:
         'contact': true,
         'self': false,
       });
-      expect(friendChat.conversationActionType, 'delete_contact');
-      expect(friendChat.conversationActionLabel, '删除好友');
+      expect(friendChat.conversationActionType, 'delete_chat');
+      expect(friendChat.conversationActionLabel, '删除对话');
 
       final selfChat = TelegramChat.fromJson(const {
         'peer': 'user:1',
         'title': '收藏夹',
         'self': true,
       });
-      expect(selfChat.conversationActionType, '');
-      expect(selfChat.conversationActionLabel, '');
+      expect(selfChat.conversationActionType, 'clear_history');
+      expect(selfChat.conversationActionLabel, '清空记录');
     },
   );
 
@@ -2566,18 +2566,18 @@ proxies:
       expect(find.text('发送中...'), findsNothing);
       expect(find.text('已发送'), findsOneWidget);
 
-      // 3. Verify "删除好友" / "退出群组" is NOT shown in the bottom send bar and is collapsed by default in the top header
-      expect(find.text('删除好友'), findsNothing);
-      expect(find.byTooltip('展开删除好友'), findsOneWidget);
+      // 3. Verify "删除对话" / "退出群组" is NOT shown in the bottom send bar and is collapsed by default in the top header
+      expect(find.text('删除对话'), findsNothing);
+      expect(find.byTooltip('展开删除对话'), findsOneWidget);
 
-      await tester.tap(find.byTooltip('展开删除好友'));
+      await tester.tap(find.byTooltip('展开删除对话'));
       await tester.pump();
-      expect(find.text('删除好友'), findsOneWidget);
-      expect(find.byTooltip('折叠删除好友'), findsOneWidget);
+      expect(find.text('删除对话'), findsOneWidget);
+      expect(find.byTooltip('折叠删除对话'), findsOneWidget);
 
-      await tester.tap(find.byTooltip('折叠删除好友'));
+      await tester.tap(find.byTooltip('折叠删除对话'));
       await tester.pump();
-      expect(find.text('删除好友'), findsNothing);
+      expect(find.text('删除对话'), findsNothing);
 
       appState.dispose();
     },

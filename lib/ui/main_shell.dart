@@ -270,6 +270,36 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Future<dynamic> _handleGlobalNativeDropCall(MethodCall call) async {
     if (!mounted || !widget.appState.isAuthenticated) return null;
     final mesh = PeerMeshService.instance;
+
+    // 1. If Cross-Device Clipboard Manager (Tab 4 or Global Clipboard Drawer) is active,
+    //    route file/folder/image drag-and-drop directly into Clipboard History & Sync!
+    if (mesh.isClipboardDropTargetActive) {
+      if (mesh.isGlobalFileDragHovering) {
+        mesh.setGlobalFileDragHovering(false);
+      }
+      if (call.method == 'onFileDragUpdated') {
+        final args = call.arguments;
+        final active = args is Map && args['active'] == true;
+        mesh.setClipboardDragHovering(active);
+        return null;
+      }
+      if (call.method == 'onFilesDropped') {
+        mesh.setClipboardDragHovering(false);
+        final dropped = PeerDroppedFileItem.parseFromNativeDropArguments(
+          call.arguments,
+        );
+        if (dropped.isNotEmpty) {
+          await mesh.ingestDroppedItemsToClipboard(
+            dropped,
+            copyToSystem: true,
+            broadcast: mesh.clipboardAutoSyncEnabled,
+          );
+        }
+        return null;
+      }
+      return null;
+    }
+
     final isTelegramTabActive =
         _selectedIndex == 5 || widget.appState.isTelegramViewActive;
     if (isTelegramTabActive) {
@@ -458,6 +488,13 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
       unawaited(widget.appState.handleAppLifecycleStateChanged(false));
+      if (state == AppLifecycleState.detached) {
+        unawaited(
+          CloudMusicController.stopAllAudioForAppExit(
+            appState: widget.appState,
+          ),
+        );
+      }
     }
   }
 
@@ -798,7 +835,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         },
       );
       if (shouldExit == true && mounted) {
-        SystemNavigator.pop();
+        await CloudMusicController.stopAllAudioForAppExit(
+          appState: widget.appState,
+        );
+        unawaited(WakelockPlus.disable().catchError((_) {}));
+        await TvPlatformService.exitApp();
       }
     } finally {
       stayFocusNode.dispose();

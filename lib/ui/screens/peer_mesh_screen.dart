@@ -903,6 +903,107 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                             ),
                           const SizedBox(height: 10),
                           TvInkWell(
+                            key: const ValueKey('drop_add_to_clipboard_option'),
+                            borderRadius: BorderRadius.circular(11),
+                            onTap:
+                                files.isEmpty
+                                    ? null
+                                    : () => _forwardPendingDroppedFilesToClipboard(
+                                      dialogCtxToPop: dialogCtx,
+                                    ),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 9,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(
+                                  0xFF10B981,
+                                ).withValues(alpha: 0.12),
+                                borderRadius: BorderRadius.circular(11),
+                                border: Border.all(
+                                  color: const Color(
+                                    0xFF10B981,
+                                  ).withValues(alpha: 0.55),
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.content_paste_go_rounded,
+                                    size: 21,
+                                    color: Color(0xFF10B981),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '加入跨设备剪贴板并同步',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w700,
+                                            color:
+                                                VideoPlatformTheme.textPrimary,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          '支持文件与嵌套文件夹，写入剪贴板历史并可在任意设备直接粘贴',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color:
+                                                VideoPlatformTheme
+                                                    .textSecondary,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  OutlinedButton.icon(
+                                    key: const ValueKey(
+                                      'drop_add_to_clipboard_btn',
+                                    ),
+                                    style: OutlinedButton.styleFrom(
+                                      foregroundColor: const Color(0xFF10B981),
+                                      side: const BorderSide(
+                                        color: Color(0xFF10B981),
+                                      ),
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 5,
+                                      ),
+                                    ),
+                                    onPressed:
+                                        files.isEmpty
+                                            ? null
+                                            : () =>
+                                                _forwardPendingDroppedFilesToClipboard(
+                                                  dialogCtxToPop: dialogCtx,
+                                                ),
+                                    icon: const Icon(
+                                      Icons.content_paste_go_rounded,
+                                      size: 13,
+                                    ),
+                                    label: const Text(
+                                      '加入剪贴板',
+                                      style: TextStyle(fontSize: 12),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          TvInkWell(
                             key: const ValueKey('drop_send_via_telegram_option'),
                             borderRadius: BorderRadius.circular(11),
                             onTap:
@@ -1069,6 +1170,24 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     _sendStagedDroppedFilesToPeers([peer]);
   }
 
+  Future<void> _forwardPendingDroppedFilesToClipboard({
+    BuildContext? dialogCtxToPop,
+  }) async {
+    final files = _mesh.takePendingDroppedFiles();
+    if (dialogCtxToPop != null) {
+      Navigator.of(dialogCtxToPop).pop();
+    }
+    if (files.isEmpty) return;
+    if (mounted && _workspaceTabIndex != 4) {
+      setState(() => _workspaceTabIndex = 4);
+    }
+    await _mesh.ingestDroppedItemsToClipboard(
+      files,
+      copyToSystem: true,
+      broadcast: _mesh.clipboardAutoSyncEnabled,
+    );
+  }
+
   void _sendStagedDroppedFilesToPeers(List<PeerDeviceNode> targets) {
     if (targets.isEmpty) return;
     final files = _mesh.takePendingDroppedFiles();
@@ -1089,13 +1208,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     for (final target in targets) {
       for (final item in validFiles) {
         unawaited(
-          _mesh.sendFileToPeer(
-            peer: target,
-            fileName: item.name,
-            localFilePath: item.localFilePath,
-            rawBytes: item.rawBytes,
-            expectedBytes: item.size > 0 ? item.size : null,
-          ),
+          _mesh.sendDroppedItemToPeer(peer: target, item: item),
         );
       }
     }
@@ -8179,7 +8292,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
   final ScrollController _listScrollCtrl = ScrollController();
 
   String _filterCategory =
-      'all'; // 'all', 'pinned', 'text', 'link', 'image', 'remote'
+      'all'; // 'all', 'pinned', 'file', 'text', 'link', 'image', 'remote'
   String _searchQuery = '';
   bool _busyCapturing = false;
   bool _busyPulling = false;
@@ -8188,7 +8301,14 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
   Timer? _hudTimer;
 
   @override
+  void initState() {
+    super.initState();
+    _mesh.registerClipboardDropTarget();
+  }
+
+  @override
   void dispose() {
+    _mesh.unregisterClipboardDropTarget();
     _hudTimer?.cancel();
     _searchCtrl.dispose();
     _listScrollCtrl.dispose();
@@ -8247,6 +8367,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
     return all.where((e) {
       final catOk = switch (_filterCategory) {
         'pinned' => e.isPinned,
+        'file' => e.isFileOrFolder,
         'text' => e.kind == 'text',
         'link' => e.isLink,
         'image' => e.isImage,
@@ -8255,10 +8376,89 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
       };
       if (!catOk) return false;
       if (q.isEmpty) return true;
-      return e.text.toLowerCase().contains(q) ||
+      if (e.text.toLowerCase().contains(q) ||
           e.sourceDeviceName.toLowerCase().contains(q) ||
-          e.kindLabel.toLowerCase().contains(q);
+          e.kindLabel.toLowerCase().contains(q)) {
+        return true;
+      }
+      return e.fileItems.any(
+        (f) =>
+            f.name.toLowerCase().contains(q) ||
+            (f.localPath?.toLowerCase().contains(q) ?? false),
+      );
     }).toList();
+  }
+
+  IconData _fileExtensionIcon(String fileName, {bool isDirectory = false}) {
+    if (isDirectory) return Icons.folder_rounded;
+    final lower = fileName.toLowerCase();
+    if (RegExp(r'\.(mp4|mkv|mov|avi|webm|ts|flv|m4v)$').hasMatch(lower)) {
+      return Icons.movie_creation_outlined;
+    }
+    if (RegExp(r'\.(mp3|flac|wav|m4a|aac|ogg)$').hasMatch(lower)) {
+      return Icons.audio_file_outlined;
+    }
+    if (RegExp(r'\.(png|jpg|jpeg|gif|webp|bmp|heic|svg)$').hasMatch(lower)) {
+      return Icons.image_outlined;
+    }
+    if (RegExp(r'\.(zip|rar|7z|tar|gz|xz|bz2|dmg|iso)$').hasMatch(lower)) {
+      return Icons.folder_zip_outlined;
+    }
+    if (lower.endsWith('.pdf')) {
+      return Icons.picture_as_pdf_outlined;
+    }
+    if (RegExp(
+      r'\.(dart|py|js|ts|swift|cpp|c|h|java|kt|go|rs|json|yaml|yml|xml|html|css|sh)$',
+    ).hasMatch(lower)) {
+      return Icons.code_rounded;
+    }
+    return Icons.insert_drive_file_outlined;
+  }
+
+  Future<void> _handlePickAndAddFiles({required bool directoriesOnly}) async {
+    final picked =
+        directoriesOnly
+            ? await NativeUtilsChannelHub.pickSystemDirectories(
+              allowMultiple: true,
+            )
+            : await NativeUtilsChannelHub.pickSystemFiles(
+              mediaOnly: false,
+              allowMultiple: true,
+            );
+    if (!mounted || picked == null || picked.isEmpty) return;
+    final droppedItems = PeerDroppedFileItem.parseFromNativeDropArguments(
+      picked,
+    );
+    if (droppedItems.isEmpty) return;
+    final entry = await _mesh.ingestDroppedItemsToClipboard(
+      droppedItems,
+      copyToSystem: true,
+      broadcast: _mesh.clipboardAutoSyncEnabled,
+    );
+    if (!mounted) return;
+    if (entry != null) {
+      _showHud(
+        _mesh.clipboardAutoSyncEnabled && _mesh.peers.any((p) => p.isOnline)
+            ? '已将${entry.kindLabel}加入剪贴板并同步至在线授权设备'
+            : '已将${entry.kindLabel}加入剪贴板历史并写入本机剪贴板',
+      );
+    }
+  }
+
+  Future<void> _handleStartOutboundFileDrag(PeerClipboardEntry entry) async {
+    final paths = await _mesh.preparePathsForNativeOutboundDrag(entry);
+    if (!mounted) return;
+    if (paths.isEmpty) {
+      _showHud('本地文件尚未就绪，无法拖出', isError: true);
+      return;
+    }
+    final started = await NativeUtilsChannelHub.startNativeFileDrag(paths);
+    if (!started && mounted) {
+      // Fallback: place onto OS clipboard so user can still Ctrl+V / Cmd+V immediately
+      await _mesh.copyEntryToLocalClipboard(entry);
+      if (!mounted) return;
+      _showHud('当前环境不支持窗口外拖拽，已自动写入系统剪贴板供直接粘贴');
+    }
   }
 
   Future<void> _handleCaptureLocal() async {
@@ -8303,10 +8503,16 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
   Future<void> _handleCopyEntry(PeerClipboardEntry entry) async {
     final ok = await _mesh.copyEntryToLocalClipboard(entry);
     if (!mounted) return;
+    final successText =
+        entry.isFolder
+            ? '文件夹已写入本机剪贴板，可在访达/资源管理器直接粘贴'
+            : (entry.isFileOrFolder
+                ? '文件已写入本机剪贴板，可在任意目录或软件直接粘贴'
+                : (entry.isImage ? '图片已写入本机剪贴板，可直接粘贴' : '已复制到本机剪贴板'));
     _showHud(
       ok
-          ? (entry.isImage ? '图片已写入本机剪贴板，可直接粘贴' : '已复制到本机剪贴板')
-          : '写入本机剪贴板失败',
+          ? successText
+          : (entry.isFileOrFolder ? '本地文件不存在或仍在传输中' : '写入本机剪贴板失败'),
       isError: !ok,
     );
   }
@@ -8387,7 +8593,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
   }
 
   Future<void> _showImageLightboxDialog(PeerClipboardEntry entry) async {
-    final bytes = entry.resolveImageBytesSync();
+    final bytes = entry.resolvePreviewImageBytesSync();
     if (bytes == null || bytes.isEmpty) return;
     await showDialog<void>(
       context: context,
@@ -8482,10 +8688,14 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
             (onlinePeers.isNotEmpty ? onlinePeers.first : null);
 
         final pinnedCount = all.where((e) => e.isPinned).length;
+        final fileFolderCount = all.where((e) => e.isFileOrFolder).length;
         final textCount = all.where((e) => e.kind == 'text').length;
         final linkCount = all.where((e) => e.isLink).length;
         final imageCount = all.where((e) => e.isImage).length;
         final remoteCount = all.where((e) => e.isFromRemote).length;
+        final autoFileCapMb = _mesh.clipboardAutoSyncMaxFileMb;
+        final autoFileCapLabel =
+            autoFileCapMb <= 0 ? '自动传文件: 不限' : '自动传文件 ≤ ${autoFileCapMb}MB';
 
         final filterSpecs = <({String key, String label, IconData icon})>[
           (
@@ -8497,6 +8707,11 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
             key: 'pinned',
             label: '收藏固定 ($pinnedCount)',
             icon: Icons.star_rounded,
+          ),
+          (
+            key: 'file',
+            label: '文件/文件夹 ($fileFolderCount)',
+            icon: Icons.folder_zip_outlined,
           ),
           (
             key: 'text',
@@ -8520,9 +8735,11 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
           ),
         ];
 
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+        return Stack(
           children: [
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
             if (widget.compactDialogMode)
               Container(
                 padding: const EdgeInsets.fromLTRB(16, 12, 10, 10),
@@ -8708,6 +8925,73 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                         ),
                       ),
 
+                      // Auto-Sync Max File Size Selector
+                      PopupMenuButton<int>(
+                        key: const ValueKey('clip_file_autosync_cap_selector'),
+                        tooltip:
+                            '系统复制文件/文件夹时自动实时传输的体积上限（手动推送与拖拽不受限）',
+                        onSelected:
+                            (v) => _mesh.setClipboardAutoSyncMaxFileMb(v),
+                        itemBuilder:
+                            (_) => [
+                              for (final cap in const [
+                                (mb: 20, label: '自动实时同步文件 ≤ 20 MB'),
+                                (mb: 100, label: '自动实时同步文件 ≤ 100 MB (推荐)'),
+                                (mb: 500, label: '自动实时同步文件 ≤ 500 MB'),
+                                (mb: 0, label: '自动实时同步文件：不限大小'),
+                              ])
+                                PopupMenuItem<int>(
+                                  value: cap.mb,
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        autoFileCapMb == cap.mb
+                                            ? Icons.radio_button_checked_rounded
+                                            : Icons.radio_button_off_rounded,
+                                        size: 16,
+                                        color: VideoPlatformTheme.accent,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text(cap.label),
+                                    ],
+                                  ),
+                                ),
+                            ],
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: VideoPlatformTheme.bgInput,
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(
+                              color: VideoPlatformTheme.borderSubtle,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.drive_folder_upload_rounded,
+                                size: 14,
+                                color: VideoPlatformTheme.textSecondary,
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                autoFileCapLabel,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: VideoPlatformTheme.textPrimary,
+                                ),
+                              ),
+                              const Icon(Icons.arrow_drop_down, size: 15),
+                            ],
+                          ),
+                        ),
+                      ),
+
                       FilledButton.tonalIcon(
                         key: const ValueKey('clip_capture_local_btn'),
                         onPressed: _busyCapturing ? null : _handleCaptureLocal,
@@ -8717,6 +9001,29 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                         ),
                         label: Text(_busyCapturing ? '捕获中...' : '捕获本机剪贴板'),
                       ),
+
+                      if (!kIsWeb) ...[
+                        OutlinedButton.icon(
+                          key: const ValueKey('clip_add_files_btn'),
+                          onPressed:
+                              () => _handlePickAndAddFiles(
+                                directoriesOnly: false,
+                              ),
+                          icon: const Icon(Icons.attach_file_rounded, size: 15),
+                          label: const Text('添加文件'),
+                        ),
+                        OutlinedButton.icon(
+                          key: const ValueKey('clip_add_folder_btn'),
+                          onPressed:
+                              () =>
+                                  _handlePickAndAddFiles(directoriesOnly: true),
+                          icon: const Icon(
+                            Icons.create_new_folder_outlined,
+                            size: 15,
+                          ),
+                          label: const Text('添加文件夹'),
+                        ),
+                      ],
 
                       if (activePullTarget != null)
                         OutlinedButton.icon(
@@ -9015,6 +9322,53 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
               ),
             ),
 
+            // Drag-and-Drop File & Folder Quick Drop Strip
+            if (!kIsWeb)
+              Container(
+                key: const ValueKey('clip_drop_zone_banner'),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  color:
+                      _mesh.isClipboardDragHovering
+                          ? VideoPlatformTheme.accent.withValues(alpha: 0.16)
+                          : VideoPlatformTheme.bgElevated.withValues(
+                            alpha: 0.65,
+                          ),
+                  border: Border(
+                    bottom: BorderSide(
+                      color:
+                          _mesh.isClipboardDragHovering
+                              ? VideoPlatformTheme.accent
+                              : VideoPlatformTheme.borderSubtle,
+                    ),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.drive_folder_upload_rounded,
+                      size: 16,
+                      color: VideoPlatformTheme.accent,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '支持直接将文件 / 文件夹 / 图片拖入此窗口，或在访达/资源管理器按 Cmd+C / Ctrl+C 自动同步；也可从下方卡片「按住拖出」直接拖到桌面或其它应用',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.3,
+                          color: VideoPlatformTheme.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
             // Optional Transient HUD Banner
             if (_hudMessage != null)
               Container(
@@ -9082,7 +9436,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                               const SizedBox(height: 6),
                               Text(
                                 all.isEmpty
-                                    ? '在任意软件复制文字、链接或截图后会自动捕获并同步至已授权在线设备，也可点击上方「捕获本机剪贴板」或「新建片段」'
+                                    ? '在任意软件或文件管理器复制文字、链接、截图、文件或文件夹后会自动捕获并同步，也可直接将文件/文件夹拖入此处，或点击上方「添加文件 / 添加文件夹」'
                                     : '可尝试清除搜索关键词或切换至「全部」分类',
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
@@ -9110,7 +9464,77 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                       ),
             ),
           ],
-        );
+        ),
+        if (_mesh.isClipboardDragHovering)
+          Positioned.fill(
+            key: const ValueKey('clipboard_file_drag_overlay'),
+            child: IgnorePointer(
+              child: Container(
+                margin: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.52),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: VideoPlatformTheme.accent,
+                    width: 2.4,
+                  ),
+                ),
+                alignment: Alignment.center,
+                child: Container(
+                  constraints: const BoxConstraints(maxWidth: 420),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 26,
+                    vertical: 22,
+                  ),
+                  decoration: BoxDecoration(
+                    color: VideoPlatformTheme.bgElevated,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: VideoPlatformTheme.borderStrong),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.36),
+                        blurRadius: 22,
+                        offset: const Offset(0, 8),
+                      ),
+                    ],
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.drive_folder_upload_rounded,
+                        size: 42,
+                        color: VideoPlatformTheme.accent,
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        '松开鼠标加入跨设备剪贴板',
+                        style: TextStyle(
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w800,
+                          color: VideoPlatformTheme.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        _mesh.clipboardAutoSyncEnabled && onlinePeers.isNotEmpty
+                            ? '自动支持文件、嵌套文件夹与图片，并将实时传输至 ${onlinePeers.length} 台在线设备'
+                            : '自动支持文件、嵌套文件夹与图片，写入剪贴板历史并支持一键推送至其它设备',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 12.2,
+                          color: VideoPlatformTheme.textSecondary,
+                          height: 1.4,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
       },
     );
   }
@@ -9120,18 +9544,34 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
     required List<PeerDeviceNode> onlinePeers,
   }) {
     final Color kindColor = switch (entry.kind) {
+      'folder' => const Color(0xFFF59E0B),
+      'files' => const Color(0xFF06B6D4),
+      'file' => const Color(0xFF10B981),
       'image' => const Color(0xFFA855F7),
       'stream' => const Color(0xFFF59E0B),
       'url' => const Color(0xFF38BDF8),
       _ => VideoPlatformTheme.accent,
     };
     final IconData kindIcon = switch (entry.kind) {
+      'folder' => Icons.folder_rounded,
+      'files' => Icons.folder_copy_rounded,
+      'file' => _fileExtensionIcon(
+        entry.fileItems.isNotEmpty ? entry.fileItems.first.name : entry.text,
+      ),
       'image' => Icons.image_rounded,
       'stream' => Icons.play_circle_outline_rounded,
       'url' => Icons.link_rounded,
       _ => Icons.notes_rounded,
     };
-    final imgBytes = entry.isImage ? entry.resolveImageBytesSync() : null;
+    final imgBytes =
+        (entry.isImage || entry.isFile)
+            ? entry.resolvePreviewImageBytesSync()
+            : null;
+    final localPaths = entry.existingLocalPathsSync();
+    final canDragOutToOs =
+        !kIsWeb &&
+        ((entry.isFileOrFolder && localPaths.isNotEmpty) ||
+            (entry.isImage && (imgBytes != null || localPaths.isNotEmpty)));
 
     return Container(
       key: ValueKey('peer_clip_card_${entry.id}'),
@@ -9270,7 +9710,11 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                 [
                   if (entry.isImage && entry.resolutionLabel.isNotEmpty)
                     entry.resolutionLabel,
-                  if (!entry.isImage) '${entry.charCount} 字',
+                  if (entry.isFolder) '含 ${entry.totalFileCount} 个文件',
+                  if (entry.isMultiFiles)
+                    '${entry.fileItems.length} 项 (${entry.totalFileCount} 个文件)',
+                  if (!entry.isImage && !entry.isFileOrFolder)
+                    '${entry.charCount} 字',
                   entry.formattedSize,
                   _formatRelativeTime(entry.updatedAt),
                 ].join(' · '),
@@ -9284,8 +9728,169 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
 
           const SizedBox(height: 8),
 
-          // Body Preview (Thumbnail Image OR Text/Code/Link Preview)
-          if (entry.isImage)
+          // Body Preview (File/Folder Manifest OR Thumbnail Image OR Text/Code/Link Preview)
+          if (entry.isFileOrFolder)
+            Container(
+              key: ValueKey('peer_clip_file_box_${entry.id}'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: VideoPlatformTheme.bgInput,
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(color: VideoPlatformTheme.borderSubtle),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            for (final fItem in (entry.fileItems.isNotEmpty
+                                    ? entry.fileItems.take(4)
+                                    : [
+                                      PeerClipboardFileItem(
+                                        name: entry.text,
+                                        isDirectory: entry.isFolder,
+                                        byteSize: entry.byteSize,
+                                      ),
+                                    ]))
+                              Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 3,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      _fileExtensionIcon(
+                                        fItem.name,
+                                        isDirectory: fItem.isDirectory,
+                                      ),
+                                      size: 16,
+                                      color:
+                                          fItem.isDirectory
+                                              ? const Color(0xFFF59E0B)
+                                              : kindColor,
+                                    ),
+                                    const SizedBox(width: 7),
+                                    Expanded(
+                                      child: Text(
+                                        fItem.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: VideoPlatformTheme.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      fItem.isDirectory
+                                          ? '文件夹 · ${fItem.fileCount} 个文件'
+                                          : _PeerMeshScreenState._formatBytes(
+                                            fItem.byteSize,
+                                          ),
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: VideoPlatformTheme.textSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            if (entry.fileItems.length > 4)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 3),
+                                child: Text(
+                                  '+ 另有 ${entry.fileItems.length - 4} 个文件/文件夹',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: VideoPlatformTheme.textMuted,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      if (imgBytes != null && imgBytes.isNotEmpty) ...[
+                        const SizedBox(width: 10),
+                        TvInkWell(
+                          borderRadius: BorderRadius.circular(7),
+                          onTap: () => _showImageLightboxDialog(entry),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(7),
+                            child: Image.memory(
+                              imgBytes,
+                              width: 72,
+                              height: 54,
+                              fit: BoxFit.cover,
+                              gaplessPlayback: true,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  if (localPaths.isNotEmpty) ...[
+                    const SizedBox(height: 5),
+                    Text(
+                      localPaths.length == 1
+                          ? '本地路径：${localPaths.first}'
+                          : '本地已就绪 ${localPaths.length} 项：${localPaths.first} 等',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10.8,
+                        color: VideoPlatformTheme.textMuted,
+                      ),
+                    ),
+                  ],
+                  if (entry.isTransferring) ...[
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(4),
+                            child: LinearProgressIndicator(
+                              minHeight: 5,
+                              value: entry.transferProgress.clamp(0.02, 0.99),
+                              color: VideoPlatformTheme.accent,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          '传输解压中 ${(entry.transferProgress * 100).toStringAsFixed(0)}%',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: VideoPlatformTheme.accent,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ] else if (entry.transferState == 'failed' &&
+                      (entry.transferError ?? '').isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      entry.transferError!,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: VideoPlatformTheme.danger,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            )
+          else if (entry.isImage)
             TvInkWell(
               borderRadius: BorderRadius.circular(9),
               onTap: () => _showImageLightboxDialog(entry),
@@ -9366,10 +9971,63 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                 style: FilledButton.styleFrom(
                   visualDensity: VisualDensity.compact,
                 ),
-                onPressed: () => _handleCopyEntry(entry),
+                onPressed:
+                    entry.isTransferring ? null : () => _handleCopyEntry(entry),
                 icon: const Icon(Icons.copy_rounded, size: 14),
-                label: Text(entry.isImage ? '复制图片' : '复制'),
+                label: Text(
+                  entry.isFolder
+                      ? '复制文件夹'
+                      : (entry.isFileOrFolder
+                          ? '复制文件'
+                          : (entry.isImage ? '复制图片' : '复制')),
+                ),
               ),
+
+              if (canDragOutToOs)
+                Tooltip(
+                  message:
+                      '按住鼠标左键直接将${entry.kindLabel}拖出到桌面、访达/资源管理器、浏览器或聊天软件',
+                  child: MouseRegion(
+                    cursor: SystemMouseCursors.grab,
+                    child: GestureDetector(
+                      key: ValueKey('peer_clip_drag_out_${entry.id}'),
+                      behavior: HitTestBehavior.opaque,
+                      onPanStart: (_) => _handleStartOutboundFileDrag(entry),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: kindColor.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: kindColor.withValues(alpha: 0.55),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.drag_indicator_rounded,
+                              size: 14,
+                              color: kindColor,
+                            ),
+                            const SizedBox(width: 3),
+                            Text(
+                              '按住拖出',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: kindColor,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
 
               if (onlinePeers.length <= 1)
                 OutlinedButton.icon(
@@ -9378,7 +10036,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                     visualDensity: VisualDensity.compact,
                   ),
                   onPressed:
-                      onlinePeers.isEmpty
+                      (onlinePeers.isEmpty || entry.isTransferring)
                           ? null
                           : () => _handlePushEntry(
                             entry,
@@ -9394,6 +10052,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
               else
                 PopupMenuButton<String>(
                   key: ValueKey('peer_clip_push_${entry.id}'),
+                  enabled: !entry.isTransferring,
                   onSelected: (targetId) {
                     if (targetId == '__all__') {
                       _handlePushEntry(entry);
@@ -9456,6 +10115,52 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                   ),
                 ),
 
+              if (entry.isFileOrFolder && localPaths.isNotEmpty && !kIsWeb) ...[
+                OutlinedButton.icon(
+                  key: ValueKey('peer_clip_open_${entry.id}'),
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: () async {
+                    final first = localPaths.first;
+                    final isDir = Directory(first).existsSync();
+                    if (isDir) {
+                      await NativeUtilsChannelHub.revealOrOpenLocalPath(
+                        first,
+                        isDirectory: true,
+                      );
+                    } else {
+                      await NativeUtilsChannelHub.openLocalFile(first);
+                    }
+                  },
+                  icon: Icon(
+                    Directory(localPaths.first).existsSync()
+                        ? Icons.folder_open_rounded
+                        : Icons.open_in_new_rounded,
+                    size: 14,
+                  ),
+                  label: Text(
+                    Directory(localPaths.first).existsSync() ? '打开文件夹' : '打开',
+                  ),
+                ),
+                OutlinedButton.icon(
+                  key: ValueKey('peer_clip_reveal_${entry.id}'),
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: () {
+                    NativeUtilsChannelHub.revealOrOpenLocalPath(
+                      localPaths.first,
+                      isDirectory: false,
+                    );
+                  },
+                  icon: const Icon(Icons.drive_file_move_outline, size: 14),
+                  label: Text(
+                    (!kIsWeb && Platform.isMacOS) ? '在访达显示' : '所在位置',
+                  ),
+                ),
+              ],
+
               if (entry.isStreamLink)
                 OutlinedButton.icon(
                   key: ValueKey('peer_clip_download_${entry.id}'),
@@ -9510,7 +10215,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                   label: const Text('另存为'),
                 ),
 
-              if (!entry.isImage)
+              if (!entry.isImage && !entry.isFileOrFolder)
                 TextButton.icon(
                   key: ValueKey('peer_clip_edit_${entry.id}'),
                   style: TextButton.styleFrom(

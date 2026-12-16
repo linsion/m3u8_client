@@ -1814,6 +1814,46 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ),
                         ),
                       ),
+                      const SizedBox(height: 5),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              updater.totalBytes > 0
+                                  ? '进度 ${(updater.downloadProgress * 100).toStringAsFixed(0)}%'
+                                      '${updater.activeDownloadThreads > 1 ? ' · ${updater.activeDownloadThreads} 线程并发加速' : ''}'
+                                  : '正在下载更新包...',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: VideoPlatformTheme.textMuted,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                          ),
+                          if (updater.downloadSpeedBytesPerSec > 0)
+                            Text(
+                              [
+                                updater.downloadSpeedBytesPerSec >= 1024 * 1024
+                                    ? '${(updater.downloadSpeedBytesPerSec / (1024 * 1024)).toStringAsFixed(1)} MB/s'
+                                    : '${(updater.downloadSpeedBytesPerSec / 1024).toStringAsFixed(0)} KB/s',
+                                if ((updater.estimatedRemainingSeconds ?? 0) > 0)
+                                  updater.estimatedRemainingSeconds! < 60
+                                      ? '剩余 ${updater.estimatedRemainingSeconds}s'
+                                      : '剩余 ${updater.estimatedRemainingSeconds! ~/ 60}m ${(updater.estimatedRemainingSeconds! % 60).toString().padLeft(2, '0')}s',
+                              ].join(' · '),
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: VideoPlatformTheme.accent,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
                     ],
                   ],
                 ),
