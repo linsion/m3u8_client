@@ -12,6 +12,7 @@ import 'package:m3u8_client/services/api_client.dart';
 import 'package:m3u8_client/services/peer_mesh_service.dart';
 import 'package:m3u8_client/services/tv_platform_service.dart';
 import 'package:m3u8_client/state/app_state.dart';
+import 'package:m3u8_client/ui/screens/telegram_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _StubApiClient extends ApiClient {
@@ -93,6 +94,109 @@ class _StubApiClient extends ApiClient {
       ServerSettings(const {});
 }
 
+class _TelegramAuthorizedStubApiClient extends _StubApiClient {
+  final List<({String peer, List<String> fileNames})> sentFileCalls = [];
+
+  final List<TelegramChat> chats = const [
+    TelegramChat(
+      peer: 'user:1001',
+      title: '测试好友',
+      kind: '私聊',
+      preview: '你好',
+      date: 1700000010,
+      readOnly: false,
+      topMessageId: 101,
+    ),
+    TelegramChat(
+      peer: 'self',
+      title: '收藏夹 (Saved Messages)',
+      kind: '收藏夹',
+      self: true,
+      readOnly: false,
+      date: 1700000005,
+      topMessageId: 50,
+    ),
+    TelegramChat(
+      peer: 'channel:9001',
+      title: '只读资讯频道',
+      kind: '频道',
+      broadcast: true,
+      readOnly: true,
+      date: 1700000001,
+      topMessageId: 88,
+    ),
+  ];
+
+  @override
+  Future<({String activeId, List<TelegramAccount> accounts})>
+  fetchTelegramAccounts() async => (
+    activeId: 'default',
+    accounts: const [
+      TelegramAccount(id: 'default', name: '测试账号', username: 'tester'),
+    ],
+  );
+
+  @override
+  Future<TelegramAuthStatus> fetchTelegramStatus([String? accountId]) async =>
+      const TelegramAuthStatus(configured: true, authorized: true);
+
+  @override
+  Future<List<TelegramFolder>> fetchTelegramFolders([
+    String? accountId,
+  ]) async => const [TelegramFolder(key: '0', title: '全部会话')];
+
+  @override
+  Future<({List<TelegramChat> chats, String nextCursor})> fetchTelegramChats({
+    required String accountId,
+    String folder = '0',
+    String cursor = '',
+    int limit = 50,
+  }) async => (chats: chats, nextCursor: '');
+
+  @override
+  Future<({List<TelegramMessage> messages, int nextOffset})>
+  fetchTelegramMessages({
+    required String accountId,
+    required String peer,
+    int offsetId = 0,
+    int limit = 50,
+    bool markRead = false,
+  }) async => (messages: const <TelegramMessage>[], nextOffset: 0);
+
+  @override
+  Future<List<TelegramMessage>> sendTelegramFiles({
+    required String accountId,
+    required String peer,
+    required List<TelegramOutgoingFile> files,
+    String text = '',
+    int replyTo = 0,
+    bool asFile = false,
+    void Function(int percent, String statusText)? onProgress,
+  }) async {
+    sentFileCalls.add((
+      peer: peer,
+      fileNames: files.map((f) => f.name).toList(),
+    ));
+    onProgress?.call(100, '发送完成');
+    return [
+      TelegramMessage(
+        id: 500 + sentFileCalls.length,
+        date: 1700000100,
+        sender: '我',
+        text: text,
+        outgoing: true,
+        attachment: TelegramAttachment(
+          kind: 'file',
+          name: files.first.name,
+          fileName: files.first.name,
+          size: files.first.size,
+          mimeType: files.first.mimeType,
+        ),
+      ),
+    ];
+  }
+}
+
 /// Global HttpOverrides simulating an active blackhole proxy (`127.0.0.1:1`)
 /// to prove `PeerMeshService` explicitly bypasses global proxy hijacking.
 class _BlackholeProxyHttpOverrides extends HttpOverrides {
@@ -112,6 +216,7 @@ void main() {
     HttpOverrides.global = null;
     SharedPreferences.setMockInitialValues({});
     PeerMeshService.instance.debugResetTransfersAndDropsForTest();
+    TelegramScreen.resetSessionCacheForTest();
   });
 
   test(
@@ -790,6 +895,243 @@ void main() {
         FocusManager.instance.primaryFocus?.debugLabel,
         'SidebarTab_0',
       );
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 25));
+    },
+  );
+
+  testWidgets(
+    'Dragging and dropping files while on Telegram tab routes directly to Telegram Send File (active chat or chat picker on read-only channel) without hijacking to PeerMesh',
+    (tester) async {
+      const desktopViewport = Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = desktopViewport;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      SharedPreferences.setMockInitialValues({'m3u8_tv_mode_v1': false});
+
+      final tgApi = _TelegramAuthorizedStubApiClient();
+      final appState = AppState(customApi: tgApi);
+      await appState.proxyService.initialize();
+      await appState.setTvMode(false);
+      await appState.updateServerConfig(
+        const ServerConfig(
+          baseUrl: 'https://127.0.0.1:59999',
+          authMode: AuthMode.none,
+        ),
+      );
+      await appState.telegramNotifications.setSystemNotificationsEnabled(false);
+      await appState.telegramNotifications.setSoundEnabled(false);
+      await appState.telegramNotifications.setInAppNotificationsEnabled(false);
+      addTearDown(appState.dispose);
+
+      // Even with an online PeerMesh device registered, dropping while on Telegram MUST stay in Telegram!
+      PeerMeshService.instance.debugUpsertPeerForTest(
+        PeerDeviceNode(
+          deviceId: 'phone_peer_bg',
+          deviceName: '后台手机 (Android)',
+          platform: 'android',
+          host: '127.0.0.1',
+          port: 59199,
+          lastSeenAt: DateTime.now(),
+          isLanReachable: true,
+        ),
+      );
+
+      await tester.pumpWidget(M3u8VideoClientApp(appState: appState));
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // Switch to Telegram Tab (Tab 5) and open '测试好友'
+      appState.selectTab(5);
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.tap(find.text('测试好友').first);
+      await tester.pump(const Duration(milliseconds: 200));
+
+      // 1. Hover files over Telegram -> shows Telegram drag overlay, NOT global PeerMesh overlay!
+      await NativeUtilsChannelHub.dispatchTestMethodCall(
+        const MethodCall('onFileDragUpdated', {'active': true}),
+      );
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('telegram_file_drag_overlay')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('global_file_drag_overlay')),
+        findsNothing,
+      );
+      expect(find.text('释放鼠标以发送文件至「测试好友」'), findsOneWidget);
+
+      // 2. Drop file onto Telegram active chat -> opens Telegram Send Preview modal and sends via Telegram!
+      final docBytes = Uint8List.fromList(utf8.encode('TELEGRAM_DOC_PAYLOAD'));
+      await NativeUtilsChannelHub.dispatchTestMethodCall(
+        MethodCall('onFilesDropped', [
+          {
+            'name': 'contract_2026.pdf',
+            'size': docBytes.length,
+            'bytes': docBytes,
+          },
+        ]),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+
+      expect(PeerMeshService.instance.transfers, isEmpty);
+      expect(find.text('拖拽发送文件 (1) · 发送至「测试好友」'), findsOneWidget);
+      expect(find.text('立即发送'), findsOneWidget);
+
+      await tester.tap(find.text('立即发送'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+
+      expect(tgApi.sentFileCalls, hasLength(1));
+      expect(tgApi.sentFileCalls.first.peer, 'user:1001');
+      expect(tgApi.sentFileCalls.first.fileNames, ['contract_2026.pdf']);
+
+      // 3. Switch to read-only channel '只读资讯频道' and drop another file -> opens Telegram target chat picker!
+      await tester.tap(find.text('只读资讯频道').first);
+      await tester.pump(const Duration(milliseconds: 200));
+
+      await NativeUtilsChannelHub.dispatchTestMethodCall(
+        MethodCall('onFilesDropped', [
+          {
+            'name': 'notes_archive.zip',
+            'size': docBytes.length,
+            'bytes': docBytes,
+          },
+        ]),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+
+      expect(
+        find.byKey(const ValueKey('telegram_target_chat_picker_dialog')),
+        findsOneWidget,
+      );
+      expect(find.text('发送文件到 Telegram 会话...'), findsOneWidget);
+
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('telegram_target_chat_picker_dialog')),
+          matching: find.text('收藏夹 (Saved Messages)'),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(find.text('立即发送'), findsOneWidget);
+      await tester.tap(find.text('立即发送'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+
+      expect(tgApi.sentFileCalls, hasLength(2));
+      expect(tgApi.sentFileCalls.last.peer, 'self');
+      expect(tgApi.sentFileCalls.last.fileNames, ['notes_archive.zip']);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 25));
+    },
+  );
+
+  testWidgets(
+    'Dragging and dropping files from Home tab when PeerMesh device and Telegram are both online offers Telegram Send File in target picker and forwards dropped files to Telegram',
+    (tester) async {
+      const desktopViewport = Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = desktopViewport;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      SharedPreferences.setMockInitialValues({'m3u8_tv_mode_v1': false});
+
+      final tgApi = _TelegramAuthorizedStubApiClient();
+      final appState = AppState(customApi: tgApi);
+      await appState.proxyService.initialize();
+      await appState.setTvMode(false);
+      await appState.updateServerConfig(
+        const ServerConfig(
+          baseUrl: 'https://127.0.0.1:59999',
+          authMode: AuthMode.none,
+        ),
+      );
+      await appState.telegramNotifications.setSystemNotificationsEnabled(false);
+      await appState.telegramNotifications.setSoundEnabled(false);
+      await appState.telegramNotifications.setInAppNotificationsEnabled(false);
+      addTearDown(appState.dispose);
+
+      // 1 PeerMesh device is online AND Telegram is authorized
+      PeerMeshService.instance.debugUpsertPeerForTest(
+        PeerDeviceNode(
+          deviceId: 'phone_only_1',
+          deviceName: '流光手机 (Android)',
+          platform: 'android',
+          host: '127.0.0.1',
+          port: 59188,
+          lastSeenAt: DateTime.now(),
+          isLanReachable: true,
+        ),
+      );
+
+      await tester.pumpWidget(M3u8VideoClientApp(appState: appState));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(appState.isTelegramAuthorized, isTrue);
+
+      // Drop file while on Home Tab 0 -> must NOT blindly auto-send to PeerMesh ignoring Telegram;
+      // opens target picker with BOTH the online PeerMesh device AND 'Telegram 发送文件'!
+      final payload = Uint8List.fromList(utf8.encode('CROSS_TARGET_FILE'));
+      await NativeUtilsChannelHub.dispatchTestMethodCall(
+        MethodCall('onFilesDropped', [
+          {
+            'name': 'share_video.mp4',
+            'size': payload.length,
+            'bytes': payload,
+          },
+        ]),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(
+        find.byKey(const ValueKey('drop_multi_peer_picker_dialog')),
+        findsOneWidget,
+      );
+      expect(PeerMeshService.instance.transfers, isEmpty);
+      expect(
+        find.byKey(const ValueKey('drop_send_via_telegram_btn')),
+        findsOneWidget,
+      );
+
+      // Click '发至 Telegram' inside the target picker dialog
+      await tester.tap(
+        find.byKey(const ValueKey('drop_send_via_telegram_btn')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // Switches to Telegram and opens target chat picker so user chooses recipient
+      expect(
+        find.byKey(const ValueKey('telegram_target_chat_picker_dialog')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('telegram_target_chat_picker_dialog')),
+          matching: find.text('测试好友'),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(find.text('立即发送'), findsOneWidget);
+      await tester.tap(find.text('立即发送'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+
+      expect(tgApi.sentFileCalls, hasLength(1));
+      expect(tgApi.sentFileCalls.first.peer, 'user:1001');
+      expect(tgApi.sentFileCalls.first.fileNames, ['share_video.mp4']);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 25));

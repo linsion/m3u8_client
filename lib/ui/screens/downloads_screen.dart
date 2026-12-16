@@ -242,7 +242,8 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                         maxLines: 7,
                         style: const TextStyle(
                           fontSize: 12,
-                          fontFamily: 'monospace',
+                          fontFamily: 'Cascadia Mono',
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                         ),
                         decoration: const InputDecoration(
                           hintText:

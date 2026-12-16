@@ -2498,13 +2498,65 @@ class TelegramAttachment {
 
   bool get isVideo {
     final k = kind.toLowerCase();
-    if (k == 'video') return true;
     final m = mimeType.toLowerCase();
+    if (k == 'video' || k == 'video_note' || k == 'round_video') return true;
+    if ((k == 'gif' || k == 'animation') && m != 'image/gif') return true;
     if (m.startsWith('video/')) return true;
     final lowerName = displayName.toLowerCase();
     return RegExp(
       r'\.(mp4|mkv|mov|webm|m4v|avi|flv|ts|m2ts|mts|rmvb|rm|wmv|3gp|mpg|mpeg|vob|ogv)$',
     ).hasMatch(lowerName);
+  }
+
+  /// True for Telegram animated GIFs (either `image/gif` or Telegram's silent looping `.mp4` animations).
+  bool get isGifAnimation {
+    if (isSticker) return false;
+    final k = kind.toLowerCase();
+    if (k == 'gif' || k == 'animation') return true;
+    final m = mimeType.toLowerCase();
+    if (m == 'image/gif') return true;
+    final lowerName = displayName.toLowerCase();
+    if (lowerName.endsWith('.gif') || lowerName.endsWith('.gif.mp4')) {
+      return true;
+    }
+    if (isVideo &&
+        duration > 0 &&
+        duration <= 30 &&
+        (lowerName.startsWith('animation') || lowerName.startsWith('gif_'))) {
+      return true;
+    }
+    return false;
+  }
+
+  /// True for circular Telegram Video Notes (`video_note` / `round_video`).
+  bool get isVideoNote {
+    final k = kind.toLowerCase();
+    if (k == 'video_note' || k == 'round_video') return true;
+    final lowerName = displayName.toLowerCase();
+    return isVideo &&
+        width > 0 &&
+        width == height &&
+        width <= 480 &&
+        lowerName.contains('video_note');
+  }
+
+  String get resolutionLabel =>
+      (width > 0 && height > 0) ? '$width×$height' : '';
+
+  String get formatBadge {
+    if (isGifAnimation) return 'GIF';
+    final lower = displayName.toLowerCase();
+    final dot = lower.lastIndexOf('.');
+    if (dot >= 0 && dot + 1 < lower.length) {
+      final ext = lower.substring(dot + 1).toUpperCase();
+      if (ext.length <= 5) return ext;
+    }
+    final m = mimeType.toLowerCase();
+    if (m.contains('/')) {
+      final sub = m.split('/').last.split(';').first.trim().toUpperCase();
+      if (sub.isNotEmpty && sub.length <= 6) return sub;
+    }
+    return isVideo ? 'VIDEO' : (isPhoto ? 'PHOTO' : 'FILE');
   }
 
   bool get isPhoto {
@@ -2800,6 +2852,9 @@ class TelegramMessage {
   final String callReason;
   final int callDuration;
   final bool callVideo;
+  final String forwardedFrom;
+  final int views;
+  final bool edited;
 
   const TelegramMessage({
     required this.id,
@@ -2821,9 +2876,42 @@ class TelegramMessage {
     this.callReason = '',
     this.callDuration = 0,
     this.callVideo = false,
+    this.forwardedFrom = '',
+    this.views = 0,
+    this.edited = false,
   });
 
   bool get hasButtons => buttons.any((row) => row.isNotEmpty);
+
+  static final RegExp _clientForwardHeaderRegex = RegExp(
+    r'^📤\s*\[转发自\s+([^\]]+)\]\s*(?:\r?\n|$)',
+  );
+
+  String get effectiveForwardedFrom {
+    if (forwardedFrom.trim().isNotEmpty) return forwardedFrom.trim();
+    final match = _clientForwardHeaderRegex.firstMatch(text);
+    if (match != null) {
+      return (match.group(1) ?? '').trim();
+    }
+    return '';
+  }
+
+  String get bodyTextWithoutForwardPrefix {
+    if (textLinks.isNotEmpty) return text;
+    final match = _clientForwardHeaderRegex.firstMatch(text);
+    if (match != null) {
+      return text.substring(match.end);
+    }
+    return text;
+  }
+
+  String get formattedViews {
+    if (views <= 0) return '';
+    if (views < 1000) return '$views';
+    if (views < 10000) return '${(views / 1000).toStringAsFixed(1)}K';
+    if (views < 1000000) return '${(views / 10000).toStringAsFixed(1)}W';
+    return '${(views / 1000000).toStringAsFixed(1)}M';
+  }
 
   /// True if this message is a voice/video call record (e.g. Missed Call `未接来电`, cancelled/declined call, or completed call).
   bool get isPhoneCall {
@@ -2984,7 +3072,12 @@ class TelegramMessage {
     if (t == '[服务消息]') {
       return '系统服务消息';
     }
-    if (t.isNotEmpty) return t;
+    if (t.isNotEmpty) {
+      if (t.contains('||')) {
+        return t.replaceAll(RegExp(r'\|\|([^\n|]+?)\|\|'), '▒▒剧透▒▒');
+      }
+      return t;
+    }
     if (attachment != null && attachment!.isValid) {
       if (attachment!.isSticker) {
         return attachment!.isTgsSticker ? '[动态贴纸]' : '[表情贴纸]';
@@ -3027,6 +3120,9 @@ class TelegramMessage {
     String? callReason,
     int? callDuration,
     bool? callVideo,
+    String? forwardedFrom,
+    int? views,
+    bool? edited,
   }) {
     return TelegramMessage(
       id: id ?? this.id,
@@ -3048,6 +3144,9 @@ class TelegramMessage {
       callReason: callReason ?? this.callReason,
       callDuration: callDuration ?? this.callDuration,
       callVideo: callVideo ?? this.callVideo,
+      forwardedFrom: forwardedFrom ?? this.forwardedFrom,
+      views: views ?? this.views,
+      edited: edited ?? this.edited,
     );
   }
 
@@ -3188,6 +3287,30 @@ class TelegramMessage {
                 .trim();
       }
     }
+    String parsedForwardedFrom = '';
+    final rawFwd =
+        json['forwarded_from'] ??
+        json['fwd_from'] ??
+        json['forward_sender_name'] ??
+        json['forward_from'];
+    if (rawFwd is String) {
+      parsedForwardedFrom = rawFwd.trim();
+    } else if (rawFwd is Map) {
+      parsedForwardedFrom =
+          (rawFwd['from_name'] ??
+                  rawFwd['sender'] ??
+                  rawFwd['title'] ??
+                  rawFwd['name'] ??
+                  '')
+              .toString()
+              .trim();
+    }
+    final parsedViews = int.tryParse((json['views'] ?? 0).toString()) ?? 0;
+    final parsedEditDate =
+        int.tryParse((json['edit_date'] ?? 0).toString()) ?? 0;
+    final parsedEdited =
+        json['edited'] == true || json['is_edited'] == true || parsedEditDate > 0;
+
     return TelegramMessage(
       id: int.tryParse((json['id'] ?? 0).toString()) ?? 0,
       date: int.tryParse((json['date'] ?? 0).toString()) ?? 0,
@@ -3216,6 +3339,9 @@ class TelegramMessage {
           int.tryParse((json['call_duration'] ?? json['duration'] ?? 0).toString()) ??
               0,
       callVideo: json['call_video'] == true || json['video_call'] == true,
+      forwardedFrom: parsedForwardedFrom,
+      views: parsedViews,
+      edited: parsedEdited,
     );
   }
 }

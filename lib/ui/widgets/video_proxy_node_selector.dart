@@ -489,7 +489,9 @@ class _VideoProxyNodeSelectorState extends State<VideoProxyNodeSelector> {
                               : latText,
                           style: TextStyle(
                             fontSize: 11,
-                            fontFamily: 'monospace',
+                            fontFamily: VideoPlatformTheme.monospaceFontFamily,
+                            fontFamilyFallback:
+                                VideoPlatformTheme.monospaceFontFallback,
                             fontWeight: FontWeight.w600,
                             color: _latencyColor(latMs),
                           ),

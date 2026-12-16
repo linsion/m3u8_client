@@ -3456,7 +3456,8 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                                         chNum.toString().padLeft(3, '0'),
                                         style: TextStyle(
                                           fontSize: 11,
-                                          fontFamily: 'monospace',
+                                          fontFamily: VideoPlatformTheme.monospaceFontFamily,
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                                           color: (isSelected || isRowFocused)
                                               ? VideoPlatformTheme.accent
                                               : VideoPlatformTheme.textMuted,
@@ -4109,7 +4110,8 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                                       style: TextStyle(
                                         color: VideoPlatformTheme.accent,
                                         fontSize: 22,
-                                        fontFamily: 'monospace',
+                                        fontFamily: VideoPlatformTheme.monospaceFontFamily,
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                                         fontWeight: FontWeight.w800,
                                         letterSpacing: 1.5,
                                       ),
@@ -4691,7 +4693,8 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                                                 .padLeft(3, '0'),
                                             style: TextStyle(
                                               fontSize: 11.5,
-                                              fontFamily: 'monospace',
+                                              fontFamily: VideoPlatformTheme.monospaceFontFamily,
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                                               fontWeight: FontWeight.w700,
                                               color: (isPlaying || isFocused)
                                                   ? VideoPlatformTheme.accent

@@ -144,7 +144,10 @@ class _GlobalFloatingSpeedBadgeState extends State<GlobalFloatingSpeedBadge> {
     }
 
     return Transform.translate(
-      offset: effectiveOffset,
+      offset: Offset(
+        effectiveOffset.dx.roundToDouble(),
+        effectiveOffset.dy.roundToDouble(),
+      ),
       child: Material(
         type: MaterialType.transparency,
         child: GestureDetector(
@@ -260,7 +263,8 @@ class _GlobalFloatingSpeedBadgeState extends State<GlobalFloatingSpeedBadge> {
                                 style: TextStyle(
                                   color: Colors.white,
                                   fontSize: compact ? 10.5 : 11.5,
-                                  fontFamily: 'monospace',
+                                  fontFamily: VideoPlatformTheme.monospaceFontFamily,
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                                   fontFeatures: const [
                                     FontFeature.tabularFigures(),
                                   ],
@@ -607,7 +611,10 @@ class _VideoDownloadSpeedBadgeState extends State<VideoDownloadSpeedBadge> {
     }
 
     return Transform.translate(
-      offset: _dragOffset,
+      offset: Offset(
+        _dragOffset.dx.roundToDouble(),
+        _dragOffset.dy.roundToDouble(),
+      ),
       child: Material(
         type: MaterialType.transparency,
         child: GestureDetector(
@@ -750,7 +757,8 @@ class _VideoDownloadSpeedBadgeState extends State<VideoDownloadSpeedBadge> {
                     style: TextStyle(
                       color: Colors.white,
                       fontSize: compact ? 10.5 : 11.5,
-                      fontFamily: 'monospace',
+                      fontFamily: VideoPlatformTheme.monospaceFontFamily,
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                       fontFeatures: const [FontFeature.tabularFigures()],
                       fontWeight: FontWeight.w600,
                       letterSpacing: 0.2,
@@ -1272,7 +1280,8 @@ class _PlayerVolumeControlState extends State<PlayerVolumeControl> {
                   style: TextStyle(
                     fontSize: compact ? 10 : 11,
                     fontWeight: FontWeight.w600,
-                    fontFamily: 'monospace',
+                    fontFamily: VideoPlatformTheme.monospaceFontFamily,
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                     color: isMuted ? VideoPlatformTheme.danger : subColor,
                   ),
                 ),

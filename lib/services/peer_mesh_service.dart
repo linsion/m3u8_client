@@ -334,6 +334,14 @@ class PeerDroppedFileItem {
     this.size = 0,
   });
 
+  Map<String, dynamic> toNativeDropMap() => <String, dynamic>{
+    'name': name,
+    if (localFilePath != null && localFilePath!.isNotEmpty)
+      'path': localFilePath,
+    if (rawBytes != null && rawBytes!.isNotEmpty) 'bytes': rawBytes,
+    'size': size,
+  };
+
   static List<PeerDroppedFileItem> parseFromNativeDropArguments(
     dynamic rawArgs,
   ) {
@@ -389,6 +397,307 @@ class PeerDroppedFileItem {
       }
     }
     return out;
+  }
+}
+
+class PeerClipboardEntry {
+  final String id;
+  final String contentHash;
+  final String kind; // 'text', 'url', 'stream', 'image'
+  final String text;
+  final Uint8List? imageBytes;
+  final String? imageFilePath;
+  final int imageWidth;
+  final int imageHeight;
+  final int byteSize;
+  final String sourceDeviceId;
+  final String sourceDeviceName;
+  final String sourcePlatform;
+  final bool isFromRemote;
+  final bool isPinned;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+  final List<String> syncedToPeerNames;
+
+  const PeerClipboardEntry({
+    required this.id,
+    required this.contentHash,
+    required this.kind,
+    this.text = '',
+    this.imageBytes,
+    this.imageFilePath,
+    this.imageWidth = 0,
+    this.imageHeight = 0,
+    this.byteSize = 0,
+    required this.sourceDeviceId,
+    required this.sourceDeviceName,
+    this.sourcePlatform = '',
+    this.isFromRemote = false,
+    this.isPinned = false,
+    required this.createdAt,
+    required this.updatedAt,
+    this.syncedToPeerNames = const [],
+  });
+
+  bool get isImage => kind == 'image';
+  bool get isLink => kind == 'url' || kind == 'stream';
+  bool get isStreamLink => kind == 'stream';
+
+  String get kindLabel => switch (kind) {
+    'image' => '图片',
+    'stream' => '流媒体/磁力',
+    'url' => '网页链接',
+    _ => '文本',
+  };
+
+  int get charCount => text.runes.length;
+
+  String get resolutionLabel =>
+      (imageWidth > 0 && imageHeight > 0) ? '$imageWidth×$imageHeight' : '';
+
+  String get formattedSize {
+    final sz =
+        byteSize > 0
+            ? byteSize
+            : (imageBytes?.length ?? utf8.encode(text).length);
+    if (sz < 1024) return '$sz B';
+    if (sz < 1024 * 1024) return '${(sz / 1024).toStringAsFixed(1)} KB';
+    return '${(sz / (1024 * 1024)).toStringAsFixed(2)} MB';
+  }
+
+  static String classifyTextKind(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed.contains('\n')) return 'text';
+    final lower = trimmed.toLowerCase();
+    final isUriLike =
+        lower.startsWith('http://') ||
+        lower.startsWith('https://') ||
+        lower.startsWith('magnet:?') ||
+        lower.startsWith('rtmp://') ||
+        lower.startsWith('rtsp://') ||
+        lower.startsWith('mms://') ||
+        lower.startsWith('thunder://') ||
+        lower.startsWith('ed2k://') ||
+        lower.startsWith('lgpeer://');
+    if (!isUriLike || trimmed.contains(RegExp(r'\s'))) {
+      return 'text';
+    }
+    if (lower.startsWith('magnet:?') ||
+        lower.startsWith('rtmp://') ||
+        lower.startsWith('rtsp://') ||
+        lower.startsWith('thunder://') ||
+        lower.startsWith('ed2k://') ||
+        RegExp(
+          r'\.(m3u8|mp4|mkv|flv|ts|avi|mov|webm|mp3|flac)(\?|$)',
+          caseSensitive: false,
+        ).hasMatch(lower)) {
+      return 'stream';
+    }
+    return 'url';
+  }
+
+  static String computeTextHash(String raw) {
+    final normalized = raw.replaceAll('\r\n', '\n');
+    return 'txt_${sha256.convert(utf8.encode(normalized))}';
+  }
+
+  static String computeBytesHash(Uint8List bytes) {
+    return 'img_${sha256.convert(bytes)}';
+  }
+
+  static ({int width, int height})? tryParseImageHeaderDimensions(
+    Uint8List bytes,
+  ) {
+    if (bytes.length < 16) return null;
+    // PNG
+    if (bytes.length >= 24 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      final w =
+          (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
+      final h =
+          (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
+      if (w > 0 && h > 0) return (width: w, height: h);
+    }
+    // GIF
+    if (bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46) {
+      final w = bytes[6] | (bytes[7] << 8);
+      final h = bytes[8] | (bytes[9] << 8);
+      if (w > 0 && h > 0) return (width: w, height: h);
+    }
+    // JPEG SOF markers
+    if (bytes[0] == 0xFF && bytes[1] == 0xD8) {
+      int i = 2;
+      while (i + 9 < bytes.length) {
+        if (bytes[i] != 0xFF) {
+          i++;
+          continue;
+        }
+        final marker = bytes[i + 1];
+        if (marker == 0xFF) {
+          i++;
+          continue;
+        }
+        if (marker == 0xD8 || marker == 0xD9 || marker == 0x01 ||
+            (marker >= 0xD0 && marker <= 0xD7)) {
+          i += 2;
+          continue;
+        }
+        final segLen = (bytes[i + 2] << 8) | bytes[i + 3];
+        if (segLen < 2) break;
+        if ((marker >= 0xC0 && marker <= 0xC3) ||
+            (marker >= 0xC5 && marker <= 0xC7) ||
+            (marker >= 0xC9 && marker <= 0xCB) ||
+            (marker >= 0xCD && marker <= 0xCF)) {
+          final h = (bytes[i + 5] << 8) | bytes[i + 6];
+          final w = (bytes[i + 7] << 8) | bytes[i + 8];
+          if (w > 0 && h > 0) return (width: w, height: h);
+          break;
+        }
+        i += 2 + segLen;
+      }
+    }
+    return null;
+  }
+
+  Uint8List? resolveImageBytesSync() {
+    if (imageBytes != null && imageBytes!.isNotEmpty) return imageBytes;
+    final path = imageFilePath;
+    if (path != null && path.isNotEmpty) {
+      try {
+        final f = File(path);
+        if (f.existsSync()) {
+          return f.readAsBytesSync();
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  PeerClipboardEntry copyWith({
+    String? id,
+    String? contentHash,
+    String? kind,
+    String? text,
+    Uint8List? imageBytes,
+    String? imageFilePath,
+    int? imageWidth,
+    int? imageHeight,
+    int? byteSize,
+    String? sourceDeviceId,
+    String? sourceDeviceName,
+    String? sourcePlatform,
+    bool? isFromRemote,
+    bool? isPinned,
+    DateTime? createdAt,
+    DateTime? updatedAt,
+    List<String>? syncedToPeerNames,
+  }) {
+    return PeerClipboardEntry(
+      id: id ?? this.id,
+      contentHash: contentHash ?? this.contentHash,
+      kind: kind ?? this.kind,
+      text: text ?? this.text,
+      imageBytes: imageBytes ?? this.imageBytes,
+      imageFilePath: imageFilePath ?? this.imageFilePath,
+      imageWidth: imageWidth ?? this.imageWidth,
+      imageHeight: imageHeight ?? this.imageHeight,
+      byteSize: byteSize ?? this.byteSize,
+      sourceDeviceId: sourceDeviceId ?? this.sourceDeviceId,
+      sourceDeviceName: sourceDeviceName ?? this.sourceDeviceName,
+      sourcePlatform: sourcePlatform ?? this.sourcePlatform,
+      isFromRemote: isFromRemote ?? this.isFromRemote,
+      isPinned: isPinned ?? this.isPinned,
+      createdAt: createdAt ?? this.createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+      syncedToPeerNames: syncedToPeerNames ?? this.syncedToPeerNames,
+    );
+  }
+
+  Map<String, dynamic> toJson({bool includeInlineImageBase64 = false}) {
+    final map = <String, dynamic>{
+      'id': id,
+      'contentHash': contentHash,
+      'kind': kind,
+      'text': text,
+      if (imageFilePath != null && imageFilePath!.isNotEmpty)
+        'imageFilePath': imageFilePath,
+      'imageWidth': imageWidth,
+      'imageHeight': imageHeight,
+      'byteSize': byteSize,
+      'sourceDeviceId': sourceDeviceId,
+      'sourceDeviceName': sourceDeviceName,
+      'sourcePlatform': sourcePlatform,
+      'isFromRemote': isFromRemote,
+      'isPinned': isPinned,
+      'createdAtMs': createdAt.millisecondsSinceEpoch,
+      'updatedAtMs': updatedAt.millisecondsSinceEpoch,
+      if (syncedToPeerNames.isNotEmpty) 'syncedToPeerNames': syncedToPeerNames,
+    };
+    if (isImage) {
+      final hasDiskPath = imageFilePath != null && imageFilePath!.isNotEmpty;
+      final bytes = imageBytes;
+      if (bytes != null &&
+          bytes.isNotEmpty &&
+          (includeInlineImageBase64 ||
+              (!hasDiskPath && bytes.length <= 256 * 1024))) {
+        map['imageBase64'] = base64Encode(bytes);
+      }
+    }
+    return map;
+  }
+
+  factory PeerClipboardEntry.fromJson(Map<String, dynamic> json) {
+    Uint8List? decodedBytes;
+    final b64 = (json['imageBase64'] ?? '').toString().trim();
+    if (b64.isNotEmpty) {
+      try {
+        decodedBytes = base64Decode(b64);
+      } catch (_) {}
+    }
+    final createdMs =
+        int.tryParse((json['createdAtMs'] ?? 0).toString()) ??
+        DateTime.now().millisecondsSinceEpoch;
+    final updatedMs =
+        int.tryParse((json['updatedAtMs'] ?? createdMs).toString()) ??
+        createdMs;
+    final rawSynced = json['syncedToPeerNames'];
+    final synced = <String>[
+      if (rawSynced is List)
+        for (final e in rawSynced)
+          if (e != null && e.toString().trim().isNotEmpty) e.toString().trim(),
+    ];
+    final text = (json['text'] ?? '').toString();
+    final kind = (json['kind'] ?? classifyTextKind(text)).toString();
+    return PeerClipboardEntry(
+      id:
+          (json['id'] ?? 'clip_$createdMs').toString(),
+      contentHash:
+          (json['contentHash'] ??
+                  (decodedBytes != null
+                      ? computeBytesHash(decodedBytes)
+                      : computeTextHash(text)))
+              .toString(),
+      kind: kind,
+      text: text,
+      imageBytes: decodedBytes,
+      imageFilePath: json['imageFilePath']?.toString(),
+      imageWidth: int.tryParse((json['imageWidth'] ?? 0).toString()) ?? 0,
+      imageHeight: int.tryParse((json['imageHeight'] ?? 0).toString()) ?? 0,
+      byteSize:
+          int.tryParse((json['byteSize'] ?? 0).toString()) ??
+          (decodedBytes?.length ?? utf8.encode(text).length),
+      sourceDeviceId: (json['sourceDeviceId'] ?? '').toString(),
+      sourceDeviceName: (json['sourceDeviceName'] ?? '未知设备').toString(),
+      sourcePlatform: (json['sourcePlatform'] ?? '').toString(),
+      isFromRemote: json['isFromRemote'] == true,
+      isPinned: json['isPinned'] == true,
+      createdAt: DateTime.fromMillisecondsSinceEpoch(createdMs),
+      updatedAt: DateTime.fromMillisecondsSinceEpoch(updatedMs),
+      syncedToPeerNames: synced,
+    );
   }
 }
 
@@ -735,6 +1044,11 @@ class PeerMeshService extends ChangeNotifier {
   static const _prefCustomWanBrokerKey = 'm3u8_peer_custom_wan_broker_v1';
   static const _prefCustomReceiveDirKey = 'm3u8_peer_custom_receive_dir_v1';
   static const _prefShareMediaLibraryKey = 'm3u8_peer_share_media_lib_v1';
+  static const _prefClipboardAutoSyncKey = 'm3u8_peer_clip_autosync_v1';
+  static const _prefClipboardHistoryLimitKey = 'm3u8_peer_clip_limit_v1';
+  static const _prefClipboardBlockedPeersKey =
+      'm3u8_peer_clip_blocked_peers_v1';
+  static const _prefClipboardHistoryJsonKey = 'm3u8_peer_clip_history_v1';
 
   static const List<String> _wanBrokerUrls = <String>[
     'wss://broker.emqx.io:8084/mqtt',
@@ -838,6 +1152,25 @@ class PeerMeshService extends ChangeNotifier {
   RawDatagramSocket? _udpSocket;
   Timer? _announceTimer;
   Timer? _healthCheckTimer;
+  Timer? _clipboardWatchTimer;
+  bool _clipboardAutoSyncEnabled = true;
+  int _clipboardHistoryLimit = 200;
+  final Set<String> _clipboardBlockedPeerIds = <String>{};
+  final List<PeerClipboardEntry> _clipboardHistory = <PeerClipboardEntry>[];
+  final Map<String, int> _suppressedClipboardHashesUntilMs = <String, int>{};
+  int? _lastClipboardToken;
+  String _lastObservedLocalClipboardHash = '';
+  bool _isPollingLocalClipboard = false;
+  int _unreadRemoteClipboardCount = 0;
+  PeerClipboardEntry? _latestRemoteClipboardToast;
+
+  @visibleForTesting
+  Future<({String? text, Uint8List? imageBytes, String? imageName})?> Function()?
+  customClipboardReaderForTesting;
+
+  @visibleForTesting
+  Future<void> Function({String? text, Uint8List? imageBytes})?
+  customClipboardWriterForTesting;
   final HttpClient _httpClient = createDirectPeerHttpClient(
     connectionTimeout: const Duration(seconds: 5),
     idleTimeout: const Duration(seconds: 15),
@@ -860,6 +1193,7 @@ class PeerMeshService extends ChangeNotifier {
   int? _pendingRequestedWorkspaceTab;
   final List<PeerDroppedFileItem> _pendingDroppedFiles = [];
   int _dropBatchGeneration = 0;
+  bool _dropRequiresTargetPicker = false;
 
   // Callbacks wired from AppState / MainShell
   ApiClient? Function()? getServerApi;
@@ -1147,6 +1481,7 @@ class PeerMeshService extends ChangeNotifier {
   List<PeerDroppedFileItem> get pendingDroppedFiles =>
       List.unmodifiable(_pendingDroppedFiles);
   int get dropBatchGeneration => _dropBatchGeneration;
+  bool get dropRequiresTargetPicker => _dropRequiresTargetPicker;
 
   void setGlobalFileDragHovering(bool active) {
     if (_isGlobalFileDragHovering == active) return;
@@ -1158,9 +1493,11 @@ class PeerMeshService extends ChangeNotifier {
   /// any globally dropped files for immediate sending or peer selection.
   void requestOpenFileTransferWindow({
     List<PeerDroppedFileItem> droppedFiles = const [],
+    bool requireTargetPicker = false,
   }) {
     _isGlobalFileDragHovering = false;
     _pendingRequestedWorkspaceTab = 2;
+    _dropRequiresTargetPicker = requireTargetPicker;
     if (droppedFiles.isNotEmpty) {
       _pendingDroppedFiles.addAll(droppedFiles);
       _dropBatchGeneration++;
@@ -1178,13 +1515,15 @@ class PeerMeshService extends ChangeNotifier {
     if (_pendingDroppedFiles.isEmpty) return const [];
     final copy = List<PeerDroppedFileItem>.from(_pendingDroppedFiles);
     _pendingDroppedFiles.clear();
+    _dropRequiresTargetPicker = false;
     notifyListeners();
     return copy;
   }
 
   void clearPendingDroppedFiles() {
-    if (_pendingDroppedFiles.isEmpty) return;
+    if (_pendingDroppedFiles.isEmpty && !_dropRequiresTargetPicker) return;
     _pendingDroppedFiles.clear();
+    _dropRequiresTargetPicker = false;
     notifyListeners();
   }
 
@@ -1213,6 +1552,7 @@ class PeerMeshService extends ChangeNotifier {
     _pendingDroppedFiles.clear();
     _pendingRequestedWorkspaceTab = null;
     _isGlobalFileDragHovering = false;
+    _dropRequiresTargetPicker = false;
     notifyListeners();
   }
 
@@ -1405,6 +1745,35 @@ class PeerMeshService extends ChangeNotifier {
           }
         } catch (_) {}
       }
+
+      _clipboardAutoSyncEnabled =
+          prefs.getBool(_prefClipboardAutoSyncKey) ?? true;
+      _clipboardHistoryLimit =
+          (prefs.getInt(_prefClipboardHistoryLimitKey) ?? 200).clamp(20, 1000);
+      final blockedList =
+          prefs.getStringList(_prefClipboardBlockedPeersKey) ?? const [];
+      _clipboardBlockedPeerIds
+        ..clear()
+        ..addAll(blockedList.where((e) => e.trim().isNotEmpty));
+      final savedClipJson =
+          prefs.getString(_prefClipboardHistoryJsonKey) ?? '';
+      if (savedClipJson.isNotEmpty) {
+        try {
+          final decodedClips = jsonDecode(savedClipJson);
+          if (decodedClips is List) {
+            _clipboardHistory.clear();
+            for (final raw in decodedClips) {
+              if (raw is Map<String, dynamic>) {
+                _clipboardHistory.add(PeerClipboardEntry.fromJson(raw));
+              } else if (raw is Map) {
+                _clipboardHistory.add(
+                  PeerClipboardEntry.fromJson(Map<String, dynamic>.from(raw)),
+                );
+              }
+            }
+          }
+        } catch (_) {}
+      }
     } catch (_) {
       if (_deviceId.isEmpty) {
         _deviceId = 'peer_${DateTime.now().millisecondsSinceEpoch}';
@@ -1443,6 +1812,7 @@ class PeerMeshService extends ChangeNotifier {
       const Duration(seconds: 7),
       (_) => unawaited(_probeKnownPeers()),
     );
+    _startClipboardMonitorTimer();
 
     unawaited(_broadcastPresence());
     unawaited(_probeKnownPeers());
@@ -5041,10 +5411,16 @@ if ($displayIndex -ge 0 -and $displayIndex -lt \$screens.Length) {
   Future<Map<String, dynamic>> _executeIncomingControlCommand(
     Map<String, dynamic> payload,
   ) async {
+    final action = (payload['action'] ?? '').toString().trim();
+    if (action == 'sync_clipboard_entry') {
+      return _handleIncomingClipboardSyncCommand(payload);
+    }
+    if (action == 'get_clipboard_entry') {
+      return _handleIncomingGetClipboardEntryCommand(payload);
+    }
     if (!_allowRemoteControl) {
       return {'ok': false, 'error': '对方设备已关闭远程控制权限'};
     }
-    final action = (payload['action'] ?? '').toString().trim();
     switch (action) {
       case 'mouse':
         final mType = (payload['type'] ?? 'tap').toString();
@@ -5111,12 +5487,33 @@ if ($displayIndex -ge 0 -and $displayIndex -lt \$screens.Length) {
 
       case 'set_clipboard':
         final text = (payload['text'] ?? '').toString();
-        await Clipboard.setData(ClipboardData(text: text));
+        if (text.isNotEmpty) {
+          final senderId = (payload['senderId'] ?? '').toString();
+          final senderName = (payload['senderName'] ?? '远端设备').toString();
+          final hash = PeerClipboardEntry.computeTextHash(text);
+          _suppressClipboardEcho(hash);
+          await _writeRawToLocalSystemClipboard(text: text);
+          await _upsertClipboardHistoryEntry(
+            PeerClipboardEntry(
+              id: 'clip_${DateTime.now().millisecondsSinceEpoch}_${text.hashCode.abs()}',
+              contentHash: hash,
+              kind: PeerClipboardEntry.classifyTextKind(text),
+              text: text,
+              byteSize: utf8.encode(text).length,
+              sourceDeviceId: senderId,
+              sourceDeviceName: senderName,
+              isFromRemote: true,
+              createdAt: DateTime.now(),
+              updatedAt: DateTime.now(),
+            ),
+            isUnreadRemote: !_isPeerScreenActive,
+          );
+        }
         return {'ok': true};
 
       case 'get_clipboard':
-        final data = await Clipboard.getData(Clipboard.kTextPlain);
-        return {'ok': true, 'clipboard': data?.text ?? ''};
+        final curText = await _readLocalSystemClipboardTextOnly();
+        return {'ok': true, 'clipboard': curText};
 
       default:
         onRemoteCommandReceived?.call(action, payload);
@@ -8257,5 +8654,860 @@ switch ('$type') {
 </body>
 </html>
 ''';
+  }
+
+  // ===========================================================================
+  // Cross-Device Real-Time Clipboard Sync & Persistent History Management
+  // ===========================================================================
+
+  bool get clipboardAutoSyncEnabled => _clipboardAutoSyncEnabled;
+  int get clipboardHistoryLimit => _clipboardHistoryLimit;
+  Set<String> get clipboardBlockedPeerIds =>
+      Set.unmodifiable(_clipboardBlockedPeerIds);
+  List<PeerClipboardEntry> get clipboardHistory =>
+      List.unmodifiable(_clipboardHistory);
+  int get unreadRemoteClipboardCount => _unreadRemoteClipboardCount;
+  PeerClipboardEntry? get latestRemoteClipboardToast =>
+      _latestRemoteClipboardToast;
+
+  bool isPeerAllowedForClipboardSync(String peerDeviceId) =>
+      !_clipboardBlockedPeerIds.contains(peerDeviceId);
+
+  /// Requests switching `PeerMeshScreen` directly to `剪贴板互通` (`workspaceTab == 4`).
+  void requestOpenClipboardSyncWindow() {
+    _pendingRequestedWorkspaceTab = 4;
+    clearUnreadRemoteClipboardCount();
+    notifyListeners();
+  }
+
+  void clearUnreadRemoteClipboardCount() {
+    if (_unreadRemoteClipboardCount == 0 &&
+        _latestRemoteClipboardToast == null) {
+      return;
+    }
+    _unreadRemoteClipboardCount = 0;
+    _latestRemoteClipboardToast = null;
+    notifyListeners();
+  }
+
+  PeerClipboardEntry? consumeLatestRemoteClipboardToast() {
+    final item = _latestRemoteClipboardToast;
+    if (item == null) return null;
+    _latestRemoteClipboardToast = null;
+    notifyListeners();
+    return item;
+  }
+
+  Future<void> setClipboardAutoSyncEnabled(bool enabled) async {
+    if (_clipboardAutoSyncEnabled == enabled) return;
+    _clipboardAutoSyncEnabled = enabled;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_prefClipboardAutoSyncKey, enabled);
+    } catch (_) {}
+  }
+
+  Future<void> setClipboardHistoryLimit(int limit) async {
+    final clamped = limit.clamp(20, 1000);
+    if (_clipboardHistoryLimit == clamped) return;
+    _clipboardHistoryLimit = clamped;
+    _trimClipboardHistoryToLimit();
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(_prefClipboardHistoryLimitKey, clamped);
+    } catch (_) {}
+    await _persistClipboardHistory();
+  }
+
+  Future<void> setPeerClipboardSyncAllowed(
+    String peerDeviceId,
+    bool allowed,
+  ) async {
+    if (peerDeviceId.trim().isEmpty) return;
+    final changed =
+        allowed
+            ? _clipboardBlockedPeerIds.remove(peerDeviceId)
+            : _clipboardBlockedPeerIds.add(peerDeviceId);
+    if (!changed) return;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(
+        _prefClipboardBlockedPeersKey,
+        _clipboardBlockedPeerIds.toList(),
+      );
+    } catch (_) {}
+  }
+
+  void _startClipboardMonitorTimer() {
+    _clipboardWatchTimer?.cancel();
+    if (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) {
+      return;
+    }
+    // Desktop polls every 900ms using 0-overhead OS change token first;
+    // mobile relies primarily on foreground resume + manual push/pull.
+    final isDesktop =
+        !kIsWeb &&
+        (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
+    if (!isDesktop) return;
+    _clipboardWatchTimer = Timer.periodic(
+      const Duration(milliseconds: 900),
+      (_) => unawaited(pollLocalClipboardOnce()),
+    );
+  }
+
+  void stopClipboardMonitorTimer() {
+    _clipboardWatchTimer?.cancel();
+    _clipboardWatchTimer = null;
+  }
+
+  void _suppressClipboardEcho(
+    String contentHash, {
+    Duration ttl = const Duration(seconds: 20),
+  }) {
+    if (contentHash.isEmpty) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    _suppressedClipboardHashesUntilMs.removeWhere((_, exp) => exp < nowMs);
+    _suppressedClipboardHashesUntilMs[contentHash] =
+        nowMs + ttl.inMilliseconds;
+    _lastObservedLocalClipboardHash = contentHash;
+  }
+
+  bool _isClipboardEchoSuppressed(String contentHash) {
+    if (contentHash.isEmpty) return false;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    _suppressedClipboardHashesUntilMs.removeWhere((_, exp) => exp < nowMs);
+    final exp = _suppressedClipboardHashesUntilMs[contentHash];
+    return exp != null && exp >= nowMs;
+  }
+
+  Future<String> _readLocalSystemClipboardTextOnly() async {
+    final reader = customClipboardReaderForTesting;
+    if (reader != null) {
+      final res = await reader();
+      return res?.text ?? '';
+    }
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      return data?.text ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  Future<void> _writeRawToLocalSystemClipboard({
+    String? text,
+    Uint8List? imageBytes,
+  }) async {
+    final writer = customClipboardWriterForTesting;
+    if (writer != null) {
+      await writer(text: text, imageBytes: imageBytes);
+      return;
+    }
+    if (imageBytes != null && imageBytes.isNotEmpty) {
+      final wroteImg = await NativeUtilsChannelHub.writeClipboardImageBytes(
+        imageBytes,
+      );
+      if (wroteImg) {
+        final tok = await NativeUtilsChannelHub.getClipboardChangeToken();
+        if (tok != null) _lastClipboardToken = tok;
+        return;
+      }
+    }
+    if (text != null) {
+      try {
+        await Clipboard.setData(ClipboardData(text: text));
+        final tok = await NativeUtilsChannelHub.getClipboardChangeToken();
+        if (tok != null) _lastClipboardToken = tok;
+      } catch (_) {}
+    }
+  }
+
+  /// Checks the local OS clipboard once; if new content is detected, records it
+  /// into `clipboardHistory` and (when `clipboardAutoSyncEnabled` & `allowBroadcast`)
+  /// pushes it in real time to all allowed online peers.
+  Future<PeerClipboardEntry?> pollLocalClipboardOnce({
+    bool forceRead = false,
+    bool allowBroadcast = true,
+  }) async {
+    if (_isPollingLocalClipboard) return null;
+    _isPollingLocalClipboard = true;
+    try {
+      final customReader = customClipboardReaderForTesting;
+      int? currentToken;
+      if (customReader == null) {
+        currentToken = await NativeUtilsChannelHub.getClipboardChangeToken();
+        if (!forceRead &&
+            currentToken != null &&
+            currentToken == _lastClipboardToken) {
+          return null;
+        }
+      }
+      final prevToken = _lastClipboardToken;
+      if (currentToken != null) {
+        _lastClipboardToken = currentToken;
+      }
+
+      String? capturedText;
+      Uint8List? capturedImgBytes;
+      int imgW = 0;
+      int imgH = 0;
+
+      if (customReader != null) {
+        final mockClip = await customReader();
+        if (mockClip != null) {
+          if (mockClip.imageBytes != null && mockClip.imageBytes!.isNotEmpty) {
+            capturedImgBytes = mockClip.imageBytes;
+          } else if (mockClip.text != null && mockClip.text!.isNotEmpty) {
+            capturedText = mockClip.text;
+          }
+        }
+      } else {
+        // When change token changed (or forceRead), check image first on macOS/Windows
+        // if clipboard holds a fresh screenshot, then fall back to plain text.
+        if (forceRead || (currentToken != null && currentToken != prevToken)) {
+          final img = await NativeUtilsChannelHub.readClipboardImageOnly();
+          if (img != null &&
+              img.bytes.isNotEmpty &&
+              img.bytes.length <= 8 * 1024 * 1024) {
+            capturedImgBytes = img.bytes;
+            imgW = img.width;
+            imgH = img.height;
+          }
+        }
+        if (capturedImgBytes == null) {
+          final data = await Clipboard.getData(Clipboard.kTextPlain);
+          final txt = data?.text ?? '';
+          if (txt.isNotEmpty) {
+            capturedText = txt;
+          }
+        }
+      }
+
+      if (capturedImgBytes == null &&
+          (capturedText == null || capturedText.isEmpty)) {
+        return null;
+      }
+
+      final String contentHash;
+      PeerClipboardEntry candidate;
+      final now = DateTime.now();
+
+      if (capturedImgBytes != null) {
+        contentHash = PeerClipboardEntry.computeBytesHash(capturedImgBytes);
+        if (!forceRead && contentHash == _lastObservedLocalClipboardHash) {
+          return null;
+        }
+        if (_isClipboardEchoSuppressed(contentHash)) {
+          _lastObservedLocalClipboardHash = contentHash;
+          return null;
+        }
+        if (imgW <= 0 || imgH <= 0) {
+          final dims = PeerClipboardEntry.tryParseImageHeaderDimensions(
+            capturedImgBytes,
+          );
+          if (dims != null) {
+            imgW = dims.width;
+            imgH = dims.height;
+          }
+        }
+        final entryId =
+            'clip_img_${now.millisecondsSinceEpoch}_${Random().nextInt(9999)}';
+        final savedPath = await _saveClipboardImageToCache(
+          entryId,
+          capturedImgBytes,
+        );
+        candidate = PeerClipboardEntry(
+          id: entryId,
+          contentHash: contentHash,
+          kind: 'image',
+          text:
+              imgW > 0 && imgH > 0
+                  ? '剪贴板图片 ($imgW×$imgH)'
+                  : '剪贴板图片',
+          imageBytes: capturedImgBytes,
+          imageFilePath: savedPath,
+          imageWidth: imgW,
+          imageHeight: imgH,
+          byteSize: capturedImgBytes.length,
+          sourceDeviceId: _deviceId.isEmpty ? 'local' : _deviceId,
+          sourceDeviceName: _deviceName.isEmpty ? '本机' : _deviceName,
+          sourcePlatform: currentPlatformName,
+          isFromRemote: false,
+          createdAt: now,
+          updatedAt: now,
+        );
+      } else {
+        final rawText = capturedText!;
+        if (rawText.length > 512 * 1024) {
+          return null;
+        }
+        contentHash = PeerClipboardEntry.computeTextHash(rawText);
+        if (!forceRead && contentHash == _lastObservedLocalClipboardHash) {
+          return null;
+        }
+        if (_isClipboardEchoSuppressed(contentHash)) {
+          _lastObservedLocalClipboardHash = contentHash;
+          return null;
+        }
+        candidate = PeerClipboardEntry(
+          id:
+              'clip_txt_${now.millisecondsSinceEpoch}_${Random().nextInt(9999)}',
+          contentHash: contentHash,
+          kind: PeerClipboardEntry.classifyTextKind(rawText),
+          text: rawText,
+          byteSize: utf8.encode(rawText).length,
+          sourceDeviceId: _deviceId.isEmpty ? 'local' : _deviceId,
+          sourceDeviceName: _deviceName.isEmpty ? '本机' : _deviceName,
+          sourcePlatform: currentPlatformName,
+          isFromRemote: false,
+          createdAt: now,
+          updatedAt: now,
+        );
+      }
+
+      _lastObservedLocalClipboardHash = contentHash;
+      final stored = await _upsertClipboardHistoryEntry(candidate);
+
+      if (allowBroadcast && _clipboardAutoSyncEnabled) {
+        unawaited(pushClipboardEntryToPeers(stored));
+      }
+      return stored;
+    } finally {
+      _isPollingLocalClipboard = false;
+    }
+  }
+
+  /// Called when the application returns to foreground (especially useful on iOS/Android).
+  Future<void> onAppResumedClipboardCheck() async {
+    await pollLocalClipboardOnce(forceRead: false, allowBroadcast: true);
+  }
+
+  Future<String?> _saveClipboardImageToCache(
+    String entryId,
+    Uint8List bytes,
+  ) async {
+    if (kIsWeb || Platform.environment.containsKey('FLUTTER_TEST')) {
+      return null;
+    }
+    try {
+      final supportDir = await getApplicationSupportDirectory();
+      final dir = Directory(
+        '${supportDir.path}${Platform.pathSeparator}peer_clipboard_cache',
+      );
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      final safeId = entryId.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+      final file = File('${dir.path}${Platform.pathSeparator}$safeId.png');
+      await file.writeAsBytes(bytes, flush: true);
+      return file.path;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<PeerClipboardEntry> _upsertClipboardHistoryEntry(
+    PeerClipboardEntry incoming, {
+    bool isUnreadRemote = false,
+  }) async {
+    final existingIdx = _clipboardHistory.indexWhere(
+      (e) => e.contentHash == incoming.contentHash,
+    );
+    PeerClipboardEntry finalEntry;
+    if (existingIdx >= 0) {
+      final prev = _clipboardHistory.removeAt(existingIdx);
+      final mergedPeers = <String>{
+        ...prev.syncedToPeerNames,
+        ...incoming.syncedToPeerNames,
+      }.toList();
+      finalEntry = prev.copyWith(
+        text: incoming.text.isNotEmpty ? incoming.text : prev.text,
+        imageBytes: incoming.imageBytes ?? prev.imageBytes,
+        imageFilePath: incoming.imageFilePath ?? prev.imageFilePath,
+        imageWidth:
+            incoming.imageWidth > 0 ? incoming.imageWidth : prev.imageWidth,
+        imageHeight:
+            incoming.imageHeight > 0 ? incoming.imageHeight : prev.imageHeight,
+        byteSize: incoming.byteSize > 0 ? incoming.byteSize : prev.byteSize,
+        sourceDeviceId: incoming.sourceDeviceId,
+        sourceDeviceName: incoming.sourceDeviceName,
+        sourcePlatform:
+            incoming.sourcePlatform.isNotEmpty
+                ? incoming.sourcePlatform
+                : prev.sourcePlatform,
+        isFromRemote: incoming.isFromRemote,
+        updatedAt: DateTime.now(),
+        syncedToPeerNames: mergedPeers,
+      );
+    } else {
+      finalEntry = incoming;
+    }
+
+    _clipboardHistory.insert(0, finalEntry);
+    _trimClipboardHistoryToLimit();
+    if (isUnreadRemote) {
+      _unreadRemoteClipboardCount++;
+      _latestRemoteClipboardToast = finalEntry;
+    }
+    notifyListeners();
+    await _persistClipboardHistory();
+    return finalEntry;
+  }
+
+  void _trimClipboardHistoryToLimit() {
+    if (_clipboardHistory.length <= _clipboardHistoryLimit) return;
+    for (int i = _clipboardHistory.length - 1;
+        i >= 0 && _clipboardHistory.length > _clipboardHistoryLimit;
+        i--) {
+      if (!_clipboardHistory[i].isPinned) {
+        final removed = _clipboardHistory.removeAt(i);
+        _deleteCachedImageIfUnused(removed.imageFilePath);
+      }
+    }
+  }
+
+  void _deleteCachedImageIfUnused(String? path) {
+    if (path == null || path.isEmpty) return;
+    final stillUsed = _clipboardHistory.any((e) => e.imageFilePath == path);
+    if (stillUsed) return;
+    try {
+      final f = File(path);
+      if (f.existsSync()) {
+        f.deleteSync();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _persistClipboardHistory() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final serialized = jsonEncode(
+        _clipboardHistory.map((e) => e.toJson()).toList(),
+      );
+      await prefs.setString(_prefClipboardHistoryJsonKey, serialized);
+    } catch (_) {}
+  }
+
+  /// Manually adds a custom text snippet to clipboard history (and optionally copies/syncs it).
+  Future<PeerClipboardEntry?> addManualClipboardText(
+    String rawText, {
+    bool copyToSystem = true,
+    bool broadcast = false,
+  }) async {
+    final text = rawText;
+    if (text.trim().isEmpty) return null;
+    final hash = PeerClipboardEntry.computeTextHash(text);
+    final now = DateTime.now();
+    if (copyToSystem) {
+      _suppressClipboardEcho(hash);
+      await _writeRawToLocalSystemClipboard(text: text);
+    }
+    final entry = await _upsertClipboardHistoryEntry(
+      PeerClipboardEntry(
+        id: 'clip_man_${now.millisecondsSinceEpoch}_${Random().nextInt(9999)}',
+        contentHash: hash,
+        kind: PeerClipboardEntry.classifyTextKind(text),
+        text: text,
+        byteSize: utf8.encode(text).length,
+        sourceDeviceId: _deviceId.isEmpty ? 'local' : _deviceId,
+        sourceDeviceName: _deviceName.isEmpty ? '本机' : _deviceName,
+        sourcePlatform: currentPlatformName,
+        isFromRemote: false,
+        createdAt: now,
+        updatedAt: now,
+      ),
+    );
+    if (broadcast) {
+      await pushClipboardEntryToPeers(entry);
+    }
+    return entry;
+  }
+
+  /// Edits an existing text/URL clipboard history item in place.
+  Future<bool> updateClipboardEntryText(String id, String newText) async {
+    if (newText.trim().isEmpty) return false;
+    final idx = _clipboardHistory.indexWhere((e) => e.id == id);
+    if (idx < 0 || _clipboardHistory[idx].isImage) return false;
+    final old = _clipboardHistory[idx];
+    final newHash = PeerClipboardEntry.computeTextHash(newText);
+    _clipboardHistory[idx] = old.copyWith(
+      text: newText,
+      contentHash: newHash,
+      kind: PeerClipboardEntry.classifyTextKind(newText),
+      byteSize: utf8.encode(newText).length,
+      updatedAt: DateTime.now(),
+    );
+    notifyListeners();
+    await _persistClipboardHistory();
+    return true;
+  }
+
+  Future<void> togglePinClipboardEntry(String id) async {
+    final idx = _clipboardHistory.indexWhere((e) => e.id == id);
+    if (idx < 0) return;
+    _clipboardHistory[idx] = _clipboardHistory[idx].copyWith(
+      isPinned: !_clipboardHistory[idx].isPinned,
+    );
+    notifyListeners();
+    await _persistClipboardHistory();
+  }
+
+  Future<void> deleteClipboardEntry(String id) async {
+    final idx = _clipboardHistory.indexWhere((e) => e.id == id);
+    if (idx < 0) return;
+    final removed = _clipboardHistory.removeAt(idx);
+    _deleteCachedImageIfUnused(removed.imageFilePath);
+    notifyListeners();
+    await _persistClipboardHistory();
+  }
+
+  Future<int> clearUnpinnedClipboardHistory() async {
+    final before = _clipboardHistory.length;
+    final removedPaths = <String?>[];
+    _clipboardHistory.removeWhere((e) {
+      if (!e.isPinned) {
+        removedPaths.add(e.imageFilePath);
+        return true;
+      }
+      return false;
+    });
+    for (final p in removedPaths) {
+      _deleteCachedImageIfUnused(p);
+    }
+    final removedCount = before - _clipboardHistory.length;
+    if (removedCount > 0) {
+      notifyListeners();
+      await _persistClipboardHistory();
+    }
+    return removedCount;
+  }
+
+  /// Copies a history entry (text or image) back onto this device's OS clipboard
+  /// while suppressing echo re-broadcast loops.
+  Future<bool> copyEntryToLocalClipboard(PeerClipboardEntry entry) async {
+    _suppressClipboardEcho(entry.contentHash);
+    if (entry.isImage) {
+      final bytes = entry.resolveImageBytesSync();
+      if (bytes == null || bytes.isEmpty) return false;
+      await _writeRawToLocalSystemClipboard(imageBytes: bytes);
+      return true;
+    }
+    if (entry.text.isEmpty) return false;
+    await _writeRawToLocalSystemClipboard(text: entry.text);
+    return true;
+  }
+
+  /// Pushes [entry] to [targetPeers] (or all online & allowed peers when `targetPeers == null`).
+  /// Returns the number of peers that acknowledged receipt.
+  Future<int> pushClipboardEntryToPeers(
+    PeerClipboardEntry entry, {
+    List<PeerDeviceNode>? targetPeers,
+    bool respectWhitelist = true,
+  }) async {
+    final candidates =
+        targetPeers ??
+        peers
+            .where(
+              (p) =>
+                  p.isOnline &&
+                  (!respectWhitelist ||
+                      isPeerAllowedForClipboardSync(p.deviceId)),
+            )
+            .toList();
+    if (candidates.isEmpty) return 0;
+
+    Uint8List? imgBytes;
+    if (entry.isImage) {
+      imgBytes = entry.resolveImageBytesSync();
+      // Cap real-time RPC image sync at 6 MB
+      if (imgBytes == null ||
+          imgBytes.isEmpty ||
+          imgBytes.length > 6 * 1024 * 1024) {
+        return 0;
+      }
+    }
+
+    final wireEntry =
+        entry.isImage
+            ? entry.copyWith(imageBytes: imgBytes).toJson(
+              includeInlineImageBase64: true,
+            )
+            : entry.toJson(includeInlineImageBase64: false);
+    wireEntry.remove('imageFilePath');
+
+    final payload = <String, dynamic>{
+      'action': 'sync_clipboard_entry',
+      'entry': wireEntry,
+      'senderPlatform': currentPlatformName,
+    };
+
+    final succeededNames = <String>[];
+    await Future.wait(
+      candidates.map((peer) async {
+        final ok = await sendRemoteControlCommand(peer, payload);
+        if (ok) {
+          succeededNames.add(peer.deviceName);
+        }
+      }),
+    );
+
+    if (succeededNames.isNotEmpty) {
+      final idx = _clipboardHistory.indexWhere(
+        (e) => e.contentHash == entry.contentHash,
+      );
+      if (idx >= 0) {
+        final cur = _clipboardHistory[idx];
+        final merged = <String>{
+          ...cur.syncedToPeerNames,
+          ...succeededNames,
+        }.toList();
+        _clipboardHistory[idx] = cur.copyWith(syncedToPeerNames: merged);
+        notifyListeners();
+        unawaited(_persistClipboardHistory());
+      }
+    }
+    return succeededNames.length;
+  }
+
+  /// Pulls the latest clipboard item (text or image) from [peer], stores it in
+  /// history, and copies it onto this device's OS clipboard.
+  Future<PeerClipboardEntry?> pullClipboardFromPeer(PeerDeviceNode peer) async {
+    Map<String, dynamic>? respMap;
+    final reqPayload = <String, dynamic>{
+      'action': 'get_clipboard_entry',
+      'senderId': _deviceId,
+      'senderName': _deviceName,
+    };
+
+    if (peer.isLanReachable) {
+      try {
+        final uri = Uri.parse('${peer.baseUrl}/api/peer/control');
+        final req = await _httpClient
+            .postUrl(uri)
+            .timeout(const Duration(seconds: 4));
+        req.headers.contentType = ContentType.json;
+        final bodyBytes = utf8.encode(jsonEncode(reqPayload));
+        req.contentLength = bodyBytes.length;
+        req.add(bodyBytes);
+        final resp = await req.close().timeout(const Duration(seconds: 4));
+        if (resp.statusCode == HttpStatus.ok) {
+          final raw = await utf8.decoder.bind(resp).join();
+          final decoded = jsonDecode(raw);
+          if (decoded is Map) {
+            respMap = Map<String, dynamic>.from(decoded);
+          }
+        } else {
+          await resp.drain<void>();
+        }
+      } catch (_) {}
+    }
+
+    if (respMap == null && _isWanConnected) {
+      respMap = await _sendWanRpcRequest(peer.deviceId, {
+        'rpc': 'control',
+        'payload': reqPayload,
+      }, timeout: const Duration(seconds: 6));
+    }
+
+    if (respMap != null && respMap['entry'] is Map) {
+      final entryMap = Map<String, dynamic>.from(respMap['entry'] as Map);
+      return _ingestRemoteClipboardEntryMap(
+        entryMap,
+        fallbackSenderId: peer.deviceId,
+        fallbackSenderName: peer.deviceName,
+        fallbackPlatform: peer.platform,
+        writeToLocalOsClipboard: true,
+        markAsUnreadToast: false,
+      );
+    }
+
+    // Fallback for older peers that only support `get_clipboard` plain text
+    final legacyText = await fetchRemoteClipboardText(peer);
+    if (legacyText != null && legacyText.isNotEmpty) {
+      final hash = PeerClipboardEntry.computeTextHash(legacyText);
+      _suppressClipboardEcho(hash);
+      await _writeRawToLocalSystemClipboard(text: legacyText);
+      final now = DateTime.now();
+      return _upsertClipboardHistoryEntry(
+        PeerClipboardEntry(
+          id: 'clip_pull_${now.millisecondsSinceEpoch}',
+          contentHash: hash,
+          kind: PeerClipboardEntry.classifyTextKind(legacyText),
+          text: legacyText,
+          byteSize: utf8.encode(legacyText).length,
+          sourceDeviceId: peer.deviceId,
+          sourceDeviceName: peer.deviceName,
+          sourcePlatform: peer.platform,
+          isFromRemote: true,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+    }
+    return null;
+  }
+
+  Future<Map<String, dynamic>> _handleIncomingClipboardSyncCommand(
+    Map<String, dynamic> payload,
+  ) async {
+    final senderId = (payload['senderId'] ?? '').toString().trim();
+    if (senderId.isNotEmpty && _clipboardBlockedPeerIds.contains(senderId)) {
+      return {'ok': false, 'error': '已被接收端排除在剪贴板同步名单之外'};
+    }
+    final senderName = (payload['senderName'] ?? '远端设备').toString();
+    final senderPlatform = (payload['senderPlatform'] ?? '').toString();
+    final rawEntry = payload['entry'];
+    if (rawEntry is! Map) {
+      return {'ok': false, 'error': '剪贴板数据格式无效'};
+    }
+    final saved = await _ingestRemoteClipboardEntryMap(
+      Map<String, dynamic>.from(rawEntry),
+      fallbackSenderId: senderId,
+      fallbackSenderName: senderName,
+      fallbackPlatform: senderPlatform,
+      writeToLocalOsClipboard: _clipboardAutoSyncEnabled,
+      markAsUnreadToast: true,
+    );
+    return {'ok': saved != null};
+  }
+
+  Future<Map<String, dynamic>> _handleIncomingGetClipboardEntryCommand(
+    Map<String, dynamic> payload,
+  ) async {
+    final senderId = (payload['senderId'] ?? '').toString().trim();
+    if (senderId.isNotEmpty && _clipboardBlockedPeerIds.contains(senderId)) {
+      return {'ok': false, 'error': '该设备未授权读取本机剪贴板'};
+    }
+    await pollLocalClipboardOnce(forceRead: true, allowBroadcast: false);
+    if (_clipboardHistory.isNotEmpty) {
+      final top = _clipboardHistory.first;
+      final imgBytes = top.isImage ? top.resolveImageBytesSync() : null;
+      final map =
+          (top.isImage &&
+                  imgBytes != null &&
+                  imgBytes.length <= 6 * 1024 * 1024)
+              ? top.copyWith(imageBytes: imgBytes).toJson(
+                includeInlineImageBase64: true,
+              )
+              : top.toJson(includeInlineImageBase64: false);
+      map.remove('imageFilePath');
+      return {'ok': true, 'entry': map};
+    }
+    final txt = await _readLocalSystemClipboardTextOnly();
+    if (txt.isNotEmpty) {
+      final now = DateTime.now();
+      final entry = PeerClipboardEntry(
+        id: 'clip_cur_${now.millisecondsSinceEpoch}',
+        contentHash: PeerClipboardEntry.computeTextHash(txt),
+        kind: PeerClipboardEntry.classifyTextKind(txt),
+        text: txt,
+        byteSize: utf8.encode(txt).length,
+        sourceDeviceId: _deviceId,
+        sourceDeviceName: _deviceName,
+        sourcePlatform: currentPlatformName,
+        createdAt: now,
+        updatedAt: now,
+      );
+      return {'ok': true, 'entry': entry.toJson()};
+    }
+    return {'ok': true, 'clipboard': ''};
+  }
+
+  Future<PeerClipboardEntry?> _ingestRemoteClipboardEntryMap(
+    Map<String, dynamic> rawMap, {
+    required String fallbackSenderId,
+    required String fallbackSenderName,
+    required String fallbackPlatform,
+    required bool writeToLocalOsClipboard,
+    required bool markAsUnreadToast,
+  }) async {
+    final parsed = PeerClipboardEntry.fromJson(rawMap);
+    if (!parsed.isImage && parsed.text.isEmpty) return null;
+    if (parsed.isImage &&
+        (parsed.imageBytes == null || parsed.imageBytes!.isEmpty)) {
+      return null;
+    }
+
+    String? cachedPath;
+    int w = parsed.imageWidth;
+    int h = parsed.imageHeight;
+    if (parsed.isImage && parsed.imageBytes != null) {
+      if (w <= 0 || h <= 0) {
+        final dims = PeerClipboardEntry.tryParseImageHeaderDimensions(
+          parsed.imageBytes!,
+        );
+        if (dims != null) {
+          w = dims.width;
+          h = dims.height;
+        }
+      }
+      cachedPath = await _saveClipboardImageToCache(
+        parsed.id,
+        parsed.imageBytes!,
+      );
+    }
+
+    final now = DateTime.now();
+    final remoteEntry = parsed.copyWith(
+      imageFilePath: cachedPath,
+      imageWidth: w,
+      imageHeight: h,
+      sourceDeviceId:
+          fallbackSenderId.isNotEmpty
+              ? fallbackSenderId
+              : parsed.sourceDeviceId,
+      sourceDeviceName:
+          fallbackSenderName.isNotEmpty
+              ? fallbackSenderName
+              : parsed.sourceDeviceName,
+      sourcePlatform:
+          fallbackPlatform.isNotEmpty
+              ? fallbackPlatform
+              : parsed.sourcePlatform,
+      isFromRemote: true,
+      isPinned: false,
+      updatedAt: now,
+    );
+
+    if (writeToLocalOsClipboard) {
+      _suppressClipboardEcho(remoteEntry.contentHash);
+      if (remoteEntry.isImage && remoteEntry.imageBytes != null) {
+        await _writeRawToLocalSystemClipboard(
+          imageBytes: remoteEntry.imageBytes,
+        );
+      } else if (remoteEntry.text.isNotEmpty) {
+        await _writeRawToLocalSystemClipboard(text: remoteEntry.text);
+      }
+    }
+
+    return _upsertClipboardHistoryEntry(
+      remoteEntry,
+      isUnreadRemote: markAsUnreadToast && !_isPeerScreenActive,
+    );
+  }
+
+  @visibleForTesting
+  Future<Map<String, dynamic>> simulateIncomingControlCommandForTesting(
+    Map<String, dynamic> payload,
+  ) => _executeIncomingControlCommand(payload);
+
+  @visibleForTesting
+  void debugResetClipboardForTest() {
+    stopClipboardMonitorTimer();
+    _clipboardAutoSyncEnabled = true;
+    _clipboardHistoryLimit = 200;
+    _clipboardBlockedPeerIds.clear();
+    _clipboardHistory.clear();
+    _suppressedClipboardHashesUntilMs.clear();
+    _lastClipboardToken = null;
+    _lastObservedLocalClipboardHash = '';
+    _unreadRemoteClipboardCount = 0;
+    _latestRemoteClipboardToast = null;
+    customClipboardReaderForTesting = null;
+    customClipboardWriterForTesting = null;
+    notifyListeners();
   }
 }

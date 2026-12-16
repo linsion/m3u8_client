@@ -1,5 +1,52 @@
+import 'dart:io';
+
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+
+/// Snaps logical font sizes on Windows so that `scaledLogicalSize * devicePixelRatio`
+/// always lands on an exact integer physical pixel (`ppem`).
+///
+/// DirectWrite / TrueType bytecode grid-fitting in `Microsoft YaHei` (`msyh.ttc`)
+/// only aligns horizontal & vertical stems cleanly at integer physical pixel sizes.
+/// Fractional sizes (`11.5`, `12.5`, `13.5`) or fractional Windows DPI scales
+/// (`125%` = 1.25, `150%` = 1.5, `175%` = 1.75) otherwise rasterize at non-integer
+/// `ppem`, causing grayscale stem smearing ("Windows 字体发虚").
+class WindowsPixelSnapTextScaler extends TextScaler {
+  final TextScaler baseScaler;
+  final double devicePixelRatio;
+
+  const WindowsPixelSnapTextScaler({
+    required this.baseScaler,
+    required this.devicePixelRatio,
+  });
+
+  @override
+  double scale(double fontSize) {
+    if (!fontSize.isFinite || fontSize <= 0) return 0.0;
+    final scaled = baseScaler.scale(fontSize);
+    final dpr =
+        (devicePixelRatio.isFinite && devicePixelRatio > 0)
+            ? devicePixelRatio
+            : 1.0;
+    final physicalPpem = (scaled * dpr).roundToDouble();
+    return (physicalPpem < 1.0 ? 1.0 : physicalPpem) / dpr;
+  }
+
+  @override
+  // ignore: deprecated_member_use
+  double get textScaleFactor => baseScaler.scale(14.0) / 14.0;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is WindowsPixelSnapTextScaler &&
+          other.baseScaler == baseScaler &&
+          other.devicePixelRatio == devicePixelRatio);
+
+  @override
+  int get hashCode => Object.hash(baseScaler, devicePixelRatio);
+}
 
 class AppThemePalette {
   final String id;
@@ -230,13 +277,103 @@ class VideoPlatformTheme {
 
   static ThemeData buildDarkTheme() => buildTheme(_currentPalette.id);
 
-  static ThemeData buildTheme([String? themeId, bool tvMode = false]) {
+  /// Simplified Chinese shaping locale passed to Skia / DirectWrite / CoreText
+  /// so Han Unification glyphs always select Simplified Chinese fonts (`Microsoft YaHei`
+  /// on Windows) instead of thin Japanese (`Yu Gothic`) or bitmap `SimSun` fallbacks.
+  static const Locale cjkShapingLocale = Locale('zh', 'CN');
+
+  /// Primary UI font family on Windows (`msyh.ttc` TrueType hinted screen font).
+  static const String windowsPrimaryFontFamily = 'Microsoft YaHei';
+
+  /// Ordered CJK & UI fallback chain for Windows 10 / Windows 11.
+  static const List<String> windowsFontFamilyFallback = <String>[
+    'Microsoft YaHei',
+    'Microsoft YaHei UI',
+    '微软雅黑',
+    'HarmonyOS Sans SC',
+    'PingFang SC',
+    'Noto Sans CJK SC',
+    'Source Han Sans SC',
+    'DengXian',
+    'Segoe UI',
+    'sans-serif',
+  ];
+
+  static const List<String> appleFontFamilyFallback = <String>[
+    'PingFang SC',
+    'Heiti SC',
+    '.AppleSystemUIFont',
+    'sans-serif',
+  ];
+
+  static const List<String> linuxAndroidFontFamilyFallback = <String>[
+    'Noto Sans CJK SC',
+    'Source Han Sans SC',
+    'Droid Sans Fallback',
+    'Roboto',
+    'sans-serif',
+  ];
+
+  /// Cross-platform monospace fallback stack including crisp Windows DirectWrite
+  /// coding fonts (`Cascadia Mono`, `Consolas`) + CJK (`Microsoft YaHei`) so
+  /// `'monospace'` never degrades to jagged bitmap `SimSun` / `Courier New` on Windows.
+  static const List<String> monospaceFontFallback = <String>[
+    'Cascadia Mono',
+    'Consolas',
+    'Menlo',
+    'Monaco',
+    'Liberation Mono',
+    'Sarasa Mono SC',
+    'Noto Sans Mono CJK SC',
+    'Microsoft YaHei',
+    'Microsoft YaHei UI',
+    'PingFang SC',
+    'monospace',
+  ];
+
+  static TargetPlatform resolveEffectivePlatform([
+    TargetPlatform? platformOverride,
+  ]) {
+    if (platformOverride != null) return platformOverride;
+    if (!kIsWeb && debugDefaultTargetPlatformOverride == null) {
+      if (Platform.isWindows) return TargetPlatform.windows;
+      if (Platform.isMacOS) return TargetPlatform.macOS;
+      if (Platform.isLinux) return TargetPlatform.linux;
+      if (Platform.isIOS) return TargetPlatform.iOS;
+      if (Platform.isAndroid) return TargetPlatform.android;
+    }
+    return defaultTargetPlatform;
+  }
+
+  static String get monospaceFontFamily {
+    return switch (resolveEffectivePlatform()) {
+      TargetPlatform.windows => 'Consolas',
+      TargetPlatform.macOS || TargetPlatform.iOS => 'Menlo',
+      _ => 'monospace',
+    };
+  }
+
+  static ThemeData buildTheme([
+    String? themeId,
+    bool tvMode = false,
+    TargetPlatform? platformOverride,
+  ]) {
     if (themeId != null) {
       _currentPalette = paletteById(themeId);
     }
     isTvMode = tvMode;
     final p = _currentPalette;
     final isLight = p.brightness == Brightness.light;
+    final targetPlatform = resolveEffectivePlatform(platformOverride);
+    final isWindows = targetPlatform == TargetPlatform.windows;
+    final String? primaryFontFamily =
+        isWindows ? windowsPrimaryFontFamily : null;
+    final List<String> fontFallback = switch (targetPlatform) {
+      TargetPlatform.windows => windowsFontFamilyFallback,
+      TargetPlatform.macOS || TargetPlatform.iOS => appleFontFamilyFallback,
+      _ => linuxAndroidFontFamilyFallback,
+    };
+
     final colorScheme = isLight
         ? ColorScheme.light(
             primary: p.accent,
@@ -259,8 +396,76 @@ class VideoPlatformTheme {
             onError: Colors.white,
           );
 
+    TextStyle crispUiStyle(
+      TextStyle? base, {
+      Color? fallbackColor,
+    }) {
+      final src = base ?? const TextStyle();
+      return src.copyWith(
+        fontFamily: primaryFontFamily ?? src.fontFamily,
+        fontFamilyFallback: fontFallback,
+        locale: cjkShapingLocale,
+        // Eliminate Material 3's fractional letterSpacing (0.1 / 0.25 / 0.4 / 0.5)
+        // on Windows so CJK glyph X-advances stay aligned to integer pixel boundaries.
+        letterSpacing: isWindows ? 0.0 : src.letterSpacing,
+        color: src.color ?? fallbackColor,
+      );
+    }
+
+    TextTheme buildCrispTextTheme(TextTheme base, {Color? defaultColor}) {
+      return TextTheme(
+        displayLarge: crispUiStyle(base.displayLarge, fallbackColor: defaultColor),
+        displayMedium: crispUiStyle(base.displayMedium, fallbackColor: defaultColor),
+        displaySmall: crispUiStyle(base.displaySmall, fallbackColor: defaultColor),
+        headlineLarge: crispUiStyle(base.headlineLarge, fallbackColor: defaultColor),
+        headlineMedium: crispUiStyle(base.headlineMedium, fallbackColor: defaultColor),
+        headlineSmall: crispUiStyle(base.headlineSmall, fallbackColor: defaultColor),
+        titleLarge: crispUiStyle(base.titleLarge, fallbackColor: defaultColor),
+        titleMedium: crispUiStyle(base.titleMedium, fallbackColor: defaultColor),
+        titleSmall: crispUiStyle(base.titleSmall, fallbackColor: defaultColor),
+        bodyLarge: crispUiStyle(base.bodyLarge, fallbackColor: defaultColor),
+        bodyMedium: crispUiStyle(base.bodyMedium, fallbackColor: defaultColor),
+        bodySmall: crispUiStyle(
+          base.bodySmall,
+          fallbackColor: defaultColor ?? p.textSecondary,
+        ),
+        labelLarge: crispUiStyle(base.labelLarge, fallbackColor: defaultColor),
+        labelMedium: crispUiStyle(base.labelMedium, fallbackColor: defaultColor),
+        labelSmall: crispUiStyle(
+          base.labelSmall,
+          fallbackColor: defaultColor ?? p.textSecondary,
+        ),
+      );
+    }
+
+    final typography = Typography.material2021(
+      platform: targetPlatform,
+      colorScheme: colorScheme,
+    );
+    final rawTextTheme = isLight ? typography.black : typography.white;
+    final crispTextTheme = buildCrispTextTheme(
+      rawTextTheme,
+      defaultColor: p.textPrimary,
+    );
+    final crispPrimaryTextTheme = buildCrispTextTheme(
+      typography.white,
+      defaultColor: Colors.white,
+    );
+    final buttonTextStyle = crispUiStyle(
+      const TextStyle(
+        fontSize: 12.5,
+        height: 1.2,
+        fontWeight: FontWeight.w600,
+      ),
+    );
+
     return ThemeData(
       useMaterial3: true,
+      fontFamily: primaryFontFamily,
+      fontFamilyFallback: fontFallback,
+      typography: typography,
+      textTheme: crispTextTheme,
+      primaryTextTheme: crispPrimaryTextTheme,
       visualDensity: VisualDensity.compact,
       materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
       brightness: p.brightness,
@@ -285,10 +490,12 @@ class VideoPlatformTheme {
         elevation: 0,
         scrolledUnderElevation: 0,
         centerTitle: false,
-        titleTextStyle: TextStyle(
-          color: p.textPrimary,
-          fontSize: 16,
-          fontWeight: FontWeight.w600,
+        titleTextStyle: crispUiStyle(
+          TextStyle(
+            color: p.textPrimary,
+            fontSize: 16,
+            fontWeight: FontWeight.w600,
+          ),
         ),
       ),
       cardTheme: CardThemeData(
@@ -303,6 +510,19 @@ class VideoPlatformTheme {
       dialogTheme: DialogThemeData(
         backgroundColor: p.bgElevated,
         elevation: 8,
+        titleTextStyle: crispUiStyle(
+          TextStyle(
+            color: p.textPrimary,
+            fontSize: 16,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        contentTextStyle: crispUiStyle(
+          TextStyle(
+            color: p.textSecondary,
+            fontSize: 13.5,
+          ),
+        ),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(8),
           side: BorderSide(color: p.borderStrong, width: 1),
@@ -316,8 +536,10 @@ class VideoPlatformTheme {
           horizontal: 12,
           vertical: 10,
         ),
-        hintStyle: TextStyle(color: p.textMuted, fontSize: 13),
-        labelStyle: TextStyle(color: p.textSecondary, fontSize: 13),
+        hintStyle: crispUiStyle(TextStyle(color: p.textMuted, fontSize: 13)),
+        labelStyle: crispUiStyle(
+          TextStyle(color: p.textSecondary, fontSize: 13),
+        ),
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(6),
           borderSide: BorderSide(color: p.borderSubtle, width: 1.2),
@@ -376,13 +598,7 @@ class VideoPlatformTheme {
               borderRadius: BorderRadius.circular(6),
             ),
           ),
-          textStyle: WidgetStateProperty.all(
-            const TextStyle(
-              fontSize: 12.5,
-              height: 1.2,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
+          textStyle: WidgetStateProperty.all(buttonTextStyle),
         ),
       ),
       elevatedButtonTheme: ElevatedButtonThemeData(
@@ -427,13 +643,7 @@ class VideoPlatformTheme {
               borderRadius: BorderRadius.circular(6),
             ),
           ),
-          textStyle: WidgetStateProperty.all(
-            const TextStyle(
-              fontSize: 12.5,
-              height: 1.2,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
+          textStyle: WidgetStateProperty.all(buttonTextStyle),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
@@ -475,13 +685,7 @@ class VideoPlatformTheme {
               borderRadius: BorderRadius.circular(6),
             ),
           ),
-          textStyle: WidgetStateProperty.all(
-            const TextStyle(
-              fontSize: 12.5,
-              height: 1.2,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
+          textStyle: WidgetStateProperty.all(buttonTextStyle),
         ),
       ),
       textButtonTheme: TextButtonThemeData(
@@ -521,13 +725,7 @@ class VideoPlatformTheme {
               borderRadius: BorderRadius.circular(6),
             ),
           ),
-          textStyle: WidgetStateProperty.all(
-            const TextStyle(
-              fontSize: 12.5,
-              height: 1.2,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
+          textStyle: WidgetStateProperty.all(buttonTextStyle),
         ),
       ),
       chipTheme: ChipThemeData(
@@ -559,23 +757,51 @@ class VideoPlatformTheme {
           }
           return BorderSide(color: p.borderSubtle, width: 1.2);
         }),
-        labelStyle: TextStyle(
-          fontSize: 12,
-          height: 1.2,
-          fontWeight: FontWeight.w600,
-          color: p.textPrimary,
+        labelStyle: crispUiStyle(
+          TextStyle(
+            fontSize: 12,
+            height: 1.2,
+            fontWeight: FontWeight.w600,
+            color: p.textPrimary,
+          ),
         ),
-        secondaryLabelStyle: const TextStyle(
-          fontSize: 12,
-          height: 1.2,
-          fontWeight: FontWeight.w600,
-          color: Colors.white,
+        secondaryLabelStyle: crispUiStyle(
+          const TextStyle(
+            fontSize: 12,
+            height: 1.2,
+            fontWeight: FontWeight.w600,
+            color: Colors.white,
+          ),
         ),
       ),
       listTileTheme: ListTileThemeData(
         selectedTileColor: p.accent.withValues(alpha: 0.18),
+        titleTextStyle: crispUiStyle(
+          TextStyle(
+            fontSize: 14,
+            fontWeight: FontWeight.w500,
+            color: p.textPrimary,
+          ),
+        ),
+        subtitleTextStyle: crispUiStyle(
+          TextStyle(
+            fontSize: 12,
+            color: p.textSecondary,
+          ),
+        ),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(8),
+        ),
+      ),
+      popupMenuTheme: PopupMenuThemeData(
+        color: p.bgElevated,
+        textStyle: crispUiStyle(
+          TextStyle(color: p.textPrimary, fontSize: 13),
+        ),
+      ),
+      tooltipTheme: TooltipThemeData(
+        textStyle: crispUiStyle(
+          const TextStyle(color: Colors.white, fontSize: 12),
         ),
       ),
       switchTheme: SwitchThemeData(
@@ -629,7 +855,9 @@ class VideoPlatformTheme {
       ),
       snackBarTheme: SnackBarThemeData(
         backgroundColor: p.bgCard,
-        contentTextStyle: TextStyle(color: p.textPrimary, fontSize: 13),
+        contentTextStyle: crispUiStyle(
+          TextStyle(color: p.textPrimary, fontSize: 13),
+        ),
         behavior: SnackBarBehavior.floating,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(6),

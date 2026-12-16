@@ -2932,7 +2932,8 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                         maxLines: 4,
                         style: const TextStyle(
                           fontSize: 11.5,
-                          fontFamily: 'monospace',
+                          fontFamily: 'Cascadia Mono',
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                         ),
                         decoration: const InputDecoration(
                           labelText:
@@ -4810,6 +4811,8 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                         'PingFang SC',
                         'Heiti SC',
                         'Microsoft YaHei Mono',
+                        'Microsoft YaHei',
+                        'Microsoft YaHei UI',
                         'monospace',
                       ],
                     ),
@@ -5269,7 +5272,8 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                           controller: _sftpPathCtrl,
                           style: const TextStyle(
                             fontSize: 11.5,
-                            fontFamily: 'monospace',
+                            fontFamily: 'Cascadia Mono',
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                           ),
                           onSubmitted: (v) => _loadSftpDirectory(tab, v),
                           decoration: InputDecoration(
@@ -5696,7 +5700,8 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                   k.label,
                   style: TextStyle(
                     fontSize: 11,
-                    fontFamily: 'monospace',
+                    fontFamily: 'Cascadia Mono',
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                     fontWeight: FontWeight.w700,
                     color: isLocked
                         ? Colors.white
@@ -5756,7 +5761,8 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
                             fontSize: 12,
-                            fontFamily: 'monospace',
+                            fontFamily: 'Cascadia Mono',
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                           ),
                         ),
                       ),
@@ -5819,7 +5825,8 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                   controller: _commandInputCtrl,
                   style: const TextStyle(
                     fontSize: 12.5,
-                    fontFamily: 'monospace',
+                    fontFamily: 'Cascadia Mono',
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                   ),
                   onSubmitted: (cmd) {
                     if (!tab.isConnected || cmd.trim().isEmpty) return;
@@ -5989,7 +5996,8 @@ class _SftpOnlineEditorDialogState extends State<_SftpOnlineEditorDialog> {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 11,
-                    fontFamily: 'monospace',
+                    fontFamily: 'Cascadia Mono',
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                     color: VideoPlatformTheme.textMuted,
                   ),
                 ),
@@ -6025,7 +6033,8 @@ class _SftpOnlineEditorDialogState extends State<_SftpOnlineEditorDialog> {
                     expands: true,
                     style: const TextStyle(
                       fontSize: 12.5,
-                      fontFamily: 'monospace',
+                      fontFamily: 'Cascadia Mono',
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                       height: 1.4,
                     ),
                     decoration: InputDecoration(

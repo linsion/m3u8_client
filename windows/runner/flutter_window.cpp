@@ -600,6 +600,172 @@ void EnsureGdiPlusInitialized() {
   }
 }
 
+bool GetPngEncoderClsid(CLSID* out_clsid) {
+  static bool cached = false;
+  static CLSID cached_clsid = {};
+  if (cached) {
+    *out_clsid = cached_clsid;
+    return true;
+  }
+  UINT num = 0;
+  UINT size = 0;
+  Gdiplus::GetImageEncodersSize(&num, &size);
+  if (size == 0) {
+    return false;
+  }
+  std::vector<uint8_t> buf(size);
+  auto* info = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+  if (Gdiplus::GetImageEncoders(num, size, info) != Gdiplus::Ok) {
+    return false;
+  }
+  for (UINT i = 0; i < num; ++i) {
+    if (info[i].MimeType && wcscmp(info[i].MimeType, L"image/png") == 0) {
+      cached_clsid = info[i].Clsid;
+      cached = true;
+      *out_clsid = cached_clsid;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ReadWinClipboardPngBytes(HWND owner_hwnd,
+                              std::vector<uint8_t>* out_bytes,
+                              int* out_w,
+                              int* out_h) {
+  if (!out_bytes) return false;
+  out_bytes->clear();
+  if (out_w) *out_w = 0;
+  if (out_h) *out_h = 0;
+
+  EnsureGdiPlusInitialized();
+  if (!::OpenClipboard(owner_hwnd)) {
+    return false;
+  }
+
+  static UINT png_fmt = ::RegisterClipboardFormatW(L"PNG");
+  bool ok = false;
+  if (png_fmt != 0 && ::IsClipboardFormatAvailable(png_fmt)) {
+    HANDLE hdata = ::GetClipboardData(png_fmt);
+    if (hdata) {
+      const SIZE_T sz = ::GlobalSize(hdata);
+      const void* ptr = ::GlobalLock(hdata);
+      if (ptr && sz > 8 && sz <= 12 * 1024 * 1024) {
+        out_bytes->resize(static_cast<size_t>(sz));
+        std::memcpy(out_bytes->data(), ptr, static_cast<size_t>(sz));
+        ok = true;
+      }
+      if (ptr) ::GlobalUnlock(hdata);
+    }
+  }
+
+  if (!ok && ::IsClipboardFormatAvailable(CF_BITMAP)) {
+    HBITMAP hbmp = static_cast<HBITMAP>(::GetClipboardData(CF_BITMAP));
+    CLSID png_clsid = {};
+    if (hbmp && GetPngEncoderClsid(&png_clsid)) {
+      Gdiplus::Bitmap bmp(hbmp, nullptr);
+      if (bmp.GetLastStatus() == Gdiplus::Ok && bmp.GetWidth() > 0 &&
+          bmp.GetHeight() > 0) {
+        IStream* stream = nullptr;
+        if (SUCCEEDED(::CreateStreamOnHGlobal(nullptr, TRUE, &stream)) &&
+            stream) {
+          if (bmp.Save(stream, &png_clsid, nullptr) == Gdiplus::Ok) {
+            HGLOBAL hmem = nullptr;
+            STATSTG stat = {};
+            if (SUCCEEDED(::GetHGlobalFromStream(stream, &hmem)) && hmem &&
+                SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) &&
+                stat.cbSize.QuadPart > 0 &&
+                stat.cbSize.QuadPart <= 12 * 1024 * 1024) {
+              const size_t len = static_cast<size_t>(stat.cbSize.QuadPart);
+              const void* ptr = ::GlobalLock(hmem);
+              if (ptr) {
+                out_bytes->resize(len);
+                std::memcpy(out_bytes->data(), ptr, len);
+                if (out_w) *out_w = static_cast<int>(bmp.GetWidth());
+                if (out_h) *out_h = static_cast<int>(bmp.GetHeight());
+                ok = true;
+                ::GlobalUnlock(hmem);
+              }
+            }
+          }
+          stream->Release();
+        }
+      }
+    }
+  }
+
+  ::CloseClipboard();
+  return ok && !out_bytes->empty();
+}
+
+bool WriteWinClipboardImageBytes(HWND owner_hwnd,
+                                 const std::vector<uint8_t>& image_bytes) {
+  if (image_bytes.empty()) return false;
+  EnsureGdiPlusInitialized();
+
+  HGLOBAL hstream_mem =
+      ::GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(image_bytes.size()));
+  if (!hstream_mem) return false;
+  void* stream_ptr = ::GlobalLock(hstream_mem);
+  if (!stream_ptr) {
+    ::GlobalFree(hstream_mem);
+    return false;
+  }
+  std::memcpy(stream_ptr, image_bytes.data(), image_bytes.size());
+  ::GlobalUnlock(hstream_mem);
+
+  IStream* stream = nullptr;
+  if (FAILED(::CreateStreamOnHGlobal(hstream_mem, TRUE, &stream)) || !stream) {
+    ::GlobalFree(hstream_mem);
+    return false;
+  }
+
+  Gdiplus::Bitmap bmp(stream);
+  if (bmp.GetLastStatus() != Gdiplus::Ok || bmp.GetWidth() == 0 ||
+      bmp.GetHeight() == 0) {
+    stream->Release();
+    return false;
+  }
+
+  HBITMAP hbitmap = nullptr;
+  bmp.GetHBITMAP(Gdiplus::Color(255, 255, 255, 255), &hbitmap);
+  stream->Release();
+  if (!hbitmap) {
+    return false;
+  }
+
+  if (!::OpenClipboard(owner_hwnd)) {
+    ::DeleteObject(hbitmap);
+    return false;
+  }
+  ::EmptyClipboard();
+
+  static UINT png_fmt = ::RegisterClipboardFormatW(L"PNG");
+  if (png_fmt != 0) {
+    HGLOBAL hpng =
+        ::GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(image_bytes.size()));
+    if (hpng) {
+      void* p = ::GlobalLock(hpng);
+      if (p) {
+        std::memcpy(p, image_bytes.data(), image_bytes.size());
+        ::GlobalUnlock(hpng);
+        if (!::SetClipboardData(png_fmt, hpng)) {
+          ::GlobalFree(hpng);
+        }
+      } else {
+        ::GlobalFree(hpng);
+      }
+    }
+  }
+
+  bool ok = (::SetClipboardData(CF_BITMAP, hbitmap) != nullptr);
+  if (!ok) {
+    ::DeleteObject(hbitmap);
+  }
+  ::CloseClipboard();
+  return ok;
+}
+
 bool GetJpegEncoderClsid(CLSID* out_clsid) {
   static bool cached = false;
   static CLSID cached_clsid = {};
@@ -2284,6 +2450,44 @@ bool FlutterWindow::OnCreate() {
             }
           }
           result->Success(flutter::EncodableValue(true));
+          return;
+        }
+        if (call.method_name() == "getClipboardChangeToken") {
+          result->Success(flutter::EncodableValue(
+              static_cast<int64_t>(::GetClipboardSequenceNumber())));
+          return;
+        }
+        if (call.method_name() == "readClipboardImage") {
+          std::vector<uint8_t> png_bytes;
+          int w = 0;
+          int h = 0;
+          if (ReadWinClipboardPngBytes(GetHandle(), &png_bytes, &w, &h)) {
+            flutter::EncodableMap resp;
+            resp[flutter::EncodableValue("name")] =
+                flutter::EncodableValue("clipboard_image.png");
+            resp[flutter::EncodableValue("bytes")] =
+                flutter::EncodableValue(std::move(png_bytes));
+            resp[flutter::EncodableValue("width")] = flutter::EncodableValue(w);
+            resp[flutter::EncodableValue("height")] = flutter::EncodableValue(h);
+            result->Success(flutter::EncodableValue(resp));
+          } else {
+            result->Success(flutter::EncodableValue());
+          }
+          return;
+        }
+        if (call.method_name() == "writeClipboardImage") {
+          bool ok = false;
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it_b = map->find(flutter::EncodableValue("bytes"));
+            if (it_b != map->end()) {
+              if (const auto* bytes =
+                      std::get_if<std::vector<uint8_t>>(&it_b->second)) {
+                ok = WriteWinClipboardImageBytes(GetHandle(), *bytes);
+              }
+            }
+          }
+          result->Success(flutter::EncodableValue(ok));
           return;
         }
         if (call.method_name() == "closeLocalPty") {

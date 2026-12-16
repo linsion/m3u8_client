@@ -9,6 +9,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/models.dart';
 import '../../services/peer_mesh_service.dart';
@@ -495,8 +496,8 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         stateChanged = true;
       }
       final candidates = _resolveOnlineOrAvailablePeersForDrop();
-      if (candidates.length > 1) {
-        // Multiple devices are online -> let the user choose target device(s)
+      if (candidates.length > 1 || _mesh.dropRequiresTargetPicker) {
+        // Multiple send targets available (2+ devices, or device(s) + Telegram) -> let user choose target(s)
         _scheduleDroppedFilesPeerPickerDialog();
       } else if (candidates.length == 1) {
         _sendStagedDroppedFilesToPeers([candidates.first]);
@@ -508,6 +509,17 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     if (stateChanged && mounted) {
       setState(() {});
     }
+  }
+
+  void _forwardPendingDroppedFilesToTelegram({BuildContext? dialogCtxToPop}) {
+    final files = _mesh.takePendingDroppedFiles();
+    if (dialogCtxToPop != null) {
+      Navigator.of(dialogCtxToPop).pop();
+    }
+    if (files.isEmpty) return;
+    widget.appState.requestSendDroppedFilesViaTelegram(
+      files.map((e) => e.toNativeDropMap()).toList(),
+    );
   }
 
   void _scheduleDroppedFilesPeerPickerDialog() {
@@ -889,6 +901,112 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                 },
                               ),
                             ),
+                          const SizedBox(height: 10),
+                          TvInkWell(
+                            key: const ValueKey('drop_send_via_telegram_option'),
+                            borderRadius: BorderRadius.circular(11),
+                            onTap:
+                                files.isEmpty
+                                    ? null
+                                    : () => _forwardPendingDroppedFilesToTelegram(
+                                      dialogCtxToPop: dialogCtx,
+                                    ),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 9,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(
+                                  0xFF2AABEE,
+                                ).withValues(alpha: 0.12),
+                                borderRadius: BorderRadius.circular(11),
+                                border: Border.all(
+                                  color: const Color(
+                                    0xFF2AABEE,
+                                  ).withValues(alpha: 0.55),
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.telegram_rounded,
+                                    size: 22,
+                                    color: Color(0xFF2AABEE),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'Telegram 发送文件',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w700,
+                                            color:
+                                                VideoPlatformTheme.textPrimary,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          widget
+                                                  .appState
+                                                  .activeTelegramWritableChatTitle
+                                                  .isNotEmpty
+                                              ? '发送至「${widget.appState.activeTelegramWritableChatTitle}」或选择其他会话'
+                                              : '跳转至 Telegram 选择好友、群组或收藏夹发送',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color:
+                                                VideoPlatformTheme
+                                                    .textSecondary,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  OutlinedButton.icon(
+                                    key: const ValueKey(
+                                      'drop_send_via_telegram_btn',
+                                    ),
+                                    style: OutlinedButton.styleFrom(
+                                      foregroundColor: const Color(0xFF2AABEE),
+                                      side: const BorderSide(
+                                        color: Color(0xFF2AABEE),
+                                      ),
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 5,
+                                      ),
+                                    ),
+                                    onPressed:
+                                        files.isEmpty
+                                            ? null
+                                            : () =>
+                                                _forwardPendingDroppedFilesToTelegram(
+                                                  dialogCtxToPop: dialogCtx,
+                                                ),
+                                    icon: const Icon(
+                                      Icons.send_rounded,
+                                      size: 13,
+                                    ),
+                                    label: const Text(
+                                      '发至 Telegram',
+                                      style: TextStyle(fontSize: 12),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                         ],
                       ),
                     ),
@@ -2985,11 +3103,16 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
 
   Widget _buildWorkspaceTabBar({required bool isWide}) {
     final peer = selectedPeer;
-    final tabs = const [
+    final clipCount = _mesh.clipboardHistory.length;
+    final tabs = [
       (icon: Icons.desktop_windows_rounded, label: '显示桌面 & 远控画面'),
       (icon: Icons.gamepad_rounded, label: '遥控播控 & 投屏'),
       (icon: Icons.folder_shared_rounded, label: '传输文件 & 远端库'),
       (icon: Icons.forum_rounded, label: '发送消息 & 聊天'),
+      (
+        icon: Icons.content_paste_go_rounded,
+        label: clipCount > 0 ? '剪贴板互通 ($clipCount)' : '剪贴板互通',
+      ),
     ];
 
     return Container(
@@ -3061,6 +3184,15 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                         }
                         if (idx == 2 && selectedPeer != null) {
                           unawaited(_refreshRemoteSharedFiles());
+                        }
+                        if (idx == 4) {
+                          _mesh.clearUnreadRemoteClipboardCount();
+                          unawaited(
+                            _mesh.pollLocalClipboardOnce(
+                              forceRead: false,
+                              allowBroadcast: false,
+                            ),
+                          );
                         }
                       },
                       child: Container(
@@ -3152,6 +3284,11 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         return _buildFileTransferPane();
       case 3:
         return _buildChatMessagingPane();
+      case 4:
+        return PeerClipboardManagerView(
+          appState: widget.appState,
+          selectedPeer: selectedPeer,
+        );
       default:
         return _buildRemoteDesktopPane();
     }
@@ -5450,26 +5587,31 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                           children: [
                             FilledButton.tonalIcon(
                               onPressed: () async {
-                                final data = await Clipboard.getData(
-                                  Clipboard.kTextPlain,
-                                );
-                                final text = data?.text ?? '';
-                                if (text.isEmpty) {
+                                final captured = await _mesh
+                                    .pollLocalClipboardOnce(
+                                      forceRead: true,
+                                      allowBroadcast: false,
+                                    );
+                                if (captured == null) {
                                   if (!mounted) return;
                                   ScaffoldMessenger.of(context).showSnackBar(
                                     const SnackBar(content: Text('本机剪贴板为空')),
                                   );
                                   return;
                                 }
-                                await _mesh.sendRemoteControlCommand(peer, {
-                                  'action': 'set_clipboard',
-                                  'text': text,
-                                });
+                                final sent = await _mesh
+                                    .pushClipboardEntryToPeers(
+                                      captured,
+                                      targetPeers: [peer],
+                                      respectWhitelist: false,
+                                    );
                                 if (!mounted) return;
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   SnackBar(
                                     content: Text(
-                                      '已将本机剪贴板发送到「${peer.deviceName}」',
+                                      sent > 0
+                                          ? '已将本机剪贴板 (${captured.kindLabel}) 发送到「${peer.deviceName}」'
+                                          : '发送剪贴板到「${peer.deviceName}」失败',
                                     ),
                                   ),
                                 );
@@ -5479,10 +5621,10 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                             ),
                             OutlinedButton.icon(
                               onPressed: () async {
-                                final remoteText = await _mesh
-                                    .fetchRemoteClipboardText(peer);
+                                final pulled = await _mesh
+                                    .pullClipboardFromPeer(peer);
                                 if (!mounted) return;
-                                if (remoteText == null || remoteText.isEmpty) {
+                                if (pulled == null) {
                                   ScaffoldMessenger.of(context).showSnackBar(
                                     const SnackBar(
                                       content: Text('对方剪贴板为空或未开启权限'),
@@ -5490,14 +5632,16 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                   );
                                   return;
                                 }
-                                await Clipboard.setData(
-                                  ClipboardData(text: remoteText),
-                                );
-                                if (!mounted) return;
+                                final preview =
+                                    pulled.isImage
+                                        ? '${pulled.kindLabel} ${pulled.formattedSize}'
+                                        : (pulled.text.length > 40
+                                            ? '${pulled.text.substring(0, 40)}...'
+                                            : pulled.text);
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   SnackBar(
                                     content: Text(
-                                      '已读取「${peer.deviceName}」的剪贴板并复制到本机：${remoteText.length > 40 ? '${remoteText.substring(0, 40)}...' : remoteText}',
+                                      '已拉取「${peer.deviceName}」剪贴板并写入本机：$preview',
                                     ),
                                   ),
                                 );
@@ -5507,6 +5651,18 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                 size: 16,
                               ),
                               label: const Text('读取对方剪贴板到本机'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: () {
+                                setState(() => _workspaceTabIndex = 4);
+                              },
+                              icon: const Icon(
+                                Icons.history_rounded,
+                                size: 16,
+                              ),
+                              label: Text(
+                                '实时互通与历史管理 (${_mesh.clipboardHistory.length})',
+                              ),
                             ),
                           ],
                         ),
@@ -6436,6 +6592,18 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                       icon: const Icon(Icons.add_link_rounded, size: 15),
                       label: const Text('连接设备后发送'),
                     ),
+                  const SizedBox(width: 6),
+                  OutlinedButton.icon(
+                    key: const ValueKey('banner_send_via_telegram_btn'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFF2AABEE),
+                      side: const BorderSide(color: Color(0xFF2AABEE)),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: _forwardPendingDroppedFilesToTelegram,
+                    icon: const Icon(Icons.telegram_rounded, size: 15),
+                    label: const Text('发至 Telegram'),
+                  ),
                   const SizedBox(width: 4),
                   IconButton(
                     visualDensity: VisualDensity.compact,
@@ -7933,6 +8101,1570 @@ class _PeerReceiveDirectoryPickerDialogState
           onPressed: () => Navigator.of(context).pop(_currentDirPath),
           icon: const Icon(Icons.check_rounded, size: 16),
           label: Text(widget.confirmLabel),
+        ),
+      ],
+    );
+  }
+}
+
+/// Opens the global quick Clipboard Sync & History Drawer dialog from any screen.
+Future<void> showGlobalPeerClipboardDialog(
+  BuildContext context, {
+  required AppState appState,
+  VoidCallback? onOpenFullWorkspace,
+}) async {
+  PeerMeshService.instance.clearUnreadRemoteClipboardCount();
+  unawaited(
+    PeerMeshService.instance.pollLocalClipboardOnce(
+      forceRead: false,
+      allowBroadcast: false,
+    ),
+  );
+  await showDialog<void>(
+    context: context,
+    builder: (dialogCtx) {
+      final mq = MediaQuery.sizeOf(dialogCtx);
+      final w = min(880.0, mq.width * 0.94);
+      final h = min(720.0, mq.height * 0.88);
+      return Dialog(
+        key: const ValueKey('global_peer_clipboard_dialog'),
+        backgroundColor: VideoPlatformTheme.bgCard,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: BorderSide(color: VideoPlatformTheme.borderStrong),
+        ),
+        insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
+        child: SizedBox(
+          width: w,
+          height: h,
+          child: PeerClipboardManagerView(
+            appState: appState,
+            compactDialogMode: true,
+            onOpenFullWorkspace:
+                onOpenFullWorkspace == null
+                    ? null
+                    : () {
+                      Navigator.of(dialogCtx).pop();
+                      onOpenFullWorkspace();
+                    },
+          ),
+        ),
+      );
+    },
+  );
+}
+
+class PeerClipboardManagerView extends StatefulWidget {
+  final AppState appState;
+  final PeerDeviceNode? selectedPeer;
+  final bool compactDialogMode;
+  final VoidCallback? onOpenFullWorkspace;
+
+  const PeerClipboardManagerView({
+    super.key,
+    required this.appState,
+    this.selectedPeer,
+    this.compactDialogMode = false,
+    this.onOpenFullWorkspace,
+  });
+
+  @override
+  State<PeerClipboardManagerView> createState() =>
+      _PeerClipboardManagerViewState();
+}
+
+class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
+  final PeerMeshService _mesh = PeerMeshService.instance;
+  final TextEditingController _searchCtrl = TextEditingController();
+  final ScrollController _listScrollCtrl = ScrollController();
+
+  String _filterCategory =
+      'all'; // 'all', 'pinned', 'text', 'link', 'image', 'remote'
+  String _searchQuery = '';
+  bool _busyCapturing = false;
+  bool _busyPulling = false;
+  String? _hudMessage;
+  bool _hudIsError = false;
+  Timer? _hudTimer;
+
+  @override
+  void dispose() {
+    _hudTimer?.cancel();
+    _searchCtrl.dispose();
+    _listScrollCtrl.dispose();
+    super.dispose();
+  }
+
+  void _showHud(String msg, {bool isError = false}) {
+    _hudTimer?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _hudMessage = msg;
+      _hudIsError = isError;
+    });
+    _hudTimer = Timer(const Duration(milliseconds: 2400), () {
+      if (mounted) {
+        setState(() => _hudMessage = null);
+      }
+    });
+  }
+
+  String _formatRelativeTime(DateTime dt) {
+    final diff = DateTime.now().difference(dt);
+    if (diff.inSeconds < 15) return '刚刚';
+    if (diff.inMinutes < 1) return '${diff.inSeconds}秒前';
+    if (diff.inMinutes < 60) return '${diff.inMinutes}分钟前';
+    final now = DateTime.now();
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
+      return '今天 $hh:$mm';
+    }
+    final mo = dt.month.toString().padLeft(2, '0');
+    final da = dt.day.toString().padLeft(2, '0');
+    return '$mo-$da $hh:$mm';
+  }
+
+  IconData _platformIcon(String platform) {
+    switch (platform.toLowerCase()) {
+      case 'macos':
+        return Icons.laptop_mac_rounded;
+      case 'windows':
+        return Icons.desktop_windows_rounded;
+      case 'ios':
+        return Icons.phone_iphone_rounded;
+      case 'android':
+        return Icons.phone_android_rounded;
+      case 'linux':
+        return Icons.computer_rounded;
+      default:
+        return Icons.devices_rounded;
+    }
+  }
+
+  List<PeerClipboardEntry> _filterEntries(List<PeerClipboardEntry> all) {
+    final q = _searchQuery.trim().toLowerCase();
+    return all.where((e) {
+      final catOk = switch (_filterCategory) {
+        'pinned' => e.isPinned,
+        'text' => e.kind == 'text',
+        'link' => e.isLink,
+        'image' => e.isImage,
+        'remote' => e.isFromRemote,
+        _ => true,
+      };
+      if (!catOk) return false;
+      if (q.isEmpty) return true;
+      return e.text.toLowerCase().contains(q) ||
+          e.sourceDeviceName.toLowerCase().contains(q) ||
+          e.kindLabel.toLowerCase().contains(q);
+    }).toList();
+  }
+
+  Future<void> _handleCaptureLocal() async {
+    if (_busyCapturing) return;
+    setState(() => _busyCapturing = true);
+    try {
+      final entry = await _mesh.pollLocalClipboardOnce(
+        forceRead: true,
+        allowBroadcast: _mesh.clipboardAutoSyncEnabled,
+      );
+      if (!mounted) return;
+      if (entry == null) {
+        _showHud('本机剪贴板当前为空', isError: true);
+      } else {
+        _showHud(
+          _mesh.clipboardAutoSyncEnabled
+              ? '已捕获本机${entry.kindLabel}并同步至在线授权设备'
+              : '已捕获本机${entry.kindLabel}到历史记录',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busyCapturing = false);
+    }
+  }
+
+  Future<void> _handlePullFromPeer(PeerDeviceNode peer) async {
+    if (_busyPulling) return;
+    setState(() => _busyPulling = true);
+    try {
+      final pulled = await _mesh.pullClipboardFromPeer(peer);
+      if (!mounted) return;
+      if (pulled == null) {
+        _showHud('「${peer.deviceName}」剪贴板为空或未开启授权', isError: true);
+      } else {
+        _showHud('已从「${peer.deviceName}」拉取${pulled.kindLabel}并写入本机剪贴板');
+      }
+    } finally {
+      if (mounted) setState(() => _busyPulling = false);
+    }
+  }
+
+  Future<void> _handleCopyEntry(PeerClipboardEntry entry) async {
+    final ok = await _mesh.copyEntryToLocalClipboard(entry);
+    if (!mounted) return;
+    _showHud(
+      ok
+          ? (entry.isImage ? '图片已写入本机剪贴板，可直接粘贴' : '已复制到本机剪贴板')
+          : '写入本机剪贴板失败',
+      isError: !ok,
+    );
+  }
+
+  Future<void> _handlePushEntry(
+    PeerClipboardEntry entry, {
+    List<PeerDeviceNode>? targets,
+  }) async {
+    final online = _mesh.peers.where((p) => p.isOnline).toList();
+    if (online.isEmpty) {
+      _showHud('当前暂无在线互联设备', isError: true);
+      return;
+    }
+    final count = await _mesh.pushClipboardEntryToPeers(
+      entry,
+      targetPeers: targets,
+      respectWhitelist: targets == null,
+    );
+    if (!mounted) return;
+    if (count > 0) {
+      _showHud('已实时推送剪贴板至 $count 台设备');
+    } else {
+      _showHud('推送未成功（请确认目标设备在线且未被取消勾选）', isError: true);
+    }
+  }
+
+  Future<void> _handleSaveImageToLocal(PeerClipboardEntry entry) async {
+    final bytes = entry.resolveImageBytesSync();
+    if (bytes == null || bytes.isEmpty) {
+      _showHud('图片数据不可用', isError: true);
+      return;
+    }
+    try {
+      final dir = await _mesh.getPeerDownloadsDirectory();
+      final ts = entry.createdAt.millisecondsSinceEpoch;
+      final file = File(
+        '${dir.path}${Platform.pathSeparator}clipboard_$ts.png',
+      );
+      await file.writeAsBytes(bytes, flush: true);
+      if (!mounted) return;
+      _showHud('已保存图片至：${file.path}');
+    } catch (e) {
+      if (!mounted) return;
+      _showHud('保存失败：$e', isError: true);
+    }
+  }
+
+  Future<void> _showCreateOrEditTextDialog({
+    PeerClipboardEntry? existing,
+  }) async {
+    final defaultPush =
+        existing == null &&
+        _mesh.clipboardAutoSyncEnabled &&
+        _mesh.peers.any((p) => p.isOnline);
+    final res = await showDialog<({String text, bool pushImmediately})>(
+      context: context,
+      builder:
+          (_) => _PeerClipboardTextEditorDialog(
+            initialText: existing?.text ?? '',
+            isEditingExisting: existing != null,
+            initialPushImmediately: defaultPush,
+          ),
+    );
+    if (res == null || res.text.trim().isEmpty || !mounted) return;
+    if (existing == null) {
+      await _mesh.addManualClipboardText(
+        res.text,
+        copyToSystem: true,
+        broadcast: res.pushImmediately,
+      );
+      _showHud(
+        res.pushImmediately ? '已添加片段并推送到在线设备' : '已添加到剪贴板历史',
+      );
+    } else {
+      await _mesh.updateClipboardEntryText(existing.id, res.text);
+      _showHud('已更新剪贴板记录');
+    }
+  }
+
+  Future<void> _showImageLightboxDialog(PeerClipboardEntry entry) async {
+    final bytes = entry.resolveImageBytesSync();
+    if (bytes == null || bytes.isEmpty) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        return Dialog(
+          backgroundColor: const Color(0xF20D1117),
+          insetPadding: const EdgeInsets.all(20),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 52, 16, 16),
+                  child: InteractiveViewer(
+                    minScale: 0.5,
+                    maxScale: 5.0,
+                    child: Image.memory(bytes, fit: BoxFit.contain),
+                  ),
+                ),
+              ),
+              Positioned(
+                top: 8,
+                left: 14,
+                right: 10,
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.image_rounded,
+                      size: 18,
+                      color: VideoPlatformTheme.accent,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        [
+                          entry.text,
+                          if (entry.resolutionLabel.isNotEmpty)
+                            entry.resolutionLabel,
+                          entry.formattedSize,
+                          '来自 ${entry.sourceDeviceName}',
+                        ].join(' · '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: () => _handleCopyEntry(entry),
+                      icon: const Icon(Icons.copy_rounded, size: 15),
+                      label: const Text('复制图片'),
+                    ),
+                    if (!kIsWeb)
+                      TextButton.icon(
+                        onPressed: () => _handleSaveImageToLocal(entry),
+                        icon: const Icon(Icons.save_alt_rounded, size: 15),
+                        label: const Text('另存为'),
+                      ),
+                    IconButton(
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      icon: const Icon(
+                        Icons.close_rounded,
+                        color: Colors.white70,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: _mesh,
+      builder: (context, _) {
+        final all = _mesh.clipboardHistory;
+        final filtered = _filterEntries(all);
+        final peers = _mesh.peers;
+        final onlinePeers = peers.where((p) => p.isOnline).toList();
+        final activePullTarget =
+            widget.selectedPeer ??
+            (onlinePeers.isNotEmpty ? onlinePeers.first : null);
+
+        final pinnedCount = all.where((e) => e.isPinned).length;
+        final textCount = all.where((e) => e.kind == 'text').length;
+        final linkCount = all.where((e) => e.isLink).length;
+        final imageCount = all.where((e) => e.isImage).length;
+        final remoteCount = all.where((e) => e.isFromRemote).length;
+
+        final filterSpecs = <({String key, String label, IconData icon})>[
+          (
+            key: 'all',
+            label: '全部 (${all.length})',
+            icon: Icons.all_inbox_rounded,
+          ),
+          (
+            key: 'pinned',
+            label: '收藏固定 ($pinnedCount)',
+            icon: Icons.star_rounded,
+          ),
+          (
+            key: 'text',
+            label: '文本 ($textCount)',
+            icon: Icons.notes_rounded,
+          ),
+          (
+            key: 'link',
+            label: '链接/流地址 ($linkCount)',
+            icon: Icons.link_rounded,
+          ),
+          (
+            key: 'image',
+            label: '图片 ($imageCount)',
+            icon: Icons.image_outlined,
+          ),
+          (
+            key: 'remote',
+            label: '远端推入 ($remoteCount)',
+            icon: Icons.move_to_inbox_rounded,
+          ),
+        ];
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (widget.compactDialogMode)
+              Container(
+                padding: const EdgeInsets.fromLTRB(16, 12, 10, 10),
+                decoration: BoxDecoration(
+                  color: VideoPlatformTheme.bgElevated,
+                  borderRadius: const BorderRadius.vertical(
+                    top: Radius.circular(18),
+                  ),
+                  border: Border(
+                    bottom: BorderSide(color: VideoPlatformTheme.borderSubtle),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.content_paste_go_rounded,
+                      color: VideoPlatformTheme.accent,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '跨设备剪贴板实时互通 & 历史管理',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w800,
+                          color: VideoPlatformTheme.textPrimary,
+                        ),
+                      ),
+                    ),
+                    if (widget.onOpenFullWorkspace != null)
+                      TextButton.icon(
+                        key: const ValueKey('clip_open_full_workspace_btn'),
+                        onPressed: widget.onOpenFullWorkspace,
+                        icon: const Icon(Icons.open_in_new_rounded, size: 15),
+                        label: const Text('打开完整工作台'),
+                      ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      tooltip: '关闭',
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(Icons.close_rounded, size: 19),
+                    ),
+                  ],
+                ),
+              ),
+
+            // Top Sync Settings & Action Bar
+            Container(
+              padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+              decoration: BoxDecoration(
+                color: VideoPlatformTheme.bgElevated,
+                border: Border(
+                  bottom: BorderSide(color: VideoPlatformTheme.borderSubtle),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      // Real-Time Bidirectional Sync Switch Pill
+                      TvInkWell(
+                        key: const ValueKey('clip_autosync_switch'),
+                        borderRadius: BorderRadius.circular(20),
+                        onTap: () {
+                          _mesh.setClipboardAutoSyncEnabled(
+                            !_mesh.clipboardAutoSyncEnabled,
+                          );
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color:
+                                _mesh.clipboardAutoSyncEnabled
+                                    ? const Color(
+                                      0xFF22C55E,
+                                    ).withValues(alpha: 0.16)
+                                    : VideoPlatformTheme.bgInput,
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                              color:
+                                  _mesh.clipboardAutoSyncEnabled
+                                      ? const Color(0xFF22C55E)
+                                      : VideoPlatformTheme.borderSubtle,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _mesh.clipboardAutoSyncEnabled
+                                    ? Icons.sync_rounded
+                                    : Icons.sync_disabled_rounded,
+                                size: 15,
+                                color:
+                                    _mesh.clipboardAutoSyncEnabled
+                                        ? const Color(0xFF22C55E)
+                                        : VideoPlatformTheme.textMuted,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                _mesh.clipboardAutoSyncEnabled
+                                    ? '实时双向同步：开启'
+                                    : '实时双向同步：已暂停',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color:
+                                      _mesh.clipboardAutoSyncEnabled
+                                          ? const Color(0xFF22C55E)
+                                          : VideoPlatformTheme.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+
+                      // History Limit Selector
+                      PopupMenuButton<int>(
+                        key: const ValueKey('clip_limit_selector'),
+                        tooltip: '设置历史保留条数上限（收藏项不受影响）',
+                        onSelected: (v) => _mesh.setClipboardHistoryLimit(v),
+                        itemBuilder:
+                            (_) => [
+                              for (final lim in const [50, 100, 200, 500])
+                                PopupMenuItem<int>(
+                                  value: lim,
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        _mesh.clipboardHistoryLimit == lim
+                                            ? Icons.radio_button_checked_rounded
+                                            : Icons.radio_button_off_rounded,
+                                        size: 16,
+                                        color: VideoPlatformTheme.accent,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text('保留最近 $lim 条记录'),
+                                    ],
+                                  ),
+                                ),
+                            ],
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: VideoPlatformTheme.bgInput,
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(
+                              color: VideoPlatformTheme.borderSubtle,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.history_toggle_off_rounded,
+                                size: 14,
+                                color: VideoPlatformTheme.textSecondary,
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                '上限 ${_mesh.clipboardHistoryLimit} 条',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: VideoPlatformTheme.textPrimary,
+                                ),
+                              ),
+                              const Icon(Icons.arrow_drop_down, size: 15),
+                            ],
+                          ),
+                        ),
+                      ),
+
+                      FilledButton.tonalIcon(
+                        key: const ValueKey('clip_capture_local_btn'),
+                        onPressed: _busyCapturing ? null : _handleCaptureLocal,
+                        icon: const Icon(
+                          Icons.content_paste_search_rounded,
+                          size: 15,
+                        ),
+                        label: Text(_busyCapturing ? '捕获中...' : '捕获本机剪贴板'),
+                      ),
+
+                      if (activePullTarget != null)
+                        OutlinedButton.icon(
+                          key: const ValueKey('clip_pull_peer_btn'),
+                          onPressed:
+                              _busyPulling
+                                  ? null
+                                  : () => _handlePullFromPeer(activePullTarget),
+                          icon: const Icon(Icons.download_rounded, size: 15),
+                          label: Text(
+                            _busyPulling
+                                ? '拉取中...'
+                                : '拉取「${activePullTarget.deviceName}」',
+                          ),
+                        ),
+
+                      OutlinedButton.icon(
+                        key: const ValueKey('clip_add_manual_btn'),
+                        onPressed: () => _showCreateOrEditTextDialog(),
+                        icon: const Icon(Icons.post_add_rounded, size: 15),
+                        label: const Text('新建片段'),
+                      ),
+
+                      if (all.any((e) => !e.isPinned))
+                        TextButton.icon(
+                          key: const ValueKey('clip_clear_unpinned_btn'),
+                          onPressed: () async {
+                            final cleared =
+                                await _mesh.clearUnpinnedClipboardHistory();
+                            _showHud('已清空 $cleared 条未收藏剪贴板记录');
+                          },
+                          icon: Icon(
+                            Icons.cleaning_services_rounded,
+                            size: 15,
+                            color: VideoPlatformTheme.danger,
+                          ),
+                          label: Text(
+                            '清空未收藏',
+                            style: TextStyle(color: VideoPlatformTheme.danger),
+                          ),
+                        ),
+                    ],
+                  ),
+
+                  const SizedBox(height: 8),
+
+                  // Per-Device Whitelist Chips Strip
+                  if (peers.isEmpty)
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.info_outline_rounded,
+                          size: 14,
+                          color: VideoPlatformTheme.textMuted,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '暂未发现在线互联设备 · 本机剪贴板历史仍自动记录，同局域网或同跨网配对码设备上线后即自动双向实时互通',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: VideoPlatformTheme.textMuted,
+                            ),
+                          ),
+                        ),
+                      ],
+                    )
+                  else
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          '互通授权设备 (${onlinePeers.length} 在线):',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: VideoPlatformTheme.textSecondary,
+                          ),
+                        ),
+                        for (final p in peers)
+                          Builder(
+                            builder: (_) {
+                              final allowed = _mesh
+                                  .isPeerAllowedForClipboardSync(p.deviceId);
+                              return TvInkWell(
+                                key: ValueKey('clip_peer_allow_${p.deviceId}'),
+                                borderRadius: BorderRadius.circular(14),
+                                onTap: () {
+                                  _mesh.setPeerClipboardSyncAllowed(
+                                    p.deviceId,
+                                    !allowed,
+                                  );
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 9,
+                                    vertical: 3.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color:
+                                        allowed
+                                            ? VideoPlatformTheme.accent
+                                                .withValues(alpha: 0.14)
+                                            : VideoPlatformTheme.bgInput,
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(
+                                      color:
+                                          allowed
+                                              ? VideoPlatformTheme.accent
+                                                  .withValues(alpha: 0.65)
+                                              : VideoPlatformTheme.borderSubtle,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Container(
+                                        width: 7,
+                                        height: 7,
+                                        decoration: BoxDecoration(
+                                          color:
+                                              p.isOnline
+                                                  ? const Color(0xFF22C55E)
+                                                  : Colors.grey,
+                                          shape: BoxShape.circle,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 5),
+                                      Icon(
+                                        _platformIcon(p.platform),
+                                        size: 13,
+                                        color:
+                                            allowed
+                                                ? VideoPlatformTheme.accent
+                                                : VideoPlatformTheme.textMuted,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        '${p.deviceName} (${p.isLanReachable ? "内网" : "跨网"})',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w600,
+                                          color:
+                                              allowed
+                                                  ? VideoPlatformTheme
+                                                      .textPrimary
+                                                  : VideoPlatformTheme
+                                                      .textMuted,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Icon(
+                                        allowed
+                                            ? Icons.check_circle_rounded
+                                            : Icons.block_rounded,
+                                        size: 13,
+                                        color:
+                                            allowed
+                                                ? VideoPlatformTheme.accent
+                                                : VideoPlatformTheme.textMuted,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                      ],
+                    ),
+                ],
+              ),
+            ),
+
+            // Search & Filter Pills Bar
+            Container(
+              padding: const EdgeInsets.fromLTRB(14, 8, 14, 8),
+              decoration: BoxDecoration(
+                color: VideoPlatformTheme.bgCard,
+                border: Border(
+                  bottom: BorderSide(color: VideoPlatformTheme.borderSubtle),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    height: 34,
+                    child: TextField(
+                      key: const ValueKey('clip_search_input'),
+                      controller: _searchCtrl,
+                      onChanged: (v) => setState(() => _searchQuery = v),
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: VideoPlatformTheme.textPrimary,
+                      ),
+                      decoration: InputDecoration(
+                        hintText: '搜索剪贴板文字、网址、流地址或来源设备名称...',
+                        prefixIcon: const Icon(Icons.search_rounded, size: 17),
+                        suffixIcon:
+                            _searchQuery.isNotEmpty
+                                ? IconButton(
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: () {
+                                    _searchCtrl.clear();
+                                    setState(() => _searchQuery = '');
+                                  },
+                                  icon: const Icon(
+                                    Icons.clear_rounded,
+                                    size: 15,
+                                  ),
+                                )
+                                : null,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 0,
+                        ),
+                        filled: true,
+                        fillColor: VideoPlatformTheme.bgInput,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(
+                            color: VideoPlatformTheme.borderSubtle,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final spec in filterSpecs)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: TvInkWell(
+                              key: ValueKey('clip_filter_${spec.key}'),
+                              borderRadius: BorderRadius.circular(14),
+                              onTap: () {
+                                setState(() => _filterCategory = spec.key);
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color:
+                                      _filterCategory == spec.key
+                                          ? VideoPlatformTheme.accent
+                                          : VideoPlatformTheme.bgElevated,
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(
+                                    color:
+                                        _filterCategory == spec.key
+                                            ? VideoPlatformTheme.accent
+                                            : VideoPlatformTheme.borderSubtle,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      spec.icon,
+                                      size: 13,
+                                      color:
+                                          _filterCategory == spec.key
+                                              ? Colors.black
+                                              : VideoPlatformTheme
+                                                  .textSecondary,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      spec.label,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700,
+                                        color:
+                                            _filterCategory == spec.key
+                                                ? Colors.black
+                                                : VideoPlatformTheme
+                                                    .textPrimary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            // Optional Transient HUD Banner
+            if (_hudMessage != null)
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 6,
+                ),
+                color:
+                    _hudIsError
+                        ? VideoPlatformTheme.danger.withValues(alpha: 0.16)
+                        : const Color(0xFF22C55E).withValues(alpha: 0.16),
+                child: Row(
+                  children: [
+                    Icon(
+                      _hudIsError
+                          ? Icons.error_outline_rounded
+                          : Icons.check_circle_rounded,
+                      size: 15,
+                      color:
+                          _hudIsError
+                              ? VideoPlatformTheme.danger
+                              : const Color(0xFF22C55E),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _hudMessage!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: VideoPlatformTheme.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+            // Main Clipboard History Cards Stream
+            Expanded(
+              child:
+                  filtered.isEmpty
+                      ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.content_paste_off_rounded,
+                                size: 46,
+                                color: VideoPlatformTheme.textMuted,
+                              ),
+                              const SizedBox(height: 10),
+                              Text(
+                                all.isEmpty
+                                    ? '暂无剪贴板历史记录'
+                                    : '没有匹配当前筛选条件的剪贴板记录',
+                                style: TextStyle(
+                                  fontSize: 14.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: VideoPlatformTheme.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                all.isEmpty
+                                    ? '在任意软件复制文字、链接或截图后会自动捕获并同步至已授权在线设备，也可点击上方「捕获本机剪贴板」或「新建片段」'
+                                    : '可尝试清除搜索关键词或切换至「全部」分类',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: VideoPlatformTheme.textSecondary,
+                                  height: 1.45,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                      : ListView.separated(
+                        controller: _listScrollCtrl,
+                        padding: const EdgeInsets.all(14),
+                        itemCount: filtered.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 10),
+                        itemBuilder: (ctx, index) {
+                          final entry = filtered[index];
+                          return _buildClipboardHistoryCard(
+                            entry,
+                            onlinePeers: onlinePeers,
+                          );
+                        },
+                      ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildClipboardHistoryCard(
+    PeerClipboardEntry entry, {
+    required List<PeerDeviceNode> onlinePeers,
+  }) {
+    final Color kindColor = switch (entry.kind) {
+      'image' => const Color(0xFFA855F7),
+      'stream' => const Color(0xFFF59E0B),
+      'url' => const Color(0xFF38BDF8),
+      _ => VideoPlatformTheme.accent,
+    };
+    final IconData kindIcon = switch (entry.kind) {
+      'image' => Icons.image_rounded,
+      'stream' => Icons.play_circle_outline_rounded,
+      'url' => Icons.link_rounded,
+      _ => Icons.notes_rounded,
+    };
+    final imgBytes = entry.isImage ? entry.resolveImageBytesSync() : null;
+
+    return Container(
+      key: ValueKey('peer_clip_card_${entry.id}'),
+      padding: const EdgeInsets.fromLTRB(13, 10, 13, 10),
+      decoration: BoxDecoration(
+        color: VideoPlatformTheme.bgElevated,
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(
+          color:
+              entry.isPinned
+                  ? VideoPlatformTheme.accent.withValues(alpha: 0.65)
+                  : VideoPlatformTheme.borderSubtle,
+          width: entry.isPinned ? 1.3 : 1.0,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Header Metadata Row
+          Wrap(
+            spacing: 7,
+            runSpacing: 5,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: kindColor.withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(7),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(kindIcon, size: 12.5, color: kindColor),
+                    const SizedBox(width: 3.5),
+                    Text(
+                      entry.kindLabel,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: kindColor,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (entry.isPinned)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFACC15).withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(7),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.star_rounded,
+                        size: 12,
+                        color: Color(0xFFFACC15),
+                      ),
+                      SizedBox(width: 2.5),
+                      Text(
+                        '已固定',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFFFACC15),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color:
+                      entry.isFromRemote
+                          ? const Color(0xFF38BDF8).withValues(alpha: 0.14)
+                          : VideoPlatformTheme.bgInput,
+                  borderRadius: BorderRadius.circular(7),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      entry.isFromRemote
+                          ? Icons.download_done_rounded
+                          : _platformIcon(entry.sourcePlatform),
+                      size: 12,
+                      color:
+                          entry.isFromRemote
+                              ? const Color(0xFF38BDF8)
+                              : VideoPlatformTheme.textSecondary,
+                    ),
+                    const SizedBox(width: 3.5),
+                    Text(
+                      entry.isFromRemote
+                          ? '来自 ${entry.sourceDeviceName}'
+                          : '本机 · ${entry.sourceDeviceName}',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color:
+                            entry.isFromRemote
+                                ? const Color(0xFF38BDF8)
+                                : VideoPlatformTheme.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (entry.syncedToPeerNames.isNotEmpty)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF22C55E).withValues(alpha: 0.13),
+                    borderRadius: BorderRadius.circular(7),
+                  ),
+                  child: Text(
+                    '✓ 已同步至 ${entry.syncedToPeerNames.join("、")}',
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFF22C55E),
+                    ),
+                  ),
+                ),
+              Text(
+                [
+                  if (entry.isImage && entry.resolutionLabel.isNotEmpty)
+                    entry.resolutionLabel,
+                  if (!entry.isImage) '${entry.charCount} 字',
+                  entry.formattedSize,
+                  _formatRelativeTime(entry.updatedAt),
+                ].join(' · '),
+                style: TextStyle(
+                  fontSize: 11,
+                  color: VideoPlatformTheme.textMuted,
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 8),
+
+          // Body Preview (Thumbnail Image OR Text/Code/Link Preview)
+          if (entry.isImage)
+            TvInkWell(
+              borderRadius: BorderRadius.circular(9),
+              onTap: () => _showImageLightboxDialog(entry),
+              child: Container(
+                height: 132,
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  color: VideoPlatformTheme.bgInput,
+                  borderRadius: BorderRadius.circular(9),
+                  border: Border.all(color: VideoPlatformTheme.borderSubtle),
+                ),
+                clipBehavior: Clip.antiAlias,
+                alignment: Alignment.center,
+                child:
+                    (imgBytes != null && imgBytes.isNotEmpty)
+                        ? Image.memory(
+                          imgBytes,
+                          fit: BoxFit.contain,
+                          gaplessPlayback: true,
+                        )
+                        : Text(
+                          '图片缓存已清理',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: VideoPlatformTheme.textMuted,
+                          ),
+                        ),
+              ),
+            )
+          else
+            TvInkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => _showCreateOrEditTextDialog(existing: entry),
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: VideoPlatformTheme.bgInput,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  entry.text,
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.42,
+                    fontFamily:
+                        (entry.isLink || entry.text.contains('\n'))
+                            ? VideoPlatformTheme.monospaceFontFamily
+                            : null,
+                    fontFamilyFallback:
+                        (entry.isLink || entry.text.contains('\n'))
+                            ? VideoPlatformTheme.monospaceFontFallback
+                            : null,
+                    color:
+                        entry.isLink
+                            ? const Color(0xFF38BDF8)
+                            : VideoPlatformTheme.textPrimary,
+                  ),
+                ),
+              ),
+            ),
+
+          const SizedBox(height: 8),
+
+          // Action Buttons Row
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilledButton.tonalIcon(
+                key: ValueKey('peer_clip_copy_${entry.id}'),
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: () => _handleCopyEntry(entry),
+                icon: const Icon(Icons.copy_rounded, size: 14),
+                label: Text(entry.isImage ? '复制图片' : '复制'),
+              ),
+
+              if (onlinePeers.length <= 1)
+                OutlinedButton.icon(
+                  key: ValueKey('peer_clip_push_${entry.id}'),
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed:
+                      onlinePeers.isEmpty
+                          ? null
+                          : () => _handlePushEntry(
+                            entry,
+                            targets: [onlinePeers.first],
+                          ),
+                  icon: const Icon(Icons.send_rounded, size: 13.5),
+                  label: Text(
+                    onlinePeers.isEmpty
+                        ? '推送设备'
+                        : '推至 ${onlinePeers.first.deviceName}',
+                  ),
+                )
+              else
+                PopupMenuButton<String>(
+                  key: ValueKey('peer_clip_push_${entry.id}'),
+                  onSelected: (targetId) {
+                    if (targetId == '__all__') {
+                      _handlePushEntry(entry);
+                    } else {
+                      final match =
+                          onlinePeers
+                              .where((p) => p.deviceId == targetId)
+                              .toList();
+                      if (match.isNotEmpty) {
+                        _handlePushEntry(entry, targets: match);
+                      }
+                    }
+                  },
+                  itemBuilder:
+                      (_) => [
+                        PopupMenuItem<String>(
+                          value: '__all__',
+                          child: Text(
+                            '📡 推送给全部授权在线设备 (${onlinePeers.length})',
+                          ),
+                        ),
+                        const PopupMenuDivider(),
+                        for (final p in onlinePeers)
+                          PopupMenuItem<String>(
+                            value: p.deviceId,
+                            child: Text('📲 仅推送给「${p.deviceName}」'),
+                          ),
+                      ],
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: VideoPlatformTheme.borderStrong,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.send_rounded,
+                          size: 13.5,
+                          color: VideoPlatformTheme.accent,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          '推送设备 (${onlinePeers.length})',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: VideoPlatformTheme.textPrimary,
+                          ),
+                        ),
+                        const Icon(Icons.arrow_drop_down, size: 15),
+                      ],
+                    ),
+                  ),
+                ),
+
+              if (entry.isStreamLink)
+                OutlinedButton.icon(
+                  key: ValueKey('peer_clip_download_${entry.id}'),
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: () async {
+                    try {
+                      final uri = Uri.tryParse(entry.text.trim());
+                      final seg =
+                          uri != null && uri.pathSegments.isNotEmpty
+                              ? uri.pathSegments.last
+                              : '剪贴板流媒体_${entry.id}';
+                      await widget.appState.api.createDownloadTask(
+                        url: entry.text.trim(),
+                        name: seg.isEmpty ? '剪贴板流媒体' : seg,
+                      );
+                      _showHud('已加入下载工作台队列');
+                    } catch (e) {
+                      _showHud('添加下载失败：$e', isError: true);
+                    }
+                  },
+                  icon: const Icon(Icons.download_for_offline_outlined, size: 14),
+                  label: const Text('加入下载'),
+                ),
+
+              if (entry.isLink)
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: () async {
+                    final uri = Uri.tryParse(entry.text.trim());
+                    if (uri != null) {
+                      await launchUrl(
+                        uri,
+                        mode: LaunchMode.externalApplication,
+                      );
+                    }
+                  },
+                  icon: const Icon(Icons.open_in_new_rounded, size: 13.5),
+                  label: const Text('打开链接'),
+                ),
+
+              if (entry.isImage && !kIsWeb)
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: () => _handleSaveImageToLocal(entry),
+                  icon: const Icon(Icons.save_alt_rounded, size: 14),
+                  label: const Text('另存为'),
+                ),
+
+              if (!entry.isImage)
+                TextButton.icon(
+                  key: ValueKey('peer_clip_edit_${entry.id}'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed:
+                      () => _showCreateOrEditTextDialog(existing: entry),
+                  icon: const Icon(Icons.edit_note_rounded, size: 15),
+                  label: const Text('查看/编辑'),
+                ),
+
+              IconButton(
+                key: ValueKey('peer_clip_pin_${entry.id}'),
+                visualDensity: VisualDensity.compact,
+                tooltip: entry.isPinned ? '取消收藏固定' : '收藏固定（防自动清理）',
+                onPressed: () => _mesh.togglePinClipboardEntry(entry.id),
+                icon: Icon(
+                  entry.isPinned
+                      ? Icons.star_rounded
+                      : Icons.star_border_rounded,
+                  size: 18,
+                  color:
+                      entry.isPinned
+                          ? const Color(0xFFFACC15)
+                          : VideoPlatformTheme.textSecondary,
+                ),
+              ),
+
+              IconButton(
+                key: ValueKey('peer_clip_del_${entry.id}'),
+                visualDensity: VisualDensity.compact,
+                tooltip: '删除此条记录',
+                onPressed: () => _mesh.deleteClipboardEntry(entry.id),
+                icon: Icon(
+                  Icons.delete_outline_rounded,
+                  size: 18,
+                  color: VideoPlatformTheme.danger,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PeerClipboardTextEditorDialog extends StatefulWidget {
+  final String initialText;
+  final bool isEditingExisting;
+  final bool initialPushImmediately;
+
+  const _PeerClipboardTextEditorDialog({
+    required this.initialText,
+    required this.isEditingExisting,
+    required this.initialPushImmediately,
+  });
+
+  @override
+  State<_PeerClipboardTextEditorDialog> createState() =>
+      _PeerClipboardTextEditorDialogState();
+}
+
+class _PeerClipboardTextEditorDialogState
+    extends State<_PeerClipboardTextEditorDialog> {
+  late final TextEditingController _ctrl = TextEditingController(
+    text: widget.initialText,
+  );
+  late bool _pushImmediately = widget.initialPushImmediately;
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: VideoPlatformTheme.bgCard,
+      title: Text(
+        widget.isEditingExisting ? '查看与编辑剪贴板内容' : '新建剪贴板文本 / 常用片段',
+        style: TextStyle(
+          fontSize: 15.5,
+          fontWeight: FontWeight.w800,
+          color: VideoPlatformTheme.textPrimary,
+        ),
+      ),
+      content: SizedBox(
+        width: 520,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              key: const ValueKey('clip_editor_textfield'),
+              controller: _ctrl,
+              autofocus: true,
+              minLines: 5,
+              maxLines: 12,
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.45,
+                fontFamily: VideoPlatformTheme.monospaceFontFamily,
+                fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
+                color: VideoPlatformTheme.textPrimary,
+              ),
+              decoration: InputDecoration(
+                hintText: '输入或粘贴文本、代码片段、网址、流地址...',
+                filled: true,
+                fillColor: VideoPlatformTheme.bgInput,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+            ),
+            if (!widget.isEditingExisting) ...[
+              const SizedBox(height: 10),
+              CheckboxListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                value: _pushImmediately,
+                onChanged: (v) {
+                  setState(() => _pushImmediately = v == true);
+                },
+                title: Text(
+                  '保存后同时写入本机剪贴板并推送给在线设备',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: VideoPlatformTheme.textSecondary,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton.icon(
+          key: const ValueKey('clip_editor_save_btn'),
+          onPressed: () {
+            final val = _ctrl.text;
+            if (val.trim().isEmpty) return;
+            Navigator.of(context).pop((
+              text: val,
+              pushImmediately: _pushImmediately,
+            ));
+          },
+          icon: const Icon(Icons.check_rounded, size: 16),
+          label: Text(widget.isEditingExisting ? '保存修改' : '保存片段'),
         ),
       ],
     );

@@ -318,7 +318,16 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
         let mediaOnly = (args?["mediaOnly"] as? Bool) ?? false
         self?.presentMacFilePicker(mediaOnly: mediaOnly, result: result)
       case "readClipboardImage":
-        self?.readMacClipboardImage(result: result)
+        let args = call.arguments as? [String: Any]
+        let imageOnly = (args?["imageOnly"] as? Bool) ?? false
+        self?.readMacClipboardImage(imageOnly: imageOnly, result: result)
+      case "writeClipboardImage":
+        let args = call.arguments as? [String: Any]
+        self?.writeMacClipboardImage(args: args, result: result)
+      case "getClipboardChangeToken":
+        DispatchQueue.main.async {
+          result(NSPasteboard.general.changeCount)
+        }
       case "captureInteractiveScreenshot":
         self?.captureMacInteractiveScreenshot(result: result)
       case "captureDesktopScreenJpeg":
@@ -809,15 +818,31 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
     }
   }
 
-  private func readMacClipboardImage(result: @escaping FlutterResult) {
+  private func readMacClipboardImage(imageOnly: Bool = false, result: @escaping FlutterResult) {
     DispatchQueue.main.async {
       let pb = NSPasteboard.general
       if let urls = pb.readObjects(forClasses: [NSURL.self], options: nil) as? [ URL ] {
+        let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic"]
         for url in urls where url.isFileURL {
+          if imageOnly {
+            let ext = url.pathExtension.lowercased()
+            if !imageExts.contains(ext) {
+              continue
+            }
+            if let attr = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let sz = attr[.size] as? NSNumber,
+               sz.int64Value > 8 * 1024 * 1024 {
+              continue
+            }
+          }
           if let item = Self.buildFilePayloadItem(for: url) {
             result(item)
             return
           }
+        }
+        if imageOnly && !urls.isEmpty {
+          result(nil)
+          return
         }
       }
       if let image = NSImage(pasteboard: pb),
@@ -827,11 +852,28 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, UNUs
         let ts = Int(Date().timeIntervalSince1970)
         result([
           "name": "粘贴图片-\(ts).png",
-          "bytes": FlutterStandardTypedData(bytes: pngData)
+          "bytes": FlutterStandardTypedData(bytes: pngData),
+          "width": bitmap.pixelsWide,
+          "height": bitmap.pixelsHigh
         ])
         return
       }
       result(nil)
+    }
+  }
+
+  private func writeMacClipboardImage(args: [String: Any]?, result: @escaping FlutterResult) {
+    DispatchQueue.main.async {
+      guard let typedData = args?["bytes"] as? FlutterStandardTypedData,
+            !typedData.data.isEmpty,
+            let image = NSImage(data: typedData.data) else {
+        result(false)
+        return
+      }
+      let pb = NSPasteboard.general
+      pb.clearContents()
+      let ok = pb.writeObjects([image])
+      result(ok)
     }
   }
 

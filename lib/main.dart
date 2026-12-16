@@ -190,15 +190,24 @@ class M3u8VideoClientApp extends StatelessWidget {
               child: content,
             );
             final mq = MediaQuery.of(context);
+            final baseScaler = appState.tvMode
+                ? const TextScaler.linear(1.06)
+                : mq.textScaler.clamp(
+                    minScaleFactor: 0.85,
+                    maxScaleFactor: 1.05,
+                  );
+            final effectiveScaler =
+                VideoPlatformTheme.resolveEffectivePlatform() ==
+                        TargetPlatform.windows
+                    ? WindowsPixelSnapTextScaler(
+                      baseScaler: baseScaler,
+                      devicePixelRatio: mq.devicePixelRatio,
+                    )
+                    : baseScaler;
             return MediaQuery(
               data: mq.copyWith(
                 navigationMode: NavigationMode.directional,
-                textScaler: appState.tvMode
-                    ? const TextScaler.linear(1.06)
-                    : mq.textScaler.clamp(
-                        minScaleFactor: 0.85,
-                        maxScaleFactor: 1.05,
-                      ),
+                textScaler: effectiveScaler,
               ),
               child: content,
             );

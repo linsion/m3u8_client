@@ -361,6 +361,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _localEditedMessageTexts.clear();
     _savedLocalPathsByKey.clear();
     _syncedArchivedMuteAccounts.clear();
+    _TelegramAttachmentImage._bytesCache.clear();
+    _TelegramAttachmentImage._intrinsicSizeCache.clear();
+    _TelegramAttachmentImage._failedUrls.clear();
   }
   // Static in-memory session cache so switching between chats, folders, or app
   // tabs restores the conversation and scroll position in 0ms without re-fetching.
@@ -559,6 +562,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
   String _uploadStatusText = '';
   bool _isDraggingFilesOverChat = false;
   String _activeSelectedBubbleText = '';
+  final Map<String, TelegramMessage> _pinnedMessagesByPeerKey = {};
+  final Map<String, int> _unreadDividerFirstMsgIdByPeerKey = {};
+  final Map<String, int> _unreadDividerCountByPeerKey = {};
+  final Map<String, int> _pendingOpenUnreadCountByPeerKey = {};
+  final Set<String> _revealedSpoilerKeys = {};
+  int? _lastBubbleTapMsgId;
+  DateTime? _lastBubbleTapAt;
 
   // Official Telegram Emoji Panel & Formatting State
   bool _showEmojiPanel = false;
@@ -697,10 +707,159 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _initAndBootstrapTelegram();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkPendingNotificationJump();
+      _checkPendingTelegramDroppedFiles();
     });
   }
 
   bool _isPickingFiles = false;
+  bool _isDropTargetChatPickerOpen = false;
+  void Function(List<TelegramOutgoingFile>)? _appendFilesToOpenPreviewDialog;
+
+  Future<List<TelegramOutgoingFile>> _parseDroppedOutgoingFiles(
+    dynamic rawList,
+  ) async {
+    if (rawList is! List) return const [];
+    final droppedFiles = <TelegramOutgoingFile>[];
+    for (final item in rawList) {
+      if (item is Map) {
+        final rawPath = item['path']?.toString().trim() ?? '';
+        final path = rawPath.isEmpty ? null : rawPath;
+        var name = (item['name'] ?? '').toString().trim();
+        if (name.isEmpty && path != null) {
+          name = path.split(RegExp(r'[/\\]')).last;
+        }
+        if (name.isEmpty) name = '附件';
+        final mime = _guessMimeType(name);
+        Uint8List bytes =
+            item['bytes'] is Uint8List
+                ? item['bytes'] as Uint8List
+                : Uint8List(0);
+        int size = (item['size'] as num?)?.toInt() ?? bytes.length;
+        if (path != null && path.isNotEmpty) {
+          try {
+            final fileObj = File(path);
+            if (await fileObj.exists()) {
+              if (size <= 0) {
+                size = await fileObj.length();
+              }
+              if (bytes.isEmpty &&
+                  mime.startsWith('image/') &&
+                  size > 0 &&
+                  size <= 8 * 1024 * 1024) {
+                bytes = await fileObj.readAsBytes();
+              }
+            }
+          } catch (_) {}
+        }
+        if (size > 0 && (bytes.isNotEmpty || (path != null && path.isNotEmpty))) {
+          droppedFiles.add(
+            TelegramOutgoingFile(
+              name: name,
+              bytes: bytes,
+              mimeType: mime,
+              filePath: path,
+              fileSize: size,
+            ),
+          );
+        }
+      }
+    }
+    return droppedFiles;
+  }
+
+  void _stageOrPreviewDroppedFiles(List<TelegramOutgoingFile> droppedFiles) {
+    if (droppedFiles.isEmpty || !mounted) return;
+    if (_appendFilesToOpenPreviewDialog != null) {
+      _appendFilesToOpenPreviewDialog!(droppedFiles);
+      return;
+    }
+    final allImages = droppedFiles.every((f) => f.isImage);
+    _stageOrPreviewOutgoingFiles(
+      droppedFiles,
+      asFile: !allImages,
+      openPreviewDialog: true,
+      dialogTitle:
+          allImages
+              ? '拖拽发送图片 (${droppedFiles.length})'
+              : '拖拽发送文件 (${droppedFiles.length})',
+    );
+  }
+
+  Future<void> _processDroppedRawItemsForTelegram(
+    dynamic rawList, {
+    bool fromExternalHandoff = false,
+  }) async {
+    if (!mounted) return;
+    if (!_authStatus.authorized) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先登录 Telegram 账号后再拖拽发送文件')),
+      );
+      return;
+    }
+    final droppedFiles = await _parseDroppedOutgoingFiles(rawList);
+    if (droppedFiles.isEmpty || !mounted) return;
+
+    final currentChat = _selectedChat;
+    final writableChats = _chats.where((c) => !c.readOnly).toList();
+    final needsChatPicker =
+        currentChat == null ||
+        currentChat.readOnly ||
+        (fromExternalHandoff && writableChats.length > 1);
+
+    if (needsChatPicker) {
+      if (writableChats.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('请先打开一个可发言的 Telegram 会话再拖拽发送文件')),
+        );
+        return;
+      }
+      if (writableChats.length == 1 && fromExternalHandoff) {
+        await _selectChat(writableChats.first);
+        if (!mounted) return;
+        _stageOrPreviewDroppedFiles(droppedFiles);
+        return;
+      }
+      if (_isDropTargetChatPickerOpen) return;
+      _isDropTargetChatPickerOpen = true;
+      TelegramChat? pickedChat;
+      try {
+        pickedChat = await showDialog<TelegramChat>(
+          context: context,
+          builder:
+              (_) => _TelegramForwardDialog(
+                appState: widget.appState,
+                accountId: _activeAccountId,
+                chats: writableChats,
+                title: '发送文件到 Telegram 会话...',
+                icon: Icons.send_rounded,
+              ),
+        );
+      } finally {
+        _isDropTargetChatPickerOpen = false;
+      }
+      if (!mounted || pickedChat == null) return;
+      await _selectChat(pickedChat);
+      if (!mounted) return;
+    }
+
+    _stageOrPreviewDroppedFiles(droppedFiles);
+  }
+
+  Future<void> _checkPendingTelegramDroppedFiles() async {
+    if (!mounted ||
+        _isLoadingChats ||
+        !widget.appState.hasPendingTelegramDroppedFiles) {
+      return;
+    }
+    final pending = widget.appState.consumePendingTelegramDroppedFiles();
+    if (pending == null || pending.isEmpty) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(
+        _processDroppedRawItemsForTelegram(pending, fromExternalHandoff: true),
+      );
+    });
+  }
 
   Future<dynamic> _handleNativeUtilsMethodCall(MethodCall call) async {
     if (!mounted) return null;
@@ -731,10 +890,26 @@ class _TelegramScreenState extends State<TelegramScreen> {
       }
       return null;
     }
-    // Global file drag-and-drop (`onFileDragUpdated` / `onFilesDropped`) is routed
-    // app-wide by MainShell to jump directly to the Device File Transfer window.
-    if (_isDraggingFilesOverChat) {
-      setState(() => _isDraggingFilesOverChat = false);
+    if (!widget.appState.isTelegramViewActive) {
+      if (_isDraggingFilesOverChat) {
+        setState(() => _isDraggingFilesOverChat = false);
+      }
+      return null;
+    }
+    if (call.method == 'onFileDragUpdated') {
+      final args = call.arguments;
+      final active = args is Map && args['active'] == true;
+      if (_isDraggingFilesOverChat != active) {
+        setState(() => _isDraggingFilesOverChat = active);
+      }
+      return null;
+    }
+    if (call.method == 'onFilesDropped') {
+      if (_isDraggingFilesOverChat) {
+        setState(() => _isDraggingFilesOverChat = false);
+      }
+      unawaited(_processDroppedRawItemsForTelegram(call.arguments));
+      return null;
     }
     return null;
   }
@@ -747,7 +922,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       widget.appState.registerTabBackHandler(5, _handleBackPress);
       widget.appState.activeChildBackHandler = _handleBackPress;
       if (isNowForeground &&
-          (!_wasTelegramViewActive || !_wasAppForeground) &&
+           (!_wasTelegramViewActive || !_wasAppForeground) &&
           _authStatus.authorized) {
         widget.appState.telegramNotifications.registerActiveAccountId(
           _activeAccountId,
@@ -757,12 +932,30 @@ class _TelegramScreenState extends State<TelegramScreen> {
         }
         unawaited(_pollLiveUpdates(forceChatListSync: true));
       }
-    } else if (widget.appState.activeChildBackHandler == _handleBackPress) {
-      widget.appState.activeChildBackHandler = null;
+    } else {
+      if (_isDraggingFilesOverChat) {
+        setState(() => _isDraggingFilesOverChat = false);
+      }
+      if (widget.appState.activeChildBackHandler == _handleBackPress) {
+        widget.appState.activeChildBackHandler = null;
+      }
     }
     _wasTelegramViewActive = isNowActive;
     _wasAppForeground = isNowForeground;
     _checkPendingNotificationJump();
+    _checkPendingTelegramDroppedFiles();
+  }
+
+  void _syncDropAvailability() {
+    final chat = _selectedChat;
+    final writableTitle =
+        (_authStatus.authorized && chat != null && !chat.readOnly)
+            ? _resolveDisplayChatTitle(chat)
+            : '';
+    widget.appState.updateTelegramDropAvailability(
+      authorized: _authStatus.authorized,
+      activeWritableChatTitle: writableTitle,
+    );
   }
 
   void _syncReadingContext() {
@@ -771,6 +964,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       peer: _selectedChat?.peer ?? '',
       atBottom: !_showScrollToBottomBtn,
     );
+    _syncDropAvailability();
   }
 
   Future<void> _checkPendingNotificationJump() async {
@@ -4691,6 +4885,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         _authStatus = status;
         _cachedAuthStatus = status;
       });
+      _syncDropAvailability();
       widget.appState.telegramNotifications.registerAccounts(
         _accounts,
         activeId: _activeAccountId,
@@ -4704,6 +4899,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
           _selectedChat = null;
           _statusBanner = status.configured ? '待验证码登录' : '未配置 API';
         });
+        _syncDropAvailability();
         return;
       }
 
@@ -4713,8 +4909,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
           _activeAccountId != cleanTarget) {
         return;
       }
+      _syncDropAvailability();
       unawaited(_syncArchivedFolderMutesInBackground(cleanTarget));
       _startLivePolling();
+      unawaited(_checkPendingTelegramDroppedFiles());
     } catch (e) {
       if (!mounted ||
           _accountSwitchEpoch != epoch ||
@@ -4792,6 +4990,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       _cachedAccounts = List<TelegramAccount>.from(_accounts);
       _cachedActiveAccountId = _activeAccountId;
       _cachedAuthStatus = _authStatus;
+      _syncDropAvailability();
       widget.appState.telegramNotifications.registerAccounts(
         _accounts,
         activeId: _activeAccountId,
@@ -4805,6 +5004,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
           _selectedChat = null;
           _statusBanner = status.configured ? '待验证码登录' : '未配置 API';
         });
+        _syncDropAvailability();
         return;
       }
 
@@ -4812,8 +5012,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
         silent: hasWarmCache && !switchedAccount,
       );
       if (!mounted || _accountSwitchEpoch != epoch) return;
+      _syncDropAvailability();
       unawaited(_syncArchivedFolderMutesInBackground(_activeAccountId));
       _startLivePolling();
+      unawaited(_checkPendingTelegramDroppedFiles());
     } catch (e) {
       if (!mounted || _accountSwitchEpoch != epoch) return;
       if (!hasWarmCache) {
@@ -5001,6 +5203,16 @@ class _TelegramScreenState extends State<TelegramScreen> {
               }
             }
           }
+          int autoSelectRawUnread = 0;
+          if (shouldAutoSelectFirst && mergedRaw.isNotEmpty) {
+            final sortedPreview = _sortChatsPreservingPinnedOrder(
+              mergedRaw,
+              previousChats: previousChats,
+            );
+            if (sortedPreview.isNotEmpty) {
+              autoSelectRawUnread = sortedPreview.first.unread;
+            }
+          }
           final processed = _applyReadStateToChats(
             mergedRaw,
             activeSelectedPeer: initialTargetPeer,
@@ -5011,16 +5223,21 @@ class _TelegramScreenState extends State<TelegramScreen> {
           );
           if (shouldAutoSelectFirst && _chats.isNotEmpty) {
             _selectedChat = _chats.first;
+            final autoPeerKey = _peerReadKey(_selectedChat!.peer);
+            if (autoSelectRawUnread > 0) {
+              _pendingOpenUnreadCountByPeerKey[autoPeerKey] =
+                  autoSelectRawUnread;
+            }
             _restoreDraftForChat(_selectedChat!);
             if (widget.appState.isTelegramViewActive &&
                 widget.appState.isAppForeground) {
               _markChatAsRead(_selectedChat!);
             }
-            final cachedMsgs =
-                _cachedMessagesByPeer[_peerReadKey(_selectedChat!.peer)];
+            final cachedMsgs = _cachedMessagesByPeer[autoPeerKey];
             if (cachedMsgs != null && cachedMsgs.messages.isNotEmpty) {
               _messages = List<TelegramMessage>.from(cachedMsgs.messages);
               _nextMessageOffset = cachedMsgs.nextOffset;
+              _applyPendingUnreadDividerIfNeeded(autoPeerKey, _messages);
               _loadMessages(loadOlder: false, silent: true);
             } else {
               _messages = [];
@@ -5086,14 +5303,40 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
   }
 
+  void _applyPendingUnreadDividerIfNeeded(
+    String peerKey,
+    List<TelegramMessage> msgs,
+  ) {
+    final pendingUnread = _pendingOpenUnreadCountByPeerKey.remove(peerKey) ?? 0;
+    if (pendingUnread <= 0 || msgs.isEmpty) return;
+    final incomingMsgs =
+        msgs.where((m) => !m.outgoing && m.hasRenderableContent).toList();
+    final pool = incomingMsgs.isNotEmpty ? incomingMsgs : msgs;
+    final idx = (pool.length - pendingUnread).clamp(0, pool.length - 1);
+    _unreadDividerFirstMsgIdByPeerKey[peerKey] = pool[idx].id;
+    _unreadDividerCountByPeerKey[peerKey] = pendingUnread;
+  }
+
   Future<void> _selectChat(TelegramChat rawChat) async {
     final chat = _reconcileChannelChatIdentity(rawChat);
+    final nextPeerKey = _peerReadKey(chat.peer);
     if (_selectedChat?.peer != chat.peer) {
+      if (_selectedChat != null) {
+        final prevKey = _peerReadKey(_selectedChat!.peer);
+        _unreadDividerFirstMsgIdByPeerKey.remove(prevKey);
+        _unreadDividerCountByPeerKey.remove(prevKey);
+      }
       _inlinePlaybackOwner.value = null;
       _isHeaderDangerActionExpanded = false;
       _rightInfoTab = 'auto';
       _memberSearchQuery = '';
       _memberSearchCtrl.clear();
+      if (chat.unread > 0) {
+        _pendingOpenUnreadCountByPeerKey[nextPeerKey] = chat.unread;
+      } else {
+        _unreadDividerFirstMsgIdByPeerKey.remove(nextPeerKey);
+        _unreadDividerCountByPeerKey.remove(nextPeerKey);
+      }
     }
     _userExitedChat = false;
     _saveCurrentDraft();
@@ -5114,6 +5357,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         _selectedChat = cleanChat;
         _messages = List<TelegramMessage>.from(cached.messages);
         _nextMessageOffset = cached.nextOffset;
+        _applyPendingUnreadDividerIfNeeded(peerKey, _messages);
         _isLoadingMessages = false;
         _selectedMessageIds.clear();
         _selectionMode = false;
@@ -5268,6 +5512,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
         } else {
           _messages = List<TelegramMessage>.from(normalizedIncoming);
           _nextMessageOffset = res.nextOffset > 1 ? res.nextOffset : 0;
+        }
+        if (!loadOlder) {
+          _applyPendingUnreadDividerIfNeeded(
+            '$reqAccountId|${chat.peer}',
+            _messages,
+          );
         }
         if (_messages.isNotEmpty) {
           final lastMsg = _messages.last;
@@ -6130,15 +6380,28 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final chat = _selectedChat;
     if (chat == null || chat.readOnly || added.isEmpty) return;
 
-    final valid = added.where((f) => f.size > 0).toList();
+    var valid = added.where((f) => f.size > 0).toList();
     if (valid.isEmpty) return;
+
+    final remainingSlots = 10 - _stagedFiles.length;
+    if (remainingSlots <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('每次最多支持发送 10 个文件，总大小不超过 2 GB')),
+      );
+      return;
+    }
+    if (valid.length > remainingSlots) {
+      valid = valid.take(remainingSlots).toList();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('单次最多支持 10 个文件，已自动载入前 $remainingSlots 个文件')),
+      );
+    }
 
     final totalBytes = [..._stagedFiles, ...valid].fold<int>(
       0,
       (sum, f) => sum + f.size,
     );
-    if (_stagedFiles.length + valid.length > 10 ||
-        totalBytes > 2 * 1024 * 1024 * 1024) {
+    if (totalBytes > 2 * 1024 * 1024 * 1024) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('每次最多支持发送 10 个文件，总大小不超过 2 GB')),
       );
@@ -6473,36 +6736,43 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final chat = _selectedChat;
     if (chat == null || initialFiles.isEmpty) return;
 
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => _TelegramSendPreviewDialog(
-        title: title,
-        targetChatTitle: chat.title,
-        initialFiles: initialFiles,
-        initialAsFile: initialAsFile,
-        initialCaption: _composeController.text,
-        onStageToBar: (files, asFile, caption) {
-          setState(() {
-            _stagedFiles = [..._stagedFiles, ...files];
-            _sendAsFile = asFile;
-            _composeController.text = caption;
-          });
-          _saveCurrentDraft();
-        },
-        onSendNow: (files, asFile, caption) {
-          _composeController.clear();
-          _stagedFiles.clear();
-          _saveCurrentDraft();
-          unawaited(
-            _sendMessage(
-              overrideText: caption,
-              overrideFiles: files,
-              overrideAsFile: asFile,
-            ),
-          );
-        },
-      ),
-    );
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => _TelegramSendPreviewDialog(
+          title: title,
+          targetChatTitle: chat.title,
+          initialFiles: initialFiles,
+          initialAsFile: initialAsFile,
+          initialCaption: _composeController.text,
+          onRegisterAppender: (appender) {
+            _appendFilesToOpenPreviewDialog = appender;
+          },
+          onStageToBar: (files, asFile, caption) {
+            setState(() {
+              _stagedFiles = [..._stagedFiles, ...files];
+              _sendAsFile = asFile;
+              _composeController.text = caption;
+            });
+            _saveCurrentDraft();
+          },
+          onSendNow: (files, asFile, caption) {
+            _composeController.clear();
+            _stagedFiles.clear();
+            _saveCurrentDraft();
+            unawaited(
+              _sendMessage(
+                overrideText: caption,
+                overrideFiles: files,
+                overrideAsFile: asFile,
+              ),
+            );
+          },
+        ),
+      );
+    } finally {
+      _appendFilesToOpenPreviewDialog = null;
+    }
   }
 
   /// Check if a Telegram attachment can be previewed inline
@@ -9136,6 +9406,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   key: const ValueKey('tg_mobile_right_info_panel'),
                   child: _buildRightChatInfoPanel(tg, _selectedChat!),
                 ),
+              if (_isDraggingFilesOverChat && _selectedChat == null)
+                _buildTelegramFileDropOverlay(tg, null),
             ],
           );
         },
@@ -11007,31 +11279,134 @@ class _TelegramScreenState extends State<TelegramScreen> {
 );
   }
 
+  Widget _buildTelegramFileDropOverlay(_TgPalette tg, TelegramChat? chat) {
+    final hasWritableChats = _chats.any((c) => !c.readOnly);
+    final isBlocked =
+        !_authStatus.authorized ||
+        ((chat == null || chat.readOnly) && !hasWritableChats);
+    final accentColor = isBlocked ? const Color(0xFFE54D42) : tg.tgBlueBright;
+    final String headline;
+    final String subline;
+    if (!_authStatus.authorized) {
+      headline = '请先登录 Telegram 后再拖拽发送文件';
+      subline = '完成账号登录后，支持发送图片、视频、音频及最高 2GB 任意文档';
+    } else if (chat == null) {
+      headline =
+          hasWritableChats
+              ? '释放鼠标选择 Telegram 会话发送文件'
+              : '请先打开一个可发言的 Telegram 会话再拖拽发送文件';
+      subline = '支持图片、视频、音频及任意文档 (单文件最高 2GB · 可选无损原文件或压缩媒体)';
+    } else if (chat.readOnly) {
+      headline =
+          hasWritableChats
+              ? '当前频道「${chat.title}」为只读，释放鼠标可选择其他会话发送'
+              : '当前频道「${chat.title}」为只读，无法拖拽发送文件';
+      subline =
+          hasWritableChats
+              ? '松开鼠标后可选择好友、群组或收藏夹 (Saved Messages) 发送'
+              : '请切换到私聊、群组或收藏夹 (Saved Messages) 会话';
+    } else {
+      headline = '释放鼠标以发送文件至「${chat.title}」';
+      subline = '支持图片、视频、音频及任意文档 (单文件最高 2GB · 可选无损原文件或压缩媒体)';
+    }
+
+    return Positioned.fill(
+      key: const ValueKey('telegram_file_drag_overlay'),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => setState(() => _isDraggingFilesOverChat = false),
+        child: Container(
+          margin: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color:
+                tg.isDark
+                    ? const Color(0xDA0E1621)
+                    : const Color(0xE6F4F9FF),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: accentColor, width: 2.2),
+            boxShadow: const [
+              BoxShadow(
+                color: Color(0x55000000),
+                blurRadius: 24,
+                offset: Offset(0, 8),
+              ),
+            ],
+          ),
+          alignment: Alignment.center,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 72,
+                height: 72,
+                decoration: BoxDecoration(
+                  color: accentColor.withValues(alpha: 0.16),
+                  shape: BoxShape.circle,
+                ),
+                alignment: Alignment.center,
+                child: Icon(
+                  isBlocked ? Icons.block_rounded : Icons.cloud_upload_rounded,
+                  size: 38,
+                  color: accentColor,
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                headline,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                  color: tg.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                subline,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12.5, color: tg.textSecondary),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   /// Main Chat Window matching official Telegram Desktop
   Widget _buildConversationPane(_TgPalette tg, {required bool isMobile}) {
     final chat = _selectedChat;
     if (chat == null) {
-      return CustomPaint(
-        painter: _TelegramWallpaperPainter(isDark: tg.isDark),
-        child: Container(
-          color: tg.chatWallpaperBg.withValues(alpha: 0.92),
-          alignment: Alignment.center,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
-            decoration: BoxDecoration(
-              color: tg.datePillBg,
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: const Text(
-              '选择一个会话开始浏览消息与视频',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 13,
-                fontWeight: FontWeight.w500,
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          CustomPaint(
+            painter: _TelegramWallpaperPainter(isDark: tg.isDark),
+            child: Container(
+              color: tg.chatWallpaperBg.withValues(alpha: 0.92),
+              alignment: Alignment.center,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  color: tg.datePillBg,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: const Text(
+                  '选择一个会话开始浏览消息与视频',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
               ),
             ),
           ),
-        ),
+          if (_isDraggingFilesOverChat) _buildTelegramFileDropOverlay(tg, null),
+        ],
       );
     }
 
@@ -11865,6 +12240,95 @@ class _TelegramScreenState extends State<TelegramScreen> {
         if (_playingAudioMessage != null && _playingAudioChat != null)
           _buildTopPinnedAudioPlayerBar(tg, isMobile),
 
+        if (_pinnedMessagesByPeerKey[_peerReadKey(chat.peer)] != null)
+          Builder(
+            builder: (_) {
+              final pinnedMsg =
+                  _pinnedMessagesByPeerKey[_peerReadKey(chat.peer)]!;
+              final pinnedPreview = pinnedMsg.resolvedPreviewText(
+                isPrivateUserChat: chat.peer.startsWith('user:'),
+              );
+              return Container(
+                key: ValueKey('tg_pinned_message_bar_${chat.peer}'),
+                height: 44,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: BoxDecoration(
+                  color: tg.headerBg,
+                  border: Border(bottom: BorderSide(color: tg.borderLine)),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 3,
+                      height: 28,
+                      decoration: BoxDecoration(
+                        color: tg.tgBlueBright,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TvInkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: () => _jumpToMessageInChat(chat, pinnedMsg.id),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(
+                                  Icons.push_pin_rounded,
+                                  size: 12.5,
+                                  color: tg.tgBlueBright,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  '置顶消息',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: tg.tgBlueBright,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            Text(
+                              pinnedPreview.isNotEmpty ? pinnedPreview : '媒体消息',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: tg.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      key: ValueKey('tg_unpin_btn_${chat.peer}'),
+                      visualDensity: VisualDensity.compact,
+                      tooltip: '取消置顶提示',
+                      onPressed: () {
+                        setState(() {
+                          _pinnedMessagesByPeerKey.remove(
+                            _peerReadKey(chat.peer),
+                          );
+                        });
+                      },
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 16,
+                        color: tg.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+
         if (_statusIsError && _statusBanner.isNotEmpty)
           Container(
             width: double.infinity,
@@ -12105,12 +12569,63 @@ class _TelegramScreenState extends State<TelegramScreen> {
                               final prevMsg = entryIdx > 0
                                   ? groupedEntries[entryIdx - 1].first
                                   : null;
+                              final nextMsg =
+                                  entryIdx + 1 < groupedEntries.length
+                                      ? groupedEntries[entryIdx + 1].first
+                                      : null;
                               final curDateLabel = _formatDatePill(msg.date);
                               final prevDateLabel = prevMsg != null
                                   ? _formatDatePill(prevMsg.date)
                                   : '';
+                              final nextDateLabel = nextMsg != null
+                                  ? _formatDatePill(nextMsg.date)
+                                  : '';
                               final showDateHeader = curDateLabel.isNotEmpty &&
                                   curDateLabel != prevDateLabel;
+
+                              bool canGroupBurst(
+                                TelegramMessage a,
+                                TelegramMessage b,
+                              ) {
+                                if (a.isPhoneCall ||
+                                    b.isPhoneCall ||
+                                    a.isServiceMessage ||
+                                    b.isServiceMessage) {
+                                  return false;
+                                }
+                                if (a.outgoing != b.outgoing) return false;
+                                if ((b.date - a.date).abs() > 300) return false;
+                                return _resolveDisplaySenderName(chat, a) ==
+                                    _resolveDisplaySenderName(chat, b);
+                              }
+
+                              final peerKey = _peerReadKey(chat.peer);
+                              final unreadBoundaryId =
+                                  _unreadDividerFirstMsgIdByPeerKey[peerKey];
+                              final showUnreadDivider =
+                                  unreadBoundaryId != null &&
+                                  entry.any((m) => m.id == unreadBoundaryId);
+                              final unreadCountLabel =
+                                  _unreadDividerCountByPeerKey[peerKey] ?? 0;
+
+                              final isFirstInBurst =
+                                  showDateHeader ||
+                                  showUnreadDivider ||
+                                  prevMsg == null ||
+                                  !canGroupBurst(prevMsg, msg);
+                              final nextHasUnreadDivider =
+                                  unreadBoundaryId != null &&
+                                  entryIdx + 1 < groupedEntries.length &&
+                                  groupedEntries[entryIdx + 1].any(
+                                    (m) => m.id == unreadBoundaryId,
+                                  );
+                              final isLastInBurst =
+                                  nextMsg == null ||
+                                  nextHasUnreadDivider ||
+                                  (nextDateLabel.isNotEmpty &&
+                                      nextDateLabel != curDateLabel) ||
+                                  !canGroupBurst(msg, nextMsg);
+
                               final itemGlobalKey = _messageItemKeys.putIfAbsent(
                                 msg.id,
                                 () => GlobalKey(),
@@ -12155,9 +12670,46 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                         ),
                                       ),
                                     ),
+                                  if (showUnreadDivider)
+                                    Container(
+                                      key: ValueKey(
+                                        'tg_unread_divider_${chat.peer}',
+                                      ),
+                                      margin: const EdgeInsets.symmetric(
+                                        vertical: 8,
+                                      ),
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 5,
+                                        horizontal: 14,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: tg.headerBg.withValues(
+                                          alpha: 0.92,
+                                        ),
+                                        borderRadius: BorderRadius.circular(8),
+                                        border: Border.all(
+                                          color: tg.tgBlueBright.withValues(
+                                            alpha: 0.35,
+                                          ),
+                                        ),
+                                      ),
+                                      alignment: Alignment.center,
+                                      child: Text(
+                                        unreadCountLabel > 0
+                                            ? '$unreadCountLabel 条未读消息'
+                                            : '未读消息',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                          color: tg.tgBlueBright,
+                                        ),
+                                      ),
+                                    ),
                                   AnimatedContainer(
                                     duration: const Duration(milliseconds: 280),
-                                    margin: const EdgeInsets.only(bottom: 8),
+                                    margin: EdgeInsets.only(
+                                      bottom: isLastInBurst ? 8 : 3,
+                                    ),
                                     padding: isHighlighted
                                         ? const EdgeInsets.symmetric(
                                             horizontal: 6,
@@ -12193,6 +12745,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                             tg,
                                             chat,
                                             msg,
+                                            isFirstInBurst: isFirstInBurst,
+                                            isLastInBurst: isLastInBurst,
                                           ),
                                   ),
                                 ],
@@ -12315,84 +12869,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 ),
               ),
 
-              // 5. Drag-and-Drop File Sending Overlay (Desktop / macOS)
+              // 5. Drag-and-Drop File Sending Overlay (Desktop / macOS / Windows)
               if (_isDraggingFilesOverChat)
-                Positioned.fill(
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () => setState(() => _isDraggingFilesOverChat = false),
-                    child: Container(
-                      margin: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: tg.isDark
-                            ? const Color(0xDA0E1621)
-                            : const Color(0xE6F4F9FF),
-                        borderRadius: BorderRadius.circular(18),
-                        border: Border.all(
-                          color: chat.readOnly
-                              ? const Color(0xFFE54D42)
-                              : tg.tgBlueBright,
-                          width: 2.2,
-                        ),
-                        boxShadow: const [
-                          BoxShadow(
-                            color: Color(0x55000000),
-                            blurRadius: 24,
-                            offset: Offset(0, 8),
-                          ),
-                        ],
-                      ),
-                      alignment: Alignment.center,
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 72,
-                            height: 72,
-                            decoration: BoxDecoration(
-                              color: (chat.readOnly
-                                      ? const Color(0xFFE54D42)
-                                      : tg.tgBlueBright)
-                                  .withValues(alpha: 0.16),
-                              shape: BoxShape.circle,
-                            ),
-                            alignment: Alignment.center,
-                            child: Icon(
-                              chat.readOnly
-                                  ? Icons.block_rounded
-                                  : Icons.cloud_upload_rounded,
-                              size: 38,
-                              color: chat.readOnly
-                                  ? const Color(0xFFE54D42)
-                                  : tg.tgBlueBright,
-                            ),
-                          ),
-                          const SizedBox(height: 14),
-                          Text(
-                            chat.readOnly
-                                ? '当前频道「${chat.title}」为只读，无法拖拽发送文件'
-                                : '释放鼠标以发送文件至「${chat.title}」',
-                            style: TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w700,
-                              color: tg.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            chat.readOnly
-                                ? '请切换到私聊、群组或收藏夹 (Saved Messages) 会话'
-                                : '支持图片、视频、音频及任意文档 (单文件最高 2GB · 可选无损原文件或压缩媒体)',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              color: tg.textSecondary,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
+                _buildTelegramFileDropOverlay(tg, chat),
             ],
           ),
         ),
@@ -12627,7 +13106,6 @@ class _TelegramScreenState extends State<TelegramScreen> {
       (m) => m.text.trim().isNotEmpty,
       orElse: () => first,
     );
-    final cols = albumMessages.length == 2 || albumMessages.length == 4 ? 2 : 3;
     final videoCount =
         albumMessages.where((m) => m.attachment?.isVideo ?? false).length;
     final photoCount = albumMessages.length - videoCount;
@@ -12698,6 +13176,33 @@ class _TelegramScreenState extends State<TelegramScreen> {
               ],
             ),
           ),
+          if (first.effectiveForwardedFrom.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.shortcut_rounded,
+                    size: 13,
+                    color: tg.tgBlueBright,
+                  ),
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: Text(
+                      '转发自 ${first.effectiveForwardedFrom}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: tg.tgBlueBright,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           for (final replySource in albumMessages.where((m) => m.replyToId > 0).take(1))
             _buildReplyQuoteBanner(
               tg,
@@ -12706,129 +13211,287 @@ class _TelegramScreenState extends State<TelegramScreen> {
               sourceMessage: replySource,
             ),
           Padding(
-            padding: const EdgeInsets.all(4),
-            child: GridView.builder(
-              padding: EdgeInsets.zero,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: cols,
-                mainAxisSpacing: 3,
-                crossAxisSpacing: 3,
-                childAspectRatio: cols == 2 ? 1.15 : 1.0,
-              ),
-              itemCount: albumMessages.length,
-              itemBuilder: (_, idx) {
-                final m = albumMessages[idx];
-                final att = m.attachment;
-                final downloadKey = '$_activeAccountId:${att?.url ?? ''}';
-                final isQueueing = att != null &&
-                    att.url.isNotEmpty &&
-                    _pendingDownloads.contains(downloadKey);
-                final isQueued = att != null &&
-                    att.url.isNotEmpty &&
-                    _isUrlQueuedOrInTasks(att.url);
-                final isFailed = att != null &&
-                    att.url.isNotEmpty &&
-                    _failedDownloads.contains(downloadKey);
-                final isSavingLocal = _pendingLocalSaves.contains(m.id);
-                final tileSavedPath = _getSavedLocalPath(chat, m);
-                final isSavedLocal =
-                    _completedLocalSaves.contains(m.id) ||
-                    tileSavedPath != null;
-                final isSelected = _selectedMessageIds.contains(m.id);
+            padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 3),
+            child: Builder(
+              builder: (_) {
+                double itemAspect(TelegramMessage m) {
+                  final a = m.attachment;
+                  if (a != null && a.width > 0 && a.height > 0) {
+                    return a.width / a.height;
+                  }
+                  final cached =
+                      _TelegramAttachmentImage.lookupCachedIntrinsicSize(
+                        _activeAccountId,
+                        chat.peer,
+                        m.id,
+                      );
+                  if (cached != null &&
+                      cached.width > 0 &&
+                      cached.height > 0) {
+                    return cached.width / cached.height;
+                  }
+                  return (a?.isVideo ?? false) ? (16.0 / 9.0) : (4.0 / 3.0);
+                }
 
-                return _TelegramAlbumMediaTile(
-                  key: ValueKey('album_tile_${chat.peer}_${m.id}'),
-                  inlinePlaybackOwner: _inlinePlaybackOwner,
-                  appState: widget.appState,
-                  accountId: _activeAccountId,
-                  chat: chat,
-                  message: m,
-                  tg: tg,
-                  selectionMode: _selectionMode,
-                  isSelected: isSelected,
-                  isQueueing: isQueueing,
-                  isQueued: isQueued,
-                  isFailed: isFailed,
-                  isPending115: att != null &&
-                      _pending115Downloads.contains(
-                        _resolve115KeyForTarget(
-                          url: att.url,
-                          chat: chat,
-                          msg: m,
-                        ),
-                      ),
-                  isDone115: att != null &&
-                      _completed115Downloads.contains(
-                        _resolve115KeyForTarget(
-                          url: att.url,
-                          chat: chat,
-                          msg: m,
-                        ),
-                      ),
-                  isFailed115: att != null &&
-                      _failed115Downloads.contains(
-                        _resolve115KeyForTarget(
-                          url: att.url,
-                          chat: chat,
-                          msg: m,
-                        ),
-                      ),
-                  isSavingLocal: isSavingLocal,
-                  isSavedLocal: isSavedLocal,
-                  durationText: att != null && att.isVideo
-                      ? _formatDurationClock(att.duration)
-                      : '',
-                  onToggleSelect: () {
-                    setState(() {
-                      if (isSelected) {
-                        _selectedMessageIds.remove(m.id);
-                      } else {
-                        _selectedMessageIds.add(m.id);
-                      }
-                    });
-                  },
-                  onOpenGallery: () {
-                    _markChatAsRead(
-                      chat,
-                      latestMessageDate: m.date,
-                      maxMessageId: m.id,
-                    );
-                    _openMediaGalleryViewer(
-                      chat,
-                      m,
-                      albumMessages: albumMessages,
-                    );
-                  },
-                  onOpenMiniPlayer: (posSec) => _openVideoInMiniPlayer(
-                    chat,
-                    m,
-                    initialPositionSeconds: posSec,
+                Widget buildTile(
+                  int idx, {
+                  BorderRadius radius = const BorderRadius.all(
+                    Radius.circular(4),
                   ),
-                  onSaveLocal: () {
-                    if (tileSavedPath != null) {
-                      _openLocalFileDirectory(tileSavedPath);
-                    } else {
-                      _saveAttachmentToLocalDownloads(chat, m);
-                    }
-                  },
-                  onQueueDownload: att != null && att.url.isNotEmpty
-                      ? () => _queueTelegramDownload(
+                }) {
+                  final m = albumMessages[idx];
+                  final att = m.attachment;
+                  final downloadKey = '$_activeAccountId:${att?.url ?? ''}';
+                  final isQueueing =
+                      att != null &&
+                      att.url.isNotEmpty &&
+                      _pendingDownloads.contains(downloadKey);
+                  final isQueued =
+                      att != null &&
+                      att.url.isNotEmpty &&
+                      _isUrlQueuedOrInTasks(att.url);
+                  final isFailed =
+                      att != null &&
+                      att.url.isNotEmpty &&
+                      _failedDownloads.contains(downloadKey);
+                  final isSavingLocal = _pendingLocalSaves.contains(m.id);
+                  final tileSavedPath = _getSavedLocalPath(chat, m);
+                  final isSavedLocal =
+                      _completedLocalSaves.contains(m.id) ||
+                      tileSavedPath != null;
+                  final isSelected = _selectedMessageIds.contains(m.id);
+
+                  return _TelegramAlbumMediaTile(
+                    key: ValueKey('album_tile_${chat.peer}_${m.id}'),
+                    inlinePlaybackOwner: _inlinePlaybackOwner,
+                    appState: widget.appState,
+                    accountId: _activeAccountId,
+                    chat: chat,
+                    message: m,
+                    tg: tg,
+                    borderRadius: radius,
+                    selectionMode: _selectionMode,
+                    isSelected: isSelected,
+                    isQueueing: isQueueing,
+                    isQueued: isQueued,
+                    isFailed: isFailed,
+                    isPending115:
+                        att != null &&
+                        _pending115Downloads.contains(
+                          _resolve115KeyForTarget(
                             url: att.url,
-                            name: att.displayName,
-                          )
-                      : null,
-                  onDownload115: att != null
-                      ? () => _downloadTelegramTo115(
-                            url: att.url,
-                            name: att.displayName,
                             chat: chat,
                             msg: m,
-                          )
-                      : null,
-                  onShowContextMenu: (pos) =>
-                      _showMessageContextMenu(tg, chat, m, pos),
+                          ),
+                        ),
+                    isDone115:
+                        att != null &&
+                        _completed115Downloads.contains(
+                          _resolve115KeyForTarget(
+                            url: att.url,
+                            chat: chat,
+                            msg: m,
+                          ),
+                        ),
+                    isFailed115:
+                        att != null &&
+                        _failed115Downloads.contains(
+                          _resolve115KeyForTarget(
+                            url: att.url,
+                            chat: chat,
+                            msg: m,
+                          ),
+                        ),
+                    isSavingLocal: isSavingLocal,
+                    isSavedLocal: isSavedLocal,
+                    durationText:
+                        att != null && att.isVideo
+                            ? _formatDurationClock(att.duration)
+                            : '',
+                    onToggleSelect: () {
+                      setState(() {
+                        if (isSelected) {
+                          _selectedMessageIds.remove(m.id);
+                        } else {
+                          _selectedMessageIds.add(m.id);
+                        }
+                      });
+                    },
+                    onOpenGallery: () {
+                      _markChatAsRead(
+                        chat,
+                        latestMessageDate: m.date,
+                        maxMessageId: m.id,
+                      );
+                      _openMediaGalleryViewer(
+                        chat,
+                        m,
+                        albumMessages: albumMessages,
+                      );
+                    },
+                    onOpenMiniPlayer:
+                        (posSec) => _openVideoInMiniPlayer(
+                          chat,
+                          m,
+                          initialPositionSeconds: posSec,
+                        ),
+                    onSaveLocal: () {
+                      if (tileSavedPath != null) {
+                        _openLocalFileDirectory(tileSavedPath);
+                      } else {
+                        _saveAttachmentToLocalDownloads(chat, m);
+                      }
+                    },
+                    onQueueDownload:
+                        att != null && att.url.isNotEmpty
+                            ? () => _queueTelegramDownload(
+                              url: att.url,
+                              name: att.displayName,
+                            )
+                            : null,
+                    onDownload115:
+                        att != null
+                            ? () => _downloadTelegramTo115(
+                              url: att.url,
+                              name: att.displayName,
+                              chat: chat,
+                              msg: m,
+                            )
+                            : null,
+                    onShowContextMenu:
+                        (pos) => _showMessageContextMenu(tg, chat, m, pos),
+                  );
+                }
+
+                const gap = 2.5;
+                final count = albumMessages.length;
+                final firstAspect = itemAspect(albumMessages.first);
+
+                // Official Telegram 2-item mosaic: stacked if both wide landscape, side-by-side otherwise
+                if (count == 2) {
+                  final bothWide =
+                      firstAspect >= 1.35 && itemAspect(albumMessages[1]) >= 1.35;
+                  if (bothWide) {
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(height: 166, child: buildTile(0)),
+                        const SizedBox(height: gap),
+                        SizedBox(height: 166, child: buildTile(1)),
+                      ],
+                    );
+                  }
+                  return SizedBox(
+                    height: 224,
+                    child: Row(
+                      children: [
+                        Expanded(child: buildTile(0)),
+                        const SizedBox(width: gap),
+                        Expanded(child: buildTile(1)),
+                      ],
+                    ),
+                  );
+                }
+
+                // Official Telegram 3-item mosaic: 1 hero top + 2 bottom (if landscape), else 1 tall left + 2 stacked right
+                if (count == 3) {
+                  if (firstAspect >= 1.22) {
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(height: 198, child: buildTile(0)),
+                        const SizedBox(height: gap),
+                        SizedBox(
+                          height: 136,
+                          child: Row(
+                            children: [
+                              Expanded(child: buildTile(1)),
+                              const SizedBox(width: gap),
+                              Expanded(child: buildTile(2)),
+                            ],
+                          ),
+                        ),
+                      ],
+                    );
+                  }
+                  return SizedBox(
+                    height: 282,
+                    child: Row(
+                      children: [
+                        Expanded(flex: 2, child: buildTile(0)),
+                        const SizedBox(width: gap),
+                        Expanded(
+                          flex: 1,
+                          child: Column(
+                            children: [
+                              Expanded(child: buildTile(1)),
+                              const SizedBox(height: gap),
+                              Expanded(child: buildTile(2)),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }
+
+                // Official Telegram 4-item mosaic: 1 hero top + 3 bottom (if wide landscape), else 2x2 balanced mosaic
+                if (count == 4 && firstAspect >= 1.38) {
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(height: 194, child: buildTile(0)),
+                      const SizedBox(height: gap),
+                      SizedBox(
+                        height: 112,
+                        child: Row(
+                          children: [
+                            Expanded(child: buildTile(1)),
+                            const SizedBox(width: gap),
+                            Expanded(child: buildTile(2)),
+                            const SizedBox(width: gap),
+                            Expanded(child: buildTile(3)),
+                          ],
+                        ),
+                      ),
+                    ],
+                  );
+                }
+
+                // Balanced magazine row partitioning for 4..10+ items (matches Telegram Desktop)
+                final List<int> rowCounts = switch (count) {
+                  4 => const [2, 2],
+                  5 => const [2, 3],
+                  6 => const [3, 3],
+                  7 => const [2, 2, 3],
+                  8 => const [2, 3, 3],
+                  9 => const [3, 3, 3],
+                  10 => const [2, 2, 3, 3],
+                  _ => <int>[
+                    for (int rem = count; rem > 0; rem -= 3)
+                      rem >= 3 ? 3 : rem,
+                  ],
+                };
+
+                var cursor = 0;
+                final rowWidgets = <Widget>[];
+                for (var r = 0; r < rowCounts.length; r++) {
+                  final rowCols = rowCounts[r];
+                  final rowHeight =
+                      rowCols == 1 ? 190.0 : (rowCols == 2 ? 154.0 : 118.0);
+                  final cells = <Widget>[];
+                  for (var c = 0; c < rowCols && cursor < count; c++, cursor++) {
+                    if (c > 0) cells.add(const SizedBox(width: gap));
+                    cells.add(Expanded(child: buildTile(cursor)));
+                  }
+                  if (r > 0) rowWidgets.add(const SizedBox(height: gap));
+                  rowWidgets.add(
+                    SizedBox(height: rowHeight, child: Row(children: cells)),
+                  );
+                }
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: rowWidgets,
                 );
               },
             ),
@@ -12841,13 +13504,17 @@ class _TelegramScreenState extends State<TelegramScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (captionMsg.text.trim().isNotEmpty) ...[
+                if (captionMsg.bodyTextWithoutForwardPrefix.trim().isNotEmpty) ...[
                   _buildInteractiveMessageText(
                     tg,
                     chat,
                     captionMsg,
                     fontSize: 13.5,
                     height: 1.4,
+                    overrideText: captionMsg.bodyTextWithoutForwardPrefix !=
+                            captionMsg.text
+                        ? captionMsg.bodyTextWithoutForwardPrefix
+                        : null,
                   ),
                   const SizedBox(height: 4),
                 ],
@@ -12858,35 +13525,41 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   padding: const EdgeInsets.only(bottom: 6),
                 ),
                 Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
-                    TvInkWell(
-                      onTap: () => _openMediaGalleryViewer(
-                        chat,
-                        albumMessages.first,
-                        albumMessages: albumMessages,
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
+                    Expanded(
+                      child: Wrap(
+                        spacing: 10,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          Icon(
-                            Icons.collections_rounded,
-                            size: 13,
-                            color: tg.tgBlueBright,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            '浏览相册 (${albumMessages.length})',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                              color: tg.tgBlueBright,
+                          TvInkWell(
+                            onTap: () => _openMediaGalleryViewer(
+                              chat,
+                              albumMessages.first,
+                              albumMessages: albumMessages,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.collections_rounded,
+                                  size: 13,
+                                  color: tg.tgBlueBright,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  '浏览相册 (${albumMessages.length})',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: tg.tgBlueBright,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Builder(
+                          Builder(
                       builder: (_) {
                         final downloadableItems = albumMessages
                             .where(
@@ -12976,8 +13649,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         );
                       },
                     ),
-                    const SizedBox(width: 10),
-                    Builder(
+                          Builder(
                       builder: (_) {
                         final items115 = albumMessages
                             .where((m) => m.attachment != null)
@@ -13085,53 +13757,86 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         );
                       },
                     ),
-                    const Spacer(),
-                    if (captionMsg.text.trim().isNotEmpty)
-                      TvInkWell(
-                        onTap: () {
-                          Clipboard.setData(
-                            ClipboardData(text: captionMsg.text),
-                          );
-                          _showDownloadHud('已复制消息文本', state: 'success');
-                        },
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 5),
-                          child: Text(
-                            '复制',
-                            style: TextStyle(fontSize: 11, color: tg.textMuted),
+                          if (captionMsg.text.trim().isNotEmpty)
+                            TvInkWell(
+                              onTap: () {
+                                Clipboard.setData(
+                                  ClipboardData(text: captionMsg.text),
+                                );
+                                _showDownloadHud('已复制消息文本', state: 'success');
+                              },
+                              child: Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 3),
+                                child: Text(
+                                  '复制',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: tg.textMuted,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          TvInkWell(
+                            onTap: () =>
+                                _showForwardMessagesDialog(albumMessages),
+                            child: Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 3),
+                              child: Text(
+                                '转发相册',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: tg.textMuted,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (first.views > 0) ...[
+                          Icon(
+                            Icons.visibility_outlined,
+                            size: 12,
+                            color: tg.textMuted,
+                          ),
+                          const SizedBox(width: 2.5),
+                          Text(
+                            first.formattedViews,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: tg.textMuted,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                        ],
+                        Text(
+                          timeStr,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: isOutgoing
+                                ? (tg.isDark
+                                    ? const Color(0xFF8AB4DF)
+                                    : const Color(0xFF5FA853))
+                                : tg.textMuted,
                           ),
                         ),
-                      ),
-                    TvInkWell(
-                      onTap: () => _showForwardMessagesDialog(albumMessages),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        child: Text(
-                          '转发相册',
-                          style: TextStyle(fontSize: 11, color: tg.textMuted),
-                        ),
-                      ),
+                        if (isOutgoing) ...[
+                          const SizedBox(width: 4),
+                          _buildOutgoingReadReceipt(
+                            tg,
+                            chat,
+                            isRead: _isOutgoingAlbumRead(chat, albumMessages),
+                            groupMessages: albumMessages,
+                          ),
+                        ],
+                      ],
                     ),
-                    Text(
-                      timeStr,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: isOutgoing
-                            ? (tg.isDark
-                                ? const Color(0xFF8AB4DF)
-                                : const Color(0xFF5FA853))
-                            : tg.textMuted,
-                      ),
-                    ),
-                    if (isOutgoing) ...[
-                      const SizedBox(width: 4),
-                      _buildOutgoingReadReceipt(
-                        tg,
-                        chat,
-                        isRead: _isOutgoingAlbumRead(chat, albumMessages),
-                        groupMessages: albumMessages,
-                      ),
-                    ],
                   ],
                 ),
               ],
@@ -13882,13 +14587,17 @@ class _TelegramScreenState extends State<TelegramScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (captionMsg.text.trim().isNotEmpty) ...[
+                if (captionMsg.bodyTextWithoutForwardPrefix.trim().isNotEmpty) ...[
                   _buildInteractiveMessageText(
                     tg,
                     chat,
                     captionMsg,
                     fontSize: 13.5,
                     height: 1.4,
+                    overrideText: captionMsg.bodyTextWithoutForwardPrefix !=
+                            captionMsg.text
+                        ? captionMsg.bodyTextWithoutForwardPrefix
+                        : null,
                   ),
                   const SizedBox(height: 4),
                 ],
@@ -14288,8 +14997,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
   Widget _buildTelegramMessageBubble(
     _TgPalette tg,
     TelegramChat chat,
-    TelegramMessage msg,
-  ) {
+    TelegramMessage msg, {
+    bool isFirstInBurst = true,
+    bool isLastInBurst = true,
+  }) {
     final isPrivateChat = chat.peer.startsWith('user:');
     if (msg.isPhoneCall ||
         (msg.text.trim() == '[服务消息]' &&
@@ -14307,24 +15018,113 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final senderName = _resolveDisplaySenderName(chat, msg);
     final senderColor = _TgPalette.peerNameColor(senderName);
     final timeStr = _formatBubbleTime(msg.date);
+    final forwardedFrom = msg.effectiveForwardedFrom;
+    final displayBodyText = msg.bodyTextWithoutForwardPrefix;
+    final isMsgEdited =
+        msg.edited ||
+        _editedMessageIds.contains(msg.id) ||
+        _localEditedMessageTexts.containsKey(
+          '$_activeAccountId|${chat.peer}|${msg.id}',
+        );
+
+    final showSenderHeader =
+        !isOutgoing && isFirstInBurst && (!isPrivateChat || chat.broadcast);
+    final linkedQuoteUrls =
+        msg.replyToId > 0
+            ? const <String>[]
+            : msg.links.where(_isTelegramMessageLink).take(1).toList();
+    final hasTopHeader =
+        showSenderHeader ||
+        forwardedFrom.isNotEmpty ||
+        msg.replyToId > 0 ||
+        linkedQuoteUrls.isNotEmpty;
+    final isVisualMediaAtt =
+        att != null && (att.isPhoto || att.isVideo) && !att.isSticker;
+    final isPureVisualMedia =
+        isVisualMediaAtt && displayBodyText.trim().isEmpty;
 
     final bubbleColor = isSelected
         ? tg.bubbleSelected
         : (isOutgoing ? tg.bubbleOut : tg.bubbleIn);
 
     final borderRadius = BorderRadius.only(
-      topLeft: const Radius.circular(14),
-      topRight: const Radius.circular(14),
-      bottomLeft: Radius.circular(isOutgoing ? 14 : 4),
-      bottomRight: Radius.circular(isOutgoing ? 4 : 14),
+      topLeft: Radius.circular(!isOutgoing && !isFirstInBurst ? 6 : 14),
+      topRight: Radius.circular(isOutgoing && !isFirstInBurst ? 6 : 14),
+      bottomLeft: Radius.circular(
+        isOutgoing ? 14 : (isLastInBurst ? 4 : 6),
+      ),
+      bottomRight: Radius.circular(
+        isOutgoing ? (isLastInBurst ? 4 : 6) : 14,
+      ),
     );
+
+    final Widget? floatingMediaMetaPill =
+        isPureVisualMedia
+            ? Container(
+              key: ValueKey('tg_media_floating_meta_${msg.id}'),
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+              decoration: BoxDecoration(
+                color: const Color(0xA6000000),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (isMsgEdited) ...[
+                    const Text(
+                      '已编辑',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontStyle: FontStyle.italic,
+                        color: Colors.white70,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                  ],
+                  if (msg.views > 0) ...[
+                    const Icon(
+                      Icons.visibility_outlined,
+                      size: 11.5,
+                      color: Colors.white70,
+                    ),
+                    const SizedBox(width: 2.5),
+                    Text(
+                      msg.formattedViews,
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        color: Colors.white,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                  ],
+                  Text(
+                    timeStr,
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w500,
+                      color: Colors.white,
+                    ),
+                  ),
+                  if (isOutgoing) ...[
+                    const SizedBox(width: 4),
+                    _buildOutgoingReadReceipt(
+                      tg,
+                      chat,
+                      isRead: _isOutgoingMessageRead(chat, msg),
+                      message: msg,
+                    ),
+                  ],
+                ],
+              ),
+            )
+            : null;
 
     Widget innerColumn = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        // Sender header (for incoming group/channel messages)
-        if (!isOutgoing)
+        // Sender header (only on first bubble of burst for incoming group/channel messages)
+        if (showSenderHeader)
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
             child: Row(
@@ -14356,6 +15156,40 @@ class _TelegramScreenState extends State<TelegramScreen> {
             ),
           ),
 
+        // Official Telegram Forwarded-From Header
+        if (forwardedFrom.isNotEmpty)
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              12,
+              showSenderHeader ? 2 : 7,
+              12,
+              2,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.shortcut_rounded,
+                  size: 13,
+                  color: tg.tgBlueBright,
+                ),
+                const SizedBox(width: 4),
+                Flexible(
+                  child: Text(
+                    '转发自 $forwardedFrom',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: tg.tgBlueBright,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
         // Optional reply quote header when this message replies to another message
         if (msg.replyToId > 0)
           _buildReplyQuoteBanner(
@@ -14365,26 +15199,34 @@ class _TelegramScreenState extends State<TelegramScreen> {
             sourceMessage: msg,
           )
         else
-          for (final msgLinkUrl
-              in msg.links.where(_isTelegramMessageLink).take(1))
+          for (final msgLinkUrl in linkedQuoteUrls)
             _buildLinkedTelegramMessageQuoteCard(tg, chat, msgLinkUrl),
 
         // Media attachment (Video / Photo / Document)
-        if (att != null) _buildTelegramBubbleAttachment(tg, chat, msg, att),
+        if (att != null)
+          _buildTelegramBubbleAttachment(
+            tg,
+            chat,
+            msg,
+            att,
+            isFramelessTop: isVisualMediaAtt && !hasTopHeader,
+            isFramelessBottom: false,
+            floatingTimestampOverlay: floatingMediaMetaPill,
+          ),
 
         // Message text + bottom-right floated timestamp & read status
         Padding(
           padding: EdgeInsets.fromLTRB(
             12,
-            msg.text.isNotEmpty ? 6 : 2,
+            displayBodyText.isNotEmpty ? 6 : 2,
             12,
-            7,
+            isPureVisualMedia ? 5 : 7,
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (msg.text.isNotEmpty) ...[
+              if (displayBodyText.isNotEmpty) ...[
                 if (att == null)
                   StatefulBuilder(
                     builder: (textFocusCtx, setTextFocusState) {
@@ -14433,7 +15275,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                           builder: (innerCtx) {
                             final hasFocus =
                                 Focus.of(innerCtx).hasPrimaryFocus;
-                            final trimmed = msg.text.trim();
+                            final trimmed = displayBodyText.trim();
                             final isGiantEmoji =
                                 trimmed.characters.length <= 2 &&
                                 trimmed.runes.any((r) => r > 0x1F000);
@@ -14461,6 +15303,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 msg,
                                 fontSize: isGiantEmoji ? 36 : 13.5,
                                 height: isGiantEmoji ? 1.15 : 1.42,
+                                overrideText:
+                                    displayBodyText != msg.text
+                                        ? displayBodyText
+                                        : null,
                               ),
                             );
                           },
@@ -14475,6 +15321,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
                     msg,
                     fontSize: 13.5,
                     height: 1.42,
+                    overrideText:
+                        displayBodyText != msg.text ? displayBodyText : null,
                   ),
                 const SizedBox(height: 3),
               ],
@@ -14487,7 +15335,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   children: [
                     if (isOutgoing &&
                         !chat.readOnly &&
-                        msg.text.trim().isNotEmpty)
+                        displayBodyText.trim().isNotEmpty)
                       TvInkWell(
                         key: ValueKey('tg_msg_edit_btn_${msg.id}'),
                         onTap: () => _startEditingMessage(msg),
@@ -14521,13 +15369,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
                           ),
                         ),
                       ),
-                    if (msg.text.trim().isNotEmpty)
+                    if (displayBodyText.trim().isNotEmpty)
                       TvInkWell(
                         onTap: () {
                           final selectedText = _activeSelectedBubbleText.trim();
                           final textToCopy = selectedText.isNotEmpty
                               ? selectedText
-                              : msg.text;
+                              : displayBodyText;
                           Clipboard.setData(ClipboardData(text: textToCopy));
                           _showDownloadHud(
                             selectedText.isNotEmpty
@@ -14560,16 +15408,51 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         ),
                       ),
                     ),
-                    const SizedBox(width: 4),
-                    if (_editedMessageIds.contains(msg.id) ||
-                        _localEditedMessageTexts.containsKey(
-                          '$_activeAccountId|${chat.peer}|${msg.id}',
-                        )) ...[
+                    if (!isPureVisualMedia) ...[
+                      const SizedBox(width: 4),
+                      if (isMsgEdited) ...[
+                        Text(
+                          '已编辑',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontStyle: FontStyle.italic,
+                            color: isOutgoing
+                                ? (tg.isDark
+                                    ? const Color(0xFF8AB4DF)
+                                    : const Color(0xFF5FA853))
+                                : tg.textMuted,
+                          ),
+                        ),
+                        const SizedBox(width: 3),
+                      ],
+                      if (msg.views > 0) ...[
+                        Icon(
+                          Icons.visibility_outlined,
+                          size: 12,
+                          color: isOutgoing
+                              ? (tg.isDark
+                                  ? const Color(0xFF8AB4DF)
+                                  : const Color(0xFF5FA853))
+                              : tg.textMuted,
+                        ),
+                        const SizedBox(width: 2.5),
+                        Text(
+                          msg.formattedViews,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: isOutgoing
+                                ? (tg.isDark
+                                    ? const Color(0xFF8AB4DF)
+                                    : const Color(0xFF5FA853))
+                                : tg.textMuted,
+                          ),
+                        ),
+                        const SizedBox(width: 5),
+                      ],
                       Text(
-                        '已编辑',
+                        timeStr,
                         style: TextStyle(
-                          fontSize: 10.5,
-                          fontStyle: FontStyle.italic,
+                          fontSize: 11,
                           color: isOutgoing
                               ? (tg.isDark
                                   ? const Color(0xFF8AB4DF)
@@ -14577,27 +15460,15 @@ class _TelegramScreenState extends State<TelegramScreen> {
                               : tg.textMuted,
                         ),
                       ),
-                      const SizedBox(width: 3),
-                    ],
-                    Text(
-                      timeStr,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: isOutgoing
-                            ? (tg.isDark
-                                ? const Color(0xFF8AB4DF)
-                                : const Color(0xFF5FA853))
-                            : tg.textMuted,
-                      ),
-                    ),
-                    if (isOutgoing) ...[
-                      const SizedBox(width: 4),
-                      _buildOutgoingReadReceipt(
-                        tg,
-                        chat,
-                        isRead: _isOutgoingMessageRead(chat, msg),
-                        message: msg,
-                      ),
+                      if (isOutgoing) ...[
+                        const SizedBox(width: 4),
+                        _buildOutgoingReadReceipt(
+                          tg,
+                          chat,
+                          isRead: _isOutgoingMessageRead(chat, msg),
+                          message: msg,
+                        ),
+                      ],
                     ],
                   ],
                 ),
@@ -14640,6 +15511,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
       child: innerColumn,
     );
 
+    final showAvatarColumn =
+        !isOutgoing &&
+        (!_isMobileLayout ||
+            (!chat.broadcast &&
+                !chat.peer.startsWith('user:') &&
+                !chat.self));
+
     return GestureDetector(
       onTap: () {
         _markChatAsRead(
@@ -14655,6 +15533,23 @@ class _TelegramScreenState extends State<TelegramScreen> {
               _selectedMessageIds.add(msg.id);
             }
           });
+          return;
+        }
+        if (!chat.readOnly) {
+          final now = DateTime.now();
+          if (_lastBubbleTapMsgId == msg.id &&
+              _lastBubbleTapAt != null &&
+              now.difference(_lastBubbleTapAt!) <=
+                  const Duration(milliseconds: 320)) {
+            _lastBubbleTapMsgId = null;
+            _lastBubbleTapAt = null;
+            setState(() => _replyingToMessage = msg);
+            _saveCurrentDraft();
+            _composeFocusNode.requestFocus();
+            return;
+          }
+          _lastBubbleTapMsgId = msg.id;
+          _lastBubbleTapAt = now;
         }
       },
       onSecondaryTapDown: (details) =>
@@ -14677,30 +15572,29 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 color: isSelected ? tg.tgBlueBright : Colors.white70,
               ),
             ),
-          if (!isOutgoing &&
-              (!_isMobileLayout ||
-                  (!chat.broadcast &&
-                      !chat.peer.startsWith('user:') &&
-                      !chat.self))) ...[
-            _buildPeerAvatar(
-              chat.broadcast ||
-                      senderName == chat.title ||
-                      chat.peer.startsWith('user:')
-                  ? chat.peer
-                  : senderName,
-              senderName,
-              avatar: msg.senderAvatar.isNotEmpty
-                  ? msg.senderAvatar
-                  : (chat.broadcast ||
-                            senderName == chat.title ||
-                            chat.peer.startsWith('user:')
-                        ? chat.avatar
-                        : null),
-              isSelf: chat.self,
-              size: 34,
-              fontSize: 13,
-            ),
-            const SizedBox(width: 8),
+          if (showAvatarColumn) ...[
+            if (isLastInBurst) ...[
+              _buildPeerAvatar(
+                chat.broadcast ||
+                        senderName == chat.title ||
+                        chat.peer.startsWith('user:')
+                    ? chat.peer
+                    : senderName,
+                senderName,
+                avatar: msg.senderAvatar.isNotEmpty
+                    ? msg.senderAvatar
+                    : (chat.broadcast ||
+                              senderName == chat.title ||
+                              chat.peer.startsWith('user:')
+                          ? chat.avatar
+                          : null),
+                isSelf: chat.self,
+                size: 34,
+                fontSize: 13,
+              ),
+              const SizedBox(width: 8),
+            ] else
+              const SizedBox(width: 42),
           ],
           Flexible(child: bubbleContent),
         ],
@@ -15070,19 +15964,52 @@ class _TelegramScreenState extends State<TelegramScreen> {
     );
   }
 
+  bool _hasTelegramMarkdownSyntax(String text) {
+    if (text.isEmpty) return false;
+    if (text.contains('```')) {
+      if (RegExp(r'```[\s\S]+?```').hasMatch(text)) return true;
+    }
+    if (text.contains('||')) {
+      if (RegExp(r'\|\|[^\n|]+?\|\|').hasMatch(text)) return true;
+    }
+    if (text.contains('**')) {
+      if (RegExp(r'\*\*[^\n*]+?\*\*').hasMatch(text)) return true;
+    }
+    if (text.contains('__')) {
+      if (RegExp(r'__[^\n_]+?__').hasMatch(text)) return true;
+    }
+    if (text.contains('~~')) {
+      if (RegExp(r'~~[^\n~]+?~~').hasMatch(text)) return true;
+    }
+    if (text.contains('`')) {
+      if (RegExp(r'`[^`\n]+?`').hasMatch(text)) return true;
+    }
+    if (text.contains('> ')) {
+      if (RegExp(r'(^|\n)>\s+\S').hasMatch(text)) return true;
+    }
+    return false;
+  }
+
   /// Interactive selectable message text inside a Telegram bubble supporting
   /// inline clickable hyperlinks (`text_links` entities, `[label](url)`, raw URLs,
-  /// `@username` mentions, `#hashtags`), partial mouse/touch selection, Cmd+C copy,
-  /// and a rich text context menu.
+  /// `@username` mentions, `#hashtags`), Official Telegram Markdown (`**bold**`,
+  /// `__italic__`, `~~strike~~`, `` `code` ``, ` ```lang...``` `, `> quote`,
+  /// `||spoiler||`), partial mouse/touch selection, Cmd+C copy, and context menu.
   Widget _buildInteractiveMessageText(
     _TgPalette tg,
     TelegramChat chat,
     TelegramMessage msg, {
     required double fontSize,
     required double height,
+    String? overrideText,
   }) {
-    final linkSpans = _extractMessageTextLinkSpans(msg);
-    final labeledLinks = _collectLabeledMessageLinks(msg);
+    final displayText = overrideText ?? msg.text;
+    final effectiveMsg =
+        (overrideText != null && overrideText != msg.text)
+            ? msg.copyWith(text: overrideText)
+            : msg;
+    final linkSpans = _extractMessageTextLinkSpans(effectiveMsg);
+    final labeledLinks = _collectLabeledMessageLinks(effectiveMsg);
     final baseStyle = TextStyle(
       fontSize: fontSize,
       height: height,
@@ -15107,10 +16034,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
         _activeSelectedBubbleText = '';
         return;
       }
-      final start = selection.start.clamp(0, msg.text.length);
-      final end = selection.end.clamp(0, msg.text.length);
+      final start = selection.start.clamp(0, displayText.length);
+      final end = selection.end.clamp(0, displayText.length);
       if (end > start) {
-        _activeSelectedBubbleText = msg.text.substring(start, end);
+        _activeSelectedBubbleText = displayText.substring(start, end);
       } else {
         _activeSelectedBubbleText = '';
       }
@@ -15134,8 +16061,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
       // Find any link overlapping the user's current selection or cursor position
       ({String label, String url})? matchedLink;
       if (sel.isValid) {
-        final sStart = sel.start.clamp(0, msg.text.length);
-        final sEnd = sel.end.clamp(0, msg.text.length);
+        final sStart = sel.start.clamp(0, displayText.length);
+        final sEnd = sel.end.clamp(0, displayText.length);
         for (final sp in linkSpans) {
           if (!sp.isHashtag && sp.start <= sEnd && sp.end >= sStart) {
             matchedLink = (
@@ -15189,7 +16116,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         ContextMenuButtonItem(
           label: '复制整条消息',
           onPressed: () {
-            Clipboard.setData(ClipboardData(text: msg.text));
+            Clipboard.setData(ClipboardData(text: displayText));
             ContextMenuController.removeAny();
             _showDownloadHud('已复制整条消息文本', state: 'success');
           },
@@ -15241,7 +16168,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
               final textToInsert =
                   hasSelection && selectedSubstr.trim().isNotEmpty
                       ? selectedSubstr
-                      : msg.text;
+                      : displayText;
               _composeController.text = textToInsert;
               _composeController.selection = TextSelection.fromPosition(
                 TextPosition(offset: _composeController.text.length),
@@ -15264,6 +16191,28 @@ class _TelegramScreenState extends State<TelegramScreen> {
             _saveMessageToSavedMessages(msg);
           },
         ),
+        ContextMenuButtonItem(
+          label:
+              _pinnedMessagesByPeerKey[_peerReadKey(chat.peer)]?.id == msg.id
+                  ? '取消置顶此消息'
+                  : '置顶此消息',
+          onPressed: () {
+            ContextMenuController.removeAny();
+            final peerKey = _peerReadKey(chat.peer);
+            final wasPinned = _pinnedMessagesByPeerKey[peerKey]?.id == msg.id;
+            setState(() {
+              if (wasPinned) {
+                _pinnedMessagesByPeerKey.remove(peerKey);
+              } else {
+                _pinnedMessagesByPeerKey[peerKey] = msg;
+              }
+            });
+            _showDownloadHud(
+              wasPinned ? '已取消置顶消息' : '已置顶消息到顶部通知栏',
+              state: 'success',
+            );
+          },
+        ),
       ];
 
       return AdaptiveTextSelectionToolbar.buttonItems(
@@ -15272,9 +16221,23 @@ class _TelegramScreenState extends State<TelegramScreen> {
       );
     }
 
+    if (msg.textLinks.isEmpty && _hasTelegramMarkdownSyntax(displayText)) {
+      return _buildTelegramRichMarkdownBody(
+        tg: tg,
+        chat: chat,
+        msg: msg,
+        displayText: displayText,
+        baseStyle: baseStyle,
+        linkStyle: linkStyle,
+        hashtagStyle: hashtagStyle,
+        onSelectionChanged: handleSelectionChanged,
+        contextMenuBuilder: buildContextMenu,
+      );
+    }
+
     if (linkSpans.isEmpty) {
       return SelectableText(
-        msg.text,
+        displayText,
         style: baseStyle,
         onSelectionChanged: handleSelectionChanged,
         contextMenuBuilder: buildContextMenu,
@@ -15282,7 +16245,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
 
     return _TelegramRichLinkedText(
-      text: msg.text,
+      text: displayText,
       spans: linkSpans,
       style: baseStyle,
       linkStyle: linkStyle,
@@ -15295,6 +16258,264 @@ class _TelegramScreenState extends State<TelegramScreen> {
       ),
       onSelectionChanged: handleSelectionChanged,
       contextMenuBuilder: buildContextMenu,
+    );
+  }
+
+  Widget _buildTelegramRichMarkdownBody({
+    required _TgPalette tg,
+    required TelegramChat chat,
+    required TelegramMessage msg,
+    required String displayText,
+    required TextStyle baseStyle,
+    required TextStyle linkStyle,
+    required TextStyle hashtagStyle,
+    required void Function(TextSelection, SelectionChangedCause?)
+        onSelectionChanged,
+    required EditableTextContextMenuBuilder contextMenuBuilder,
+  }) {
+    final codeStyle = TextStyle(
+      fontFamily: VideoPlatformTheme.monospaceFontFamily,
+      fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
+      fontSize: (baseStyle.fontSize ?? 13.5) - 1.0,
+      height: baseStyle.height ?? 1.4,
+      color: tg.isDark ? const Color(0xFF9CDCFE) : const Color(0xFF1E5B94),
+      backgroundColor:
+          tg.isDark ? const Color(0xFF101924) : const Color(0xFFE6EEF6),
+    );
+    final spoilerHiddenStyle = baseStyle.copyWith(
+      color: tg.isDark ? const Color(0xFFB8C7D6) : const Color(0xFF475869),
+      backgroundColor:
+          tg.isDark ? const Color(0xFF2E3F51) : const Color(0xFFD5DFEA),
+      fontWeight: FontWeight.w600,
+      fontSize: (baseStyle.fontSize ?? 13.5) - 1.0,
+    );
+    final spoilerRevealedStyle = baseStyle.copyWith(
+      color: tg.textPrimary,
+      backgroundColor: tg.tgBlueBright.withValues(alpha: 0.16),
+    );
+
+    void toggleSpoiler(String key) {
+      setState(() {
+        if (_revealedSpoilerKeys.contains(key)) {
+          _revealedSpoilerKeys.remove(key);
+        } else {
+          _revealedSpoilerKeys.add(key);
+        }
+      });
+    }
+
+    Widget buildParagraph(String paragraphText, int blockIndex) {
+      return _TelegramRichMarkdownParagraph(
+        text: paragraphText,
+        spoilerKeyPrefix:
+            '$_activeAccountId|${chat.peer}|${msg.id}|$blockIndex',
+        revealedSpoilerKeys: Set<String>.of(_revealedSpoilerKeys),
+        style: baseStyle,
+        linkStyle: linkStyle,
+        hashtagStyle: hashtagStyle,
+        codeStyle: codeStyle,
+        spoilerHiddenStyle: spoilerHiddenStyle,
+        spoilerRevealedStyle: spoilerRevealedStyle,
+        onToggleSpoiler: toggleSpoiler,
+        onTapLink: (url, isHashtag) => _handleMessageContentLinkTap(
+          chat,
+          msg,
+          url,
+          isHashtag: isHashtag,
+        ),
+        onSelectionChanged: onSelectionChanged,
+        contextMenuBuilder: contextMenuBuilder,
+      );
+    }
+
+    final fenceRe = RegExp(r'```([^\n`]*)\n?([\s\S]*?)```');
+    final widgets = <Widget>[];
+    int cursor = 0;
+    int blockSeq = 0;
+    int codeSeq = 0;
+    int quoteSeq = 0;
+
+    void appendNonCodeSegment(String segment) {
+      if (segment.isEmpty) return;
+      final lines = segment.split('\n');
+      final pendingNormal = <String>[];
+      final pendingQuote = <String>[];
+
+      void flushNormal() {
+        if (pendingNormal.isEmpty) return;
+        final joined = pendingNormal.join('\n').trimRight();
+        pendingNormal.clear();
+        if (joined.isNotEmpty) {
+          if (widgets.isNotEmpty) widgets.add(const SizedBox(height: 4));
+          widgets.add(buildParagraph(joined, blockSeq++));
+        }
+      }
+
+      void flushQuote() {
+        if (pendingQuote.isEmpty) return;
+        final joined = pendingQuote.join('\n').trim();
+        pendingQuote.clear();
+        if (joined.isNotEmpty) {
+          if (widgets.isNotEmpty) widgets.add(const SizedBox(height: 5));
+          final qIdx = quoteSeq++;
+          widgets.add(
+            Container(
+              key: ValueKey('tg_blockquote_${msg.id}_$qIdx'),
+              padding: const EdgeInsets.fromLTRB(9, 5, 10, 5),
+              decoration: BoxDecoration(
+                color: tg.tgBlueBright.withValues(
+                  alpha: tg.isDark ? 0.12 : 0.09,
+                ),
+                borderRadius: BorderRadius.circular(6),
+                border: Border(
+                  left: BorderSide(color: tg.tgBlueBright, width: 3.0),
+                ),
+              ),
+              child: buildParagraph(joined, blockSeq++),
+            ),
+          );
+        }
+      }
+
+      for (final line in lines) {
+        final trimmedLeft = line.trimLeft();
+        if (trimmedLeft.startsWith('> ')) {
+          flushNormal();
+          pendingQuote.add(trimmedLeft.substring(2));
+        } else if (trimmedLeft == '>' && pendingQuote.isNotEmpty) {
+          pendingQuote.add('');
+        } else {
+          flushQuote();
+          pendingNormal.add(line);
+        }
+      }
+      flushQuote();
+      flushNormal();
+    }
+
+    for (final match in fenceRe.allMatches(displayText)) {
+      if (match.start > cursor) {
+        appendNonCodeSegment(displayText.substring(cursor, match.start));
+      }
+      final rawLang = (match.group(1) ?? '').trim();
+      final rawCode = (match.group(2) ?? '').replaceFirst(RegExp(r'\n$'), '');
+      final cIdx = codeSeq++;
+      if (widgets.isNotEmpty) widgets.add(const SizedBox(height: 6));
+      widgets.add(
+        Container(
+          key: ValueKey('tg_code_block_${msg.id}_$cIdx'),
+          decoration: BoxDecoration(
+            color: tg.isDark ? const Color(0xFF0C131C) : const Color(0xFFF1F5F9),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: tg.tgBlueBright.withValues(alpha: 0.28),
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                color: tg.tgBlueBright.withValues(
+                  alpha: tg.isDark ? 0.16 : 0.11,
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.code_rounded,
+                      size: 13,
+                      color: tg.tgBlueBright,
+                    ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: Text(
+                        rawLang.isEmpty ? 'CODE' : rawLang.toUpperCase(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontFamily: VideoPlatformTheme.monospaceFontFamily,
+                          fontFamilyFallback:
+                              VideoPlatformTheme.monospaceFontFallback,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          color: tg.tgBlueBright,
+                        ),
+                      ),
+                    ),
+                    TvInkWell(
+                      key: ValueKey('tg_copy_code_${msg.id}_$cIdx'),
+                      borderRadius: BorderRadius.circular(5),
+                      onTap: () {
+                        Clipboard.setData(ClipboardData(text: rawCode));
+                        _showDownloadHud('已复制代码块', state: 'success');
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.copy_rounded,
+                              size: 11.5,
+                              color: tg.tgBlueBright,
+                            ),
+                            const SizedBox(width: 3),
+                            Text(
+                              '复制代码',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                                color: tg.tgBlueBright,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 7, 10, 8),
+                child: SelectableText(
+                  rawCode,
+                  style: TextStyle(
+                    fontFamily: VideoPlatformTheme.monospaceFontFamily,
+                    fontFamilyFallback:
+                        VideoPlatformTheme.monospaceFontFallback,
+                    fontSize: (baseStyle.fontSize ?? 13.5) - 1.0,
+                    height: 1.42,
+                    color: tg.isDark
+                        ? const Color(0xFFE2E8F0)
+                        : const Color(0xFF1E293B),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      cursor = match.end;
+    }
+    if (cursor < displayText.length) {
+      appendNonCodeSegment(displayText.substring(cursor));
+    }
+
+    if (widgets.isEmpty) {
+      return buildParagraph(displayText, 0);
+    }
+    if (widgets.length == 1) {
+      return widgets.first;
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: widgets,
     );
   }
 
@@ -16183,13 +17404,63 @@ class _TelegramScreenState extends State<TelegramScreen> {
     );
   }
 
+  /// Computes Official Telegram Desktop / Mobile adaptive media container dimensions
+  /// from attachment metadata or parsed image header dimensions so portrait screenshots,
+  /// square photos, 16:9 videos, and round video notes are never awkwardly cropped.
+  Size _computeOfficialTelegramMediaBoxSize({
+    required TelegramAttachment att,
+    required bool isVideo,
+    Size? cachedIntrinsicSize,
+  }) {
+    if (att.isVideoNote) {
+      final d = _isMobileLayout ? 210.0 : 240.0;
+      return Size(d, d);
+    }
+    final maxW = _isMobileLayout ? 300.0 : 420.0;
+    final minW = _isMobileLayout ? 175.0 : 220.0;
+    final maxH = _isMobileLayout ? 360.0 : 420.0;
+    final minH = _isMobileLayout ? 135.0 : 155.0;
+
+    double rawW = att.width > 0 ? att.width.toDouble() : 0.0;
+    double rawH = att.height > 0 ? att.height.toDouble() : 0.0;
+    if ((rawW <= 0 || rawH <= 0) &&
+        cachedIntrinsicSize != null &&
+        cachedIntrinsicSize.width > 0 &&
+        cachedIntrinsicSize.height > 0) {
+      rawW = cachedIntrinsicSize.width;
+      rawH = cachedIntrinsicSize.height;
+    }
+    final double aspect =
+        (rawW > 0 && rawH > 0)
+            ? (rawW / rawH).clamp(0.52, 2.25)
+            : (isVideo ? (16.0 / 9.0) : (4.0 / 3.0));
+
+    double targetW;
+    double targetH;
+    if (aspect >= 0.92 && aspect <= 1.08 && !isVideo) {
+      final sq = _isMobileLayout ? 270.0 : 350.0;
+      targetW = sq;
+      targetH = sq / aspect;
+    } else if (aspect >= 1.0) {
+      targetW = maxW;
+      targetH = (targetW / aspect).clamp(minH, maxH);
+    } else {
+      targetH = maxH;
+      targetW = (targetH * aspect).clamp(minW, maxW);
+    }
+    return Size(targetW.roundToDouble(), targetH.roundToDouble());
+  }
+
   /// Edge-to-edge Video / Photo / Sticker / File card inside a Telegram message bubble
   Widget _buildTelegramBubbleAttachment(
     _TgPalette tg,
     TelegramChat chat,
     TelegramMessage msg,
-    TelegramAttachment att,
-  ) {
+    TelegramAttachment att, {
+    bool isFramelessTop = false,
+    bool isFramelessBottom = false,
+    Widget? floatingTimestampOverlay,
+  }) {
     final isVideo = att.isVideo && !att.isSticker;
     final isPhoto = att.isPhoto && !att.isSticker;
     final thumbUrl = widget.appState.api.buildTelegramThumbnailUrl(
@@ -16234,247 +17505,311 @@ class _TelegramScreenState extends State<TelegramScreen> {
             if (attStateCtx.mounted) setAttState(() {});
           }
 
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                height: isVideo ? 320 : 240,
-                margin: const EdgeInsets.fromLTRB(4, 4, 4, 0),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF0A1017),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    if (optimisticBytes != null &&
-                        optimisticBytes.isNotEmpty &&
-                        isPhoto)
-                      Image.memory(
-                        optimisticBytes,
-                        fit: BoxFit.cover,
-                      )
-                    else if (isPhoto ||
-                        att.hasThumbnail ||
-                        att.thumbnail.isNotEmpty)
-                      _TelegramAttachmentImage(
+          final cachedSize =
+              (optimisticBytes != null && optimisticBytes.isNotEmpty)
+                  ? _TelegramAttachmentImage.tryParseImageHeaderSize(
+                    optimisticBytes,
+                  )
+                  : _TelegramAttachmentImage.lookupCachedIntrinsicSize(
+                    _activeAccountId,
+                    chat.peer,
+                    msg.id,
+                  );
+          final boxSize = _computeOfficialTelegramMediaBoxSize(
+            att: att,
+            isVideo: isVideo,
+            cachedIntrinsicSize: cachedSize,
+          );
+          final mediaRadius =
+              att.isVideoNote
+                  ? BorderRadius.circular(boxSize.width / 2)
+                  : BorderRadius.vertical(
+                    top: Radius.circular(isFramelessTop ? 13 : 10),
+                    bottom: Radius.circular(isFramelessBottom ? 13 : 10),
+                  );
+          final mediaMargin = EdgeInsets.fromLTRB(
+            isFramelessTop && isFramelessBottom ? 0 : 3,
+            isFramelessTop ? 0 : 3,
+            isFramelessTop && isFramelessBottom ? 0 : 3,
+            0,
+          );
+
+          final streamUrl =
+              isVideo
+                  ? widget.appState.api.buildTelegramVideoStreamUrl(
+                    accountId: _activeAccountId,
+                    peer: chat.peer,
+                    messageId: msg.id,
+                  )
+                  : '';
+
+          final Widget basePosterWidget =
+              (optimisticBytes != null && optimisticBytes.isNotEmpty && isPhoto)
+                  ? Image.memory(
+                    optimisticBytes,
+                    fit: BoxFit.cover,
+                    gaplessPlayback: true,
+                  )
+                  : ((isPhoto ||
+                          msg.id > 0 ||
+                          att.hasThumbnail ||
+                          att.thumbnail.isNotEmpty)
+                      ? _TelegramAttachmentImage(
                         appState: widget.appState,
                         accountId: _activeAccountId,
                         peer: chat.peer,
                         messageId: msg.id,
                         attachment: att,
                         fit: BoxFit.cover,
-                        errorFallbackBuilder: (_) => isVideo
-                            ? _TelegramVideoFrameFallback(
-                                streamUrl: widget.appState.api
-                                    .buildTelegramVideoStreamUrl(
-                                  accountId: _activeAccountId,
-                                  peer: chat.peer,
-                                  messageId: msg.id,
-                                ),
-                                headers: widget.appState.api.authHeaders,
-                                fallbackIconColor: tg.textMuted,
-                              )
-                            : Container(
-                                color: const Color(0xFF101923),
-                                alignment: Alignment.center,
-                                child: Icon(
-                                  Icons.image_outlined,
-                                  size: 46,
-                                  color: tg.textMuted,
-                                ),
-                              ),
+                        allowInteractiveRetry: isPhoto,
+                        onIntrinsicSizeResolved: (_) {
+                          if (attStateCtx.mounted &&
+                              (att.width <= 0 || att.height <= 0)) {
+                            setAttState(() {});
+                          }
+                        },
+                        errorFallbackBuilder:
+                            (_) =>
+                                isVideo
+                                    ? _TelegramVideoFrameFallback(
+                                      streamUrl: streamUrl,
+                                      headers: widget.appState.api.authHeaders,
+                                      fallbackIconColor: tg.textMuted,
+                                      attachment: att,
+                                    )
+                                    : Container(
+                                      color: const Color(0xFF101923),
+                                      alignment: Alignment.center,
+                                      child: Icon(
+                                        Icons.image_outlined,
+                                        size: 46,
+                                        color: tg.textMuted,
+                                      ),
+                                    ),
                       )
-                    else
-                      _TelegramVideoFrameFallback(
-                        streamUrl:
-                            widget.appState.api.buildTelegramVideoStreamUrl(
-                          accountId: _activeAccountId,
-                          peer: chat.peer,
-                          messageId: msg.id,
-                        ),
+                      : _TelegramVideoFrameFallback(
+                        streamUrl: streamUrl,
                         headers: widget.appState.api.authHeaders,
                         fallbackIconColor: tg.textMuted,
-                      ),
-                    // Top-left official Telegram duration + size pill
-                    if (isVideo)
-                      Positioned(
-                        top: 8,
-                        left: 8,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 3,
+                        attachment: att,
+                      ));
+
+          return SizedBox(
+            width: boxSize.width + mediaMargin.horizontal,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: boxSize.width,
+                  height: boxSize.height,
+                  margin: mediaMargin,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0A1017),
+                    borderRadius: mediaRadius,
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (isVideo)
+                        _TelegramSingleBubbleInlineVideoStage(
+                          key: ValueKey('single_vid_${chat.peer}_${msg.id}'),
+                          appState: widget.appState,
+                          inlinePlaybackOwner: _inlinePlaybackOwner,
+                          accountId: _activeAccountId,
+                          chat: chat,
+                          message: msg,
+                          attachment: att,
+                          tg: tg,
+                          posterChild: basePosterWidget,
+                          formattedDuration: _formatDurationClock(att.duration),
+                          isSending: isSendingThisMsg,
+                          uploadPercent: msgUploadPct,
+                          uploadStatus: msgUploadStatus,
+                          onOpenFullscreenGallery:
+                              () => _openMediaGalleryViewer(chat, msg),
+                        )
+                      else ...[
+                        basePosterWidget,
+                        if (att.isGifAnimation)
+                          Positioned(
+                            top: 8,
+                            left: 8,
+                            child: IgnorePointer(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 2.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xB3000000),
+                                  borderRadius: BorderRadius.circular(9),
+                                ),
+                                child: Text(
+                                  [
+                                    'GIF',
+                                    if (att.formattedSize.isNotEmpty)
+                                      att.formattedSize,
+                                  ].join(' · '),
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
                           ),
-                          decoration: BoxDecoration(
-                            color: const Color(0xA6000000),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Text(
-                            [
-                              _formatDurationClock(att.duration),
-                              if (att.formattedSize.isNotEmpty)
-                                att.formattedSize,
-                            ].join(' · '),
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w500,
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          top: 0,
+                          bottom: 34,
+                          child: Focus(
+                            onFocusChange: refreshAttFocus,
+                            onKeyEvent: (node, event) {
+                              if (!node.hasPrimaryFocus) {
+                                return KeyEventResult.ignored;
+                              }
+                              if (event is KeyDownEvent &&
+                                  (event.logicalKey ==
+                                          LogicalKeyboardKey.select ||
+                                      event.logicalKey ==
+                                          LogicalKeyboardKey.enter ||
+                                      event.logicalKey ==
+                                          LogicalKeyboardKey.numpadEnter ||
+                                      event.logicalKey ==
+                                          LogicalKeyboardKey.space ||
+                                      event.logicalKey ==
+                                          LogicalKeyboardKey.gameButtonA)) {
+                                _openMediaGalleryViewer(chat, msg);
+                                return KeyEventResult.handled;
+                              }
+                              return KeyEventResult.ignored;
+                            },
+                            child: Builder(
+                              builder: (mediaCtx) {
+                                final isMediaFocused =
+                                    Focus.of(mediaCtx).hasPrimaryFocus;
+                                return GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap:
+                                      () => _openMediaGalleryViewer(chat, msg),
+                                  child: Container(
+                                    decoration:
+                                        isMediaFocused
+                                            ? BoxDecoration(
+                                              borderRadius: mediaRadius,
+                                              border: Border.all(
+                                                color: const Color(0xFFFFE066),
+                                                width: 2.6,
+                                              ),
+                                            )
+                                            : null,
+                                    alignment: Alignment.center,
+                                    child:
+                                        isSendingThisMsg
+                                            ? Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 14,
+                                                    vertical: 10,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: const Color(0xBF000000),
+                                                borderRadius:
+                                                    BorderRadius.circular(14),
+                                              ),
+                                              child: Column(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  SizedBox(
+                                                    width: 42,
+                                                    height: 42,
+                                                    child: Stack(
+                                                      alignment:
+                                                          Alignment.center,
+                                                      children: [
+                                                        CircularProgressIndicator(
+                                                          value:
+                                                              (msgUploadPct !=
+                                                                          null &&
+                                                                      msgUploadPct >
+                                                                          0)
+                                                                  ? (msgUploadPct /
+                                                                          100.0)
+                                                                      .clamp(
+                                                                        0.02,
+                                                                        1.0,
+                                                                      )
+                                                                  : null,
+                                                          strokeWidth: 3.2,
+                                                          color: Colors.white,
+                                                          backgroundColor:
+                                                              Colors.white24,
+                                                        ),
+                                                        Text(
+                                                          '${msgUploadPct ?? 0}%',
+                                                          style:
+                                                              const TextStyle(
+                                                                color:
+                                                                    Colors
+                                                                        .white,
+                                                                fontSize: 10.5,
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .w700,
+                                                              ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                  if (msgUploadStatus
+                                                      .isNotEmpty) ...[
+                                                    const SizedBox(height: 6),
+                                                    ConstrainedBox(
+                                                      constraints:
+                                                          const BoxConstraints(
+                                                            maxWidth: 220,
+                                                          ),
+                                                      child: Text(
+                                                        msgUploadStatus,
+                                                        maxLines: 1,
+                                                        overflow:
+                                                            TextOverflow
+                                                                .ellipsis,
+                                                        textAlign:
+                                                            TextAlign.center,
+                                                        style: const TextStyle(
+                                                          color: Colors.white,
+                                                          fontSize: 11,
+                                                          fontWeight:
+                                                              FontWeight.w500,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ],
+                                              ),
+                                            )
+                                            : const SizedBox.expand(),
+                                  ),
+                                );
+                              },
                             ),
                           ),
                         ),
-                      ),
-                    // Disjoint sibling leaf Focus for main media preview area
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      top: 0,
-                      bottom: 34,
-                      child: Focus(
-                        onFocusChange: refreshAttFocus,
-                        onKeyEvent: (node, event) {
-                          if (!node.hasPrimaryFocus) {
-                            return KeyEventResult.ignored;
-                          }
-                          if (event is KeyDownEvent &&
-                              (event.logicalKey == LogicalKeyboardKey.select ||
-                                  event.logicalKey ==
-                                      LogicalKeyboardKey.enter ||
-                                  event.logicalKey ==
-                                      LogicalKeyboardKey.numpadEnter ||
-                                  event.logicalKey ==
-                                      LogicalKeyboardKey.space ||
-                                  event.logicalKey ==
-                                      LogicalKeyboardKey.gameButtonA)) {
-                            _openMediaGalleryViewer(chat, msg);
-                            return KeyEventResult.handled;
-                          }
-                          return KeyEventResult.ignored;
-                        },
-                        child: Builder(
-                          builder: (mediaCtx) {
-                            final isMediaFocused =
-                                Focus.of(mediaCtx).hasPrimaryFocus;
-                            return GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: () => _openMediaGalleryViewer(chat, msg),
-                              child: Container(
-                                decoration: isMediaFocused
-                                    ? BoxDecoration(
-                                        borderRadius:
-                                            const BorderRadius.vertical(
-                                          top: Radius.circular(10),
-                                        ),
-                                        border: Border.all(
-                                          color: const Color(0xFFFFE066),
-                                          width: 2.6,
-                                        ),
-                                      )
-                                    : null,
-                                alignment: Alignment.center,
-                                child: isSendingThisMsg
-                                    ? Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 14,
-                                          vertical: 10,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: const Color(0xBF000000),
-                                          borderRadius:
-                                              BorderRadius.circular(14),
-                                        ),
-                                        child: Column(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            SizedBox(
-                                              width: 42,
-                                              height: 42,
-                                              child: Stack(
-                                                alignment: Alignment.center,
-                                                children: [
-                                                  CircularProgressIndicator(
-                                                    value: (msgUploadPct !=
-                                                                null &&
-                                                            msgUploadPct > 0)
-                                                        ? (msgUploadPct / 100.0)
-                                                            .clamp(0.02, 1.0)
-                                                        : null,
-                                                    strokeWidth: 3.2,
-                                                    color: Colors.white,
-                                                    backgroundColor:
-                                                        Colors.white24,
-                                                  ),
-                                                  Text(
-                                                    '${msgUploadPct ?? 0}%',
-                                                    style: const TextStyle(
-                                                      color: Colors.white,
-                                                      fontSize: 10.5,
-                                                      fontWeight:
-                                                          FontWeight.w700,
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ),
-                                            if (msgUploadStatus.isNotEmpty) ...[
-                                              const SizedBox(height: 6),
-                                              ConstrainedBox(
-                                                constraints:
-                                                    const BoxConstraints(
-                                                  maxWidth: 220,
-                                                ),
-                                                child: Text(
-                                                  msgUploadStatus,
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  textAlign: TextAlign.center,
-                                                  style: const TextStyle(
-                                                    color: Colors.white,
-                                                    fontSize: 11,
-                                                    fontWeight: FontWeight.w500,
-                                                  ),
-                                                ),
-                                              ),
-                                            ],
-                                          ],
-                                        ),
-                                      )
-                                    : (isVideo
-                                        ? Container(
-                                            width: isMediaFocused ? 60 : 54,
-                                            height: isMediaFocused ? 60 : 54,
-                                            decoration: BoxDecoration(
-                                              color: isMediaFocused
-                                                  ? tg.tgBlueBright
-                                                  : const Color(0x99000000),
-                                              shape: BoxShape.circle,
-                                              border: isMediaFocused
-                                                  ? Border.all(
-                                                      color: const Color(
-                                                        0xFFFFE066,
-                                                      ),
-                                                      width: 2.2,
-                                                    )
-                                                  : null,
-                                            ),
-                                            alignment: Alignment.center,
-                                            child: const Icon(
-                                              Icons.play_arrow_rounded,
-                                              color: Colors.white,
-                                              size: 34,
-                                            ),
-                                          )
-                                        : const SizedBox.expand()),
-                              ),
-                            );
-                          },
+                      ],
+                      if (floatingTimestampOverlay != null)
+                        Positioned(
+                          right: 8,
+                          bottom: 34,
+                          child: IgnorePointer(
+                            child: floatingTimestampOverlay,
+                          ),
                         ),
-                      ),
-                    ),
-                    // Bottom filename + quick action bar overlay (sibling of media Focus)
+                      // Bottom filename + quick action bar overlay (sibling of media Focus)
                     Positioned(
                       left: 0,
                       right: 0,
@@ -16494,6 +17829,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         child: Row(
                           children: [
                             Expanded(
+                              flex: 2,
                               child: GestureDetector(
                                 onTap: () => _openMediaGalleryViewer(chat, msg),
                                 child: Text(
@@ -16508,6 +17844,14 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 ),
                               ),
                             ),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              flex: 5,
+                              child: SingleChildScrollView(
+                                scrollDirection: Axis.horizontal,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
                             if (isVideo)
                               TvInkWell(
                                 onFocusChange: refreshAttFocus,
@@ -16856,6 +18200,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                   ),
                                 ),
                               ),
+                                  ],
+                                ),
+                              ),
+                            ),
                           ],
                         ),
                       ),
@@ -16866,6 +18214,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
               if (savedLocalPath != null)
                 _buildLocalFilePathBanner(tg, savedLocalPath),
             ],
+            ),
           );
         },
       );
@@ -17430,6 +18779,27 @@ class _TelegramScreenState extends State<TelegramScreen> {
             ],
           ),
         ),
+        PopupMenuItem(
+          value: 'toggle_pin',
+          child: Row(
+            children: [
+              Icon(
+                _pinnedMessagesByPeerKey[_peerReadKey(chat.peer)]?.id == msg.id
+                    ? Icons.push_pin_rounded
+                    : Icons.push_pin_outlined,
+                size: 18,
+                color: tg.tgBlueBright,
+              ),
+              const SizedBox(width: 10),
+              Text(
+                _pinnedMessagesByPeerKey[_peerReadKey(chat.peer)]?.id == msg.id
+                    ? '取消置顶此消息'
+                    : '置顶此消息',
+                style: TextStyle(color: tg.textPrimary),
+              ),
+            ],
+          ),
+        ),
         if (att != null && _canPreviewTelegramFile(att))
           PopupMenuItem(
             value: 'preview_file',
@@ -17659,6 +19029,21 @@ class _TelegramScreenState extends State<TelegramScreen> {
         break;
       case 'save_self':
         _saveMessageToSavedMessages(msg);
+        break;
+      case 'toggle_pin':
+        final peerKey = _peerReadKey(chat.peer);
+        final wasPinned = _pinnedMessagesByPeerKey[peerKey]?.id == msg.id;
+        setState(() {
+          if (wasPinned) {
+            _pinnedMessagesByPeerKey.remove(peerKey);
+          } else {
+            _pinnedMessagesByPeerKey[peerKey] = msg;
+          }
+        });
+        _showDownloadHud(
+          wasPinned ? '已取消置顶消息' : '已置顶消息到顶部通知栏',
+          state: 'success',
+        );
         break;
       case 'preview_file':
         _openFilePreviewDialog(chat, msg);
@@ -22921,6 +24306,8 @@ class _TelegramSendPreviewDialog extends StatefulWidget {
   final List<TelegramOutgoingFile> initialFiles;
   final bool initialAsFile;
   final String initialCaption;
+  final void Function(void Function(List<TelegramOutgoingFile>)? appender)?
+      onRegisterAppender;
   final void Function(
     List<TelegramOutgoingFile> files,
     bool asFile,
@@ -22938,6 +24325,7 @@ class _TelegramSendPreviewDialog extends StatefulWidget {
     required this.initialFiles,
     required this.initialAsFile,
     required this.initialCaption,
+    this.onRegisterAppender,
     required this.onStageToBar,
     required this.onSendNow,
   });
@@ -22954,16 +24342,32 @@ class _TelegramSendPreviewDialogState
   late final TextEditingController _captionCtrl;
   int _previewIdx = 0;
 
+  void _appendIncomingFiles(List<TelegramOutgoingFile> incoming) {
+    if (!mounted || incoming.isEmpty) return;
+    final remaining = 10 - _files.length;
+    if (remaining <= 0) return;
+    final toAdd = incoming.take(remaining).toList();
+    if (toAdd.isEmpty) return;
+    setState(() {
+      _files = [..._files, ...toAdd];
+      if (toAdd.any((f) => !f.isImage)) {
+        _asFile = true;
+      }
+    });
+  }
+
   @override
   void initState() {
     super.initState();
     _files = List<TelegramOutgoingFile>.from(widget.initialFiles);
     _asFile = widget.initialAsFile;
     _captionCtrl = TextEditingController(text: widget.initialCaption);
+    widget.onRegisterAppender?.call(_appendIncomingFiles);
   }
 
   @override
   void dispose() {
+    widget.onRegisterAppender?.call(null);
     _captionCtrl.dispose();
     super.dispose();
   }
@@ -23782,11 +25186,138 @@ class _TelegramPeerAvatarState extends State<_TelegramPeerAvatar> {
 ///    byte-cache fallback whenever Flutter's default `NetworkImage` pool fails (e.g. hot-reload or stale socket).
 class _TelegramAttachmentImage extends StatefulWidget {
   static final Map<String, Uint8List> _bytesCache = {};
+  static final Map<String, Size> _intrinsicSizeCache = {};
   static final Map<String, Future<Uint8List?>> _inFlight = {};
   static final Set<String> _failedUrls = {};
   static final List<void Function()> _downloadQueue = [];
   static int _activeDownloads = 0;
   static const int _maxConcurrentDownloads = 6;
+
+  static String _sizeKey(String accountId, String peer, int messageId) =>
+      '$accountId|$peer|$messageId';
+
+  static Size? lookupCachedIntrinsicSize(
+    String accountId,
+    String peer,
+    int messageId,
+  ) => _intrinsicSizeCache[_sizeKey(accountId, peer, messageId)];
+
+  /// Fast zero-decode binary header parser for PNG, GIF, WebP, and JPEG dimensions.
+  static Size? tryParseImageHeaderSize(Uint8List bytes) {
+    final len = bytes.length;
+    if (len < 16) return null;
+    // 1. PNG: 89 50 4E 47 0D 0A 1A 0A + chunk len (4) + 'IHDR' (4) + width (4 BE) + height (4 BE)
+    if (len >= 24 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      final w =
+          (bytes[16] << 24) |
+          (bytes[17] << 16) |
+          (bytes[18] << 8) |
+          bytes[19];
+      final h =
+          (bytes[20] << 24) |
+          (bytes[21] << 16) |
+          (bytes[22] << 8) |
+          bytes[23];
+      if (w > 0 && h > 0 && w <= 32768 && h <= 32768) {
+        return Size(w.toDouble(), h.toDouble());
+      }
+    }
+    // 2. GIF: 'GIF87a' or 'GIF89a' + width (2 LE) + height (2 LE)
+    if (bytes[0] == 0x47 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x38) {
+      final w = bytes[6] | (bytes[7] << 8);
+      final h = bytes[8] | (bytes[9] << 8);
+      if (w > 0 && h > 0) return Size(w.toDouble(), h.toDouble());
+    }
+    // 3. WebP: 'RIFF' .... 'WEBP'
+    if (len >= 30 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      // VP8X
+      if (bytes[12] == 0x56 &&
+          bytes[13] == 0x50 &&
+          bytes[14] == 0x38 &&
+          bytes[15] == 0x58) {
+        final w = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+        final h = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+        if (w > 0 && h > 0) return Size(w.toDouble(), h.toDouble());
+      }
+      // VP8L
+      if (bytes[12] == 0x56 &&
+          bytes[13] == 0x50 &&
+          bytes[14] == 0x38 &&
+          bytes[15] == 0x4C &&
+          bytes[20] == 0x2F) {
+        final b0 = bytes[21];
+        final b1 = bytes[22];
+        final b2 = bytes[23];
+        final b3 = bytes[24];
+        final w = 1 + (b0 | ((b1 & 0x3F) << 8));
+        final h = 1 + (((b1 & 0xC0) >> 6) | (b2 << 2) | ((b3 & 0x0F) << 10));
+        if (w > 0 && h > 0) return Size(w.toDouble(), h.toDouble());
+      }
+      // VP8 (lossy)
+      if (bytes[12] == 0x56 &&
+          bytes[13] == 0x50 &&
+          bytes[14] == 0x38 &&
+          bytes[15] == 0x20 &&
+          bytes[23] == 0x9D &&
+          bytes[24] == 0x01 &&
+          bytes[25] == 0x2A) {
+        final w = (bytes[26] | (bytes[27] << 8)) & 0x3FFF;
+        final h = (bytes[28] | (bytes[29] << 8)) & 0x3FFF;
+        if (w > 0 && h > 0) return Size(w.toDouble(), h.toDouble());
+      }
+    }
+    // 4. JPEG: FF D8 ... SOF markers (FF C0..C3, FF C5..C7, FF C9..CB, FF CD..CF)
+    if (bytes[0] == 0xFF && bytes[1] == 0xD8) {
+      var offset = 2;
+      while (offset + 9 < len) {
+        if (bytes[offset] != 0xFF) {
+          offset++;
+          continue;
+        }
+        while (offset < len && bytes[offset] == 0xFF) {
+          offset++;
+        }
+        if (offset >= len) break;
+        final marker = bytes[offset++];
+        if (marker == 0xD8 || marker == 0xD9 || (marker >= 0xD0 && marker <= 0xD7)) {
+          continue;
+        }
+        if (offset + 2 > len) break;
+        final segLen = (bytes[offset] << 8) | bytes[offset + 1];
+        if (segLen < 2 || offset + segLen > len) break;
+        final isSof =
+            (marker >= 0xC0 && marker <= 0xC3) ||
+            (marker >= 0xC5 && marker <= 0xC7) ||
+            (marker >= 0xC9 && marker <= 0xCB) ||
+            (marker >= 0xCD && marker <= 0xCF);
+        if (isSof && offset + 7 <= len) {
+          final h = (bytes[offset + 3] << 8) | bytes[offset + 4];
+          final w = (bytes[offset + 5] << 8) | bytes[offset + 6];
+          if (w > 0 && h > 0 && w <= 32768 && h <= 32768) {
+            return Size(w.toDouble(), h.toDouble());
+          }
+          break;
+        }
+        offset += segLen;
+      }
+    }
+    return null;
+  }
 
   final AppState appState;
   final String accountId;
@@ -23797,6 +25328,8 @@ class _TelegramAttachmentImage extends StatefulWidget {
   final double? width;
   final double? height;
   final bool preferOriginal;
+  final bool allowInteractiveRetry;
+  final ValueChanged<Size>? onIntrinsicSizeResolved;
   final WidgetBuilder errorFallbackBuilder;
 
   const _TelegramAttachmentImage({
@@ -23809,6 +25342,8 @@ class _TelegramAttachmentImage extends StatefulWidget {
     this.width,
     this.height,
     this.preferOriginal = false,
+    this.allowInteractiveRetry = false,
+    this.onIntrinsicSizeResolved,
     required this.errorFallbackBuilder,
   });
 
@@ -23904,10 +25439,57 @@ class _TelegramAttachmentImageState extends State<_TelegramAttachmentImage> {
   Uint8List? _directFallbackBytes;
   bool _directFallbackRunning = false;
   bool _directFallbackExhausted = false;
+  int _manualRetryGeneration = 0;
   String _directSignature = '';
 
   String _computeSignature() =>
-      '${widget.accountId}|${widget.peer}|${widget.messageId}|${widget.preferOriginal}|${widget.attachment?.url ?? ""}';
+      '${widget.accountId}|${widget.peer}|${widget.messageId}|${widget.preferOriginal}|$_manualRetryGeneration|${widget.attachment?.url ?? ""}';
+
+  bool get _effectivePreferOriginal {
+    if (widget.preferOriginal) return true;
+    final att = widget.attachment;
+    final isPhoto = att?.isPhoto ?? false;
+    if (!isPhoto) return false;
+    // Tiny micro-thumbnails (e.g. 34x34 reply quote icons) don't need full HD original
+    if ((widget.width != null && widget.width! <= 72) ||
+        (widget.height != null && widget.height! <= 72)) {
+      return false;
+    }
+    return att == null || att.size <= 0 || att.size <= 15 * 1024 * 1024;
+  }
+
+  void _recordIntrinsicBytes(Uint8List bytes) {
+    if (widget.messageId <= 0 || widget.peer.isEmpty) return;
+    final key = _TelegramAttachmentImage._sizeKey(
+      widget.accountId,
+      widget.peer,
+      widget.messageId,
+    );
+    final parsed = _TelegramAttachmentImage.tryParseImageHeaderSize(bytes);
+    if (parsed == null || parsed.width <= 0 || parsed.height <= 0) return;
+    final prev = _TelegramAttachmentImage._intrinsicSizeCache[key];
+    // Prefer higher-resolution header size over tiny thumbnail header when aspect differs slightly
+    if (prev == null ||
+        (parsed.width * parsed.height) > (prev.width * prev.height)) {
+      if (_TelegramAttachmentImage._intrinsicSizeCache.length > 600) {
+        _TelegramAttachmentImage._intrinsicSizeCache.remove(
+          _TelegramAttachmentImage._intrinsicSizeCache.keys.first,
+        );
+      }
+      _TelegramAttachmentImage._intrinsicSizeCache[key] = parsed;
+      final prevRatio =
+          (prev != null && prev.height > 0) ? (prev.width / prev.height) : -1.0;
+      final nextRatio = parsed.width / parsed.height;
+      if (widget.onIntrinsicSizeResolved != null &&
+          (prev == null || (prevRatio - nextRatio).abs() > 0.03)) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            widget.onIntrinsicSizeResolved?.call(parsed);
+          }
+        });
+      }
+    }
+  }
 
   @override
   void initState() {
@@ -23961,7 +25543,7 @@ class _TelegramAttachmentImageState extends State<_TelegramAttachmentImage> {
         inlineBytes == null &&
         explicitThumbUrl.isEmpty;
 
-    final rawOrder = widget.preferOriginal
+    final rawOrder = _effectivePreferOriginal
         ? <String>[fileUrl, explicitThumbUrl, thumbUrl]
         : (isDocImageWithoutThumb
             ? <String>[fileUrl, thumbUrl]
@@ -23994,6 +25576,7 @@ class _TelegramAttachmentImageState extends State<_TelegramAttachmentImage> {
         );
         if (!mounted || _directSignature != sig) return;
         if (bytes != null && bytes.isNotEmpty) {
+          _recordIntrinsicBytes(bytes);
           setState(() {
             _directFallbackBytes = bytes;
             _directFallbackRunning = false;
@@ -24009,12 +25592,29 @@ class _TelegramAttachmentImageState extends State<_TelegramAttachmentImage> {
     }());
   }
 
+  void _retryFailedImageLoad(List<String> urls) {
+    for (final u in urls) {
+      _TelegramAttachmentImage._failedUrls.remove(u);
+    }
+    setState(() {
+      _manualRetryGeneration++;
+      _directSignature = _computeSignature();
+      _directFallbackBytes = null;
+      _directFallbackRunning = false;
+      _directFallbackExhausted = false;
+    });
+    _triggerDirectFallback(urls);
+  }
+
   @override
   Widget build(BuildContext context) {
     final att = widget.attachment;
     final inlineBytes = att != null && att.thumbnail.isNotEmpty
         ? _TelegramPeerAvatar._decodeDataUri(att.thumbnail)
         : null;
+    if (inlineBytes != null && inlineBytes.isNotEmpty) {
+      _recordIntrinsicBytes(inlineBytes);
+    }
     final thumbUrl = widget.messageId > 0 && widget.peer.isNotEmpty
         ? widget.appState.api.buildTelegramThumbnailUrl(
             accountId: widget.accountId,
@@ -24039,6 +25639,7 @@ class _TelegramAttachmentImageState extends State<_TelegramAttachmentImage> {
       }
     }
     if (cachedBytes != null && cachedBytes.isNotEmpty) {
+      _recordIntrinsicBytes(cachedBytes);
       return Image.memory(
         cachedBytes,
         width: widget.width,
@@ -24070,7 +25671,63 @@ class _TelegramAttachmentImageState extends State<_TelegramAttachmentImage> {
           errorBuilder: (c, _, __) => widget.errorFallbackBuilder(c),
         );
       }
-      return widget.errorFallbackBuilder(ctx);
+      final fallback = widget.errorFallbackBuilder(ctx);
+      if (widget.allowInteractiveRetry &&
+          urls.isNotEmpty &&
+          !_directFallbackRunning &&
+          (att?.isPhoto ?? false)) {
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            fallback,
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.only(top: 56),
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () => _retryFailedImageLoad(urls),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xBF0B131E),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: const Color(0x665EB5F7),
+                        ),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.refresh_rounded,
+                            size: 13,
+                            color: Color(0xFF5EB5F7),
+                          ),
+                          SizedBox(width: 4),
+                          Text(
+                            '重新加载图片',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      }
+      return fallback;
     }
 
     if (urls.isEmpty) {
@@ -24080,7 +25737,7 @@ class _TelegramAttachmentImageState extends State<_TelegramAttachmentImage> {
     final headers = widget.appState.api.imageAuthHeaders;
 
     Widget? buildLoadingPreview(BuildContext ctx, String loadingUrl) {
-      if (widget.preferOriginal &&
+      if (_effectivePreferOriginal &&
           thumbUrl.isNotEmpty &&
           loadingUrl != thumbUrl &&
           !_TelegramAttachmentImage._failedUrls.contains(thumbUrl)) {
@@ -24170,11 +25827,15 @@ class _TelegramForwardDialog extends StatefulWidget {
   final AppState appState;
   final String accountId;
   final List<TelegramChat> chats;
+  final String title;
+  final IconData icon;
 
   const _TelegramForwardDialog({
     required this.appState,
     required this.accountId,
     required this.chats,
+    this.title = '转发消息到...',
+    this.icon = Icons.forward_rounded,
   });
 
   @override
@@ -24195,6 +25856,7 @@ class _TelegramForwardDialogState extends State<_TelegramForwardDialog> {
     }).toList();
 
     return Dialog(
+      key: const ValueKey('telegram_target_chat_picker_dialog'),
       backgroundColor: tg.sidebarBg,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       child: ConstrainedBox(
@@ -24206,10 +25868,10 @@ class _TelegramForwardDialogState extends State<_TelegramForwardDialog> {
             children: [
               Row(
                 children: [
-                  Icon(Icons.forward_rounded, size: 20, color: tg.tgBlueBright),
+                  Icon(widget.icon, size: 20, color: tg.tgBlueBright),
                   const SizedBox(width: 8),
                   Text(
-                    '转发消息到...',
+                    widget.title,
                     style: TextStyle(
                       fontSize: 15,
                       fontWeight: FontWeight.w600,
@@ -25619,7 +27281,8 @@ class _TelegramFilePreviewDialogState
               : '（文件内容为空，可点击右上角「系统预览」或「保存到本机」查看）')
           : displayText,
       style: TextStyle(
-        fontFamily: Platform.isMacOS ? 'Menlo' : 'monospace',
+        fontFamily: VideoPlatformTheme.monospaceFontFamily,
+        fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
         fontSize: _fontSize,
         height: 1.48,
         color: tg.textPrimary,
@@ -26293,32 +27956,708 @@ class _TelegramVideoFrameFallback extends StatelessWidget {
   final String streamUrl;
   final Map<String, String> headers;
   final Color fallbackIconColor;
+  final TelegramAttachment? attachment;
 
   const _TelegramVideoFrameFallback({
     required this.streamUrl,
     required this.headers,
     required this.fallbackIconColor,
+    this.attachment,
   });
 
   @override
   Widget build(BuildContext context) {
+    final att = attachment;
+    final res = att?.resolutionLabel ?? '';
+    final fmt = att?.formatBadge ?? 'VIDEO';
     return Container(
       decoration: const BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: [
-            Color(0xFF13202E),
-            Color(0xFF0A121A),
+            Color(0xFF162738),
+            Color(0xFF0E1924),
+            Color(0xFF080F17),
           ],
         ),
       ),
       alignment: Alignment.center,
-      child: Icon(
-        Icons.movie_creation_outlined,
-        size: 32,
-        color: fallbackIconColor,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            (att?.isGifAnimation ?? false)
+                ? Icons.gif_box_outlined
+                : Icons.movie_creation_outlined,
+            size: 32,
+            color: fallbackIconColor.withValues(alpha: 0.72),
+          ),
+          if (res.isNotEmpty || fmt.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              decoration: BoxDecoration(
+                color: const Color(0x40000000),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: 0.12),
+                ),
+              ),
+              child: Text(
+                [fmt, if (res.isNotEmpty) res].join(' · '),
+                style: TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w600,
+                  color: fallbackIconColor.withValues(alpha: 0.85),
+                ),
+              ),
+            ),
+          ],
+        ],
       ),
+    );
+  }
+}
+
+/// Official Telegram Single-Video & Auto-Looping GIF Inline Playback Stage
+class _TelegramSingleBubbleInlineVideoStage extends StatefulWidget {
+  final AppState appState;
+  final ValueNotifier<Object?> inlinePlaybackOwner;
+  final String accountId;
+  final TelegramChat chat;
+  final TelegramMessage message;
+  final TelegramAttachment attachment;
+  final _TgPalette tg;
+  final Widget posterChild;
+  final String formattedDuration;
+  final bool isSending;
+  final int? uploadPercent;
+  final String uploadStatus;
+  final VoidCallback onOpenFullscreenGallery;
+
+  const _TelegramSingleBubbleInlineVideoStage({
+    super.key,
+    required this.appState,
+    required this.inlinePlaybackOwner,
+    required this.accountId,
+    required this.chat,
+    required this.message,
+    required this.attachment,
+    required this.tg,
+    required this.posterChild,
+    required this.formattedDuration,
+    required this.isSending,
+    required this.uploadPercent,
+    required this.uploadStatus,
+    required this.onOpenFullscreenGallery,
+  });
+
+  @override
+  State<_TelegramSingleBubbleInlineVideoStage> createState() =>
+      _TelegramSingleBubbleInlineVideoStageState();
+}
+
+class _TelegramSingleBubbleInlineVideoStageState
+    extends State<_TelegramSingleBubbleInlineVideoStage>
+    with AutomaticKeepAliveClientMixin {
+  final _inlineToken = Object();
+  Player? _player;
+  VideoController? _controller;
+  StreamSubscription<bool>? _playingSub;
+  StreamSubscription<Duration>? _posSub;
+  StreamSubscription<Duration>? _durSub;
+  StreamSubscription<bool>? _completedSub;
+
+  bool _isInlineMode = false;
+  bool _isPlaying = false;
+  bool _userPaused = false;
+  double _playbackRate = 1.0;
+  bool _isMuted = GlobalVideoVolumeController.instance.isMuted;
+  double _volume = GlobalVideoVolumeController.instance.effectiveVolume;
+  Duration _position = Duration.zero;
+  Duration _duration = Duration.zero;
+  DateTime? _lastPosUpdateAt;
+  bool _isStageFocused = false;
+
+  @override
+  bool get wantKeepAlive => _isInlineMode;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.inlinePlaybackOwner.addListener(_onOwnerChanged);
+    GlobalVideoVolumeController.instance.addListener(_onGlobalVolumeChanged);
+  }
+
+  @override
+  void dispose() {
+    GlobalVideoVolumeController.instance.removeListener(_onGlobalVolumeChanged);
+    widget.inlinePlaybackOwner.removeListener(_onOwnerChanged);
+    _disposePlayer();
+    super.dispose();
+  }
+
+  void _onGlobalVolumeChanged() {
+    if (!mounted) return;
+    final g = GlobalVideoVolumeController.instance;
+    if (_isMuted != g.isMuted || (_volume - g.effectiveVolume).abs() > 0.1) {
+      setState(() {
+        _isMuted = g.isMuted;
+        _volume = g.effectiveVolume;
+      });
+    }
+  }
+
+  void _onOwnerChanged() {
+    if (_player == null ||
+        identical(widget.inlinePlaybackOwner.value, _inlineToken)) {
+      return;
+    }
+    _disposePlayer();
+    if (mounted) {
+      setState(() {
+        _isInlineMode = false;
+        _isPlaying = false;
+      });
+      updateKeepAlive();
+    }
+  }
+
+  void _disposePlayer() {
+    if (_player != null) {
+      GlobalVideoVolumeController.instance.detachVideoPlayer(_player!);
+    }
+    _playingSub?.cancel();
+    _posSub?.cancel();
+    _durSub?.cancel();
+    _completedSub?.cancel();
+    _playingSub = null;
+    _posSub = null;
+    _durSub = null;
+    _completedSub = null;
+    _player?.dispose();
+    _player = null;
+    _controller = null;
+  }
+
+  String _fmtClock(Duration d) {
+    final total = d.inSeconds;
+    if (total <= 0) return '00:00';
+    final m = (total ~/ 60).toString().padLeft(2, '0');
+    final s = (total % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  Future<void> _cycleSpeed() async {
+    const speeds = <double>[1.0, 1.25, 1.5, 2.0];
+    final idx = speeds.indexWhere((s) => (s - _playbackRate).abs() < 0.05);
+    final next = speeds[(idx + 1) % speeds.length];
+    setState(() => _playbackRate = next);
+    await _player?.setRate(next);
+  }
+
+  Future<void> _toggleInlinePlay() async {
+    if (widget.isSending) return;
+    if (!_isInlineMode || _player == null) {
+      widget.inlinePlaybackOwner.value = _inlineToken;
+      final p = Player(
+        configuration: PlayerConfiguration(
+          bufferSize:
+              (Platform.isAndroid || Platform.isIOS)
+                  ? 48 * 1024 * 1024
+                  : 64 * 1024 * 1024,
+        ),
+      );
+      final c = VideoController(
+        p,
+        configuration: VideoControllerConfiguration(
+          hwdec: Platform.isAndroid ? 'mediacodec-copy' : null,
+          enableHardwareAcceleration: true,
+        ),
+      );
+      _player = p;
+      _controller = c;
+      GlobalVideoVolumeController.instance.attachVideoPlayer(p);
+      _userPaused = false;
+      if (widget.attachment.duration > 0) {
+        _duration = Duration(seconds: widget.attachment.duration);
+      }
+      final rawUrl = widget.appState.api.buildTelegramVideoStreamUrl(
+        accountId: widget.accountId,
+        peer: widget.chat.peer,
+        messageId: widget.message.id,
+      );
+      final streamUrl = await widget.appState.proxyService
+          .resolveProxiedStreamUrl(
+            RequestScenario.telegram,
+            rawUrl,
+            headers: widget.appState.api.authHeaders,
+          );
+      if (!mounted || _player != p) return;
+      final usingLocalRelay = streamUrl.contains('/__m3u8_proxy__/');
+
+      _playingSub = p.stream.playing.listen((playing) {
+        if (mounted && _player == p && _isPlaying != playing) {
+          setState(() => _isPlaying = playing);
+        }
+      });
+      _posSub = p.stream.position.listen((pos) {
+        if (!mounted || _player != p) return;
+        final now = DateTime.now();
+        if (_lastPosUpdateAt == null ||
+            now.difference(_lastPosUpdateAt!).inMilliseconds >= 220) {
+          _lastPosUpdateAt = now;
+          setState(() => _position = pos);
+        }
+      });
+      _durSub = p.stream.duration.listen((dur) {
+        if (dur > Duration.zero && mounted && _player == p) {
+          setState(() => _duration = dur);
+        }
+      });
+      _completedSub = p.stream.completed.listen((done) {
+        if (!done || !mounted || _player != p || _userPaused) return;
+        if (widget.attachment.isGifAnimation) {
+          unawaited(p.seek(Duration.zero).then((_) => p.play()));
+          return;
+        }
+        setState(() => _position = Duration.zero);
+        widget.inlinePlaybackOwner.value = null;
+      });
+
+      setState(() {
+        _isInlineMode = true;
+        _isPlaying = true;
+      });
+      updateKeepAlive();
+      try {
+        final dynamic platform = p.platform;
+        await platform.setProperty('tls-verify', 'no');
+        await platform.setProperty('hwdec', Platform.isAndroid ? 'mediacodec-copy' : 'auto-safe');
+        await platform.setProperty('demuxer-lavf-o', 'http_persistent=0,http_multiple=0,allowed_extensions=ALL');
+        if (widget.attachment.isGifAnimation) {
+          await platform.setProperty('loop-file', 'inf');
+        }
+      } catch (_) {}
+      if (!mounted || _player != p) return;
+      await GlobalVideoVolumeController.instance.applyToPlayer(p);
+      unawaited(CloudMusicController.stopAllBackgroundAudioForVideo());
+      await p.open(
+        Media(
+          streamUrl,
+          httpHeaders:
+              usingLocalRelay ? const {} : widget.appState.api.authHeaders,
+        ),
+        play: true,
+      );
+      if (_playbackRate != 1.0 && mounted && _player == p) {
+        await p.setRate(_playbackRate);
+      }
+      return;
+    }
+
+    _userPaused = _player!.state.playing;
+    await _player!.playOrPause();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    final att = widget.attachment;
+    final isGif = att.isGifAnimation;
+    final totalMs =
+        _duration.inMilliseconds > 0
+            ? _duration.inMilliseconds
+            : (att.duration > 0 ? att.duration * 1000 : 1);
+    final progress = (_position.inMilliseconds / totalMs).clamp(0.0, 1.0);
+
+    final topBadgeParts = <String>[
+      if (isGif)
+        'GIF'
+      else if (_isInlineMode && (_duration.inSeconds > 0 || att.duration > 0))
+        '${_fmtClock(_position)} / ${_fmtClock(_duration.inSeconds > 0 ? _duration : Duration(seconds: att.duration))}'
+      else
+        widget.formattedDuration,
+      if (att.formattedSize.isNotEmpty) att.formattedSize,
+      if (!_isInlineMode && att.resolutionLabel.isNotEmpty) att.resolutionLabel,
+    ];
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (_isInlineMode && _controller != null)
+          Video(
+            controller: _controller!,
+            fit: att.isVideoNote ? BoxFit.cover : BoxFit.contain,
+            fill: Colors.black,
+            controls: NoVideoControls,
+          )
+        else
+          widget.posterChild,
+
+        // Top-left Official Telegram duration / GIF / resolution + size pill
+        Positioned(
+          top: 8,
+          left: 8,
+          child: IgnorePointer(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: const Color(0xB3000000),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (isGif) ...[
+                    const Icon(
+                      Icons.gif_box_outlined,
+                      size: 13,
+                      color: Color(0xFF5EB5F7),
+                    ),
+                    const SizedBox(width: 3),
+                  ],
+                  Text(
+                    topBadgeParts.join(' · '),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+
+        // Main tap / focus target
+        Positioned(
+          left: 0,
+          right: 0,
+          top: 0,
+          bottom: _isInlineMode ? 48 : 34,
+          child: Focus(
+            onFocusChange: (f) {
+              if (mounted && _isStageFocused != f) {
+                setState(() => _isStageFocused = f);
+              }
+            },
+            onKeyEvent: (node, event) {
+              if (!node.hasPrimaryFocus) return KeyEventResult.ignored;
+              if (event is KeyDownEvent &&
+                  (event.logicalKey == LogicalKeyboardKey.select ||
+                      event.logicalKey == LogicalKeyboardKey.enter ||
+                      event.logicalKey == LogicalKeyboardKey.numpadEnter ||
+                      event.logicalKey == LogicalKeyboardKey.space ||
+                      event.logicalKey == LogicalKeyboardKey.gameButtonA)) {
+                if (_isInlineMode) {
+                  unawaited(_toggleInlinePlay());
+                } else {
+                  widget.onOpenFullscreenGallery();
+                }
+                return KeyEventResult.handled;
+              }
+              return KeyEventResult.ignored;
+            },
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                if (_isInlineMode || isGif) {
+                  unawaited(_toggleInlinePlay());
+                } else {
+                  widget.onOpenFullscreenGallery();
+                }
+              },
+              onDoubleTap: () {
+                _player?.pause();
+                widget.onOpenFullscreenGallery();
+              },
+              child: Container(
+                decoration:
+                    _isStageFocused
+                        ? BoxDecoration(
+                          borderRadius: const BorderRadius.vertical(
+                            top: Radius.circular(10),
+                          ),
+                          border: Border.all(
+                            color: const Color(0xFFFFE066),
+                            width: 2.6,
+                          ),
+                        )
+                        : null,
+                alignment: Alignment.center,
+                child:
+                    widget.isSending
+                        ? Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xBF000000),
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              SizedBox(
+                                width: 42,
+                                height: 42,
+                                child: Stack(
+                                  alignment: Alignment.center,
+                                  children: [
+                                    CircularProgressIndicator(
+                                      value:
+                                          (widget.uploadPercent != null &&
+                                                  widget.uploadPercent! > 0)
+                                              ? (widget.uploadPercent! / 100.0)
+                                                  .clamp(0.02, 1.0)
+                                              : null,
+                                      strokeWidth: 3.2,
+                                      color: Colors.white,
+                                      backgroundColor: Colors.white24,
+                                    ),
+                                    Text(
+                                      '${widget.uploadPercent ?? 0}%',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              if (widget.uploadStatus.isNotEmpty) ...[
+                                const SizedBox(height: 6),
+                                ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    maxWidth: 220,
+                                  ),
+                                  child: Text(
+                                    widget.uploadStatus,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        )
+                        : (!(_isInlineMode && _isPlaying)
+                            ? Container(
+                              width: _isStageFocused ? 60 : 54,
+                              height: _isStageFocused ? 60 : 54,
+                              decoration: BoxDecoration(
+                                color:
+                                    _isStageFocused
+                                        ? widget.tg.tgBlueBright
+                                        : const Color(0x99000000),
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color:
+                                      _isStageFocused
+                                          ? const Color(0xFFFFE066)
+                                          : Colors.white30,
+                                  width: _isStageFocused ? 2.2 : 1.2,
+                                ),
+                              ),
+                              alignment: Alignment.center,
+                              child: const Icon(
+                                Icons.play_arrow_rounded,
+                                color: Colors.white,
+                                size: 34,
+                              ),
+                            )
+                            : const SizedBox.expand()),
+              ),
+            ),
+          ),
+        ),
+
+        // Top-right inline video quick controls (Inline Play/Pause, Mute, Speed, Fullscreen)
+        if (!widget.isSending)
+          Positioned(
+            top: 8,
+            right: 8,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_isInlineMode && _player != null)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: VideoDownloadSpeedBadge(
+                      player: _player!,
+                      compact: true,
+                    ),
+                  ),
+                if (_isInlineMode) ...[
+                  TvInkWell(
+                    onTap: _cycleSpeed,
+                    borderRadius: BorderRadius.circular(9),
+                    child: Container(
+                      margin: const EdgeInsets.only(right: 4),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xB8000000),
+                        borderRadius: BorderRadius.circular(9),
+                      ),
+                      child: Text(
+                        '${_playbackRate}x',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ),
+                  TvInkWell(
+                    onTap: () {
+                      GlobalVideoVolumeController.instance.toggleMute(
+                        seedCurrentVolumeIfUnset: _volume,
+                      );
+                    },
+                    borderRadius: BorderRadius.circular(9),
+                    child: Container(
+                      margin: const EdgeInsets.only(right: 4),
+                      padding: const EdgeInsets.all(4),
+                      decoration: BoxDecoration(
+                        color: const Color(0xB8000000),
+                        borderRadius: BorderRadius.circular(9),
+                      ),
+                      child: Icon(
+                        _isMuted || _volume <= 0
+                            ? Icons.volume_off_rounded
+                            : Icons.volume_up_rounded,
+                        size: 13,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ],
+                TvInkWell(
+                  key: ValueKey('tg_single_inline_play_${widget.message.id}'),
+                  onTap: _toggleInlinePlay,
+                  borderRadius: BorderRadius.circular(9),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 3.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color:
+                          _isInlineMode
+                              ? widget.tg.tgBlueBright
+                              : const Color(0xB8000000),
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          _isInlineMode && _isPlaying
+                              ? Icons.pause_rounded
+                              : Icons.play_circle_outline_rounded,
+                          size: 13,
+                          color: Colors.white,
+                        ),
+                        const SizedBox(width: 3),
+                        Text(
+                          _isInlineMode
+                              ? (_isPlaying ? '暂停' : '继续')
+                              : '内嵌播',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                TvInkWell(
+                  key: ValueKey('tg_single_fullscreen_${widget.message.id}'),
+                  onTap: () {
+                    _player?.pause();
+                    widget.onOpenFullscreenGallery();
+                  },
+                  borderRadius: BorderRadius.circular(9),
+                  child: Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: BoxDecoration(
+                      color: const Color(0xB8000000),
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                    child: const Icon(
+                      Icons.fullscreen_rounded,
+                      size: 14,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+        // Inline scrub progress bar (positioned right above the bottom quick action strip)
+        if (_isInlineMode)
+          Positioned(
+            left: 6,
+            right: 6,
+            bottom: 30,
+            child: SizedBox(
+              height: 16,
+              child: ExcludeFocus(
+                child: SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    trackHeight: 3.0,
+                    thumbShape: const RoundSliderThumbShape(
+                      enabledThumbRadius: 5.0,
+                    ),
+                    overlayShape: const RoundSliderOverlayShape(
+                      overlayRadius: 9.0,
+                    ),
+                    activeTrackColor: widget.tg.tgBlueBright,
+                    inactiveTrackColor: Colors.white38,
+                    thumbColor: Colors.white,
+                  ),
+                  child: Slider(
+                    value: progress,
+                    min: 0.0,
+                    max: 1.0,
+                    onChanged: (val) {
+                      final maxMs =
+                          _duration.inMilliseconds > 0
+                              ? _duration.inMilliseconds
+                              : (att.duration * 1000);
+                      if (maxMs > 0) {
+                        final target = Duration(
+                          milliseconds: (val * maxMs).round(),
+                        );
+                        setState(() => _position = target);
+                        _player?.seek(target);
+                      }
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }
@@ -26350,6 +28689,7 @@ class _TelegramAlbumMediaTile extends StatefulWidget {
   final VoidCallback? onQueueDownload;
   final VoidCallback? onDownload115;
   final ValueChanged<Offset> onShowContextMenu;
+  final BorderRadius borderRadius;
 
   const _TelegramAlbumMediaTile({
     super.key,
@@ -26377,6 +28717,7 @@ class _TelegramAlbumMediaTile extends StatefulWidget {
     this.onQueueDownload,
     this.onDownload115,
     required this.onShowContextMenu,
+    this.borderRadius = const BorderRadius.all(Radius.circular(6)),
   });
 
   @override
@@ -26569,6 +28910,8 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
         'network-timeout': '20',
         'tls-verify': 'no',
         'keep-open': 'no',
+        if (widget.message.attachment?.isGifAnimation ?? false)
+          'loop-file': 'inf',
         'stream-lavf-o':
             'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=5',
         'demuxer-lavf-o':
@@ -26836,7 +29179,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
         onLongPressStart: (d) => widget.onShowContextMenu(d.globalPosition),
         child: Container(
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: widget.borderRadius,
             border: _isTileFocused
                 ? Border.all(
                     color: const Color(0xFFFFE066),
@@ -26854,7 +29197,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                 : null,
           ),
           child: ClipRRect(
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: widget.borderRadius,
             child: Stack(
           fit: StackFit.expand,
           children: [
@@ -26867,6 +29210,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                 controls: NoVideoControls,
               )
             else if (!isVideo ||
+                widget.message.id > 0 ||
                 (att != null &&
                     (att.hasThumbnail || att.thumbnail.isNotEmpty)))
               _TelegramAttachmentImage(
@@ -26876,11 +29220,13 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                 messageId: widget.message.id,
                 attachment: att,
                 fit: BoxFit.cover,
+                allowInteractiveRetry: !isVideo,
                 errorFallbackBuilder: (_) => isVideo
                     ? _TelegramVideoFrameFallback(
                         streamUrl: streamUrl,
                         headers: widget.appState.api.authHeaders,
                         fallbackIconColor: widget.tg.textMuted,
+                        attachment: att,
                       )
                     : Container(
                         color: const Color(0xFF101923),
@@ -26897,9 +29243,10 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                 streamUrl: streamUrl,
                 headers: widget.appState.api.authHeaders,
                 fallbackIconColor: widget.tg.textMuted,
+                attachment: att,
               ),
 
-            // 2. Top-left Official Telegram Video Duration + File Size Pill
+            // 2. Top-left Official Telegram Video Duration / GIF + File Size Pill
             if (isVideo)
               Positioned(
                 top: 5,
@@ -26916,15 +29263,21 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Icon(
-                        Icons.videocam_rounded,
+                      Icon(
+                        (att?.isGifAnimation ?? false)
+                            ? Icons.gif_box_outlined
+                            : Icons.videocam_rounded,
                         size: 11,
                         color: Colors.white,
                       ),
                       const SizedBox(width: 3),
                       Text(
                         [
-                          if (widget.durationText.isNotEmpty &&
+                          if (att?.isGifAnimation ?? false)
+                            'GIF'
+                          else if (_isInlineMode && _duration.inSeconds > 0)
+                            '${_fmtInlineClock(activePos)} / ${_fmtInlineClock(_duration)}'
+                          else if (widget.durationText.isNotEmpty &&
                               widget.durationText != '00:00')
                             widget.durationText
                           else
@@ -27869,6 +30222,53 @@ class _TelegramPhotoGalleryDialogState
   String _dialogHudState = 'idle'; // 'loading' | 'success' | 'error'
   Timer? _dialogHudTimer;
   String _lastGalleryRouteSignature = '';
+  final TransformationController _photoZoomController =
+      TransformationController();
+  int _photoQuarterTurns = 0;
+  double _photoCurrentScale = 1.0;
+  Offset? _lastPhotoDoubleTapPos;
+  final FocusNode _topRotateFocusNode =
+      FocusNode(debugLabel: 'Gallery_TopRotate');
+  final FocusNode _topZoomFocusNode =
+      FocusNode(debugLabel: 'Gallery_TopZoom');
+
+  void _resetPhotoTransform({bool notify = false}) {
+    _photoQuarterTurns = 0;
+    _photoCurrentScale = 1.0;
+    _photoZoomController.value = Matrix4.identity();
+    if (notify && mounted) {
+      setState(() {});
+    }
+  }
+
+  void _rotatePhoto90() {
+    setState(() {
+      _photoQuarterTurns = (_photoQuarterTurns + 1) % 4;
+    });
+  }
+
+  void _togglePhotoZoom([Offset? focalPoint]) {
+    if (_photoCurrentScale > 1.08) {
+      setState(() {
+        _photoCurrentScale = 1.0;
+        _photoZoomController.value = Matrix4.identity();
+      });
+      return;
+    }
+    const targetScale = 2.5;
+    final box = context.findRenderObject() as RenderBox?;
+    final size = box != null && box.hasSize ? box.size : const Size(800, 600);
+    final focal = focalPoint ?? Offset(size.width / 2, size.height / 2);
+    final dx = -focal.dx * (targetScale - 1.0);
+    final dy = -focal.dy * (targetScale - 1.0);
+    setState(() {
+      _photoCurrentScale = targetScale;
+      _photoZoomController.value =
+          Matrix4.identity()
+            ..translateByDouble(dx, dy, 0.0, 1.0)
+            ..scaleByDouble(targetScale, targetScale, 1.0, 1.0);
+    });
+  }
 
   String _computeGalleryRouteSignature() {
     final svc = widget.appState.proxyService;
@@ -28047,12 +30447,15 @@ class _TelegramPhotoGalleryDialogState
     _galleryAutoHideTimer?.cancel();
     _dialogHudTimer?.cancel();
     _disposeVideoPlayer();
+    _photoZoomController.dispose();
     _thumbStripScrollController.dispose();
     _focusNode.dispose();
     _scrubberFocusNode.dispose();
     _prevItemFocusNode.dispose();
     _nextItemFocusNode.dispose();
     _topTitleFocusNode.dispose();
+    _topRotateFocusNode.dispose();
+    _topZoomFocusNode.dispose();
     _topProxyFocusNode.dispose();
     _topScopeFocusNode.dispose();
     _topMiniFocusNode.dispose();
@@ -28157,6 +30560,12 @@ class _TelegramPhotoGalleryDialogState
         'network-timeout': '20',
         'tls-verify': 'no',
         'keep-open': 'no',
+        if (_activeMessages.isNotEmpty &&
+            (_activeMessages[_currentIndex.clamp(0, _activeMessages.length - 1)]
+                    .attachment
+                    ?.isGifAnimation ??
+                false))
+          'loop-file': 'inf',
         'stream-lavf-o':
             'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=5',
         'demuxer-lavf-o':
@@ -28533,6 +30942,7 @@ class _TelegramPhotoGalleryDialogState
     }
     setState(() {
       _currentIndex = clamped;
+      _resetPhotoTransform();
     });
     _syncVideoPlayerForCurrentItem();
     _scrollActiveThumbnailIntoView(animated: true);
@@ -29224,7 +31634,11 @@ class _TelegramPhotoGalleryDialogState
     final bufMs = _videoBuffer.inMilliseconds.clamp(posMs, totalMs);
 
     final topFocusChain = <FocusNode>[
-      if (!isVideo) _topTitleFocusNode,
+      if (!isVideo) ...[
+        _topTitleFocusNode,
+        _topRotateFocusNode,
+        _topZoomFocusNode,
+      ],
       if (isVideo && _videoPlayer != null) _topProxyFocusNode,
       if (hasAlbumGroup) _topScopeFocusNode,
       if (isVideo && widget.onOpenMiniPlayer != null) _topMiniFocusNode,
@@ -29800,23 +32214,67 @@ class _TelegramPhotoGalleryDialogState
                         ),
                       ),
                     )
-                  : InteractiveViewer(
-                      key: ValueKey('gallery_photo_${msg.id}'),
-                      minScale: 0.5,
-                      maxScale: 5.0,
-                      child: _TelegramAttachmentImage(
-                        appState: widget.appState,
-                        accountId: widget.accountId,
-                        peer: widget.chat.peer,
-                        messageId: msg.id,
-                        attachment: att,
-                        preferOriginal: true,
-                        fit: BoxFit.contain,
-                        errorFallbackBuilder: (_) => const Center(
-                          child: Icon(
-                            Icons.broken_image_outlined,
-                            color: Colors.white54,
-                            size: 56,
+                  : Listener(
+                      onPointerSignal: (signal) {
+                        if (signal is PointerScrollEvent) {
+                          final factor = signal.scrollDelta.dy < 0 ? 1.15 : 0.87;
+                          final nextScale =
+                              (_photoCurrentScale * factor).clamp(0.5, 6.0);
+                          if ((nextScale - 1.0).abs() < 0.05) {
+                            _resetPhotoTransform(notify: true);
+                          } else {
+                            setState(() {
+                              _photoCurrentScale = nextScale;
+                              _photoZoomController.value =
+                                  Matrix4.identity()..scaleByDouble(
+                                    nextScale,
+                                    nextScale,
+                                    1.0,
+                                    1.0,
+                                  );
+                            });
+                          }
+                        }
+                      },
+                      child: GestureDetector(
+                        onDoubleTapDown: (d) {
+                          _lastPhotoDoubleTapPos = d.localPosition;
+                        },
+                        onDoubleTap: () =>
+                            _togglePhotoZoom(_lastPhotoDoubleTapPos),
+                        child: InteractiveViewer(
+                          key: ValueKey('gallery_photo_${msg.id}'),
+                          transformationController: _photoZoomController,
+                          minScale: 0.5,
+                          maxScale: 6.0,
+                          onInteractionEnd: (_) {
+                            final s =
+                                _photoZoomController.value.getMaxScaleOnAxis();
+                            if ((s - _photoCurrentScale).abs() > 0.02) {
+                              setState(() => _photoCurrentScale = s);
+                            }
+                          },
+                          child: RotatedBox(
+                            key: ValueKey(
+                              'gallery_photo_rot_${msg.id}_$_photoQuarterTurns',
+                            ),
+                            quarterTurns: _photoQuarterTurns,
+                            child: _TelegramAttachmentImage(
+                              appState: widget.appState,
+                              accountId: widget.accountId,
+                              peer: widget.chat.peer,
+                              messageId: msg.id,
+                              attachment: att,
+                              preferOriginal: true,
+                              fit: BoxFit.contain,
+                              errorFallbackBuilder: (_) => const Center(
+                                child: Icon(
+                                  Icons.broken_image_outlined,
+                                  color: Colors.white54,
+                                  size: 56,
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                       ),
@@ -29897,6 +32355,59 @@ class _TelegramPhotoGalleryDialogState
                                 ),
                                 downFocusNode: topDownDefault,
                               ),
+                            const SizedBox(width: 6),
+                            _buildGalleryTvButton(
+                              focusNode: _topRotateFocusNode,
+                              icon: Icons.rotate_right_rounded,
+                              label:
+                                  _photoQuarterTurns == 0
+                                      ? '旋转'
+                                      : '旋转 ${_photoQuarterTurns * 90}°',
+                              bgColor:
+                                  _photoQuarterTurns > 0
+                                      ? const Color(0xFF2B5278)
+                                      : const Color(0xCC0F1720),
+                              onTap: _rotatePhoto90,
+                              leftFocusNode: _neighborInChain(
+                                topFocusChain,
+                                _topRotateFocusNode,
+                                -1,
+                              ),
+                              rightFocusNode: _neighborInChain(
+                                topFocusChain,
+                                _topRotateFocusNode,
+                                1,
+                              ),
+                              downFocusNode: topDownDefault,
+                            ),
+                            const SizedBox(width: 6),
+                            _buildGalleryTvButton(
+                              focusNode: _topZoomFocusNode,
+                              icon:
+                                  _photoCurrentScale > 1.08
+                                      ? Icons.zoom_out_map_rounded
+                                      : Icons.zoom_in_rounded,
+                              label:
+                                  _photoCurrentScale > 1.08
+                                      ? '还原 1:1'
+                                      : '放大',
+                              bgColor:
+                                  _photoCurrentScale > 1.08
+                                      ? const Color(0xFF2B5278)
+                                      : const Color(0xCC0F1720),
+                              onTap: () => _togglePhotoZoom(),
+                              leftFocusNode: _neighborInChain(
+                                topFocusChain,
+                                _topZoomFocusNode,
+                                -1,
+                              ),
+                              rightFocusNode: _neighborInChain(
+                                topFocusChain,
+                                _topZoomFocusNode,
+                                1,
+                              ),
+                              downFocusNode: topDownDefault,
+                            ),
                           ],
                           if (isVideo && _videoPlayer != null) ...[
                             Video115AccelerateButton(
@@ -32044,6 +34555,231 @@ class _TelegramRichLinkedTextState extends State<_TelegramRichLinkedText> {
       style: widget.style,
       children: children,
     );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SelectableText.rich(
+      _rootSpan,
+      style: widget.style,
+      onSelectionChanged: widget.onSelectionChanged,
+      contextMenuBuilder: widget.contextMenuBuilder,
+    );
+  }
+}
+
+class _TelegramRichMarkdownParagraph extends StatefulWidget {
+  final String text;
+  final String spoilerKeyPrefix;
+  final Set<String> revealedSpoilerKeys;
+  final TextStyle style;
+  final TextStyle linkStyle;
+  final TextStyle hashtagStyle;
+  final TextStyle codeStyle;
+  final TextStyle spoilerHiddenStyle;
+  final TextStyle spoilerRevealedStyle;
+  final void Function(String spoilerKey) onToggleSpoiler;
+  final void Function(String url, bool isHashtag) onTapLink;
+  final void Function(TextSelection selection, SelectionChangedCause? cause)?
+      onSelectionChanged;
+  final EditableTextContextMenuBuilder? contextMenuBuilder;
+
+  const _TelegramRichMarkdownParagraph({
+    required this.text,
+    required this.spoilerKeyPrefix,
+    required this.revealedSpoilerKeys,
+    required this.style,
+    required this.linkStyle,
+    required this.hashtagStyle,
+    required this.codeStyle,
+    required this.spoilerHiddenStyle,
+    required this.spoilerRevealedStyle,
+    required this.onToggleSpoiler,
+    required this.onTapLink,
+    this.onSelectionChanged,
+    this.contextMenuBuilder,
+  });
+
+  @override
+  State<_TelegramRichMarkdownParagraph> createState() =>
+      _TelegramRichMarkdownParagraphState();
+}
+
+class _TelegramRichMarkdownParagraphState
+    extends State<_TelegramRichMarkdownParagraph> {
+  static final RegExp _tokenRegExp = RegExp(
+    r'\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)'
+    r'|`([^`\n]+)`'
+    r'|\|\|([^\n|]+?)\|\|'
+    r'|\*\*([^\n*]+?)\*\*'
+    r'|__([^\n_]+?)__'
+    r'|~~([^\n~]+?)~~'
+    r'|(https?:\/\/[^\s<>()]+)'
+    r'|(?<![\w/])@([A-Za-z0-9_]{4,32})'
+    r'|(?<![\w&])#([\w\u4e00-\u9fa5]{1,48})',
+  );
+
+  final List<TapGestureRecognizer> _recognizers = [];
+  late TextSpan _rootSpan;
+
+  @override
+  void initState() {
+    super.initState();
+    _rootSpan = _buildSpan();
+  }
+
+  @override
+  void didUpdateWidget(covariant _TelegramRichMarkdownParagraph oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _disposeRecognizers();
+    _rootSpan = _buildSpan();
+  }
+
+  @override
+  void dispose() {
+    _disposeRecognizers();
+    super.dispose();
+  }
+
+  void _disposeRecognizers() {
+    for (final r in _recognizers) {
+      r.dispose();
+    }
+    _recognizers.clear();
+  }
+
+  TextSpan _buildSpan() {
+    final text = widget.text;
+    final children = <InlineSpan>[];
+    int cursor = 0;
+    int spoilerSeq = 0;
+
+    for (final m in _tokenRegExp.allMatches(text)) {
+      if (m.start > cursor) {
+        children.add(
+          TextSpan(
+            text: text.substring(cursor, m.start),
+            style: widget.style,
+          ),
+        );
+      }
+
+      if (m.group(1) != null && m.group(2) != null) {
+        final label = m.group(1)!;
+        final url = m.group(2)!;
+        final rec = TapGestureRecognizer()
+          ..onTap = () => widget.onTapLink(url, false);
+        _recognizers.add(rec);
+        children.add(
+          TextSpan(
+            text: label,
+            style: widget.linkStyle,
+            mouseCursor: SystemMouseCursors.click,
+            recognizer: rec,
+          ),
+        );
+      } else if (m.group(3) != null) {
+        children.add(
+          TextSpan(
+            text: ' ${m.group(3)!} ',
+            style: widget.codeStyle,
+          ),
+        );
+      } else if (m.group(4) != null) {
+        final secret = m.group(4)!;
+        final spoilerKey = '${widget.spoilerKeyPrefix}|${spoilerSeq++}';
+        final isRevealed = widget.revealedSpoilerKeys.contains(spoilerKey);
+        final rec = TapGestureRecognizer()
+          ..onTap = () => widget.onToggleSpoiler(spoilerKey);
+        _recognizers.add(rec);
+        children.add(
+          TextSpan(
+            text: isRevealed ? secret : ' ▒▒点击查看剧透▒▒ ',
+            style:
+                isRevealed
+                    ? widget.spoilerRevealedStyle
+                    : widget.spoilerHiddenStyle,
+            mouseCursor: SystemMouseCursors.click,
+            recognizer: rec,
+          ),
+        );
+      } else if (m.group(5) != null) {
+        children.add(
+          TextSpan(
+            text: m.group(5)!,
+            style: widget.style.copyWith(fontWeight: FontWeight.w700),
+          ),
+        );
+      } else if (m.group(6) != null) {
+        children.add(
+          TextSpan(
+            text: m.group(6)!,
+            style: widget.style.copyWith(fontStyle: FontStyle.italic),
+          ),
+        );
+      } else if (m.group(7) != null) {
+        children.add(
+          TextSpan(
+            text: m.group(7)!,
+            style: widget.style.copyWith(
+              decoration: TextDecoration.lineThrough,
+            ),
+          ),
+        );
+      } else if (m.group(8) != null) {
+        final rawUrl = m.group(8)!;
+        final rec = TapGestureRecognizer()
+          ..onTap = () => widget.onTapLink(rawUrl, false);
+        _recognizers.add(rec);
+        children.add(
+          TextSpan(
+            text: rawUrl,
+            style: widget.linkStyle,
+            mouseCursor: SystemMouseCursors.click,
+            recognizer: rec,
+          ),
+        );
+      } else if (m.group(9) != null) {
+        final username = m.group(9)!;
+        final rec = TapGestureRecognizer()
+          ..onTap = () => widget.onTapLink('https://t.me/$username', false);
+        _recognizers.add(rec);
+        children.add(
+          TextSpan(
+            text: '@$username',
+            style: widget.linkStyle,
+            mouseCursor: SystemMouseCursors.click,
+            recognizer: rec,
+          ),
+        );
+      } else if (m.group(10) != null) {
+        final tag = '#${m.group(10)!}';
+        final rec = TapGestureRecognizer()
+          ..onTap = () => widget.onTapLink(tag, true);
+        _recognizers.add(rec);
+        children.add(
+          TextSpan(
+            text: tag,
+            style: widget.hashtagStyle,
+            mouseCursor: SystemMouseCursors.click,
+            recognizer: rec,
+          ),
+        );
+      }
+
+      cursor = m.end;
+    }
+
+    if (cursor < text.length) {
+      children.add(
+        TextSpan(
+          text: text.substring(cursor),
+          style: widget.style,
+        ),
+      );
+    }
+
+    return TextSpan(style: widget.style, children: children);
   }
 
   @override

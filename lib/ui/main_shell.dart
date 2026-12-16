@@ -259,6 +259,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         _isSidebarCollapsed = true;
       }
     });
+    if (index == 5 && PeerMeshService.instance.isGlobalFileDragHovering) {
+      PeerMeshService.instance.setGlobalFileDragHovering(false);
+    }
     widget.appState.updateTelegramReadingContext(
       isTelegramViewActive: index == 5,
     );
@@ -267,6 +270,14 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Future<dynamic> _handleGlobalNativeDropCall(MethodCall call) async {
     if (!mounted || !widget.appState.isAuthenticated) return null;
     final mesh = PeerMeshService.instance;
+    final isTelegramTabActive =
+        _selectedIndex == 5 || widget.appState.isTelegramViewActive;
+    if (isTelegramTabActive) {
+      if (mesh.isGlobalFileDragHovering) {
+        mesh.setGlobalFileDragHovering(false);
+      }
+      return null;
+    }
     if (call.method == 'onFileDragUpdated') {
       final args = call.arguments;
       final active = args is Map && args['active'] == true;
@@ -283,7 +294,30 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       if (nav != null && nav.canPop()) {
         nav.popUntil((route) => route.isFirst);
       }
-      mesh.requestOpenFileTransferWindow(droppedFiles: dropped);
+      final onlinePeers = mesh.peers.where((p) => p.isOnline).toList();
+      final candidatePeers = onlinePeers.isNotEmpty ? onlinePeers : mesh.peers;
+      final tgAvailable = widget.appState.isTelegramAuthorized;
+      final onPeerMeshTab = _selectedIndex == 10;
+
+      if (!onPeerMeshTab && candidatePeers.isEmpty && tgAvailable) {
+        widget.appState.requestSendDroppedFilesViaTelegram(
+          dropped.map((e) => e.toNativeDropMap()).toList(),
+        );
+        if (_selectedIndex != 5) {
+          _selectTab(5);
+        } else {
+          setState(() {});
+        }
+        return null;
+      }
+
+      final requirePicker =
+          candidatePeers.length > 1 ||
+          (!onPeerMeshTab && candidatePeers.isNotEmpty && tgAvailable);
+      mesh.requestOpenFileTransferWindow(
+        droppedFiles: dropped,
+        requireTargetPicker: requirePicker,
+      );
       if (_selectedIndex != 10) {
         _selectTab(10);
       } else {
@@ -298,8 +332,19 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     final mesh = PeerMeshService.instance;
     final onlinePeers = mesh.peers.where((p) => p.isOnline).toList();
     final candidatePeers = onlinePeers.isNotEmpty ? onlinePeers : mesh.peers;
+    final tgAvailable = widget.appState.isTelegramAuthorized;
+    final onPeerMeshTab = _selectedIndex == 10;
     final String targetHint;
-    if (candidatePeers.length > 1) {
+    if (!onPeerMeshTab && candidatePeers.isEmpty && tgAvailable) {
+      final tgChat = widget.appState.activeTelegramWritableChatTitle;
+      targetHint =
+          tgChat.isNotEmpty
+              ? '松开后立即跳转至 Telegram 向「$tgChat」发送文件'
+              : '松开后立即跳转至「Telegram」选择会话发送文件';
+    } else if (!onPeerMeshTab && candidatePeers.isNotEmpty && tgAvailable) {
+      targetHint =
+          '检测到 ${candidatePeers.length} 台设备及 Telegram 会话可用，松开鼠标后可选择发送目标';
+    } else if (candidatePeers.length > 1) {
       targetHint =
           '检测到 ${candidatePeers.length} 台设备在线，松开鼠标后可选择接收设备';
     } else if (candidatePeers.length == 1) {
@@ -400,6 +445,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       widget.appState.updateTelegramReadingContext(isAppForeground: true);
       unawaited(widget.appState.handleAppLifecycleStateChanged(true));
       unawaited(AppUpdateService.instance.handleAppResumed());
+      unawaited(PeerMeshService.instance.onAppResumedClipboardCheck());
       if (widget.appState.isAuthenticated) {
         _sniffClipboardOnResume();
       }
@@ -413,6 +459,18 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         state == AppLifecycleState.detached) {
       unawaited(widget.appState.handleAppLifecycleStateChanged(false));
     }
+  }
+
+  void _openGlobalClipboardManager() {
+    if (!mounted || !widget.appState.isAuthenticated) return;
+    showGlobalPeerClipboardDialog(
+      context,
+      appState: widget.appState,
+      onOpenFullWorkspace: () {
+        PeerMeshService.instance.requestOpenClipboardSyncWindow();
+        _selectTab(10);
+      },
+    );
   }
 
   Future<void> _sniffClipboardOnResume() async {
@@ -901,6 +959,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     _openCommandPalette,
                 const SingleActivator(LogicalKeyboardKey.keyK, control: true):
                     _openCommandPalette,
+                const SingleActivator(
+                  LogicalKeyboardKey.keyV,
+                  meta: true,
+                  shift: true,
+                ): _openGlobalClipboardManager,
+                const SingleActivator(
+                  LogicalKeyboardKey.keyV,
+                  control: true,
+                  shift: true,
+                ): _openGlobalClipboardManager,
               },
               child: MobileEdgeSwipeBack(
                 enabled: !state.tvMode,
@@ -1152,7 +1220,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                             hasMiniPlayer: miniSession != null,
                             viewportSize: mqSize,
                           ),
-                        if (PeerMeshService.instance.isGlobalFileDragHovering)
+                        if (PeerMeshService.instance.isGlobalFileDragHovering &&
+                            _selectedIndex != 5 &&
+                            !state.isTelegramViewActive)
                           _buildGlobalFileDragOverlay(),
                       ],
                     ),
@@ -3001,7 +3071,82 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     index: 10,
                     icon: Icons.hub_rounded,
                     label: '设备互联',
-                    badgeCount: PeerMeshService.instance.unreadMessageCount,
+                    badgeCount:
+                        PeerMeshService.instance.unreadMessageCount +
+                        PeerMeshService.instance.unreadRemoteClipboardCount,
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 1.5,
+                    ),
+                    child: TvInkWell(
+                      key: const ValueKey('sidebar_quick_clipboard_btn'),
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: _openGlobalClipboardManager,
+                      child: Container(
+                        height: 34,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.content_paste_go_rounded,
+                              size: 16.5,
+                              color: VideoPlatformTheme.textSecondary,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                '剪贴板互通',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w500,
+                                  color: VideoPlatformTheme.textSecondary,
+                                ),
+                              ),
+                            ),
+                            if (PeerMeshService
+                                    .instance
+                                    .unreadRemoteClipboardCount >
+                                0)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 1.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: VideoPlatformTheme.accent,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  '${PeerMeshService.instance.unreadRemoteClipboardCount}',
+                                  style: const TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: Colors.black,
+                                  ),
+                                ),
+                              )
+                            else if (PeerMeshService
+                                .instance
+                                .clipboardHistory
+                                .isNotEmpty)
+                              Text(
+                                '${PeerMeshService.instance.clipboardHistory.length}',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: VideoPlatformTheme.textMuted,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
                   _buildSidebarItem(
                     index: 6,

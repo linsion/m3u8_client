@@ -285,7 +285,11 @@ class _LibraryHistoryScreenState extends State<LibraryHistoryScreen> {
               TextField(
                 controller: ctrl,
                 maxLines: 8,
-                style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontFamily: 'Cascadia Mono',
+                  fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
+                ),
                 decoration: const InputDecoration(
                   hintText: '{"favorites": [...], "history": [...]}',
                 ),

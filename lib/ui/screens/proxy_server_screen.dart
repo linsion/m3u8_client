@@ -1381,7 +1381,8 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 12,
-                    fontFamily: 'monospace',
+                    fontFamily: 'Cascadia Mono',
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                     color: VideoPlatformTheme.textSecondary,
                   ),
                 ),
@@ -1932,7 +1933,8 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 11.5,
-                      fontFamily: 'monospace',
+                      fontFamily: 'Cascadia Mono',
+fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                       color: VideoPlatformTheme.textSecondary,
                     ),
                   ),
@@ -2591,7 +2593,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
                 ),
                 child: Text(
                   shareUri,
-                  style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+                  style: const TextStyle(fontSize: 12, fontFamily: 'Cascadia Mono', fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback),
                 ),
               ),
               const SizedBox(height: 8),
@@ -2640,7 +2642,7 @@ class _ProxyServerScreenState extends State<ProxyServerScreen> {
                 ),
                 child: Text(
                   clashYaml,
-                  style: const TextStyle(fontSize: 11.5, fontFamily: 'monospace'),
+                  style: const TextStyle(fontSize: 11.5, fontFamily: 'Cascadia Mono', fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback),
                 ),
               ),
             ],
@@ -3772,7 +3774,7 @@ class _PasteImportNodesDialogState extends State<_PasteImportNodesDialog> {
                   filled: true,
                   fillColor: VideoPlatformTheme.bgCard,
                 ),
-                style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+                style: const TextStyle(fontSize: 12, fontFamily: 'Cascadia Mono', fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback),
               ),
             ],
           ),

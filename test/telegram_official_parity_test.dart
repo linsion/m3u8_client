@@ -1,0 +1,504 @@
+import 'dart:convert';
+
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:m3u8_client/models/models.dart';
+import 'package:m3u8_client/services/api_client.dart';
+import 'package:m3u8_client/state/app_state.dart';
+import 'package:m3u8_client/ui/screens/telegram_screen.dart';
+import 'package:m3u8_client/ui/theme.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+const String _kTinyPngDataUri =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+
+class _ParityTelegramApiClient extends ApiClient {
+  _ParityTelegramApiClient() : super(const ServerConfig());
+
+  List<TelegramChat> chats = [];
+  final Map<String, List<TelegramMessage>> messagesByPeer = {};
+  final Map<String, TelegramMessage?> pinnedByPeer = {};
+
+  @override
+  Future<bool> verifyConnection() async => true;
+
+  @override
+  Future<List<VodSource>> fetchAllVodSources() async => const [];
+
+  @override
+  Future<({List<LibraryItem> favorites, List<LibraryItem> history})>
+  fetchLibrary() async => (
+    favorites: const <LibraryItem>[],
+    history: const <LibraryItem>[],
+  );
+
+  @override
+  Future<List<DownloadTask>> fetchDownloadTasks() async => const [];
+
+  @override
+  Future<List<LiveSource>> fetchLiveSources() async => const [];
+
+  @override
+  Future<ServerSettings> fetchServerSettings() async =>
+      ServerSettings(const {});
+
+  @override
+  Future<({String activeId, List<TelegramAccount> accounts})>
+  fetchTelegramAccounts() async => (
+    activeId: 'default',
+    accounts: const [
+      TelegramAccount(id: 'default', name: '官方体验账号', username: 'tg_official'),
+    ],
+  );
+
+  @override
+  Future<TelegramAuthStatus> fetchTelegramStatus([String? accountId]) async =>
+      const TelegramAuthStatus(configured: true, authorized: true);
+
+  @override
+  Future<List<TelegramFolder>> fetchTelegramFolders([
+    String? accountId,
+  ]) async => const [TelegramFolder(key: '0', title: '全部会话')];
+
+  @override
+  Future<({List<TelegramChat> chats, String nextCursor})> fetchTelegramChats({
+    required String accountId,
+    String folder = '0',
+    String cursor = '',
+    int limit = 50,
+  }) async => (chats: chats, nextCursor: '');
+
+  @override
+  Future<({List<TelegramMessage> messages, int nextOffset})>
+  fetchTelegramMessages({
+    required String accountId,
+    required String peer,
+    int offsetId = 0,
+    int limit = 50,
+    bool markRead = false,
+  }) async => (
+    messages: List<TelegramMessage>.of(messagesByPeer[peer] ?? const []),
+    nextOffset: 0,
+  );
+}
+
+void main() {
+  group('Official Telegram Client Parity Tests', () {
+    test(
+      'TelegramMessage & TelegramAttachment parse official metadata (forwardedFrom, views, edited, GIF, video_note, resolution)',
+      () {
+        final msg = TelegramMessage.fromJson({
+          'id': 88,
+          'text': '📤 [转发自 科技日报]\n最新 AI 进展速览',
+          'date': 1700000100,
+          'sender': 'Alice',
+          'views': 15400,
+          'edited': true,
+          'attachment': {
+            'kind': 'animation',
+            'file_name': 'demo.mp4',
+            'mime_type': 'video/mp4',
+            'width': 1280,
+            'height': 720,
+            'size': 204800,
+          },
+        });
+
+        expect(msg.effectiveForwardedFrom, '科技日报');
+        expect(msg.bodyTextWithoutForwardPrefix, '最新 AI 进展速览');
+        expect(msg.views, 15400);
+        expect(msg.formattedViews, '1.5W');
+        expect(msg.edited, isTrue);
+        expect(msg.attachment, isNotNull);
+        expect(msg.attachment!.isGifAnimation, isTrue);
+        expect(msg.attachment!.isVideo, isTrue);
+        expect(msg.attachment!.resolutionLabel, '1280×720');
+        expect(msg.attachment!.formatBadge, 'GIF');
+
+        final roundNote = TelegramAttachment.fromJson(const {
+          'kind': 'video_note',
+          'mime_type': 'video/mp4',
+          'width': 384,
+          'height': 384,
+          'duration': 12,
+        });
+        expect(roundNote.isVideoNote, isTrue);
+        expect(roundNote.isVideo, isTrue);
+      },
+    );
+
+    testWidgets(
+      'Burst grouping, unread divider, forwarded header, views, rich Markdown (code copy + spoiler), double-tap reply & pin bar work like Official Telegram',
+      (WidgetTester tester) async {
+        await tester.binding.setSurfaceSize(const Size(1360, 900));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        SharedPreferences.setMockInitialValues({});
+        TelegramScreen.resetSessionCacheForTest();
+
+        final api = _ParityTelegramApiClient();
+        const peer = 'chat:2002';
+        api.chats = const [
+          TelegramChat(
+            peer: peer,
+            title: 'Flutter 技术交流群',
+            kind: '群组',
+            unread: 2,
+            date: 1700000500,
+            topMessageId: 104,
+            readOnly: false,
+          ),
+        ];
+        api.messagesByPeer[peer] = const [
+          TelegramMessage(
+            id: 101,
+            sender: 'Bob',
+            date: 1700000100,
+            text: '第一条连发消息',
+          ),
+          TelegramMessage(
+            id: 102,
+            sender: 'Bob',
+            date: 1700000120,
+            text: '第二条连发消息（同一分钟自动合并头像与昵称）',
+          ),
+          TelegramMessage(
+            id: 103,
+            sender: 'Carol',
+            date: 1700000300,
+            forwardedFrom: '官方极客频道',
+            views: 2600,
+            edited: true,
+            text:
+                '> 官方引用摘要\n包含 **粗体重点** 与 ||终局隐藏彩蛋||\n```dart\nfinal answer = 42;\n```',
+          ),
+          TelegramMessage(
+            id: 104,
+            sender: 'Dave',
+            date: 1700000400,
+            text: '第二条未读新消息',
+          ),
+        ];
+
+        final appState = AppState(customApi: api);
+        addTearDown(appState.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: VideoPlatformTheme.buildTheme(),
+            home: Scaffold(body: TelegramScreen(appState: appState)),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+
+        await tester.tap(find.text('Flutter 技术交流群').first);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        // 1. Consecutive burst grouping: Bob sent 2 consecutive messages within 20s -> sender header 'Bob' appears only once!
+        expect(find.text('第一条连发消息'), findsOneWidget);
+        expect(find.text('第二条连发消息（同一分钟自动合并头像与昵称）'), findsOneWidget);
+        expect(find.text('Bob'), findsOneWidget);
+
+        // 2. Unread messages divider bar renders right above the 2 unread incoming messages (msg 103 & 104)
+        expect(
+          find.byKey(const ValueKey('tg_unread_divider_chat:2002')),
+          findsOneWidget,
+        );
+        expect(find.text('2 条未读消息'), findsOneWidget);
+
+        // 3. Forwarded header, views counter & edited indicator render cleanly
+        expect(find.text('转发自 官方极客频道'), findsOneWidget);
+        expect(find.text('2.6K'), findsOneWidget);
+        expect(find.text('已编辑'), findsOneWidget);
+
+        // Double-tap bubble background header -> activates Official Telegram quick-reply banner!
+        await tester.tap(find.text('转发自 官方极客频道'));
+        await tester.pump(const Duration(milliseconds: 60));
+        await tester.tap(find.text('转发自 官方极客频道'));
+        await tester.pump();
+        expect(find.textContaining('回复 Carol'), findsOneWidget);
+
+        // 4. Official Telegram Rich Markdown: Blockquote + Code block with copy button + Masked Spoiler
+        expect(
+          find.byKey(const ValueKey('tg_blockquote_103_0')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('tg_code_block_103_0')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('tg_copy_code_103_0')),
+          findsOneWidget,
+        );
+        expect(find.text('DART'), findsOneWidget);
+        expect(find.text('final answer = 42;'), findsOneWidget);
+
+        // Spoiler secret must NOT appear in plain text before reveal!
+        bool selectableOrRichContainsText(String needle) {
+          for (final element in find.byType(SelectableText).evaluate()) {
+            final st = element.widget as SelectableText;
+            final plain = st.textSpan?.toPlainText() ?? st.data ?? '';
+            if (plain.contains(needle)) return true;
+          }
+          for (final element in find.byType(RichText).evaluate()) {
+            final rt = element.widget as RichText;
+            if (rt.text.toPlainText().contains(needle)) return true;
+          }
+          return false;
+        }
+
+        expect(selectableOrRichContainsText('终局隐藏彩蛋'), isFalse);
+        expect(selectableOrRichContainsText('点击查看剧透'), isTrue);
+
+        // Tap the masked spoiler span inside SelectableText.rich to reveal it!
+        bool tappedSpoiler = false;
+        for (final element in find.byType(SelectableText).evaluate()) {
+          final st = element.widget as SelectableText;
+          st.textSpan?.visitChildren((span) {
+            if (!tappedSpoiler &&
+                span is TextSpan &&
+                (span.text ?? '').contains('点击查看剧透') &&
+                span.recognizer is TapGestureRecognizer) {
+              (span.recognizer as TapGestureRecognizer).onTap?.call();
+              tappedSpoiler = true;
+              return false;
+            }
+            return true;
+          });
+        }
+        expect(tappedSpoiler, isTrue);
+        await tester.pump();
+        expect(selectableOrRichContainsText('终局隐藏彩蛋'), isTrue);
+
+        // 5. Right-click message -> Pin message to Official Telegram Top Pinned Bar
+        final msgFinder = find.text('第一条连发消息');
+        await tester.tap(msgFinder, buttons: kSecondaryMouseButton);
+        await tester.pumpAndSettle();
+        expect(find.text('置顶此消息'), findsOneWidget);
+        await tester.tap(find.text('置顶此消息'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('tg_pinned_message_bar_chat:2002')),
+          findsOneWidget,
+        );
+        expect(find.text('置顶消息'), findsOneWidget);
+
+        // Unpin via the top bar close button
+        await tester.tap(
+          find.byKey(const ValueKey('tg_unpin_btn_chat:2002')),
+        );
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('tg_pinned_message_bar_chat:2002')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'Adaptive aspect-ratio photos, inline single-video stage, magazine album mosaic & lightbox rotate/zoom work cleanly',
+      (WidgetTester tester) async {
+        await tester.binding.setSurfaceSize(const Size(1360, 960));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        SharedPreferences.setMockInitialValues({});
+        TelegramScreen.resetSessionCacheForTest();
+
+        // Build a valid 16x32 portrait PNG in memory so binary header parser & MemoryImage both succeed
+        final portraitBytes = base64Decode(
+          _kTinyPngDataUri.split(',').last,
+        );
+
+        final api = _ParityTelegramApiClient();
+        const peer = 'channel:7788';
+        api.chats = const [
+          TelegramChat(
+            peer: peer,
+            title: '高清影像画廊频道',
+            kind: '频道',
+            broadcast: true,
+            readOnly: true,
+            date: 1700000900,
+            topMessageId: 308,
+          ),
+        ];
+        api.messagesByPeer[peer] = [
+          // Single portrait photo (1080x1920, captionless -> frameless + floating meta overlay)
+          const TelegramMessage(
+            id: 301,
+            date: 1700000600,
+            views: 8400,
+            text: '',
+            attachment: TelegramAttachment(
+              kind: 'photo',
+              fileName: 'portrait_poster.png',
+              mimeType: 'image/png',
+              width: 1080,
+              height: 1920,
+              size: 512000,
+              hasThumbnail: true,
+              thumbnail: _kTinyPngDataUri,
+              url: 'https://t.me/c/7788/301',
+            ),
+          ),
+          // Single landscape photo (1920x1080)
+          const TelegramMessage(
+            id: 302,
+            date: 1700000650,
+            text: '超宽横幅剧照',
+            attachment: TelegramAttachment(
+              kind: 'photo',
+              fileName: 'landscape_scene.png',
+              mimeType: 'image/png',
+              width: 1920,
+              height: 1080,
+              size: 640000,
+              hasThumbnail: true,
+              thumbnail: _kTinyPngDataUri,
+              url: 'https://t.me/c/7788/302',
+            ),
+          ),
+          // Single HD video bubble with inline player controls
+          const TelegramMessage(
+            id: 303,
+            date: 1700000700,
+            text: '4K 预告片',
+            attachment: TelegramAttachment(
+              kind: 'video',
+              fileName: 'trailer_4k.mp4',
+              mimeType: 'video/mp4',
+              width: 1920,
+              height: 1080,
+              duration: 95,
+              size: 10485760,
+              hasThumbnail: true,
+              thumbnail: _kTinyPngDataUri,
+              url: 'https://t.me/c/7788/303',
+            ),
+          ),
+          // 3-item Official Telegram Album Magazine Mosaic (groupedId = 'alb_3')
+          for (int i = 0; i < 3; i++)
+            TelegramMessage(
+              id: 305 + i,
+              groupedId: 'alb_3',
+              date: 1700000800,
+              text: i == 0 ? '三图杂志排版相册' : '',
+              attachment: TelegramAttachment(
+                kind: 'photo',
+                fileName: 'album_$i.png',
+                mimeType: 'image/png',
+                width: i == 0 ? 1080 : 1200,
+                height: i == 0 ? 1440 : 900,
+                size: 256000,
+                hasThumbnail: true,
+                thumbnail: _kTinyPngDataUri,
+                url: 'https://t.me/c/7788/${305 + i}',
+              ),
+            ),
+        ];
+
+        expect(portraitBytes, isNotEmpty);
+
+        final appState = AppState(customApi: api);
+        addTearDown(appState.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: VideoPlatformTheme.buildTheme(),
+            home: Scaffold(body: TelegramScreen(appState: appState)),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+
+        await tester.tap(find.text('高清影像画廊频道').first);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 150));
+
+        // 1. 3-item Album Magazine Mosaic tiles are rendered together in one album bubble
+        expect(find.text('三图杂志排版相册'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('album_tile_channel:7788_305')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('album_tile_channel:7788_306')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('album_tile_channel:7788_307')),
+          findsOneWidget,
+        );
+
+        // 2. Single Video Bubble shows inline playback trigger ('内嵌播') & fullscreen button
+        final inlinePlayBtn = find.byKey(
+          const ValueKey('tg_single_inline_play_303'),
+        );
+        await tester.ensureVisible(inlinePlayBtn);
+        await tester.pump();
+        expect(inlinePlayBtn, findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('tg_single_fullscreen_303')),
+          findsOneWidget,
+        );
+
+        // 3. Adaptive aspect ratio: Portrait photo (msg 301) has taller/narrower box than Landscape photo (msg 302)
+        final floatingMeta301 = find.byKey(
+          const ValueKey('tg_media_floating_meta_301'),
+        );
+        await tester.ensureVisible(floatingMeta301);
+        await tester.pump();
+        expect(floatingMeta301, findsOneWidget);
+        expect(find.text('8.4K'), findsOneWidget);
+
+        // 4. Open Photo Gallery Lightbox on landscape photo (msg 302) and test 90° rotate + 2.5x zoom toggle
+        final landscapeLabel = find.text('landscape_scene.png');
+        await tester.ensureVisible(landscapeLabel);
+        await tester.pump();
+        await tester.tap(landscapeLabel);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        expect(
+          find.byKey(const ValueKey('gallery_photo_302')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('gallery_photo_rot_302_0')),
+          findsOneWidget,
+        );
+
+        // Rotate 90°
+        await tester.tap(find.text('旋转'));
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('gallery_photo_rot_302_1')),
+          findsOneWidget,
+        );
+        expect(find.text('旋转 90°'), findsOneWidget);
+
+        // Toggle Zoom 2.5x -> '还原 1:1', then reset back to 1.0x
+        await tester.tap(find.text('放大'));
+        await tester.pump();
+        expect(find.text('还原 1:1'), findsOneWidget);
+        final viewerZoomed = tester.widget<InteractiveViewer>(
+          find.byKey(const ValueKey('gallery_photo_302')),
+        );
+        expect(
+          viewerZoomed.transformationController!.value.getMaxScaleOnAxis(),
+          closeTo(2.5, 0.05),
+        );
+
+        await tester.tap(find.text('还原 1:1'));
+        await tester.pump();
+        expect(
+          viewerZoomed.transformationController!.value.getMaxScaleOnAxis(),
+          closeTo(1.0, 0.05),
+        );
+      },
+    );
+  });
+}

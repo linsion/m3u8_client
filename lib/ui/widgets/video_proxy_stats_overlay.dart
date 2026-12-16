@@ -721,7 +721,12 @@ class _VideoProxyStatsDetailPanelState
               fontSize: 11.5,
               fontWeight: FontWeight.w600,
               color: valueColor,
-              fontFamily: monospace ? 'monospace' : null,
+              fontFamily:
+                  monospace ? VideoPlatformTheme.monospaceFontFamily : null,
+              fontFamilyFallback:
+                  monospace
+                      ? VideoPlatformTheme.monospaceFontFallback
+                      : null,
             ),
           ),
         ),
@@ -768,7 +773,8 @@ class _VideoProxyStatsDetailPanelState
             fontSize: 13,
             fontWeight: FontWeight.w700,
             color: color,
-            fontFamily: 'monospace',
+            fontFamily: VideoPlatformTheme.monospaceFontFamily,
+            fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
           ),
         ),
       ],

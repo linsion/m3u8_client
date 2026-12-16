@@ -276,6 +276,9 @@ class AppState extends ChangeNotifier {
   String _activeReadingTelegramPeer = '';
   bool _activeReadingAtBottom = true;
   ({String accountId, String peer, int messageId})? _pendingTelegramJumpTarget;
+  bool _isTelegramAuthorized = false;
+  String _activeTelegramWritableChatTitle = '';
+  List<Map<String, dynamic>>? _pendingTelegramDroppedFiles;
   ({String mountId, String dirPath})? _pendingMediaLibraryJumpTarget;
   String? _pendingOpenLocalFilePath;
   bool _pendingPickLocalFileRequest = false;
@@ -436,6 +439,44 @@ class AppState extends ChangeNotifier {
 
   ({String accountId, String peer, int messageId})?
       get pendingTelegramJumpTarget => _pendingTelegramJumpTarget;
+
+  bool get isTelegramAuthorized => _isTelegramAuthorized;
+
+  String get activeTelegramWritableChatTitle =>
+      _activeTelegramWritableChatTitle;
+
+  bool get hasPendingTelegramDroppedFiles =>
+      _pendingTelegramDroppedFiles != null &&
+      _pendingTelegramDroppedFiles!.isNotEmpty;
+
+  void updateTelegramDropAvailability({
+    bool? authorized,
+    String? activeWritableChatTitle,
+  }) {
+    if (authorized != null) {
+      _isTelegramAuthorized = authorized;
+    }
+    if (activeWritableChatTitle != null) {
+      _activeTelegramWritableChatTitle = activeWritableChatTitle;
+    }
+  }
+
+  void requestSendDroppedFilesViaTelegram(List<Map<String, dynamic>> files) {
+    if (files.isEmpty) return;
+    _pendingTelegramDroppedFiles = List<Map<String, dynamic>>.from(files);
+    if (onNavigateToTelegramTab != null) {
+      onNavigateToTelegramTab!.call();
+    } else {
+      selectTab(5);
+    }
+    notifyListeners();
+  }
+
+  List<Map<String, dynamic>>? consumePendingTelegramDroppedFiles() {
+    final pending = _pendingTelegramDroppedFiles;
+    _pendingTelegramDroppedFiles = null;
+    return pending;
+  }
 
   String resolveTelegramChatTitle(String accountId, String peer) {
     final normPeer = TelegramChat.normalizePeerIdentifier(peer);

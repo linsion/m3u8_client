@@ -1309,5 +1309,76 @@ if (\$null -ne \$res) { [Console]::Out.WriteLine(\$res.Text) }
       });
     } catch (_) {}
   }
+
+  /// Lightweight OS clipboard sequence / changeCount probe (~0ms, no payload copy).
+  /// Returns `null` on platforms where change tokens are unavailable.
+  static Future<int?> getClipboardChangeToken() async {
+    if (kIsWeb || !(Platform.isMacOS || Platform.isWindows)) {
+      return null;
+    }
+    try {
+      final res = await channel.invokeMethod<dynamic>(
+        'getClipboardChangeToken',
+      );
+      if (res is int) return res;
+      if (res != null) return int.tryParse(res.toString());
+    } catch (_) {}
+    return null;
+  }
+
+  /// Reads an image (PNG/JPEG/WebP/GIF) currently stored on the OS clipboard.
+  static Future<({String name, Uint8List bytes, int width, int height})?>
+  readClipboardImageOnly() async {
+    if (kIsWeb || !(Platform.isMacOS || Platform.isWindows)) {
+      return null;
+    }
+    try {
+      final res = await channel.invokeMapMethod<String, dynamic>(
+        'readClipboardImage',
+        const {'imageOnly': true},
+      );
+      if (res == null) return null;
+      Uint8List? bytes;
+      final rawBytes = res['bytes'];
+      if (rawBytes is Uint8List && rawBytes.isNotEmpty) {
+        bytes = rawBytes;
+      } else {
+        final filePath = (res['path'] ?? '').toString().trim();
+        if (filePath.isNotEmpty) {
+          final f = File(filePath);
+          if (await f.exists()) {
+            final len = await f.length();
+            if (len > 0 && len <= 8 * 1024 * 1024) {
+              bytes = await f.readAsBytes();
+            }
+          }
+        }
+      }
+      if (bytes == null || bytes.isEmpty) return null;
+      final name = (res['name'] ?? 'clipboard_image.png').toString();
+      final w = int.tryParse((res['width'] ?? 0).toString()) ?? 0;
+      final h = int.tryParse((res['height'] ?? 0).toString()) ?? 0;
+      return (name: name, bytes: bytes, width: w, height: h);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Writes PNG/JPEG image bytes directly onto the OS clipboard so the user
+  /// can press `Cmd+V` / `Ctrl+V` in any external app.
+  static Future<bool> writeClipboardImageBytes(Uint8List bytes) async {
+    if (bytes.isEmpty || kIsWeb) return false;
+    if (Platform.isMacOS || Platform.isWindows) {
+      try {
+        final ok = await channel.invokeMethod<bool>('writeClipboardImage', {
+          'bytes': bytes,
+        });
+        return ok == true;
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
+  }
 }
 
