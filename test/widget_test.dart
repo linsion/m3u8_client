@@ -5883,6 +5883,20 @@ proxies:
       expect(find.textContaining('[跨网 P2P 直连]'), findsOneWidget);
       expect(find.textContaining('24ms'), findsOneWidget);
 
+      // An older frame arriving on the relay cannot rewind the UDP canvas.
+      final firstSession = pushFrameCallback!;
+      firstSession((
+        bytes: samplePng,
+        mode: 'desktop',
+        width: 1280,
+        height: 720,
+        seq: 0,
+        transport: 'wan',
+      ));
+      await tester.pump();
+      expect(find.textContaining('2560x1440'), findsOneWidget);
+      expect(find.textContaining('[跨网 P2P 直连]'), findsOneWidget);
+
       // Upgrade resolution to 2560P 2K超清 and clarity to 超清锐利 (Q88)
       await tester.ensureVisible(find.text('1920P 原画'));
       await tester.pumpAndSettle();
@@ -5904,6 +5918,22 @@ proxies:
       await tester.tap(find.text('停止远控'));
       await tester.pump();
       expect(streamClosed, isTrue);
+      expect(find.byType(InteractiveViewer), findsNothing);
+
+      await tester.tap(find.text('连接桌面'));
+      await tester.pump();
+      firstSession((
+        bytes: samplePng,
+        mode: 'desktop',
+        width: 1280,
+        height: 720,
+        seq: 2,
+        transport: 'wan',
+      ));
+      await tester.pump();
+      expect(find.byType(InteractiveViewer), findsNothing);
+      await tester.tap(find.text('停止远控'));
+      await tester.pump();
     },
   );
 

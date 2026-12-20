@@ -164,6 +164,97 @@ void main() {
       expect(guard.activeTarget, isNull);
     });
 
+    test('rejects late old ticks after a landing in either direction', () {
+      final t = DateTime(2026);
+      for (final seconds in [10, 100]) {
+        final guard = TelegramSeekGuard();
+        final origin = Duration(seconds: 110 - seconds);
+        final target = Duration(seconds: seconds);
+        guard.begin(origin: origin, target: target, now: t);
+        bool ignored(Duration value, int ms) => guard.shouldIgnorePosition(
+          value,
+          now: t.add(Duration(milliseconds: ms)),
+        );
+
+        expect(ignored(target, 100), isFalse);
+        expect(guard.activeTarget, isNull);
+        expect(ignored(origin, 200), isTrue);
+        expect(ignored(Duration.zero, 250), isTrue);
+        expect(ignored(target + const Duration(seconds: 1), 500), isFalse);
+        expect(ignored(origin, 700), isTrue);
+        expect(ignored(origin, 3000), isFalse);
+      }
+    });
+
+    test('short drags and superseded seeks do not accept a stale origin', () {
+      final guard = TelegramSeekGuard();
+      final t = DateTime(2026);
+      const start = Duration(seconds: 10);
+      const target = Duration(milliseconds: 10750);
+      guard.begin(origin: start, target: target, now: t);
+      expect(guard.shouldIgnorePosition(start, now: t), isTrue);
+      guard.begin(origin: target, target: const Duration(seconds: 80), now: t);
+      guard.begin(
+        origin: const Duration(seconds: 80),
+        target: const Duration(seconds: 100),
+        now: t,
+      );
+      final later = t.add(const Duration(seconds: 2));
+      expect(guard.shouldIgnorePosition(const Duration(seconds: 80), now: later), isTrue);
+      expect(guard.shouldIgnorePosition(const Duration(seconds: 100), now: later), isFalse);
+    });
+
+    test('slow buffering extends the hold but has a hard timeout', () {
+      final guard = TelegramSeekGuard();
+      final t = DateTime(2026);
+      guard.begin(origin: Duration.zero, target: const Duration(seconds: 90), now: t);
+      bool ignored(int seconds) => guard.shouldIgnorePosition(
+        Duration.zero,
+        now: t.add(Duration(seconds: seconds)),
+        buffering: true,
+      );
+      expect(ignored(9), isTrue);
+      expect(ignored(26), isFalse);
+    });
+
+    test('a drag during open supersedes the resume position, including zero', () {
+      final guard = TelegramSeekGuard()..opening();
+      const saved = Duration(seconds: 20);
+      guard.begin(origin: saved, target: const Duration(seconds: 80));
+      guard.begin(origin: const Duration(seconds: 80), target: Duration.zero);
+      expect(guard.shouldIgnorePosition(Duration.zero), isTrue);
+      expect(guard.opened(resumeFrom: saved), Duration.zero);
+      expect(guard.shouldIgnorePosition(saved), isTrue);
+      expect(guard.shouldIgnorePosition(Duration.zero), isFalse);
+      guard.opening();
+      expect(guard.opened(resumeFrom: saved), isNull);
+      expect(guard.shouldIgnorePosition(Duration.zero), isTrue);
+      expect(guard.shouldIgnorePosition(saved), isFalse);
+    });
+
+    test('late buffered resets cannot undo a confirmed seek', () {
+      final t = DateTime(2026);
+      const target = Duration(seconds: 90);
+      final guard = TelegramSeekGuard();
+      guard.begin(origin: Duration.zero, target: target, now: t);
+      expect(guard.shouldIgnorePosition(target, now: t), isFalse);
+      expect(
+        guard.shouldIgnorePosition(
+          Duration.zero,
+          now: t.add(const Duration(seconds: 4)),
+          buffering: true,
+        ),
+        isTrue,
+      );
+      expect(
+        guard.shouldIgnorePosition(
+          target + const Duration(milliseconds: 100),
+          now: t.add(const Duration(seconds: 5)),
+        ),
+        isFalse,
+      );
+    });
+
     test('clamps seek target away from exact EOF and reports resume seconds for premature EOF', () {
       expect(
         TelegramSeekGuard.clampTarget(

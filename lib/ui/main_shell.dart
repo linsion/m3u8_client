@@ -5261,9 +5261,7 @@ class _FloatingMiniPlayerOverlayState
     final resume =
         widget.session.isLive
             ? null
-            : (_player.state.position.inSeconds > 2
-                ? _player.state.position.inSeconds
-                : _lastKnownPosition.inSeconds);
+            : _lastKnownPosition.inSeconds;
     unawaited(_startPlayback(overrideResumeSeconds: resume));
   }
 
@@ -5407,7 +5405,8 @@ class _FloatingMiniPlayerOverlayState
         'network-timeout': '15',
         'tls-verify': 'no',
         'keep-open': 'no',
-        if (!widget.session.isLive) 'hr-seek': 'no',
+        if (!widget.session.isLive)
+          'hr-seek': _playbackScenario == RequestScenario.telegram ? 'yes' : 'no',
         if (!widget.session.isLive) 'hr-seek-framedrop': 'yes',
         'stream-lavf-o':
             'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=3',
@@ -5472,6 +5471,7 @@ class _FloatingMiniPlayerOverlayState
             ? _selectedStreamUrl
             : _unwrapRelayUrlIfNeeded(_selectedStreamUrl);
     final scenario = _playbackScenario;
+    if (scenario == RequestScenario.telegram) _seekGuard.opening();
     if (!is115Playback && scenario != RequestScenario.liveStream) {
       final relayed = await widget.appState.proxyService
           .resolveProxiedStreamUrl(
@@ -5531,16 +5531,32 @@ class _FloatingMiniPlayerOverlayState
             : (!_hasAppliedInitialSeek && _pendingSeekSeconds > 2
                 ? _pendingSeekSeconds
                 : 0);
+    final start = startSec > 2 ? Duration(seconds: startSec) : Duration.zero;
+    if (scenario == RequestScenario.telegram) {
+      // Media.start handles resume. A second duration-triggered seek would
+      // overwrite a drag committed while the HTTP stream was opening.
+      _hasAppliedInitialSeek = true;
+      _pendingSeekSeconds = 0;
+    }
     unawaited(CloudMusicController.stopAllBackgroundAudioForVideo());
-    await _player.open(
-      Media(
-        streamUrl,
-        httpHeaders: usingLocalStreamRelay ? const {} : headers,
-        start: startSec > 2 ? Duration(seconds: startSec) : null,
-      ),
-      play: !_userPaused,
-    );
+    try {
+      await _player.open(
+        Media(
+          streamUrl,
+          httpHeaders: usingLocalStreamRelay ? const {} : headers,
+          start: start > Duration.zero ? start : null,
+        ),
+        play: !_userPaused,
+      );
+    } catch (_) {
+      if (isCurrent()) _seekGuard.clear();
+      rethrow;
+    }
     if (!isCurrent()) return;
+    if (_seekGuard.isOpening) {
+      final queued = _seekGuard.opened(resumeFrom: start);
+      if (queued != null) unawaited(_player.seek(queued));
+    }
     unawaited(GlobalVideoVolumeController.instance.applyToPlayer(_player));
   }
 
@@ -5552,7 +5568,7 @@ class _FloatingMiniPlayerOverlayState
   }
 
   void _tryApplyPendingSeek() {
-    if (_hasAppliedInitialSeek || _pendingSeekSeconds <= 2) return;
+    if (_seekGuard.isOpening || _hasAppliedInitialSeek || _pendingSeekSeconds <= 2) return;
     final totalSec =
         _lastKnownDuration.inSeconds > 0
             ? _lastKnownDuration.inSeconds
@@ -5573,10 +5589,7 @@ class _FloatingMiniPlayerOverlayState
       _lastPositionAdvanceAt = DateTime.now();
       if (_pendingMiniRouteReloadOnPlay && !widget.session.isLive && !_is115Playback) {
         _pendingMiniRouteReloadOnPlay = false;
-        final resume =
-            _player.state.position.inSeconds > 2
-                ? _player.state.position.inSeconds
-                : _lastKnownPosition.inSeconds;
+        final resume = _lastKnownPosition.inSeconds;
         unawaited(_startPlayback(overrideResumeSeconds: resume));
       }
       return;
@@ -5642,7 +5655,6 @@ class _FloatingMiniPlayerOverlayState
     if (!mounted || _userPaused || _isRecovering) return;
     _isRecovering = true;
     _recoveryTimer?.cancel();
-    final resumeSec = keepPosition ? _lastKnownPosition.inSeconds : 0;
     final delayMs = (_consecutiveRecoveries * 400).clamp(250, 2000);
     _consecutiveRecoveries++;
     _recoveryTimer = Timer(Duration(milliseconds: delayMs), () async {
@@ -5651,6 +5663,7 @@ class _FloatingMiniPlayerOverlayState
         return;
       }
       try {
+        final resumeSec = keepPosition ? _lastKnownPosition.inSeconds : 0;
         await _startPlayback(
           overrideResumeSeconds: resumeSec > 2 ? resumeSec : null,
         );
@@ -5733,12 +5746,25 @@ class _FloatingMiniPlayerOverlayState
     _scheduleAutoRecovery(keepPosition: false);
   }
 
+  void _seekMiniPlayer(Duration target) {
+    _hasAppliedInitialSeek = true;
+    _pendingSeekSeconds = 0;
+    _seekGuard.begin(origin: _lastKnownPosition, target: target);
+    _lastPositionAdvanceAt = DateTime.now();
+    setState(() {
+      _lastKnownPosition = target;
+      _sliderPreviewPos = null;
+    });
+    if (!_seekGuard.isOpening) unawaited(_player.seek(target));
+  }
+
   void _onPosition(Duration pos) {
-    if (_sliderPreviewPos != null || _seekGuard.shouldIgnorePosition(pos)) {
+    if (_sliderPreviewPos != null ||
+        _seekGuard.shouldIgnorePosition(pos, buffering: _player.state.buffering)) {
       return;
     }
     if (pos > Duration.zero) {
-      if ((pos - _lastKnownPosition).inMilliseconds.abs() >= 200) {
+      if (pos > _lastKnownPosition) {
         _lastPositionAdvanceAt = DateTime.now();
         _consecutiveRecoveries = 0;
       }
@@ -5983,9 +6009,7 @@ class _FloatingMiniPlayerOverlayState
                           tooltip: '恢复大屏播放',
                           onPressed:
                               () => widget.onRestoreFullScreen(
-                                _player.state.position.inSeconds > 0
-                                    ? _player.state.position.inSeconds
-                                    : _lastKnownPosition.inSeconds,
+                                _lastKnownPosition.inSeconds,
                               ),
                           icon: const Icon(
                             Icons.open_in_full_rounded,
@@ -6115,9 +6139,7 @@ class _FloatingMiniPlayerOverlayState
                               tooltip: '恢复大屏播放',
                               onPressed:
                                   () => widget.onRestoreFullScreen(
-                                    _player.state.position.inSeconds > 0
-                                        ? _player.state.position.inSeconds
-                                        : _lastKnownPosition.inSeconds,
+                                    _lastKnownPosition.inSeconds,
                                   ),
                               icon: const Icon(
                                 Icons.open_in_full_rounded,
@@ -6164,14 +6186,7 @@ class _FloatingMiniPlayerOverlayState
                                   overlayStyle: true,
                                   onResolved: (resolved) async {
                                     if (!mounted) return;
-                                    final playerSec =
-                                        _player.state.position.inSeconds;
-                                    final curSec =
-                                        playerSec > 2
-                                            ? playerSec
-                                            : (_lastKnownPosition.inSeconds > 2
-                                                ? _lastKnownPosition.inSeconds
-                                                : _pendingSeekSeconds);
+                                    final curSec = _lastKnownPosition.inSeconds;
                                     _recoveryTimer?.cancel();
                                     _isRecovering = false;
                                     _userPaused = false;
@@ -6241,7 +6256,7 @@ class _FloatingMiniPlayerOverlayState
                           StreamBuilder<Duration>(
                             stream: _player.stream.position,
                             initialData: _player.state.position,
-                            builder: (_, posSnap) {
+                            builder: (_, __) {
                               return StreamBuilder<Duration>(
                                 stream: _player.stream.duration,
                                 initialData: _player.state.duration,
@@ -6249,9 +6264,10 @@ class _FloatingMiniPlayerOverlayState
                                   final pos =
                                       _sliderPreviewPos ??
                                       _seekGuard.activeTarget ??
-                                      posSnap.data ??
-                                      Duration.zero;
-                                  final dur = durSnap.data ?? Duration.zero;
+                                      _lastKnownPosition;
+                                  final dur = _lastKnownDuration > Duration.zero
+                                      ? _lastKnownDuration
+                                      : (durSnap.data ?? Duration.zero);
                                   final maxMs =
                                       dur.inMilliseconds > 0
                                           ? dur.inMilliseconds.toDouble()
@@ -6316,21 +6332,7 @@ class _FloatingMiniPlayerOverlayState
                                                   ),
                                                   dur,
                                                 );
-                                            final origin =
-                                                _lastKnownPosition >
-                                                        Duration.zero
-                                                    ? _lastKnownPosition
-                                                    : (posSnap.data ??
-                                                        Duration.zero);
-                                            _seekGuard.begin(
-                                              origin: origin,
-                                              target: target,
-                                            );
-                                            _lastKnownPosition = target;
-                                            setState(
-                                              () => _sliderPreviewPos = null,
-                                            );
-                                            _player.seek(target);
+                                            _seekMiniPlayer(target);
                                           },
                                         ),
                                       ),
@@ -6391,9 +6393,7 @@ class _FloatingMiniPlayerOverlayState
                                 onPressed: () {
                                   final basePos =
                                       _seekGuard.activeTarget ??
-                                      (_lastKnownPosition > Duration.zero
-                                          ? _lastKnownPosition
-                                          : _player.state.position);
+                                      _lastKnownPosition;
                                   final maxDur =
                                       _lastKnownDuration > Duration.zero
                                           ? _lastKnownDuration
@@ -6402,15 +6402,7 @@ class _FloatingMiniPlayerOverlayState
                                     basePos + const Duration(seconds: 15),
                                     maxDur,
                                   );
-                                  _seekGuard.begin(
-                                    origin:
-                                        _lastKnownPosition > Duration.zero
-                                            ? _lastKnownPosition
-                                            : _player.state.position,
-                                    target: target,
-                                  );
-                                  setState(() => _lastKnownPosition = target);
-                                  _player.seek(target);
+                                  _seekMiniPlayer(target);
                                 },
                                 icon: const Icon(
                                   Icons.forward_10_rounded,
@@ -6478,9 +6470,7 @@ class _FloatingMiniPlayerOverlayState
                             TvInkWell(
                               onTap:
                                   () => widget.onRestoreFullScreen(
-                                    _player.state.position.inSeconds > 0
-                                        ? _player.state.position.inSeconds
-                                        : _lastKnownPosition.inSeconds,
+                                    _lastKnownPosition.inSeconds,
                                   ),
                               child: Container(
                                 padding: const EdgeInsets.symmetric(

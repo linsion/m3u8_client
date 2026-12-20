@@ -438,8 +438,10 @@ void main() {
     testWidgets(
       'Adaptive aspect-ratio photos, inline single-video stage, magazine album mosaic & lightbox rotate/zoom work cleanly',
       (WidgetTester tester) async {
-        await tester.binding.setSurfaceSize(const Size(1360, 960));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(1360, 960);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
         SharedPreferences.setMockInitialValues({});
         TelegramScreen.resetSessionCacheForTest();
 
@@ -569,6 +571,12 @@ void main() {
           findsOneWidget,
         );
 
+        final albumHero = tester.getSize(
+          find.byKey(const ValueKey('album_tile_channel:7788_305')),
+        );
+        expect(albumHero.width, greaterThan(400));
+        expect(albumHero.height, greaterThan(400));
+
         // 2. Single Video Bubble shows inline playback trigger ('内嵌播') & fullscreen button
         final inlinePlayBtn = find.byKey(
           const ValueKey('tg_single_inline_play_303'),
@@ -581,6 +589,11 @@ void main() {
           findsOneWidget,
         );
 
+        Size mediaSize(int id) =>
+            tester.getSize(find.byKey(ValueKey('tg_media_box_$id')));
+        expect(mediaSize(303).width, greaterThan(600));
+        expect(mediaSize(303).aspectRatio, closeTo(16 / 9, 0.02));
+
         // 3. Adaptive aspect ratio: Portrait photo (msg 301) has taller/narrower box than Landscape photo (msg 302)
         final floatingMeta301 = find.byKey(
           const ValueKey('tg_media_floating_meta_301'),
@@ -589,6 +602,10 @@ void main() {
         await tester.pump();
         expect(floatingMeta301, findsOneWidget);
         expect(find.text('8.4K'), findsOneWidget);
+        expect(mediaSize(301).height, greaterThan(600));
+        expect(mediaSize(301).aspectRatio, closeTo(9 / 16, 0.02));
+        expect(mediaSize(302).width, greaterThan(600));
+        expect(mediaSize(302).aspectRatio, closeTo(16 / 9, 0.02));
 
         // 4. Open Photo Gallery Lightbox on landscape photo (msg 302) and test 90° rotate + 2.5x zoom toggle
         final landscapeLabel = find.text('landscape_scene.png');
@@ -636,6 +653,63 @@ void main() {
         );
       },
     );
+
+    testWidgets('mobile photo and video fit the actual message width', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      SharedPreferences.setMockInitialValues({});
+      TelegramScreen.resetSessionCacheForTest();
+
+      const peer = 'channel:7700';
+      final api = _ParityTelegramApiClient();
+      api.chats = const [
+        TelegramChat(
+          peer: peer,
+          title: '手机预览',
+          broadcast: true,
+          readOnly: true,
+          topMessageId: 2,
+        ),
+      ];
+      api.messagesByPeer[peer] = [
+        for (final id in [1, 2])
+          TelegramMessage(
+            id: id,
+            date: 1700000000 + id,
+            attachment: TelegramAttachment(
+              kind: id == 1 ? 'photo' : 'video',
+              mimeType: id == 1 ? 'image/png' : 'video/mp4',
+              width: 1920,
+              height: 1080,
+              thumbnail: _kTinyPngDataUri,
+              url: 'https://t.me/c/7700/$id',
+            ),
+          ),
+      ];
+      final state = AppState(customApi: api);
+      addTearDown(state.dispose);
+      await tester.pumpWidget(MaterialApp(
+        theme: VideoPlatformTheme.buildTheme(),
+        home: Scaffold(body: TelegramScreen(appState: state)),
+      ));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.text('手机预览').first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      for (final width in [390.0, 320.0]) {
+        tester.view.physicalSize = Size(width, 844);
+        await tester.pump();
+        for (final id in [1, 2]) {
+          final box = tester.getSize(find.byKey(ValueKey('tg_media_box_$id')));
+          expect(box.width, inInclusiveRange(width - 40, width));
+          expect(box.aspectRatio, closeTo(16 / 9, 0.05));
+        }
+        expect(tester.takeException(), isNull);
+      }
+    });
 
     testWidgets(
       'Native Telegram multi-pinned messages (server sync, cycling, list dialog, silent/pm_oneside options, unpin all) & sidebar dialog pinning work end-to-end',

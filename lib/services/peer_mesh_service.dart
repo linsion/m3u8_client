@@ -16,6 +16,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_client.dart';
+import 'desktop_stream_flow.dart';
 import 'remote_storage_service.dart';
 import 'tv_platform_service.dart';
 
@@ -2765,16 +2766,11 @@ class _RemoteWanStreamSubscriber {
   int displayIndex;
   bool autoSharpen;
   int frameSeq = 0;
-  int inFlightFrames = 0;
-  int lastFrameSentAtMs = 0;
-  int lastSentDigest = -1;
-  int lastMotionAtMs = 0;
-  bool needsHqStillRefresh = false;
+  var flow = DesktopStreamFlow();
   bool capturing = false;
   bool pendingImmediate = false;
   bool active = true;
   Timer? nextTimer;
-  Timer? hqStillTimer;
   int lastUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
 
   _RemoteWanStreamSubscriber({
@@ -2791,8 +2787,6 @@ class _RemoteWanStreamSubscriber {
     active = false;
     nextTimer?.cancel();
     nextTimer = null;
-    hqStillTimer?.cancel();
-    hqStillTimer = null;
   }
 }
 
@@ -4637,9 +4631,7 @@ class PeerMeshService extends ChangeNotifier {
 
   Future<void> _driveWanStreamSubscriberLoop(
     _RemoteWanStreamSubscriber sub, {
-    bool scheduleNext = true,
     bool forceSendEvenIfUnchanged = false,
-    bool isHqStillPass = false,
   }) async {
     if (!sub.active ||
         _wanStreamSubscribers[sub.viewerDeviceId] != sub ||
@@ -4659,23 +4651,25 @@ class PeerMeshService extends ChangeNotifier {
       return;
     }
 
-    const maxInFlight = 2;
-    if (sub.inFlightFrames >= maxInFlight && !isHqStillPass) {
-      if (nowCheckMs - sub.lastFrameSentAtMs > 280) {
-        // Release stale credit if network dropped an ACK
-        sub.inFlightFrames = 0;
-        _p2pUdpSessions[sub.viewerDeviceId]?.consecutiveUdpFrameDrops++;
-      } else {
-        sub.pendingImmediate = true;
-        sub.nextTimer?.cancel();
-        sub.nextTimer = Timer(
-          const Duration(milliseconds: 45),
-          () => unawaited(_driveWanStreamSubscriberLoop(sub)),
-        );
-        return;
-      }
+    final flow = sub.flow;
+    if (flow.expire(nowCheckMs)) {
+      _p2pUdpSessions[sub.viewerDeviceId]?.consecutiveUdpFrameDrops++;
+    }
+    if (flow.full) {
+      sub.pendingImmediate = true;
+      sub.nextTimer?.cancel();
+      sub.nextTimer = Timer(
+        const Duration(milliseconds: 45),
+        () => unawaited(_driveWanStreamSubscriberLoop(sub)),
+      );
+      return;
     }
 
+    sub.nextTimer?.cancel();
+    sub.pendingImmediate = false;
+    final sharpen = sub.autoSharpen &&
+        !forceSendEvenIfUnchanged &&
+        flow.shouldSharpen(nowCheckMs);
     sub.capturing = true;
     final sw = Stopwatch()..start();
     try {
@@ -4683,15 +4677,9 @@ class PeerMeshService extends ChangeNotifier {
       final useDirectP2pUdp =
           p2p != null && p2p.isFresh && p2p.consecutiveUdpFrameDrops < 4;
 
-      // Motion-Adaptive Clarity: fast responsive frames during motion, razor-sharp Q94 HQ keyframe when still!
-      final captureQuality =
-          isHqStillPass
-              ? max(sub.quality, 92).clamp(60, 95)
-              : (useDirectP2pUdp
-                  ? sub.quality.clamp(45, 92)
-                  : min(sub.quality, 84).clamp(45, 88));
-      final captureMaxWidth =
-          isHqStillPass ? max(sub.maxWidth, 1920) : sub.maxWidth;
+      final quality = sub.quality.clamp(45, useDirectP2pUdp ? 92 : 84);
+      final captureQuality = sharpen ? max(quality, 92) : flow.quality(quality);
+      final captureMaxWidth = sharpen ? max(sub.maxWidth, 1920) : sub.maxWidth;
 
       final frame = await captureLocalScreenFrame(
         mode: sub.mode,
@@ -4699,45 +4687,16 @@ class PeerMeshService extends ChangeNotifier {
         quality: captureQuality,
         displayIndex: sub.displayIndex,
       );
-      if (frame != null && sub.active) {
+      if (frame != null && sub.active && sub.flow == flow) {
         final nowMs = DateTime.now().millisecondsSinceEpoch;
-        final digest = computeFastFrameDigest(frame.bytes);
-        final changed = digest != sub.lastSentDigest;
-        final shouldSend =
-            isHqStillPass ||
-            forceSendEvenIfUnchanged ||
-            changed ||
-            (nowMs - sub.lastFrameSentAtMs) >= 650;
-
-        if (shouldSend) {
-          sub.lastSentDigest = digest;
-          sub.lastFrameSentAtMs = nowMs;
+        if (flow.shouldSend(
+          digest: computeFastFrameDigest(frame.bytes),
+          nowMs: nowMs,
+          sharpen: sharpen,
+          force: forceSendEvenIfUnchanged,
+        )) {
           sub.frameSeq = (sub.frameSeq + 1) & 0xFFFF;
-          if (!isHqStillPass) {
-            sub.inFlightFrames++;
-          }
-
-          if (changed && !isHqStillPass && sub.autoSharpen) {
-            sub.lastMotionAtMs = nowMs;
-            sub.needsHqStillRefresh = true;
-            sub.hqStillTimer?.cancel();
-            sub.hqStillTimer = Timer(const Duration(milliseconds: 165), () {
-              if (sub.active && sub.needsHqStillRefresh) {
-                sub.needsHqStillRefresh = false;
-                unawaited(
-                  _driveWanStreamSubscriberLoop(
-                    sub,
-                    scheduleNext: false,
-                    forceSendEvenIfUnchanged: true,
-                    isHqStillPass: true,
-                  ),
-                );
-              }
-            });
-          } else if (isHqStillPass) {
-            sub.needsHqStillRefresh = false;
-          }
-
+          flow.sent(sub.frameSeq, nowMs);
           final lgf1 = encodeBinaryScreenFrame(
             imageBytes: frame.bytes,
             actualMode: frame.actualMode,
@@ -4768,30 +4727,28 @@ class PeerMeshService extends ChangeNotifier {
     }
 
     if (!sub.active) return;
-    if (sub.pendingImmediate && sub.inFlightFrames < 2) {
-      sub.pendingImmediate = false;
-      sub.nextTimer?.cancel();
-      sub.nextTimer = Timer(
-        const Duration(milliseconds: 6),
-        () => unawaited(
-          _driveWanStreamSubscriberLoop(sub, forceSendEvenIfUnchanged: true),
-        ),
-      );
-      return;
-    }
-    if (scheduleNext) {
-      final p2p = _p2pUdpSessions[sub.viewerDeviceId];
-      final maxCrossNetFps = (p2p != null && p2p.isFresh) ? 45 : 30;
-      final targetIntervalMs = (1000 ~/ sub.fps.clamp(1, maxCrossNetFps)).clamp(
-        22,
-        1000,
-      );
-      final waitMs = max(6, targetIntervalMs - sw.elapsedMilliseconds);
-      sub.nextTimer?.cancel();
-      sub.nextTimer = Timer(
-        Duration(milliseconds: waitMs),
-        () => unawaited(_driveWanStreamSubscriberLoop(sub)),
-      );
+    final p2p = _p2pUdpSessions[sub.viewerDeviceId];
+    final maxFps = (p2p != null && p2p.isFresh) ? 45 : 30;
+    final interval = sub.flow.intervalMs(sub.fps.clamp(1, maxFps), nowCheckMs);
+    final immediate = sub.pendingImmediate && !sub.flow.full;
+    sub.nextTimer = Timer(
+      Duration(milliseconds: immediate ? 6 : max(6, interval - sw.elapsedMilliseconds)),
+      () => unawaited(
+        _driveWanStreamSubscriberLoop(sub, forceSendEvenIfUnchanged: immediate),
+      ),
+    );
+  }
+
+  void _acknowledgeWanFrame(String senderId, Object? sequence, {bool udp = false}) {
+    final sub = _wanStreamSubscribers[senderId];
+    if (sub == null || !sub.active) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    sub.lastUpdatedAtMs = now;
+    final seq = int.tryParse(sequence.toString()) ?? -1;
+    if (!sub.flow.acknowledge(seq, now)) return;
+    if (udp) _p2pUdpSessions[senderId]?.consecutiveUdpFrameDrops = 0;
+    if (sub.pendingImmediate && !sub.capturing) {
+      unawaited(_driveWanStreamSubscriberLoop(sub));
     }
   }
 
@@ -4910,8 +4867,7 @@ class PeerMeshService extends ChangeNotifier {
         existingSub.fps = fps;
         existingSub.displayIndex = displayIdx;
         existingSub.autoSharpen = autoSharpen;
-        existingSub.inFlightFrames = 0;
-        existingSub.lastSentDigest = -1;
+        existingSub.flow = DesktopStreamFlow();
         existingSub.lastUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
         existingSub.nextTimer?.cancel();
         unawaited(
@@ -4940,16 +4896,7 @@ class PeerMeshService extends ChangeNotifier {
     }
 
     if (kind == 'wan_stream_ack') {
-      final sub = _wanStreamSubscribers[senderId];
-      if (sub != null && sub.active) {
-        sub.lastUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
-        if (sub.inFlightFrames > 0) sub.inFlightFrames--;
-        if (sub.pendingImmediate && !sub.capturing) {
-          sub.pendingImmediate = false;
-          sub.nextTimer?.cancel();
-          unawaited(_driveWanStreamSubscriberLoop(sub));
-        }
-      }
+      _acknowledgeWanFrame(senderId, map['seq']);
       return;
     }
 
@@ -5526,12 +5473,11 @@ class PeerMeshService extends ChangeNotifier {
     final sub = _wanStreamSubscribers[senderId];
     if (sub != null && sub.active) {
       sub.lastUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
-      sub.lastSentDigest = -1;
+      sub.flow.interaction(sub.lastUpdatedAtMs);
       if (mType != 'move') {
         unawaited(
           _driveWanStreamSubscriberLoop(
             sub,
-            scheduleNext: false,
             forceSendEvenIfUnchanged: true,
           ),
         );
@@ -5938,17 +5884,7 @@ class PeerMeshService extends ChangeNotifier {
       return;
     }
     if (p2pKind == 'frame_ack') {
-      final sub = _wanStreamSubscribers[senderId];
-      if (sub != null && sub.active) {
-        sub.lastUpdatedAtMs = nowMs;
-        session.consecutiveUdpFrameDrops = 0;
-        if (sub.inFlightFrames > 0) sub.inFlightFrames--;
-        if (sub.pendingImmediate && !sub.capturing) {
-          sub.pendingImmediate = false;
-          sub.nextTimer?.cancel();
-          unawaited(_driveWanStreamSubscriberLoop(sub));
-        }
-      }
+      _acknowledgeWanFrame(senderId, map['seq'], udp: true);
       return;
     }
     if (p2pKind == 'ctrl') {
@@ -7110,7 +7046,14 @@ if ($displayIndex -ge 0 -and $displayIndex -lt \$screens.Length) {
         required int fps,
         required bool autoSharpen,
       }) {
-        if (closed) return;
+        if (closed ||
+            (currentMode == mode &&
+                currentMaxW == maxWidth &&
+                currentQual == quality &&
+                currentFps == fps &&
+                currentSharpen == autoSharpen)) {
+          return;
+        }
         currentMode = mode;
         currentMaxW = maxWidth;
         currentQual = quality;
@@ -7119,7 +7062,7 @@ if ($displayIndex -ge 0 -and $displayIndex -lt \$screens.Length) {
         pushWanParams();
       },
       updateDisplayIndex: (int nextDispIdx) {
-        if (closed) return;
+        if (closed || currentDisplayIdx == nextDispIdx) return;
         currentDisplayIdx = nextDispIdx;
         pushWanParams();
       },
@@ -9944,29 +9887,22 @@ switch ('$type') {
 
   void _handlePeerWebSocket(WebSocket ws) {
     Timer? nextFrameTimer;
-    Timer? hqStillTimer;
     bool isStreaming = false;
     bool capturingFrame = false;
     bool pendingImmediateFrame = false;
     bool useBinaryFrames = false;
     bool clientSupportsAck = false;
     bool autoSharpen = true;
-    bool needsHqStillRefresh = false;
     String streamMode = 'desktop';
     int streamMaxWidth = 1920;
     int streamQuality = 78;
     int streamFps = 30;
     int streamDisplayIndex = -1;
     int frameSeq = 0;
-    int inFlightFrames = 0;
-    int lastFrameSentAtMs = 0;
-    int lastSentFrameDigest = -1;
-    const int maxInFlightFrames = 2;
+    var flow = DesktopStreamFlow();
 
     Future<void> captureAndSendOnce({
-      bool scheduleNext = true,
       bool forceSendEvenIfUnchanged = false,
-      bool isHqStillPass = false,
     }) async {
       if (!isStreaming || ws.readyState != WebSocket.open) return;
       if (capturingFrame) {
@@ -9975,77 +9911,47 @@ switch ('$type') {
       }
 
       final nowBeforeCap = DateTime.now().millisecondsSinceEpoch;
-      // Release stale in-flight credits if ACK hasn't arrived within 220ms
-      if (inFlightFrames >= maxInFlightFrames && !isHqStillPass) {
-        if (!clientSupportsAck || nowBeforeCap - lastFrameSentAtMs > 220) {
-          inFlightFrames = 0;
-        } else {
-          // Wait for client's frame_ack to avoid TCP buffer bloat!
-          pendingImmediateFrame = true;
-          nextFrameTimer?.cancel();
-          nextFrameTimer = Timer(
-            const Duration(milliseconds: 45),
-            () => unawaited(captureAndSendOnce()),
-          );
-          return;
-        }
+      final current = flow;
+      current.expire(nowBeforeCap);
+      if (current.full) {
+        pendingImmediateFrame = true;
+        nextFrameTimer?.cancel();
+        nextFrameTimer = Timer(
+          const Duration(milliseconds: 45),
+          () => unawaited(captureAndSendOnce()),
+        );
+        return;
       }
 
+      nextFrameTimer?.cancel();
+      pendingImmediateFrame = false;
       capturingFrame = true;
       final sw = Stopwatch()..start();
       try {
-        final effectiveQuality =
-            isHqStillPass
-                ? max(streamQuality, 93).clamp(60, 96)
-                : streamQuality;
-        final effectiveMaxWidth =
-            isHqStillPass ? max(streamMaxWidth, 1920) : streamMaxWidth;
+        final sharpen = autoSharpen &&
+            !forceSendEvenIfUnchanged &&
+            current.shouldSharpen(nowBeforeCap);
+        final effectiveQuality = sharpen
+            ? max(streamQuality, 93).clamp(60, 96)
+            : current.quality(streamQuality);
+        final effectiveMaxWidth = sharpen ? max(streamMaxWidth, 1920) : streamMaxWidth;
         final frame = await captureLocalScreenFrame(
           mode: streamMode,
           maxWidth: effectiveMaxWidth,
           quality: effectiveQuality,
           displayIndex: streamDisplayIndex,
         );
-        if (frame != null && isStreaming && ws.readyState == WebSocket.open) {
+        if (frame != null && isStreaming && current == flow &&
+            ws.readyState == WebSocket.open) {
           final nowMs = DateTime.now().millisecondsSinceEpoch;
-          final digest = computeFastFrameDigest(frame.bytes);
-          final changed = digest != lastSentFrameDigest;
-          final isDuplicateStaticFrame =
-              !isHqStillPass &&
-              !forceSendEvenIfUnchanged &&
-              !changed &&
-              (nowMs - lastFrameSentAtMs) < 480;
-
-          if (!isDuplicateStaticFrame) {
-            lastSentFrameDigest = digest;
-            lastFrameSentAtMs = nowMs;
+          if (current.shouldSend(
+            digest: computeFastFrameDigest(frame.bytes),
+            nowMs: nowMs,
+            sharpen: sharpen,
+            force: forceSendEvenIfUnchanged,
+          )) {
             frameSeq = (frameSeq + 1) & 0xFFFF;
-            if (clientSupportsAck && !isHqStillPass) {
-              inFlightFrames++;
-            }
-
-            // Motion-Adaptive HQ Still-Frame Sharpening: 160ms after motion stops, push one Q94 crisp keyframe!
-            if (changed && !isHqStillPass && autoSharpen) {
-              needsHqStillRefresh = true;
-              hqStillTimer?.cancel();
-              hqStillTimer = Timer(const Duration(milliseconds: 160), () {
-                if (isStreaming &&
-                    needsHqStillRefresh &&
-                    ws.readyState == WebSocket.open) {
-                  needsHqStillRefresh = false;
-                  unawaited(
-                    captureAndSendOnce(
-                      scheduleNext: false,
-                      forceSendEvenIfUnchanged: true,
-                      isHqStillPass: true,
-                    ),
-                  );
-                }
-              });
-            } else if (isHqStillPass) {
-              needsHqStillRefresh = false;
-            }
-
+            if (clientSupportsAck) current.sent(frameSeq, nowMs);
             if (useBinaryFrames) {
               ws.add(
                 encodeBinaryScreenFrame(
@@ -10083,27 +9989,12 @@ switch ('$type') {
         capturingFrame = false;
       }
       if (!isStreaming || ws.readyState != WebSocket.open) return;
-      if (pendingImmediateFrame && inFlightFrames < maxInFlightFrames) {
-        pendingImmediateFrame = false;
-        nextFrameTimer?.cancel();
-        nextFrameTimer = Timer(
-          const Duration(milliseconds: 4),
-          () => unawaited(captureAndSendOnce(forceSendEvenIfUnchanged: true)),
-        );
-        return;
-      }
-      if (scheduleNext) {
-        final targetIntervalMs = (1000 ~/ streamFps.clamp(1, 60)).clamp(
-          16,
-          1000,
-        );
-        final waitMs = max(4, targetIntervalMs - sw.elapsedMilliseconds);
-        nextFrameTimer?.cancel();
-        nextFrameTimer = Timer(
-          Duration(milliseconds: waitMs),
-          () => unawaited(captureAndSendOnce()),
-        );
-      }
+      final interval = flow.intervalMs(streamFps.clamp(1, 60), nowBeforeCap);
+      final immediate = pendingImmediateFrame && !flow.full;
+      nextFrameTimer = Timer(
+        Duration(milliseconds: immediate ? 4 : max(4, interval - sw.elapsedMilliseconds)),
+        () => unawaited(captureAndSendOnce(forceSendEvenIfUnchanged: immediate)),
+      );
     }
 
     ws.listen(
@@ -10114,8 +10005,10 @@ switch ('$type') {
           if (map is! Map<String, dynamic>) return;
           final cmd = (map['cmd'] ?? map['action'] ?? '').toString();
           if (cmd == 'frame_ack') {
-            clientSupportsAck = true;
-            if (inFlightFrames > 0) inFlightFrames--;
+            final seq = int.tryParse(map['seq'].toString()) ?? -1;
+            if (!flow.acknowledge(seq, DateTime.now().millisecondsSinceEpoch)) {
+              return;
+            }
             if (pendingImmediateFrame && !capturingFrame && isStreaming) {
               pendingImmediateFrame = false;
               nextFrameTimer?.cancel();
@@ -10141,9 +10034,9 @@ switch ('$type') {
             useBinaryFrames = map['binaryFrames'] == true;
             clientSupportsAck = map['supportsAck'] == true;
             autoSharpen = map['autoSharpen'] != false;
-            inFlightFrames = 0;
-            lastSentFrameDigest = -1;
-            if (map['minimizeApp'] == true &&
+            flow = DesktopStreamFlow();
+            if (!isStreaming &&
+                map['minimizeApp'] == true &&
                 (streamMode == 'desktop' || streamMode == 'auto')) {
               unawaited(minimizeLocalAppWindow());
             }
@@ -10152,11 +10045,9 @@ switch ('$type') {
             unawaited(captureAndSendOnce(forceSendEvenIfUnchanged: true));
           } else if (cmd == 'stop_stream') {
             isStreaming = false;
-            inFlightFrames = 0;
+            flow = DesktopStreamFlow();
             nextFrameTimer?.cancel();
             nextFrameTimer = null;
-            hqStillTimer?.cancel();
-            hqStillTimer = null;
           } else {
             final res = await _executeIncomingControlCommand(map);
             final mType = (map['type'] ?? '').toString();
@@ -10168,13 +10059,10 @@ switch ('$type') {
             }
             // Push an immediate frame after interactions so visual feedback is instantaneous
             if (isStreaming) {
-              lastSentFrameDigest = -1;
+              flow.interaction(DateTime.now().millisecondsSinceEpoch);
               if (mType != 'move') {
                 unawaited(
-                  captureAndSendOnce(
-                    scheduleNext: false,
-                    forceSendEvenIfUnchanged: true,
-                  ),
+                  captureAndSendOnce(forceSendEvenIfUnchanged: true),
                 );
               }
             }
@@ -10184,12 +10072,10 @@ switch ('$type') {
       onDone: () {
         isStreaming = false;
         nextFrameTimer?.cancel();
-        hqStillTimer?.cancel();
       },
       onError: (_) {
         isStreaming = false;
         nextFrameTimer?.cancel();
-        hqStillTimer?.cancel();
       },
     );
   }

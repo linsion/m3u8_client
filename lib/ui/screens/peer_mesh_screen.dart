@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/models.dart';
+import '../../services/desktop_stream_flow.dart';
 import '../../services/peer_mesh_service.dart';
 import '../../services/remote_storage_service.dart';
 import '../../services/tv_platform_service.dart';
@@ -78,16 +79,16 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
   final ValueNotifier<bool> _usingHardwareMouseNotifier = ValueNotifier<bool>(
     false,
   );
-  final ValueNotifier<Uint8List?> _frameBytesNotifier =
-      ValueNotifier<Uint8List?>(null);
+  int _streamGeneration = 0;
+  Timer? _statsTimer;
+  int _receivedBytes = 0;
   final ValueNotifier<ui.Image?> _decodedUiImageNotifier =
       ValueNotifier<ui.Image?>(null);
-  final ValueNotifier<({int fps, int rttMs})> _streamStatsNotifier =
-      ValueNotifier<({int fps, int rttMs})>((fps: 0, rttMs: 0));
+  final ValueNotifier<({int fps, int rttMs, int kbps})> _streamStatsNotifier =
+      ValueNotifier<({int fps, int rttMs, int kbps})>((fps: 0, rttMs: 0, kbps: 0));
   Uint8List? _pendingDecodeBytes;
   bool _isDecodingUiFrame = false;
   int _fpsWindowFrameCount = 0;
-  int _fpsWindowStartedAtMs = 0;
   int _latestMeasuredRttMs = 0;
   Timer? _wsPingTimer;
   Timer? _keyRefreshTimer;
@@ -233,9 +234,6 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     _keyRefreshTimer?.cancel();
     _cursorPosNotifier.dispose();
     _usingHardwareMouseNotifier.dispose();
-    _frameBytesNotifier.dispose();
-    _decodedUiImageNotifier.value?.dispose();
-    _decodedUiImageNotifier.value = null;
     _decodedUiImageNotifier.dispose();
     _streamStatsNotifier.dispose();
     _zoomController.removeListener(_onZoomMatrixChanged);
@@ -264,6 +262,9 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     if (!mounted) return;
     if (_selectedPeerId == null && _mesh.peers.isNotEmpty) {
       _selectedPeerId = _mesh.peers.first.deviceId;
+    }
+    if (_isStreamingDesktop && selectedPeer?.deviceId != _selectedPeerId) {
+      _stopDesktopStream(notify: false);
     }
     _isDraggingFiles = _mesh.isGlobalFileDragHovering;
     _syncRequestedWorkspaceAndDroppedFiles();
@@ -1202,7 +1203,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
             )
             .toList();
     if (validFiles.isEmpty) return;
-    if (_selectedPeerId != targets.first.deviceId) {
+    if (!_isStreamingDesktop && _selectedPeerId != targets.first.deviceId) {
       _selectedPeerId = targets.first.deviceId;
     }
     for (final target in targets) {
@@ -1271,19 +1272,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
       } catch (_) {}
     }
 
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (_fpsWindowStartedAtMs == 0) {
-      _fpsWindowStartedAtMs = nowMs;
-    }
-    _fpsWindowFrameCount++;
-    final elapsedWindowMs = nowMs - _fpsWindowStartedAtMs;
-    if (elapsedWindowMs >= 950) {
-      final fps = ((_fpsWindowFrameCount * 1000) / elapsedWindowMs).round();
-      _fpsWindowFrameCount = 0;
-      _fpsWindowStartedAtMs = nowMs;
-      _streamStatsNotifier.value = (fps: fps, rttMs: _latestMeasuredRttMs);
-    }
-
+    _receivedBytes += bytes.length;
     final resolvedDispCount =
         nextDisplayCount != null && nextDisplayCount > 0
             ? nextDisplayCount
@@ -1297,7 +1286,6 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         _remoteDisplayCount != resolvedDispCount ||
         _desktopError != null;
     _latestFrameBytes = bytes;
-    _frameBytesNotifier.value = bytes;
     _enqueueFrameForGpuDecode(bytes);
     if (metaChanged && mounted) {
       setState(() {
@@ -1326,14 +1314,16 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
       while (mounted && _pendingDecodeBytes != null) {
         final nextBytes = _pendingDecodeBytes!;
         _pendingDecodeBytes = null;
+        final generation = _streamGeneration;
+        ui.Codec? codec;
         try {
-          final codec = await ui.instantiateImageCodec(nextBytes);
+          codec = await ui.instantiateImageCodec(nextBytes);
           final frameInfo = await codec.getNextFrame();
-          codec.dispose();
-          if (!mounted) {
+          if (!mounted || generation != _streamGeneration) {
             frameInfo.image.dispose();
-            return;
+            continue;
           }
+          _fpsWindowFrameCount++;
           final prevImg = _decodedUiImageNotifier.value;
           _decodedUiImageNotifier.value = frameInfo.image;
           if (prevImg != null && !identical(prevImg, frameInfo.image)) {
@@ -1342,7 +1332,9 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
             );
           }
         } catch (_) {
-          // Invalid or partial frame bytes; Image.memory fallback handles or skips gracefully
+          // Keep displaying the previous good frame on a partial image.
+        } finally {
+          codec?.dispose();
         }
       }
     } finally {
@@ -1354,6 +1346,19 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     _stopDesktopStream(notify: false);
     final peer = selectedPeer;
     if (peer == null) return;
+    final generation = _streamGeneration;
+    _selectedPeerId = peer.deviceId;
+    final window = Stopwatch()..start();
+    _statsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      final ms = max(1, window.elapsedMilliseconds);
+      _streamStatsNotifier.value = (
+        fps: (_fpsWindowFrameCount * 1000 / ms).round(),
+        rttMs: _latestMeasuredRttMs,
+        kbps: (_receivedBytes * 8 / ms).round(),
+      );
+      _fpsWindowFrameCount = _receivedBytes = 0;
+      window.reset();
+    });
 
     setState(() {
       _isStreamingDesktop = true;
@@ -1373,14 +1378,12 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
           connectionTimeout: const Duration(seconds: 3),
         ),
       ).timeout(const Duration(seconds: 3));
-      if (!mounted || !_isStreamingDesktop) {
+      if (!mounted || generation != _streamGeneration) {
         await ws.close();
         return;
       }
       _activeWs = ws;
       _activeStreamRouteLabel = peer.connectionModeLabel;
-      _fpsWindowFrameCount = 0;
-      _fpsWindowStartedAtMs = DateTime.now().millisecondsSinceEpoch;
       ws.add(
         jsonEncode({
           'cmd': 'start_stream',
@@ -1408,7 +1411,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
       });
       ws.listen(
         (data) {
-          if (!mounted || !_isStreamingDesktop) return;
+          if (!mounted || _activeWs != ws) return;
           if (data is Uint8List || data is List<int>) {
             final packet =
                 data is Uint8List
@@ -1441,6 +1444,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                   _latestMeasuredRttMs = rtt;
                   _streamStatsNotifier.value = (
                     fps: _streamStatsNotifier.value.fps,
+                    kbps: _streamStatsNotifier.value.kbps,
                     rttMs: rtt,
                   );
                 }
@@ -1495,17 +1499,20 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         },
       );
     } catch (_) {
-      if (mounted && _isStreamingDesktop) {
+      if (mounted && generation == _streamGeneration) {
         _startCrossNetworkOrPollingStream(peer);
       }
     }
   }
 
   void _startCrossNetworkOrPollingStream(PeerDeviceNode peer) {
+    _pollingTimer?.cancel();
+    _pollingTimer = null;
+    _fetchingFrame = false;
     _activeCrossNetStream?.close();
     _activeCrossNetStream = null;
-    _fpsWindowFrameCount = 0;
-    _fpsWindowStartedAtMs = DateTime.now().millisecondsSinceEpoch;
+    final generation = ++_streamGeneration;
+    final order = DesktopFrameOrder();
 
     final crossHandle = _mesh.startCrossNetworkDesktopStream(
       peer: peer,
@@ -1517,7 +1524,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
       autoSharpen: _autoSharpenStill,
       minimizeApp: _captureMode == 'desktop' && _autoMinimizeRemoteApp,
       onDisplayMetadata: (displayCount, _) {
-        if (!mounted || !_isStreamingDesktop) return;
+        if (!mounted || generation != _streamGeneration) return;
         if (displayCount > 0 && displayCount != _remoteDisplayCount) {
           setState(() {
             _remoteDisplayCount = displayCount;
@@ -1528,7 +1535,10 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         }
       },
       onFrame: (frame) {
-        if (!mounted || !_isStreamingDesktop) return;
+        if (!mounted || generation != _streamGeneration) return;
+        if (!order.accept(frame.seq, DateTime.now().millisecondsSinceEpoch)) {
+          return;
+        }
         final routeLabel =
             frame.transport == 'p2p_udp' ? '跨网 P2P 直连' : '跨网云端高速流';
         if (_activeStreamRouteLabel != routeLabel) {
@@ -1542,12 +1552,13 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         );
       },
       onRttUpdate: (rttMs, transport) {
-        if (!mounted || !_isStreamingDesktop) return;
+        if (!mounted || generation != _streamGeneration) return;
         _latestMeasuredRttMs = rttMs;
         final routeLabel = transport == 'p2p_udp' ? '跨网 P2P 直连' : '跨网云端高速流';
         _activeStreamRouteLabel = routeLabel;
         _streamStatsNotifier.value = (
           fps: _streamStatsNotifier.value.fps,
+          kbps: _streamStatsNotifier.value.kbps,
           rttMs: rttMs,
         );
       },
@@ -1583,6 +1594,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     if (_fetchingFrame || !_isStreamingDesktop) return;
     final peer = selectedPeer;
     if (peer == null) return;
+    final generation = _streamGeneration;
     _fetchingFrame = true;
     try {
       final frame = await _mesh.fetchRemoteScreenFrame(
@@ -1592,7 +1604,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         quality: _streamQuality,
         displayIndex: _selectedDisplayIndex,
       );
-      if (!mounted || !_isStreamingDesktop) return;
+      if (!mounted || generation != _streamGeneration) return;
       if (frame != null) {
         _onIncomingEncodedScreenFrame(
           bytes: frame.bytes,
@@ -1606,11 +1618,23 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         });
       }
     } finally {
-      _fetchingFrame = false;
+      if (generation == _streamGeneration) _fetchingFrame = false;
     }
   }
 
   void _stopDesktopStream({bool notify = true}) {
+    _streamGeneration++;
+    _statsTimer?.cancel();
+    _statsTimer = null;
+    _fetchingFrame = false;
+    _fpsWindowFrameCount = _receivedBytes = _latestMeasuredRttMs = 0;
+    _streamStatsNotifier.value = (fps: 0, rttMs: 0, kbps: 0);
+    _latestFrameBytes = null;
+    final oldImage = _decodedUiImageNotifier.value;
+    _decodedUiImageNotifier.value = null;
+    if (oldImage != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => oldImage.dispose());
+    }
     _pollingTimer?.cancel();
     _pollingTimer = null;
     _wsPingTimer?.cancel();
@@ -1668,7 +1692,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
         fps: _streamFps,
         autoSharpen: _autoSharpenStill,
       );
-    } else if (_isStreamingDesktop) {
+    } else if (_isStreamingDesktop && _pollingTimer != null) {
       final peer = selectedPeer;
       if (peer != null) {
         _startCrossNetworkOrPollingStream(peer);
@@ -4446,21 +4470,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                           filterQuality: FilterQuality.high,
                         );
                       }
-                      return ValueListenableBuilder<Uint8List?>(
-                        valueListenable: _frameBytesNotifier,
-                        builder: (ctx, frameBytes, _) {
-                          final activeBytes = frameBytes ?? _latestFrameBytes;
-                          if (activeBytes == null) {
-                            return const SizedBox.shrink();
-                          }
-                          return Image.memory(
-                            activeBytes,
-                            gaplessPlayback: true,
-                            fit: BoxFit.fill,
-                            filterQuality: FilterQuality.high,
-                          );
-                        },
-                      );
+                      return const ColoredBox(color: Colors.black);
                     },
                   ),
                   // High-visibility Windows-RDP Virtual Mouse Pointer Cursor (auto-hides when using a real hardware mouse cursor!)
@@ -4881,6 +4891,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                     top: 8,
                     child: IgnorePointer(
                       child: Container(
+                        constraints: BoxConstraints(maxWidth: max(0, outerW - 16)),
                         padding: const EdgeInsets.symmetric(
                           horizontal: 9,
                           vertical: 4,
@@ -4892,11 +4903,14 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                             color: Colors.white.withValues(alpha: 0.18),
                           ),
                         ),
-                        child: ValueListenableBuilder<({int fps, int rttMs})>(
+                        child: ValueListenableBuilder<({int fps, int rttMs, int kbps})>(
                           valueListenable: _streamStatsNotifier,
                           builder: (ctx, stats, _) {
                             final fpsPart =
                                 stats.fps > 0 ? ' · ${stats.fps} FPS' : '';
+                            final bitrate = stats.kbps >= 1000
+                                ? '${(stats.kbps / 1000).toStringAsFixed(1)} Mbps'
+                                : '${stats.kbps} kbps';
                             final rttPart =
                                 stats.rttMs > 0 ? ' · ${stats.rttMs}ms' : '';
                             final routeTag =
@@ -4912,7 +4926,9 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                         : '屏幕 ${_selectedDisplayIndex + 1}/$_remoteDisplayCount')
                                     : '应用窗口';
                             return Text(
-                              '${peer.deviceName} [$routeTag] · $dispTag (${_remoteScreenWidth}x$_remoteScreenHeight)$fpsPart$rttPart · ${_currentZoomScale.toStringAsFixed(1)}x · ${isTrackpad ? "触控板鼠标" : "直连键鼠"}',
+                              '${peer.deviceName} [$routeTag] · $dispTag (${_remoteScreenWidth}x$_remoteScreenHeight)$fpsPart$rttPart · $bitrate · ${_currentZoomScale.toStringAsFixed(1)}x · ${isTrackpad ? "触控板鼠标" : "直连键鼠"}',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
                                 fontSize: 10.5,
                                 color: Colors.white,
