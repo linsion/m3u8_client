@@ -427,6 +427,10 @@ class AppState extends ChangeNotifier {
         notifyListeners();
       },
     );
+    telegramNotifications.onOpenPeerNotification = () {
+      onNavigateToTab?.call(10);
+      notifyListeners();
+    };
     telegramNotifications.addListener(notifyListeners);
   }
 

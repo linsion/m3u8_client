@@ -1569,6 +1569,7 @@ class MainActivity : FlutterActivity() {
         if (intent?.action != "com.linsion.m3u8_client.OPEN_TG_NOTIFICATION") return
         val payload = mapOf(
             "key" to (intent.getStringExtra("tg_key") ?: ""),
+            "category" to (intent.getStringExtra("tg_category") ?: "telegram"),
             "accountId" to (intent.getStringExtra("tg_account_id") ?: "default"),
             "peer" to (intent.getStringExtra("tg_peer") ?: ""),
             "messageId" to intent.getIntExtra("tg_message_id", 0)
@@ -1622,17 +1623,20 @@ class MainActivity : FlutterActivity() {
                 }
                 ensureTelegramNotificationChannel()
                 val key = call.argument<String>("key") ?: "default"
-                val title = call.argument<String>("title") ?: "Telegram 新消息"
+                val category = call.argument<String>("category") ?: "telegram"
+                val title = call.argument<String>("title") ?: (if (category == "peer") "设备互联新消息" else "Telegram 新消息")
                 val subtitle = call.argument<String>("subtitle") ?: ""
                 val body = call.argument<String>("body") ?: ""
                 val accountId = call.argument<String>("accountId") ?: "default"
                 val peer = call.argument<String>("peer") ?: ""
                 val messageId = call.argument<Int>("messageId") ?: 0
+                val playSound = call.argument<Boolean>("playSound") ?: true
 
                 val tapIntent = Intent(this, MainActivity::class.java).apply {
                     action = "com.linsion.m3u8_client.OPEN_TG_NOTIFICATION"
                     flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                     putExtra("tg_key", key)
+                    putExtra("tg_category", category)
                     putExtra("tg_account_id", accountId)
                     putExtra("tg_peer", peer)
                     putExtra("tg_message_id", messageId)
@@ -1662,6 +1666,16 @@ class MainActivity : FlutterActivity() {
                     .setStyle(Notification.BigTextStyle().bigText(body))
                     .setAutoCancel(true)
                     .setContentIntent(pendingIntent)
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                    @Suppress("DEPRECATION")
+                    builder.setPriority(Notification.PRIORITY_HIGH)
+                    if (playSound) {
+                        @Suppress("DEPRECATION")
+                        builder.setDefaults(Notification.DEFAULT_ALL)
+                    }
+                } else {
+                    builder.setCategory(Notification.CATEGORY_MESSAGE)
+                }
 
                 nm.notify(key.hashCode(), builder.build())
                 result.success(true)

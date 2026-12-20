@@ -494,7 +494,8 @@ import UserNotifications
         return
       }
       let key = (args["key"] as? String) ?? UUID().uuidString
-      let title = (args["title"] as? String) ?? "Telegram 新消息"
+      let category = (args["category"] as? String) ?? "telegram"
+      let title = (args["title"] as? String) ?? (category == "peer" ? "设备互联新消息" : "Telegram 新消息")
       let subtitle = (args["subtitle"] as? String) ?? ""
       let body = (args["body"] as? String) ?? ""
       let accountId = (args["accountId"] as? String) ?? "default"
@@ -512,16 +513,17 @@ import UserNotifications
       if playSound {
         content.sound = .default
       }
-      content.threadIdentifier = "telegram:\(accountId):\(peer)"
+      content.threadIdentifier = "\(category):\(accountId):\(peer)"
       #endif
       content.userInfo = [
         "key": key,
+        "category": category,
         "accountId": accountId,
         "peer": peer,
         "messageId": messageId
       ]
 
-      let identifier = "tg:\(key)"
+      let identifier = "\(category):\(key)"
       let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
       center.add(request) { error in
         DispatchQueue.main.async {
@@ -531,11 +533,11 @@ import UserNotifications
     case "dismissNotification":
       if let args = call.arguments as? [String: Any],
          let key = args["key"] as? String {
-        let id = "tg:\(key)"
+        let ids = ["tg:\(key)", "telegram:\(key)", "peer:\(key)", "system:\(key)"]
         #if !os(tvOS)
-        center.removeDeliveredNotifications(withIdentifiers: [id])
+        center.removeDeliveredNotifications(withIdentifiers: ids)
         #endif
-        center.removePendingNotificationRequests(withIdentifiers: [id])
+        center.removePendingNotificationRequests(withIdentifiers: ids)
       }
       result(true)
     case "dismissAllNotifications":
@@ -582,6 +584,7 @@ import UserNotifications
     let info = response.notification.request.content.userInfo
     let payload: [String: Any] = [
       "key": (info["key"] as? String) ?? "",
+      "category": (info["category"] as? String) ?? "telegram",
       "accountId": (info["accountId"] as? String) ?? "default",
       "peer": (info["peer"] as? String) ?? "",
       "messageId": (info["messageId"] as? Int) ?? 0

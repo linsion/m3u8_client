@@ -62,6 +62,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   bool _isExitDialogShowing = false;
   Offset? _tgNotifManualPosition;
   Offset? _peerNotifManualPosition;
+  bool _isMiniPlayerMinimized = false;
   Timer? _startupUpdateCheckTimer;
   final GlobalKey _sidebarContainerKey = GlobalKey();
   final Map<int, FocusNode> _sidebarTabFocusNodes = {
@@ -141,6 +142,26 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         () => widget.appState.miniPlayerSession?.title ?? '';
     mesh.getIsPlaying = () => widget.appState.miniPlayerSession != null;
     mesh.getIsTvMode = () => widget.appState.tvMode;
+    mesh.onIncomingToastNotification = (msg) {
+      final tgNotif = widget.appState.telegramNotifications;
+      if (!tgNotif.systemNotificationsEnabled) return;
+      unawaited(
+        tgNotif.showExternalSystemNotification(
+          key: 'peer:${msg.id}',
+          category: 'peer',
+          title: msg.senderName.isNotEmpty ? msg.senderName : '远端设备',
+          subtitle: '设备互联',
+          body: msg.text.isNotEmpty ? msg.text : '收到一条新消息',
+          playSound: tgNotif.soundEnabled,
+          showOverlay: true,
+        ),
+      );
+    };
+    mesh.onDismissToastNotification = (msgId) {
+      widget.appState.telegramNotifications.dismissExternalSystemNotification(
+        'peer:$msgId',
+      );
+    };
     mesh.onRemoteSelectTab = (idx) {
       if (mounted) {
         _selectTab(idx);
@@ -452,7 +473,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     _startupUpdateCheckTimer?.cancel();
     NativeUtilsChannelHub.removeListener(_handleGlobalNativeDropCall);
     AppUpdateService.instance.removeListener(_onAppUpdateChanged);
-    PeerMeshService.instance.removeListener(_onPeerMeshUpdated);
+    final mesh = PeerMeshService.instance;
+    mesh.removeListener(_onPeerMeshUpdated);
+    mesh.onIncomingToastNotification = null;
+    mesh.onDismissToastNotification = null;
     if (widget.appState.onNavigateToTab != null) {
       widget.appState.onNavigateToTab = null;
     }
@@ -1204,7 +1228,13 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                             key: ValueKey(miniSession.streamUrl),
                             appState: state,
                             session: miniSession,
+                            onMinimizedChanged: (minimized) {
+                              if (mounted && _isMiniPlayerMinimized != minimized) {
+                                setState(() => _isMiniPlayerMinimized = minimized);
+                              }
+                            },
                             onRestoreFullScreen: (currentPosSec) {
+                              _isMiniPlayerMinimized = false;
                               state.closeMiniPlayer();
                               if (miniSession.isLive) {
                                 _selectTab(1);
@@ -1239,13 +1269,19 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                               }
                             },
                           ),
-                        if (!isImmersive)
+                        if (!isImmersive &&
+                            !state
+                                .telegramNotifications
+                                .usesNativeFloatingOverlay)
                           _buildTelegramFloatingNotifications(
                             state,
                             isDesktop,
                             mqSize,
                           ),
-                        if (!isImmersive)
+                        if (!isImmersive &&
+                            !state
+                                .telegramNotifications
+                                .usesNativeFloatingOverlay)
                           _buildPeerFloatingNotifications(
                             state,
                             isDesktop,
@@ -4542,12 +4578,20 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
     // Dynamic floating overlays
     if (hasMiniPlayer) {
-      occupied.add(
-        Rect.fromLTWH(max(0.0, w - 372), max(0.0, h - musicDockH - 252), 364, 244),
-      );
+      if (_isMiniPlayerMinimized) {
+        occupied.add(
+          Rect.fromLTWH(max(0.0, w - 304), max(0.0, h - musicDockH - 66), 296, 54),
+        );
+      } else {
+        occupied.add(
+          Rect.fromLTWH(max(0.0, w - 372), max(0.0, h - musicDockH - 252), 364, 244),
+        );
+      }
     }
+    final usesNativeNotifOverlay =
+        state.telegramNotifications.usesNativeFloatingOverlay;
     final tgItems = state.telegramNotifications.pendingNotifications;
-    if (tgItems.isNotEmpty) {
+    if (!usesNativeNotifOverlay && tgItems.isNotEmpty) {
       final g = _resolveTelegramNotifGeometry(
         isDesktop: isDesktop,
         viewportSize: viewportSize,
@@ -4556,7 +4600,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       occupied.add(Rect.fromLTWH(g.left, g.top, g.width, g.estHeight));
     }
     final peerItems = PeerMeshService.instance.pendingToastMessages;
-    if (peerItems.isNotEmpty) {
+    if (!usesNativeNotifOverlay && peerItems.isNotEmpty) {
       final g = _resolvePeerNotifGeometry(
         isDesktop: isDesktop,
         viewportSize: viewportSize,
@@ -5137,12 +5181,14 @@ class _FloatingMiniPlayerOverlay extends StatefulWidget {
   final AppState appState;
   final MiniPlayerSession session;
   final ValueChanged<int> onRestoreFullScreen;
+  final ValueChanged<bool>? onMinimizedChanged;
 
   const _FloatingMiniPlayerOverlay({
     super.key,
     required this.appState,
     required this.session,
     required this.onRestoreFullScreen,
+    this.onMinimizedChanged,
   });
 
   @override
@@ -5166,6 +5212,7 @@ class _FloatingMiniPlayerOverlayState
   double _right = 20;
   double _bottom = 20;
   bool _isLargeSize = false;
+  bool _isMinimized = false;
   bool _isMuted = GlobalVideoVolumeController.instance.isMuted;
   double _volume = GlobalVideoVolumeController.instance.effectiveVolume;
   bool _hasAppliedInitialSeek = false;
@@ -5181,6 +5228,8 @@ class _FloatingMiniPlayerOverlayState
   int _consecutiveRecoveries = 0;
   Duration _lastKnownPosition = Duration.zero;
   Duration _lastKnownDuration = Duration.zero;
+  Duration? _sliderPreviewPos;
+  final TelegramSeekGuard _seekGuard = TelegramSeekGuard();
   DateTime _lastPositionAdvanceAt = DateTime.now();
   DateTime _lastProgressSave = DateTime.fromMillisecondsSinceEpoch(0);
   String _lastMiniRouteSignature = '';
@@ -5288,7 +5337,13 @@ class _FloatingMiniPlayerOverlayState
               ? Duration(seconds: _pendingSeekSeconds)
               : Duration.zero;
       _lastKnownDuration = Duration.zero;
+      _sliderPreviewPos = null;
+      _seekGuard.clear();
       _lastPositionAdvanceAt = DateTime.now();
+      if (_isMinimized) {
+        _isMinimized = false;
+        widget.onMinimizedChanged?.call(false);
+      }
       _startPlayback();
     }
   }
@@ -5679,6 +5734,9 @@ class _FloatingMiniPlayerOverlayState
   }
 
   void _onPosition(Duration pos) {
+    if (_sliderPreviewPos != null || _seekGuard.shouldIgnorePosition(pos)) {
+      return;
+    }
     if (pos > Duration.zero) {
       if ((pos - _lastKnownPosition).inMilliseconds.abs() >= 200) {
         _lastPositionAdvanceAt = DateTime.now();
@@ -5737,16 +5795,33 @@ class _FloatingMiniPlayerOverlayState
     super.dispose();
   }
 
+  void _setMinimized(bool value) {
+    if (_isMinimized == value) return;
+    setState(() => _isMinimized = value);
+    widget.onMinimizedChanged?.call(value);
+  }
+
   @override
   Widget build(BuildContext context) {
     final screenSize = MediaQuery.sizeOf(context);
     final baseNormalWidth = widget.session.isLive ? 410.0 : 360.0;
-    final width =
+    final expandedWidth =
         _isLargeSize
             ? (screenSize.width - 20).clamp(360.0, 520.0)
             : (screenSize.width - 16).clamp(280.0, baseNormalWidth);
-    final height =
+    final expandedHeight =
         _isLargeSize ? 292.0 : (widget.session.isLive ? 236.0 : 210.0);
+    final width =
+        _isMinimized
+            ? (screenSize.width - 16).clamp(220.0, 296.0)
+            : expandedWidth;
+    final height = _isMinimized ? 46.0 : expandedHeight;
+
+    final videoLayer = Video(
+      controller: _controller,
+      fill: Colors.black,
+      controls: NoVideoControls,
+    );
 
     return Positioned(
       right: _right.clamp(
@@ -5767,15 +5842,15 @@ class _FloatingMiniPlayerOverlayState
         child: Material(
           elevation: 16,
           color: Colors.transparent,
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(_isMinimized ? 23 : 10),
           child: Container(
             width: width,
             height: height,
             decoration: BoxDecoration(
-              color: Colors.black,
-              borderRadius: BorderRadius.circular(10),
+              color: _isMinimized ? const Color(0xF0111923) : Colors.black,
+              borderRadius: BorderRadius.circular(_isMinimized ? 23 : 10),
               border: Border.all(
-                color: VideoPlatformTheme.accent.withValues(alpha: 0.7),
+                color: VideoPlatformTheme.accent.withValues(alpha: 0.75),
                 width: 1.5,
               ),
               boxShadow: const [
@@ -5790,11 +5865,153 @@ class _FloatingMiniPlayerOverlayState
             child: Stack(
               fit: StackFit.expand,
               children: [
-                Video(
-                  controller: _controller,
-                  fill: Colors.black,
-                  controls: NoVideoControls,
-                ),
+                if (_isMinimized)
+                  Offstage(offstage: true, child: videoLayer)
+                else
+                  videoLayer,
+                if (_isMinimized)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(10, 0, 6, 0),
+                    child: Row(
+                      children: [
+                        Icon(
+                          widget.session.isLive
+                              ? Icons.live_tv_rounded
+                              : Icons.play_circle_filled_rounded,
+                          size: 18,
+                          color: VideoPlatformTheme.accent,
+                        ),
+                        const SizedBox(width: 7),
+                        Expanded(
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => _setMinimized(false),
+                            child: Tooltip(
+                              message: '点击展开小窗播放',
+                              child: Text(
+                                widget.session.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        StreamBuilder<bool>(
+                          stream: _player.stream.playing,
+                          initialData: _player.state.playing,
+                          builder: (_, snap) {
+                            final playing = snap.data ?? true;
+                            return IconButton(
+                              visualDensity: VisualDensity.compact,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 26,
+                                minHeight: 26,
+                              ),
+                              tooltip: playing ? '暂停' : '播放',
+                              onPressed: () {
+                                final currentlyPlaying = _player.state.playing;
+                                _userPaused = currentlyPlaying;
+                                if (!_userPaused) {
+                                  _lastPositionAdvanceAt = DateTime.now();
+                                  if (_player.state.completed) {
+                                    _scheduleAutoRecovery(keepPosition: false);
+                                    return;
+                                  }
+                                }
+                                _player.playOrPause();
+                              },
+                              icon: Icon(
+                                playing
+                                    ? Icons.pause_rounded
+                                    : Icons.play_arrow_rounded,
+                                size: 18,
+                                color: Colors.white,
+                              ),
+                            );
+                          },
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 26,
+                            minHeight: 26,
+                          ),
+                          tooltip: _isMuted || _volume <= 0 ? '取消静音' : '静音',
+                          onPressed: () {
+                            GlobalVideoVolumeController.instance.toggleMute(
+                              seedCurrentVolumeIfUnset: _volume,
+                            );
+                          },
+                          icon: Icon(
+                            _isMuted || _volume <= 0
+                                ? Icons.volume_off_rounded
+                                : Icons.volume_up_rounded,
+                            size: 16,
+                            color: Colors.white,
+                          ),
+                        ),
+                        IconButton(
+                          key: const ValueKey('mini_player_expand_btn'),
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 26,
+                            minHeight: 26,
+                          ),
+                          tooltip: '展开小窗',
+                          onPressed: () => _setMinimized(false),
+                          icon: const Icon(
+                            Icons.picture_in_picture_alt_rounded,
+                            size: 15,
+                            color: Colors.white,
+                          ),
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 26,
+                            minHeight: 26,
+                          ),
+                          tooltip: '恢复大屏播放',
+                          onPressed:
+                              () => widget.onRestoreFullScreen(
+                                _player.state.position.inSeconds > 0
+                                    ? _player.state.position.inSeconds
+                                    : _lastKnownPosition.inSeconds,
+                              ),
+                          icon: const Icon(
+                            Icons.open_in_full_rounded,
+                            size: 14,
+                            color: Colors.white,
+                          ),
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 26,
+                            minHeight: 26,
+                          ),
+                          tooltip: '关闭小窗',
+                          onPressed: widget.appState.closeMiniPlayer,
+                          icon: const Icon(
+                            Icons.close_rounded,
+                            size: 16,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                else ...[
                 // Top header bar (drag handle + title + restore/close buttons)
                 Positioned(
                   top: 0,
@@ -5852,6 +6069,22 @@ class _FloatingMiniPlayerOverlayState
                               ),
                             ),
                             const SizedBox(width: 4),
+                            IconButton(
+                              key: const ValueKey('mini_player_minimize_btn'),
+                              visualDensity: VisualDensity.compact,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 26,
+                                minHeight: 26,
+                              ),
+                              tooltip: '最小化小窗',
+                              onPressed: () => _setMinimized(true),
+                              icon: const Icon(
+                                Icons.remove_rounded,
+                                size: 16,
+                                color: Colors.white,
+                              ),
+                            ),
                             IconButton(
                               visualDensity: VisualDensity.compact,
                               padding: EdgeInsets.zero,
@@ -6013,7 +6246,11 @@ class _FloatingMiniPlayerOverlayState
                                 stream: _player.stream.duration,
                                 initialData: _player.state.duration,
                                 builder: (_, durSnap) {
-                                  final pos = posSnap.data ?? Duration.zero;
+                                  final pos =
+                                      _sliderPreviewPos ??
+                                      _seekGuard.activeTarget ??
+                                      posSnap.data ??
+                                      Duration.zero;
                                   final dur = durSnap.data ?? Duration.zero;
                                   final maxMs =
                                       dur.inMilliseconds > 0
@@ -6045,14 +6282,55 @@ class _FloatingMiniPlayerOverlayState
                                           value: curMs,
                                           min: 0.0,
                                           max: maxMs,
+                                          onChangeStart: (val) {
+                                            if (dur.inMilliseconds > 0) {
+                                              setState(() {
+                                                _sliderPreviewPos = Duration(
+                                                  milliseconds: val.round(),
+                                                );
+                                              });
+                                            }
+                                          },
                                           onChanged: (val) {
                                             if (dur.inMilliseconds > 0) {
-                                              _player.seek(
-                                                Duration(
+                                              setState(() {
+                                                _sliderPreviewPos = Duration(
                                                   milliseconds: val.round(),
-                                                ),
-                                              );
+                                                );
+                                              });
                                             }
+                                          },
+                                          onChangeEnd: (val) {
+                                            if (dur.inMilliseconds <= 0) {
+                                              if (_sliderPreviewPos != null) {
+                                                setState(
+                                                  () => _sliderPreviewPos = null,
+                                                );
+                                              }
+                                              return;
+                                            }
+                                            final target =
+                                                TelegramSeekGuard.clampTarget(
+                                                  Duration(
+                                                    milliseconds: val.round(),
+                                                  ),
+                                                  dur,
+                                                );
+                                            final origin =
+                                                _lastKnownPosition >
+                                                        Duration.zero
+                                                    ? _lastKnownPosition
+                                                    : (posSnap.data ??
+                                                        Duration.zero);
+                                            _seekGuard.begin(
+                                              origin: origin,
+                                              target: target,
+                                            );
+                                            _lastKnownPosition = target;
+                                            setState(
+                                              () => _sliderPreviewPos = null,
+                                            );
+                                            _player.seek(target);
                                           },
                                         ),
                                       ),
@@ -6111,10 +6389,28 @@ class _FloatingMiniPlayerOverlayState
                                 ),
                                 tooltip: '快进 +15s',
                                 onPressed: () {
-                                  _player.seek(
-                                    _player.state.position +
-                                        const Duration(seconds: 15),
+                                  final basePos =
+                                      _seekGuard.activeTarget ??
+                                      (_lastKnownPosition > Duration.zero
+                                          ? _lastKnownPosition
+                                          : _player.state.position);
+                                  final maxDur =
+                                      _lastKnownDuration > Duration.zero
+                                          ? _lastKnownDuration
+                                          : _player.state.duration;
+                                  final target = TelegramSeekGuard.clampTarget(
+                                    basePos + const Duration(seconds: 15),
+                                    maxDur,
                                   );
+                                  _seekGuard.begin(
+                                    origin:
+                                        _lastKnownPosition > Duration.zero
+                                            ? _lastKnownPosition
+                                            : _player.state.position,
+                                    target: target,
+                                  );
+                                  setState(() => _lastKnownPosition = target);
+                                  _player.seek(target);
                                 },
                                 icon: const Icon(
                                   Icons.forward_10_rounded,
@@ -6211,6 +6507,7 @@ class _FloatingMiniPlayerOverlayState
                     ),
                   ),
                 ),
+                ],
               ],
             ),
           ),

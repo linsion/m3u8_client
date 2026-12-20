@@ -3031,6 +3031,8 @@ class PeerMeshService extends ChangeNotifier {
 
   // Callbacks wired from AppState / MainShell
   ApiClient? Function()? getServerApi;
+  void Function(PeerChatMessage msg)? onIncomingToastNotification;
+  void Function(String msgId)? onDismissToastNotification;
   int Function()? getActiveTabIndex;
   String Function()? getActiveTabName;
   String Function()? getNowPlayingTitle;
@@ -3694,20 +3696,29 @@ class PeerMeshService extends ChangeNotifier {
   void setPeerScreenActive(bool active) {
     _isPeerScreenActive = active;
     if (active && _unreadMessageCount > 0) {
+      final ids = _pendingToastMessages.map((m) => m.id).toList();
       _unreadMessageCount = 0;
       _pendingToastMessages.clear();
+      for (final id in ids) {
+        onDismissToastNotification?.call(id);
+      }
       notifyListeners();
     }
   }
 
   void dismissToastMessage(String messageId) {
     _pendingToastMessages.removeWhere((m) => m.id == messageId);
+    onDismissToastNotification?.call(messageId);
     notifyListeners();
   }
 
   void dismissAllToastMessages() {
     if (_pendingToastMessages.isEmpty) return;
+    final ids = _pendingToastMessages.map((m) => m.id).toList();
     _pendingToastMessages.clear();
+    for (final id in ids) {
+      onDismissToastNotification?.call(id);
+    }
     notifyListeners();
   }
 
@@ -8106,15 +8117,20 @@ switch ('$type') {
       if (_pendingToastMessages.length > 4) {
         _pendingToastMessages.removeRange(4, _pendingToastMessages.length);
       }
+      onIncomingToastNotification?.call(msg);
     }
     notifyListeners();
     unawaited(_persistChatHistory());
   }
 
   Future<void> clearChatHistory() async {
+    final ids = _pendingToastMessages.map((m) => m.id).toList();
     _messages.clear();
     _pendingToastMessages.clear();
     _unreadMessageCount = 0;
+    for (final id in ids) {
+      onDismissToastNotification?.call(id);
+    }
     notifyListeners();
     await _persistChatHistory();
   }

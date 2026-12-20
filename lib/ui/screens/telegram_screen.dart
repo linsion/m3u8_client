@@ -31058,6 +31058,125 @@ class _TelegramVideoFrameFallback extends StatelessWidget {
   }
 }
 
+/// Guards player position streams right after a user-initiated seek so stale
+/// pre-seek position ticks emitted by `libmpv` while opening/demuxing the new
+/// HTTP range do not snap the scrubber back to the old position.
+class TelegramSeekGuard {
+  static const Duration holdTimeout = Duration(seconds: 6);
+  static const Duration settleTolerance = Duration(milliseconds: 1500);
+  static const Duration keyframeSnapGrace = Duration(milliseconds: 1200);
+  static const Duration originLockWindow = Duration(seconds: 2);
+  static const Duration originTolerance = Duration(seconds: 2);
+
+  Duration? _origin;
+  Duration? _target;
+  DateTime? _startedAt;
+
+  Duration? get activeTarget => _target;
+
+  static Duration clampTarget(Duration target, Duration maxDuration) {
+    var clamped = target < Duration.zero ? Duration.zero : target;
+    if (maxDuration > const Duration(seconds: 2) &&
+        clamped > maxDuration - const Duration(seconds: 1)) {
+      clamped = maxDuration - const Duration(seconds: 1);
+    }
+    return clamped;
+  }
+
+  void begin({
+    required Duration origin,
+    required Duration target,
+    DateTime? now,
+  }) {
+    _origin = (_target != null && _origin != null) ? _origin : origin;
+    _target = target;
+    _startedAt = now ?? DateTime.now();
+  }
+
+  void clear() {
+    _origin = null;
+    _target = null;
+    _startedAt = null;
+  }
+
+  /// Returns `true` when [incoming] should be ignored because a recent user
+  /// seek has not settled at the target yet. Clears the guard once the seek
+  /// settles or times out.
+  bool shouldIgnorePosition(Duration incoming, {DateTime? now}) {
+    final target = _target;
+    final startedAt = _startedAt;
+    if (target == null || startedAt == null) return false;
+
+    final elapsed = (now ?? DateTime.now()).difference(startedAt);
+    if (elapsed >= holdTimeout) {
+      clear();
+      return false;
+    }
+
+    // Transient 0 emitted while libmpv switches HTTP ranges.
+    if (incoming <= Duration.zero && target > const Duration(seconds: 1)) {
+      return true;
+    }
+
+    // Landed within tolerance of the requested target.
+    if ((incoming - target).abs() <= settleTolerance) {
+      clear();
+      return false;
+    }
+
+    final origin = _origin ?? Duration.zero;
+    final delta = target - origin;
+
+    // Right after seeking, stale ticks near the old origin must always be ignored.
+    if (delta.abs() > settleTolerance &&
+        elapsed < originLockWindow &&
+        (incoming - origin).abs() <= originTolerance) {
+      return true;
+    }
+
+    // Allow keyframe-snapped positions (`hr-seek=no`) once enough time has
+    // elapsed and the position has clearly moved away from the origin toward
+    // the requested target.
+    if (elapsed >= keyframeSnapGrace && delta.abs() > settleTolerance) {
+      final movedTowardTarget =
+          delta > Duration.zero
+              ? incoming > origin + originTolerance && incoming < target
+              : incoming < origin - originTolerance && incoming > target;
+      final closerToTarget =
+          (incoming - target).abs() < (incoming - origin).abs();
+      if (movedTowardTarget && closerToTarget) {
+        clear();
+        return false;
+      }
+      final pastTargetWithinGrace =
+          delta > Duration.zero
+              ? incoming > target &&
+                  incoming <= target + const Duration(seconds: 15)
+              : incoming < target &&
+                  incoming >= target - const Duration(seconds: 15);
+      if (pastTargetWithinGrace) {
+        clear();
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  /// Returns the position in seconds to resume from on transient premature EOF.
+  int effectiveResumeSeconds(int fallbackSeconds, {DateTime? now}) {
+    final target = _target;
+    final startedAt = _startedAt;
+    if (target != null &&
+        startedAt != null &&
+        (now ?? DateTime.now()).difference(startedAt) <
+            const Duration(seconds: 10)) {
+      return target.inSeconds;
+    }
+    return fallbackSeconds;
+  }
+}
+
 /// Official Telegram Single-Video & Auto-Looping GIF Inline Playback Stage
 class _TelegramSingleBubbleInlineVideoStage extends StatefulWidget {
   final AppState appState;
@@ -31115,6 +31234,8 @@ class _TelegramSingleBubbleInlineVideoStageState
   double _volume = GlobalVideoVolumeController.instance.effectiveVolume;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
+  Duration? _sliderPreviewPos;
+  final TelegramSeekGuard _seekGuard = TelegramSeekGuard();
   DateTime? _lastPosUpdateAt;
   bool _isStageFocused = false;
 
@@ -31177,6 +31298,8 @@ class _TelegramSingleBubbleInlineVideoStageState
     _player?.dispose();
     _player = null;
     _controller = null;
+    _sliderPreviewPos = null;
+    _seekGuard.clear();
   }
 
   String _fmtClock(Duration d) {
@@ -31242,6 +31365,9 @@ class _TelegramSingleBubbleInlineVideoStageState
       });
       _posSub = p.stream.position.listen((pos) {
         if (!mounted || _player != p) return;
+        if (_sliderPreviewPos != null || _seekGuard.shouldIgnorePosition(pos)) {
+          return;
+        }
         final now = DateTime.now();
         if (_lastPosUpdateAt == null ||
             now.difference(_lastPosUpdateAt!).inMilliseconds >= 220) {
@@ -31308,13 +31434,14 @@ class _TelegramSingleBubbleInlineVideoStageState
         _duration.inMilliseconds > 0
             ? _duration.inMilliseconds
             : (att.duration > 0 ? att.duration * 1000 : 1);
-    final progress = (_position.inMilliseconds / totalMs).clamp(0.0, 1.0);
+    final activePos = _sliderPreviewPos ?? _position;
+    final progress = (activePos.inMilliseconds / totalMs).clamp(0.0, 1.0);
 
     final topBadgeParts = <String>[
       if (isGif)
         'GIF'
       else if (_isInlineMode && (_duration.inSeconds > 0 || att.duration > 0))
-        '${_fmtClock(_position)} / ${_fmtClock(_duration.inSeconds > 0 ? _duration : Duration(seconds: att.duration))}'
+        '${_fmtClock(activePos)} / ${_fmtClock(_duration.inSeconds > 0 ? _duration : Duration(seconds: att.duration))}'
       else
         widget.formattedDuration,
       if (att.formattedSize.isNotEmpty) att.formattedSize,
@@ -31677,18 +31804,55 @@ class _TelegramSingleBubbleInlineVideoStageState
                     value: progress,
                     min: 0.0,
                     max: 1.0,
+                    onChangeStart: (val) {
+                      final maxMs =
+                          _duration.inMilliseconds > 0
+                              ? _duration.inMilliseconds
+                              : (att.duration * 1000);
+                      if (maxMs > 0) {
+                        setState(() {
+                          _sliderPreviewPos = Duration(
+                            milliseconds: (val * maxMs).round(),
+                          );
+                        });
+                      }
+                    },
                     onChanged: (val) {
                       final maxMs =
                           _duration.inMilliseconds > 0
                               ? _duration.inMilliseconds
                               : (att.duration * 1000);
                       if (maxMs > 0) {
-                        final target = Duration(
-                          milliseconds: (val * maxMs).round(),
-                        );
-                        setState(() => _position = target);
-                        _player?.seek(target);
+                        setState(() {
+                          _sliderPreviewPos = Duration(
+                            milliseconds: (val * maxMs).round(),
+                          );
+                        });
                       }
+                    },
+                    onChangeEnd: (val) {
+                      final maxMs =
+                          _duration.inMilliseconds > 0
+                              ? _duration.inMilliseconds
+                              : (att.duration * 1000);
+                      if (maxMs <= 0) {
+                        if (_sliderPreviewPos != null) {
+                          setState(() => _sliderPreviewPos = null);
+                        }
+                        return;
+                      }
+                      final maxDur = Duration(milliseconds: maxMs);
+                      final target = TelegramSeekGuard.clampTarget(
+                        Duration(milliseconds: (val * maxMs).round()),
+                        maxDur,
+                      );
+                      _seekGuard.begin(origin: _position, target: target);
+                      _lastPosUpdateAt = DateTime.now();
+                      setState(() {
+                        _sliderPreviewPos = null;
+                        _position = target;
+                      });
+                      _player?.seek(target);
                     },
                   ),
                 ),
@@ -31780,6 +31944,8 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
   double _volume = GlobalVideoVolumeController.instance.effectiveVolume;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
+  Duration? _sliderPreviewPos;
+  final TelegramSeekGuard _seekGuard = TelegramSeekGuard();
   int _pendingResumeSeconds = 0;
   DateTime? _lastInlinePosUiUpdateAt;
   String _lastInlineRouteSignature = '';
@@ -31903,6 +32069,8 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
     _inlinePlayer?.dispose();
     _inlinePlayer = null;
     _inlineController = null;
+    _sliderPreviewPos = null;
+    _seekGuard.clear();
   }
 
   Future<void> _configureTelegramPlayer(Player p) async {
@@ -32011,7 +32179,10 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
       });
       _posSub = p.stream.position.listen((pos) {
         if (!mounted) return;
-        if (pos > Duration.zero) {
+        if (!_isInlineHorizontalSeeking &&
+            _sliderPreviewPos == null &&
+            !_seekGuard.shouldIgnorePosition(pos) &&
+            pos > Duration.zero) {
           final now = DateTime.now();
           if (_lastInlinePosUiUpdateAt == null ||
               now.difference(_lastInlinePosUiUpdateAt!) >=
@@ -32026,7 +32197,10 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
           final target = _pendingResumeSeconds;
           _pendingResumeSeconds = 0;
           if (target < _duration.inSeconds - 3) {
-            p.seek(Duration(seconds: target));
+            final clamped = Duration(seconds: target);
+            _seekGuard.begin(origin: _position, target: clamped);
+            _position = clamped;
+            p.seek(clamped);
           }
         }
       });
@@ -32040,7 +32214,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
           return;
         }
         final durSec = _duration.inSeconds;
-        final posSec = _position.inSeconds;
+        final posSec = _seekGuard.effectiveResumeSeconds(_position.inSeconds);
         final isPrematureEof =
             durSec <= 0 || (durSec > 6 && posSec > 1 && posSec < durSec - 4);
         if (isPrematureEof && !retriedPrematureEnd) {
@@ -32108,6 +32282,26 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
   Duration _inlineSeekPreviewPos = Duration.zero;
   bool _isTileFocused = false;
 
+  void _seekInlineVideo(Duration target, {Duration? maxDuration}) {
+    final player = _inlinePlayer;
+    if (player == null) return;
+    final attDurSec = widget.message.attachment?.duration ?? 0;
+    final effectiveMax =
+        maxDuration ??
+        (_duration > Duration.zero
+            ? _duration
+            : Duration(seconds: attDurSec));
+    final clamped = TelegramSeekGuard.clampTarget(target, effectiveMax);
+    _seekGuard.begin(origin: _position, target: clamped);
+    _lastInlinePosUiUpdateAt = DateTime.now();
+    setState(() {
+      _sliderPreviewPos = null;
+      _isInlineHorizontalSeeking = false;
+      _position = clamped;
+    });
+    player.seek(clamped);
+  }
+
   String _fmtInlineClock(Duration d) {
     final total = d.inSeconds;
     if (total <= 0) return '00:00';
@@ -32129,9 +32323,14 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
           )
         : '';
 
-    final totalMs = _duration.inMilliseconds > 0 ? _duration.inMilliseconds : 1;
+    final totalMs =
+        _duration.inMilliseconds > 0
+            ? _duration.inMilliseconds
+            : ((att?.duration ?? 0) > 0 ? att!.duration * 1000 : 1);
     final activePos =
-        _isInlineHorizontalSeeking ? _inlineSeekPreviewPos : _position;
+        _isInlineHorizontalSeeking
+            ? _inlineSeekPreviewPos
+            : (_sliderPreviewPos ?? _position);
     final progress = (activePos.inMilliseconds / totalMs).clamp(0.0, 1.0);
 
     return Focus(
@@ -32205,14 +32404,16 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
         onHorizontalDragEnd: (isVideo && _isInlineMode && _inlinePlayer != null)
             ? (_) {
                 if (!_isInlineHorizontalSeeking) return;
-                final target = _inlineSeekPreviewPos;
-                setState(() {
-                  _isInlineHorizontalSeeking = false;
-                  _position = target;
-                });
-                _inlinePlayer?.seek(target);
+                _seekInlineVideo(_inlineSeekPreviewPos);
               }
             : null,
+        onHorizontalDragCancel:
+            (isVideo && _isInlineMode && _inlinePlayer != null)
+                ? () {
+                  if (!_isInlineHorizontalSeeking) return;
+                  setState(() => _isInlineHorizontalSeeking = false);
+                }
+                : null,
         onSecondaryTapDown: (d) => widget.onShowContextMenu(d.globalPosition),
         onLongPressStart: (d) => widget.onShowContextMenu(d.globalPosition),
         child: Container(
@@ -32774,16 +32975,47 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                             value: progress,
                             min: 0.0,
                             max: 1.0,
-                            onChanged: (val) {
-                              final maxMs = _duration.inMilliseconds > 0
-                                  ? _duration.inMilliseconds
-                                  : ((att?.duration ?? 0) * 1000);
+                            onChangeStart: (val) {
+                              final maxMs =
+                                  _duration.inMilliseconds > 0
+                                      ? _duration.inMilliseconds
+                                      : ((att?.duration ?? 0) * 1000);
                               if (maxMs > 0) {
-                                final target =
-                                    Duration(milliseconds: (val * maxMs).round());
-                                setState(() => _position = target);
-                                _inlinePlayer?.seek(target);
+                                setState(() {
+                                  _sliderPreviewPos = Duration(
+                                    milliseconds: (val * maxMs).round(),
+                                  );
+                                });
                               }
+                            },
+                            onChanged: (val) {
+                              final maxMs =
+                                  _duration.inMilliseconds > 0
+                                      ? _duration.inMilliseconds
+                                      : ((att?.duration ?? 0) * 1000);
+                              if (maxMs > 0) {
+                                setState(() {
+                                  _sliderPreviewPos = Duration(
+                                    milliseconds: (val * maxMs).round(),
+                                  );
+                                });
+                              }
+                            },
+                            onChangeEnd: (val) {
+                              final maxMs =
+                                  _duration.inMilliseconds > 0
+                                      ? _duration.inMilliseconds
+                                      : ((att?.duration ?? 0) * 1000);
+                              if (maxMs <= 0) {
+                                if (_sliderPreviewPos != null) {
+                                  setState(() => _sliderPreviewPos = null);
+                                }
+                                return;
+                              }
+                              _seekInlineVideo(
+                                Duration(milliseconds: (val * maxMs).round()),
+                                maxDuration: Duration(milliseconds: maxMs),
+                              );
                             },
                           ),
                         ),
@@ -33051,6 +33283,7 @@ class _TelegramPhotoGalleryDialogState
   Duration _gallerySeekStartPos = Duration.zero;
   Duration _gallerySeekPreviewPos = Duration.zero;
   Duration? _gallerySliderPreviewPos;
+  final TelegramSeekGuard _gallerySeekGuard = TelegramSeekGuard();
   _TelegramGalleryPlaybackTiming? _galleryPlaybackTiming;
   String _galleryAspectMode = 'fit'; // 'fit', 'cover'
   bool? _galleryLandscapeOverride;
@@ -33100,7 +33333,11 @@ class _TelegramPhotoGalleryDialogState
       if (list.isEmpty) return;
       final msg = list[_currentIndex.clamp(0, list.length - 1)];
       final isVid = msg.attachment?.isVideo ?? false;
-      if (isVid && _isVideoPlaying && !_controlsHidden) {
+      if (isVid &&
+          _isVideoPlaying &&
+          !_controlsHidden &&
+          _gallerySliderPreviewPos == null &&
+          !_isGalleryHorizontalSeeking) {
         setState(() {
           _controlsHidden = true;
         });
@@ -33549,6 +33786,8 @@ class _TelegramPhotoGalleryDialogState
     _videoPlayer?.dispose();
     _videoPlayer = null;
     _videoController = null;
+    _gallerySliderPreviewPos = null;
+    _gallerySeekGuard.clear();
   }
 
   String _galleryAudioChannelMode = 'stereo';
@@ -33623,6 +33862,7 @@ class _TelegramPhotoGalleryDialogState
     final openSeq = ++_galleryVideoOpenSeq;
     _finishGalleryPlaybackTiming();
     _gallerySliderPreviewPos = null;
+    _gallerySeekGuard.clear();
     final timingClock = _playbackTimingEnabled && play ? Stopwatch() : null;
     timingClock?.start();
     final list = _activeMessages;
@@ -33682,32 +33922,40 @@ class _TelegramPhotoGalleryDialogState
       });
       _posSub = p.stream.position.listen((pos) {
         if (!mounted) return;
-        if (_galleryWantsPlayback && p.state.playing && !p.state.buffering) {
-          _galleryPlaybackTiming?.recordPosition(pos);
-        }
-        if (pos > Duration.zero) {
-          final now = DateTime.now();
-          final shouldClearBuf = _isVideoBuffering && !p.state.buffering;
-          if (shouldClearBuf ||
-              _lastGalleryPosUiUpdateAt == null ||
-              now.difference(_lastGalleryPosUiUpdateAt!) >=
-                  const Duration(milliseconds: 250)) {
-            _lastGalleryPosUiUpdateAt = now;
-            setState(() {
+        final isScrubbing =
+            _isGalleryHorizontalSeeking || _gallerySliderPreviewPos != null;
+        final isStaleAfterSeek = _gallerySeekGuard.shouldIgnorePosition(pos);
+        if (!isScrubbing && !isStaleAfterSeek) {
+          if (_galleryWantsPlayback && p.state.playing && !p.state.buffering) {
+            _galleryPlaybackTiming?.recordPosition(pos);
+          }
+          if (pos > Duration.zero) {
+            final now = DateTime.now();
+            final shouldClearBuf = _isVideoBuffering && !p.state.buffering;
+            if (shouldClearBuf ||
+                _lastGalleryPosUiUpdateAt == null ||
+                now.difference(_lastGalleryPosUiUpdateAt!) >=
+                    const Duration(milliseconds: 250)) {
+              _lastGalleryPosUiUpdateAt = now;
+              setState(() {
+                _videoPosition = pos;
+                if (!p.state.buffering) {
+                  _isVideoBuffering = false;
+                }
+              });
+            } else {
               _videoPosition = pos;
-              if (!p.state.buffering) {
-                _isVideoBuffering = false;
-              }
-            });
-          } else {
-            _videoPosition = pos;
+            }
           }
         }
         if (_pendingGalleryResumeSeconds > 2 && _videoDuration.inSeconds > 0) {
           final target = _pendingGalleryResumeSeconds;
           _pendingGalleryResumeSeconds = 0;
           if (target < _videoDuration.inSeconds - 3) {
-            p.seek(Duration(seconds: target));
+            final resumeDur = Duration(seconds: target);
+            _gallerySeekGuard.begin(origin: _videoPosition, target: resumeDur);
+            _videoPosition = resumeDur;
+            p.seek(resumeDur);
           }
         }
       });
@@ -33739,7 +33987,9 @@ class _TelegramPhotoGalleryDialogState
           return;
         }
         final durSec = _videoDuration.inSeconds;
-        final posSec = _videoPosition.inSeconds;
+        final posSec = _gallerySeekGuard.effectiveResumeSeconds(
+          _videoPosition.inSeconds,
+        );
         final isPrematureEof =
             durSec <= 0 || (durSec > 6 && posSec > 1 && posSec < durSec - 4);
         if (isPrematureEof && _activeGalleryStreamUrl.isNotEmpty) {
@@ -33938,6 +34188,7 @@ class _TelegramPhotoGalleryDialogState
     if (!mounted || p == null) return;
     final openSeq = ++_galleryVideoOpenSeq;
     _finishGalleryPlaybackTiming();
+    _gallerySeekGuard.clear();
     final curSec = _videoPosition.inSeconds;
     setState(() {
       _usingGallery115Direct = true;
@@ -34029,37 +34280,58 @@ class _TelegramPhotoGalleryDialogState
   }
 
   void _seekRelative(int deltaSeconds) {
-    final target = _videoPosition + Duration(seconds: deltaSeconds);
-    final maxDur = _videoDuration > Duration.zero
-        ? _videoDuration
-        : const Duration(hours: 12);
-    final clamped = target < Duration.zero
-        ? Duration.zero
-        : (target > maxDur ? maxDur : target);
+    final basePos = _gallerySeekGuard.activeTarget ?? _videoPosition;
+    final target = basePos + Duration(seconds: deltaSeconds);
+    final maxDur =
+        _videoDuration > Duration.zero
+            ? _videoDuration
+            : const Duration(hours: 12);
+    final clamped =
+        target < Duration.zero
+            ? Duration.zero
+            : (target > maxDur ? maxDur : target);
     _seekGalleryVideo(clamped);
   }
 
   void _seekGalleryVideo(Duration target) {
     final player = _videoPlayer;
     if (player == null) return;
-    if (_galleryWantsPlayback) _galleryPlaybackTiming?.seek(target);
-    player.seek(target);
+    final clamped = TelegramSeekGuard.clampTarget(target, _videoDuration);
+    _gallerySeekGuard.begin(origin: _videoPosition, target: clamped);
+    _lastGalleryPosUiUpdateAt = DateTime.now();
+    if (mounted) {
+      setState(() {
+        _gallerySliderPreviewPos = null;
+        _isGalleryHorizontalSeeking = false;
+        _videoPosition = clamped;
+      });
+    } else {
+      _gallerySliderPreviewPos = null;
+      _isGalleryHorizontalSeeking = false;
+      _videoPosition = clamped;
+    }
+    if (_galleryWantsPlayback) _galleryPlaybackTiming?.seek(clamped);
+    player.seek(clamped);
+  }
+
+  void _startGallerySlider(double value) {
+    _galleryAutoHideTimer?.cancel();
+    setState(() {
+      _gallerySliderPreviewPos = Duration(milliseconds: value.round());
+    });
   }
 
   void _previewGallerySlider(double value) {
+    _galleryAutoHideTimer?.cancel();
     setState(() {
       _gallerySliderPreviewPos = Duration(milliseconds: value.round());
     });
   }
 
   void _commitGallerySlider(double value) {
-    if (_gallerySliderPreviewPos == null) return;
     final target = Duration(milliseconds: value.round());
-    setState(() {
-      _gallerySliderPreviewPos = null;
-      _videoPosition = target;
-    });
     _seekGalleryVideo(target);
+    _scheduleGalleryAutoHide();
   }
 
   void _finishGalleryPlaybackTiming() {
@@ -34915,6 +35187,7 @@ class _TelegramPhotoGalleryDialogState
                         onHorizontalDragStart: (details) {
                           if (details.globalPosition.dx <= 40.0) return;
                           if (_videoPlayer == null) return;
+                          _galleryAutoHideTimer?.cancel();
                           setState(() {
                             _isGalleryHorizontalSeeking = true;
                             _gallerySeekStartPos = _videoPosition;
@@ -34947,12 +35220,13 @@ class _TelegramPhotoGalleryDialogState
                         },
                         onHorizontalDragEnd: (_) {
                           if (!_isGalleryHorizontalSeeking) return;
-                          final target = _gallerySeekPreviewPos;
-                          setState(() {
-                            _isGalleryHorizontalSeeking = false;
-                            _videoPosition = target;
-                          });
-                          _seekGalleryVideo(target);
+                          _seekGalleryVideo(_gallerySeekPreviewPos);
+                          _scheduleGalleryAutoHide();
+                        },
+                        onHorizontalDragCancel: () {
+                          if (!_isGalleryHorizontalSeeking) return;
+                          setState(() => _isGalleryHorizontalSeeking = false);
+                          _scheduleGalleryAutoHide();
                         },
                         child: Stack(
                           alignment: Alignment.center,
@@ -36149,7 +36423,7 @@ class _TelegramPhotoGalleryDialogState
                                       child: Row(
                                         children: [
                                           Text(
-                                            _fmtClock(_videoPosition),
+                                            _fmtClock(activePos),
                                             style: const TextStyle(
                                               color: Colors.white,
                                               fontSize: 12,
@@ -36199,6 +36473,8 @@ class _TelegramPhotoGalleryDialogState
                                                       bufMs.toDouble(),
                                                   min: 0,
                                                   max: totalMs.toDouble(),
+                                                  onChangeStart:
+                                                      _startGallerySlider,
                                                   onChanged:
                                                       _previewGallerySlider,
                                                   onChangeEnd:
@@ -36216,7 +36492,7 @@ class _TelegramPhotoGalleryDialogState
                                               _showGalleryRemainingTime &&
                                                       _videoDuration.inSeconds >
                                                           0
-                                                  ? '-${_fmtClock(Duration(seconds: (_videoDuration.inSeconds - _videoPosition.inSeconds).clamp(0, _videoDuration.inSeconds)))}'
+                                                  ? '-${_fmtClock(Duration(seconds: (_videoDuration.inSeconds - activePos.inSeconds).clamp(0, _videoDuration.inSeconds)))}'
                                                   : _fmtClock(_videoDuration),
                                               style: const TextStyle(
                                                 color: Colors.white70,

@@ -63,9 +63,11 @@ class TelegramNotificationService extends ChangeNotifier {
   bool _inAppNotificationsEnabled = true;
   bool _soundEnabled = true;
   bool _systemPermissionGranted = false;
+  bool _nativeFloatingOverlayActive = false;
   bool _running = false;
   bool _disposed = false;
   String _statusText = '仅提醒未静默会话';
+  VoidCallback? onOpenPeerNotification;
 
   int _bornMs = DateTime.now().millisecondsSinceEpoch;
   int _generation = 0;
@@ -106,6 +108,7 @@ class TelegramNotificationService extends ChangeNotifier {
   bool get inAppNotificationsEnabled => _inAppNotificationsEnabled;
   bool get soundEnabled => _soundEnabled;
   bool get systemPermissionGranted => _systemPermissionGranted;
+  bool get usesNativeFloatingOverlay => _nativeFloatingOverlayActive;
   bool get isRunning => _running;
   bool get isConnected => _running && _sseLineSub != null;
   String get statusText => _statusText;
@@ -1128,6 +1131,11 @@ class TelegramNotificationService extends ChangeNotifier {
       final args = call.arguments;
       if (args is Map) {
         final key = (args['key'] ?? '').toString();
+        final category = (args['category'] ?? 'telegram').toString();
+        if (category == 'peer') {
+          onOpenPeerNotification?.call();
+          return;
+        }
         final accountId = (args['accountId'] ?? 'default').toString();
         final peer = (args['peer'] ?? '').toString();
         final messageId =
@@ -1161,8 +1169,7 @@ class TelegramNotificationService extends ChangeNotifier {
     );
   }
 
-  bool _isPresentingWindowsToast = false;
-  int _lastWindowsToastMs = 0;
+  final Map<String, int> _lastWindowsToastMsByKey = {};
 
   static String _escapeXmlForWindowsToast(String raw) {
     return raw
@@ -1173,39 +1180,58 @@ class TelegramNotificationService extends ChangeNotifier {
         .replaceAll("'", '&apos;');
   }
 
-  Future<void> _presentNativeSystemNotification(
-    TelegramNotificationItem item,
-  ) async {
-    if (kIsWeb) return;
-    final headerTitle = item.count > 1
-        ? '${item.accountName} · ${item.count} 条新消息'
-        : item.accountName;
+  /// Presents a system-wide notification visible outside the app window across
+  /// all supported platforms (macOS floating NSPanel + Notification Center,
+  /// Windows Toast, Linux notify-send, Android heads-up, iOS banner).
+  Future<bool> showExternalSystemNotification({
+    required String key,
+    required String category,
+    required String title,
+    String subtitle = '',
+    required String body,
+    String accountId = 'default',
+    String peer = '',
+    int messageId = 0,
+    bool? playSound,
+    bool showOverlay = true,
+  }) async {
+    if (kIsWeb) return false;
+    final effectiveSound = playSound ?? _soundEnabled;
 
     if (Platform.isLinux) {
       try {
+        final fullTitle =
+            subtitle.isNotEmpty ? '$subtitle · $title' : title;
         await Process.run('notify-send', [
           '--app-name=流光视频',
-          '--icon=telegram',
-          '$headerTitle · ${item.title}',
-          item.preview,
+          category == 'peer' ? '--icon=network-workgroup' : '--icon=telegram',
+          fullTitle,
+          body,
         ]).timeout(const Duration(seconds: 4));
-      } catch (_) {}
-      return;
+        return true;
+      } catch (_) {
+        return false;
+      }
     }
 
     if (Platform.isWindows) {
       final nowMs = DateTime.now().millisecondsSinceEpoch;
-      if (_isPresentingWindowsToast || (nowMs - _lastWindowsToastMs) < 2500) {
-        return;
+      final lastMs = _lastWindowsToastMsByKey[key] ?? 0;
+      if ((nowMs - lastMs) < 1500) {
+        return false;
       }
-      _isPresentingWindowsToast = true;
-      _lastWindowsToastMs = nowMs;
+      _lastWindowsToastMsByKey[key] = nowMs;
+      if (_lastWindowsToastMsByKey.length > 100) {
+        _lastWindowsToastMsByKey.remove(_lastWindowsToastMsByKey.keys.first);
+      }
       try {
+        final fullTitle =
+            subtitle.isNotEmpty ? '$subtitle · $title' : title;
         final safeTitle = _escapeXmlForWindowsToast(
-          '$headerTitle · ${item.title}',
+          fullTitle,
         ).replaceAll("'", "''");
         final safeBody = _escapeXmlForWindowsToast(
-          item.preview,
+          body,
         ).replaceAll("'", "''");
         final psScript = '''
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
@@ -1223,25 +1249,68 @@ class TelegramNotificationService extends ChangeNotifier {
           '-Command',
           psScript,
         ]).timeout(const Duration(seconds: 4));
+        return true;
       } catch (_) {
-      } finally {
-        _isPresentingWindowsToast = false;
+        return false;
       }
-      return;
     }
 
     try {
-      await _channel.invokeMethod('showNotification', {
-        'key': item.key,
-        'title': item.title,
-        'subtitle': headerTitle,
-        'body': item.preview,
-        'accountId': item.accountId,
-        'peer': item.peer,
-        'messageId': item.message.id,
-        'playSound': _soundEnabled,
-      });
-    } catch (_) {}
+      final shown =
+          await _channel.invokeMethod<bool>('showNotification', {
+            'key': key,
+            'category': category,
+            'title': title,
+            'subtitle': subtitle,
+            'body': body,
+            'accountId': accountId,
+            'peer': peer,
+            'messageId': messageId,
+            'playSound': effectiveSound,
+            'showOverlay': showOverlay,
+          }) ??
+          false;
+      if (Platform.isMacOS && showOverlay && shown && !_nativeFloatingOverlayActive) {
+        _nativeFloatingOverlayActive = true;
+        notifyListeners();
+      }
+      return shown;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void dismissExternalSystemNotification(String key) {
+    if (kIsWeb || Platform.isLinux || Platform.isWindows) return;
+    unawaited(
+      _channel
+          .invokeMethod('dismissNotification', {'key': key})
+          .catchError((_) {}),
+    );
+  }
+
+  void dismissAllExternalSystemNotifications() {
+    _dismissAllNativeNotifications();
+  }
+
+  Future<void> _presentNativeSystemNotification(
+    TelegramNotificationItem item,
+  ) async {
+    final headerTitle = item.count > 1
+        ? '${item.accountName} · ${item.count} 条新消息'
+        : item.accountName;
+    await showExternalSystemNotification(
+      key: item.key,
+      category: 'telegram',
+      title: item.title,
+      subtitle: headerTitle,
+      body: item.preview,
+      accountId: item.accountId,
+      peer: item.peer,
+      messageId: item.message.id,
+      playSound: _soundEnabled,
+      showOverlay: true,
+    );
   }
 
   bool _notifyScheduled = false;

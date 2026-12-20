@@ -1852,13 +1852,43 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, NSDr
         return
       }
       let key = (args["key"] as? String) ?? UUID().uuidString
-      let title = (args["title"] as? String) ?? "Telegram 新消息"
+      let category = (args["category"] as? String) ?? "telegram"
+      let title = (args["title"] as? String) ?? (category == "peer" ? "设备互联新消息" : "Telegram 新消息")
       let subtitle = (args["subtitle"] as? String) ?? ""
       let body = (args["body"] as? String) ?? ""
       let accountId = (args["accountId"] as? String) ?? "default"
       let peer = (args["peer"] as? String) ?? ""
       let messageId = (args["messageId"] as? Int) ?? 0
       let playSound = (args["playSound"] as? Bool) ?? true
+      let showOverlay = (args["showOverlay"] as? Bool) ?? true
+
+      if showOverlay {
+        let overlayItem = MacFloatingNotifItem(
+          key: key,
+          category: category,
+          title: title,
+          subtitle: subtitle,
+          body: body,
+          accountId: accountId,
+          peer: peer,
+          messageId: messageId
+        )
+        DispatchQueue.main.async { [weak self] in
+          if playSound {
+            NSSound(named: NSSound.Name("Glass"))?.play()
+          }
+          MacSystemNotificationOverlayManager.shared.onTap = { [weak self] tapped in
+            self?.activateFromNotification(payload: [
+              "key": tapped.key,
+              "category": tapped.category,
+              "accountId": tapped.accountId,
+              "peer": tapped.peer,
+              "messageId": tapped.messageId,
+            ])
+          }
+          MacSystemNotificationOverlayManager.shared.show(item: overlayItem)
+        }
+      }
 
       let content = UNMutableNotificationContent()
       content.title = title
@@ -1866,36 +1896,44 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, NSDr
         content.subtitle = subtitle
       }
       content.body = body
-      if playSound {
+      if playSound && !showOverlay {
         content.sound = .default
       }
-      content.threadIdentifier = "telegram:\(accountId):\(peer)"
+      content.threadIdentifier = "\(category):\(accountId):\(peer)"
       content.userInfo = [
         "key": key,
+        "category": category,
         "accountId": accountId,
         "peer": peer,
         "messageId": messageId
       ]
 
-      let identifier = "tg:\(key)"
+      let identifier = "\(category):\(key)"
       let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
-      center.add(request) { error in
+      center.add(request) { _ in
         DispatchQueue.main.async {
-          result(error == nil)
+          // Return true when the system-wide floating panel was presented so
+          // the app always shows notifications across all Spaces/apps even if
+          // Notification Center permission is denied or silenced.
+          result(showOverlay)
         }
       }
     case "dismissNotification":
       if let args = call.arguments as? [String: Any],
          let key = args["key"] as? String {
-        let id = "tg:\(key)"
-        center.removeDeliveredNotifications(withIdentifiers: [id])
-        center.removePendingNotificationRequests(withIdentifiers: [id])
+        let ids = ["tg:\(key)", "telegram:\(key)", "peer:\(key)", "system:\(key)"]
+        center.removeDeliveredNotifications(withIdentifiers: ids)
+        center.removePendingNotificationRequests(withIdentifiers: ids)
+        DispatchQueue.main.async {
+          MacSystemNotificationOverlayManager.shared.dismiss(key: key)
+        }
       }
       result(true)
     case "dismissAllNotifications":
       center.removeAllDeliveredNotifications()
       center.removeAllPendingNotificationRequests()
       DispatchQueue.main.async {
+        MacSystemNotificationOverlayManager.shared.dismissAll()
         NSApp.dockTile.badgeLabel = nil
       }
       result(true)
@@ -1922,6 +1960,20 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, NSDr
     }
   }
 
+  private func activateFromNotification(payload: [String: Any]) {
+    DispatchQueue.main.async { [weak self] in
+      if let key = payload["key"] as? String, !key.isEmpty {
+        MacSystemNotificationOverlayManager.shared.dismiss(key: key)
+      }
+      NSApp.activate(ignoringOtherApps: true)
+      if self?.isMiniaturized == true {
+        self?.deminiaturize(nil)
+      }
+      self?.makeKeyAndOrderFront(nil)
+      self?.notificationsChannel?.invokeMethod("onNotificationTapped", arguments: payload)
+    }
+  }
+
   func userNotificationCenter(
     _ center: UNUserNotificationCenter,
     didReceive response: UNNotificationResponse,
@@ -1930,15 +1982,12 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, NSDr
     let info = response.notification.request.content.userInfo
     let payload: [String: Any] = [
       "key": (info["key"] as? String) ?? "",
+      "category": (info["category"] as? String) ?? "telegram",
       "accountId": (info["accountId"] as? String) ?? "default",
       "peer": (info["peer"] as? String) ?? "",
       "messageId": (info["messageId"] as? Int) ?? 0
     ]
-    DispatchQueue.main.async { [weak self] in
-      NSApp.activate(ignoringOtherApps: true)
-      self?.makeKeyAndOrderFront(nil)
-      self?.notificationsChannel?.invokeMethod("onNotificationTapped", arguments: payload)
-    }
+    activateFromNotification(payload: payload)
     completionHandler()
   }
 
@@ -2027,5 +2076,400 @@ private final class MacOpenWithMenuTarget: NSObject {
       config.activates = true
       NSWorkspace.shared.open([fileURL], withApplicationAt: appURL, configuration: config, completionHandler: nil)
     }
+  }
+}
+
+private struct MacFloatingNotifItem {
+  let key: String
+  let category: String
+  let title: String
+  let subtitle: String
+  let body: String
+  let accountId: String
+  let peer: String
+  let messageId: Int
+  var createdAt: Date = Date()
+}
+
+private final class MacFloatingNotifPanel: NSPanel {
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+}
+
+private final class MacNotifCardView: NSView {
+  let item: MacFloatingNotifItem
+  private let onTap: (MacFloatingNotifItem) -> Void
+  private let onDismiss: (String) -> Void
+  private var trackingAreaRef: NSTrackingArea?
+  private var isHovered = false
+  private var downPoint: NSPoint = .zero
+
+  init(
+    item: MacFloatingNotifItem,
+    width: CGFloat,
+    onTap: @escaping (MacFloatingNotifItem) -> Void,
+    onDismiss: @escaping (String) -> Void
+  ) {
+    self.item = item
+    self.onTap = onTap
+    self.onDismiss = onDismiss
+    super.init(frame: NSRect(x: 0, y: 0, width: width, height: 82))
+    wantsLayer = true
+    layer?.cornerRadius = 12
+    layer?.masksToBounds = true
+    layer?.borderWidth = 1.2
+    let accent = item.category == "peer"
+      ? NSColor(calibratedRed: 0.15, green: 0.78, blue: 0.85, alpha: 0.78)
+      : NSColor(calibratedRed: 0.24, green: 0.60, blue: 0.93, alpha: 0.78)
+    layer?.borderColor = accent.cgColor
+
+    let effect = NSVisualEffectView(frame: bounds)
+    effect.autoresizingMask = [.width, .height]
+    effect.material = .hudWindow
+    effect.blendingMode = .behindWindow
+    effect.state = .active
+    effect.wantsLayer = true
+    effect.layer?.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.12, blue: 0.16, alpha: 0.86).cgColor
+    addSubview(effect)
+
+    let iconSize: CGFloat = 34
+    let iconBg = NSView(frame: NSRect(x: 12, y: 24, width: iconSize, height: iconSize))
+    iconBg.wantsLayer = true
+    iconBg.layer?.cornerRadius = iconSize / 2
+    iconBg.layer?.backgroundColor = accent.withAlphaComponent(0.24).cgColor
+    let iconView = NSImageView(frame: NSRect(x: 8, y: 8, width: 18, height: 18))
+    if #available(macOS 11.0, *) {
+      let symbolName = item.category == "peer" ? "laptopcomputer.and.iphone" : "paperplane.fill"
+      iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: item.title)
+      iconView.contentTintColor = accent.withAlphaComponent(1.0)
+    }
+    iconBg.addSubview(iconView)
+    addSubview(iconBg)
+
+    let textX: CGFloat = 56
+    let textW: CGFloat = width - textX - 34
+
+    let subtitleLabel = NSTextField(labelWithString: item.subtitle.isEmpty ? (item.category == "peer" ? "设备互联" : "Telegram") : item.subtitle)
+    subtitleLabel.frame = NSRect(x: textX, y: 58, width: textW, height: 15)
+    subtitleLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+    subtitleLabel.textColor = accent.withAlphaComponent(1.0)
+    subtitleLabel.lineBreakMode = .byTruncatingTail
+    addSubview(subtitleLabel)
+
+    let titleLabel = NSTextField(labelWithString: item.title)
+    titleLabel.frame = NSRect(x: textX, y: 39, width: textW, height: 18)
+    titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .bold)
+    titleLabel.textColor = .white
+    titleLabel.lineBreakMode = .byTruncatingTail
+    addSubview(titleLabel)
+
+    let bodyLabel = NSTextField(wrappingLabelWithString: item.body)
+    bodyLabel.frame = NSRect(x: textX, y: 7, width: textW, height: 31)
+    bodyLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+    bodyLabel.textColor = NSColor(calibratedWhite: 0.85, alpha: 0.96)
+    bodyLabel.maximumNumberOfLines = 2
+    bodyLabel.cell?.lineBreakMode = .byTruncatingTail
+    bodyLabel.isEditable = false
+    bodyLabel.isSelectable = false
+    bodyLabel.isBordered = false
+    bodyLabel.drawsBackground = false
+    addSubview(bodyLabel)
+
+    let closeBtn = NSButton(frame: NSRect(x: width - 28, y: 52, width: 22, height: 22))
+    closeBtn.isBordered = false
+    closeBtn.bezelStyle = .shadowlessSquare
+    closeBtn.title = "×"
+    closeBtn.font = NSFont.systemFont(ofSize: 15, weight: .medium)
+    closeBtn.contentTintColor = NSColor(calibratedWhite: 0.8, alpha: 0.75)
+    closeBtn.target = self
+    closeBtn.action = #selector(handleClose)
+    closeBtn.toolTip = "关闭通知"
+    addSubview(closeBtn)
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  @objc private func handleClose() {
+    onDismiss(item.key)
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    downPoint = event.locationInWindow
+    super.mouseDown(with: event)
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    let upPoint = event.locationInWindow
+    let dx = abs(upPoint.x - downPoint.x)
+    let dy = abs(upPoint.y - downPoint.y)
+    if dx < 5 && dy < 5 {
+      onTap(item)
+      return
+    }
+    super.mouseUp(with: event)
+  }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let old = trackingAreaRef {
+      removeTrackingArea(old)
+    }
+    let area = NSTrackingArea(
+      rect: bounds,
+      options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+      owner: self,
+      userInfo: nil
+    )
+    addTrackingArea(area)
+    trackingAreaRef = area
+  }
+
+  override func mouseEntered(with event: NSEvent) {
+    isHovered = true
+    layer?.borderWidth = 1.6
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    isHovered = false
+    layer?.borderWidth = 1.2
+  }
+}
+
+private final class MacSystemNotificationOverlayManager: NSObject, NSWindowDelegate {
+  static let shared = MacSystemNotificationOverlayManager()
+
+  private let panelWidth: CGFloat = 340
+  private let headerHeight: CGFloat = 28
+  private let cardHeight: CGFloat = 82
+  private let cardSpacing: CGFloat = 8
+  private let maxVisibleCards = 4
+
+  private var panel: MacFloatingNotifPanel?
+  private var containerView: NSView?
+  private var items: [MacFloatingNotifItem] = []
+  private var autoDismissTimers: [String: Timer] = [:]
+  private var isMouseInside = false
+  private var hasManualOrigin = false
+  private var manualOrigin: NSPoint = .zero
+
+  var onTap: ((MacFloatingNotifItem) -> Void)?
+
+  private func ensurePanel() -> (MacFloatingNotifPanel, NSView) {
+    if let existing = panel, let container = containerView {
+      return (existing, container)
+    }
+    let p = MacFloatingNotifPanel(
+      contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: 120),
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered,
+      defer: false
+    )
+    p.level = .floating
+    p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+    p.isOpaque = false
+    p.backgroundColor = .clear
+    p.hasShadow = true
+    p.isMovableByWindowBackground = true
+    p.hidesOnDeactivate = false
+    p.isReleasedWhenClosed = false
+    p.delegate = self
+
+    let root = MacHoverTrackingView(frame: NSRect(x: 0, y: 0, width: panelWidth, height: 120))
+    root.wantsLayer = true
+    root.layer?.backgroundColor = NSColor.clear.cgColor
+    root.onHoverChanged = { [weak self] inside in
+      self?.isMouseInside = inside
+      if inside {
+        self?.pauseTimers()
+      } else {
+        self?.rescheduleTimers()
+      }
+    }
+    p.contentView = root
+    self.panel = p
+    self.containerView = root
+    return (p, root)
+  }
+
+  func windowDidMove(_ notification: Notification) {
+    guard let p = panel, p.isVisible else { return }
+    hasManualOrigin = true
+    manualOrigin = p.frame.origin
+  }
+
+  func show(item: MacFloatingNotifItem) {
+    items.removeAll { $0.key == item.key }
+    items.insert(item, at: 0)
+    if items.count > maxVisibleCards {
+      let dropped = items.removeLast()
+      autoDismissTimers[dropped.key]?.invalidate()
+      autoDismissTimers.removeValue(forKey: dropped.key)
+    }
+    rebuildAndPosition()
+    scheduleDismiss(for: item.key, delay: 10.0)
+  }
+
+  func dismiss(key: String) {
+    autoDismissTimers[key]?.invalidate()
+    autoDismissTimers.removeValue(forKey: key)
+    let before = items.count
+    items.removeAll { $0.key == key }
+    if items.count == before { return }
+    if items.isEmpty {
+      panel?.orderOut(nil)
+      return
+    }
+    rebuildAndPosition()
+  }
+
+  @objc func dismissAll() {
+    for (_, timer) in autoDismissTimers {
+      timer.invalidate()
+    }
+    autoDismissTimers.removeAll()
+    items.removeAll()
+    panel?.orderOut(nil)
+  }
+
+  private func pauseTimers() {
+    for (_, timer) in autoDismissTimers {
+      timer.invalidate()
+    }
+    autoDismissTimers.removeAll()
+  }
+
+  private func rescheduleTimers() {
+    pauseTimers()
+    for item in items {
+      scheduleDismiss(for: item.key, delay: 6.0)
+    }
+  }
+
+  private func scheduleDismiss(for key: String, delay: TimeInterval) {
+    autoDismissTimers[key]?.invalidate()
+    guard !isMouseInside else { return }
+    let t = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+      self?.dismiss(key: key)
+    }
+    autoDismissTimers[key] = t
+  }
+
+  private func rebuildAndPosition() {
+    guard !items.isEmpty else {
+      panel?.orderOut(nil)
+      return
+    }
+    let (p, root) = ensurePanel()
+    root.subviews.forEach { $0.removeFromSuperview() }
+
+    let totalHeight =
+      headerHeight +
+      CGFloat(items.count) * cardHeight +
+      CGFloat(max(0, items.count - 1)) * cardSpacing +
+      8
+
+    let targetScreen =
+      NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+      ?? NSScreen.main
+      ?? NSScreen.screens.first
+    let vis = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 720)
+
+    var origin: NSPoint
+    if hasManualOrigin {
+      let clampedX = min(max(manualOrigin.x, vis.minX + 8), vis.maxX - panelWidth - 8)
+      let clampedY = min(max(manualOrigin.y, vis.minY + 8), vis.maxY - totalHeight - 8)
+      origin = NSPoint(x: clampedX, y: clampedY)
+    } else {
+      origin = NSPoint(x: vis.maxX - panelWidth - 16, y: vis.maxY - totalHeight - 16)
+    }
+
+    p.setFrame(NSRect(x: origin.x, y: origin.y, width: panelWidth, height: totalHeight), display: true)
+    root.frame = NSRect(x: 0, y: 0, width: panelWidth, height: totalHeight)
+
+    // Header pill (drag hint + clear all button)
+    let pill = NSView(frame: NSRect(x: 0, y: totalHeight - 24, width: 136, height: 22))
+    pill.wantsLayer = true
+    pill.layer?.cornerRadius = 11
+    pill.layer?.backgroundColor = NSColor(calibratedRed: 0.09, green: 0.13, blue: 0.17, alpha: 0.9).cgColor
+    pill.layer?.borderWidth = 1
+    pill.layer?.borderColor = NSColor(calibratedRed: 0.24, green: 0.60, blue: 0.93, alpha: 0.45).cgColor
+    let dragLabel = NSTextField(labelWithString: "⠿ 系统通知 (可拖动)")
+    dragLabel.frame = NSRect(x: 10, y: 3, width: 118, height: 15)
+    dragLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+    dragLabel.textColor = NSColor(calibratedRed: 0.72, green: 0.84, blue: 0.93, alpha: 1.0)
+    pill.addSubview(dragLabel)
+    root.addSubview(pill)
+
+    let clearPill = NSButton(frame: NSRect(x: panelWidth - 82, y: totalHeight - 24, width: 82, height: 22))
+    clearPill.isBordered = false
+    clearPill.wantsLayer = true
+    clearPill.layer?.cornerRadius = 11
+    clearPill.layer?.backgroundColor = NSColor(calibratedRed: 0.09, green: 0.13, blue: 0.17, alpha: 0.9).cgColor
+    clearPill.layer?.borderWidth = 1
+    clearPill.layer?.borderColor = NSColor(calibratedRed: 0.24, green: 0.60, blue: 0.93, alpha: 0.45).cgColor
+    clearPill.title = items.count > 1 ? "清除全部" : "关闭通知"
+    clearPill.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+    clearPill.contentTintColor = NSColor(calibratedRed: 0.37, green: 0.71, blue: 0.97, alpha: 1.0)
+    clearPill.target = self
+    clearPill.action = #selector(dismissAll)
+    root.addSubview(clearPill)
+
+    var y = totalHeight - headerHeight - cardHeight - 4
+    for item in items {
+      let card = MacNotifCardView(
+        item: item,
+        width: panelWidth,
+        onTap: { [weak self] tapped in
+          self?.onTap?(tapped)
+        },
+        onDismiss: { [weak self] key in
+          self?.dismiss(key: key)
+        }
+      )
+      card.frame.origin = NSPoint(x: 0, y: y)
+      root.addSubview(card)
+      y -= (cardHeight + cardSpacing)
+    }
+
+    if !p.isVisible {
+      p.alphaValue = 0.0
+      p.orderFrontRegardless()
+      NSAnimationContext.runAnimationGroup { ctx in
+        ctx.duration = 0.18
+        p.animator().alphaValue = 1.0
+      }
+    } else {
+      p.orderFrontRegardless()
+    }
+  }
+}
+
+private final class MacHoverTrackingView: NSView {
+  var onHoverChanged: ((Bool) -> Void)?
+  private var areaRef: NSTrackingArea?
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let old = areaRef {
+      removeTrackingArea(old)
+    }
+    let area = NSTrackingArea(
+      rect: bounds,
+      options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+      owner: self,
+      userInfo: nil
+    )
+    addTrackingArea(area)
+    areaRef = area
+  }
+
+  override func mouseEntered(with event: NSEvent) {
+    onHoverChanged?(true)
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    onHoverChanged?(false)
   }
 }
