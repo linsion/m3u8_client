@@ -41,6 +41,7 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
   bool _isDesktopFullscreen = false;
   bool _isLandscapeLocked = false;
   bool _isMobileHeaderCollapsed = false;
+  bool _clipboardDevicesExpanded = false;
   bool _isDesktopSidebarCollapsed = false;
   bool _isBottomDockCollapsed = false;
   bool _isImmersiveWorkspace = false;
@@ -2596,10 +2597,13 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     }
 
     final screenWidth = MediaQuery.sizeOf(context).width;
-    final isWide = screenWidth >= 900;
+    final mobileClipboard =
+        _workspaceTabIndex == 4 && _useMobileClipboard(context);
+    final isWide = screenWidth >= 900 && !mobileClipboard;
     final isImmersiveRdp = _workspaceTabIndex == 0 && _isImmersiveWorkspace;
     final hideTopBars =
         isImmersiveRdp ||
+        (mobileClipboard && !_clipboardDevicesExpanded) ||
         (!isWide && _workspaceTabIndex == 0 && _isMobileHeaderCollapsed);
     final showDesktopSidebar =
         isWide && !_isDesktopSidebarCollapsed && !isImmersiveRdp;
@@ -3278,6 +3282,22 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                     ? Icons.menu_open_rounded
                     : Icons.view_sidebar_outlined,
                 size: 18,
+                color: VideoPlatformTheme.accent,
+              ),
+            ),
+          if (_workspaceTabIndex == 4 && _useMobileClipboard(context))
+            IconButton(
+              key: const ValueKey('clip_toggle_devices'),
+              visualDensity: VisualDensity.compact,
+              tooltip: _clipboardDevicesExpanded ? '收起设备栏' : '展开设备栏',
+              onPressed: () => setState(() {
+                _clipboardDevicesExpanded = !_clipboardDevicesExpanded;
+              }),
+              icon: Icon(
+                _clipboardDevicesExpanded
+                    ? Icons.expand_less_rounded
+                    : Icons.expand_more_rounded,
+                size: 20,
                 color: VideoPlatformTheme.accent,
               ),
             ),
@@ -8236,6 +8256,11 @@ class _PeerReceiveDirectoryPickerDialogState
   }
 }
 
+bool _useMobileClipboard(BuildContext context) {
+  final size = MediaQuery.sizeOf(context);
+  return size.width < 600 || (size.height < 600 && size.width < 1000);
+}
+
 /// Opens the global quick Clipboard Sync & History Drawer dialog from any screen.
 Future<void> showGlobalPeerClipboardDialog(
   BuildContext context, {
@@ -8252,11 +8277,27 @@ Future<void> showGlobalPeerClipboardDialog(
   await showDialog<void>(
     context: context,
     builder: (dialogCtx) {
+      final manager = PeerClipboardManagerView(
+        appState: appState,
+        compactDialogMode: true,
+        onOpenFullWorkspace: onOpenFullWorkspace == null
+            ? null
+            : () {
+                Navigator.of(dialogCtx).pop();
+                onOpenFullWorkspace();
+              },
+      );
+      const key = ValueKey('global_peer_clipboard_dialog');
+      if (_useMobileClipboard(dialogCtx)) {
+        return Dialog.fullscreen(
+          key: key,
+          backgroundColor: VideoPlatformTheme.bgCard,
+          child: manager,
+        );
+      }
       final mq = MediaQuery.sizeOf(dialogCtx);
-      final w = min(880.0, mq.width * 0.94);
-      final h = min(720.0, mq.height * 0.88);
       return Dialog(
-        key: const ValueKey('global_peer_clipboard_dialog'),
+        key: key,
         backgroundColor: VideoPlatformTheme.bgCard,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
@@ -8264,19 +8305,9 @@ Future<void> showGlobalPeerClipboardDialog(
         ),
         insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
         child: SizedBox(
-          width: w,
-          height: h,
-          child: PeerClipboardManagerView(
-            appState: appState,
-            compactDialogMode: true,
-            onOpenFullWorkspace:
-                onOpenFullWorkspace == null
-                    ? null
-                    : () {
-                      Navigator.of(dialogCtx).pop();
-                      onOpenFullWorkspace();
-                    },
-          ),
+          width: min(880.0, mq.width * 0.94),
+          height: min(720.0, mq.height * 0.88),
+          child: manager,
         ),
       );
     },
@@ -8310,6 +8341,19 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
   String _filterCategory =
       'all'; // 'all', 'pinned', 'file', 'text', 'link', 'image', 'remote'
   String _searchQuery = '';
+  bool _showTools = false;
+  String? _expandedEntryId;
+
+  void _updateFilter({String? query, String? category}) {
+    setState(() {
+      if (query != null) _searchQuery = query;
+      if (category != null) _filterCategory = category;
+      _expandedEntryId = null;
+      _showTools = false;
+    });
+    if (_listScrollCtrl.hasClients) _listScrollCtrl.jumpTo(0);
+  }
+
   bool _busyCapturing = false;
   bool _busyPulling = false;
   String? _hudMessage;
@@ -8788,11 +8832,87 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
     );
   }
 
+  Widget _buildHistorySearch(BuildContext context, {required bool mobile}) {
+    final field = SizedBox(
+      height: mobile ? 40 : 34,
+      child: TextField(
+        key: const ValueKey('clip_search_input'),
+        controller: _searchCtrl,
+        onTap: () {
+          if (_showTools) setState(() => _showTools = false);
+        },
+        onChanged: (v) => _updateFilter(query: v),
+        textInputAction: TextInputAction.search,
+        style: TextStyle(
+          fontSize: mobile ? 14 : 12.5,
+          color: VideoPlatformTheme.textPrimary,
+        ),
+        decoration: InputDecoration(
+          hintText: mobile ? '搜索剪贴板历史' : '搜索剪贴板文字、网址、流地址或来源设备名称...',
+          prefixIcon: const Icon(Icons.search_rounded, size: 17),
+          suffixIcon:
+              _searchQuery.isNotEmpty
+                  ? IconButton(
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () {
+                      _searchCtrl.clear();
+                      _updateFilter(query: '');
+                    },
+                    icon: const Icon(Icons.clear_rounded, size: 15),
+                  )
+                  : null,
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 10,
+            vertical: 0,
+          ),
+          filled: true,
+          fillColor: VideoPlatformTheme.bgInput,
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: BorderSide(color: VideoPlatformTheme.borderSubtle),
+          ),
+        ),
+      ),
+    );
+    if (!mobile) return field;
+    return Row(
+      children: [
+        Expanded(child: field),
+        IconButton(
+          key: const ValueKey('clip_toggle_tools'),
+          tooltip: _showTools ? '收起工具' : '剪贴板工具与同步设置',
+          onPressed: () {
+            FocusScope.of(context).unfocus();
+            setState(() => _showTools = !_showTools);
+          },
+          icon: Icon(
+            _showTools ? Icons.expand_less_rounded : Icons.tune_rounded,
+          ),
+        ),
+        if (widget.compactDialogMode && widget.onOpenFullWorkspace != null)
+          IconButton(
+            key: const ValueKey('clip_open_full_workspace_btn'),
+            tooltip: '打开完整工作台',
+            onPressed: widget.onOpenFullWorkspace,
+            icon: const Icon(Icons.open_in_new_rounded),
+          ),
+        if (widget.compactDialogMode)
+          IconButton(
+            tooltip: '关闭',
+            onPressed: () => Navigator.of(context).pop(),
+            icon: const Icon(Icons.close_rounded),
+          ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: _mesh,
-      builder: (context, _) {
+      builder: (context, _) => LayoutBuilder(builder: (context, constraints) {
+        final mobile = _useMobileClipboard(context);
+        final short = mobile && constraints.maxHeight < 240;
         final all = _mesh.clipboardHistory;
         final filtered = _filterEntries(all);
         final peers = _mesh.peers;
@@ -8850,60 +8970,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
           ),
         ];
 
-        return Stack(
-          children: [
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-            if (widget.compactDialogMode)
-              Container(
-                padding: const EdgeInsets.fromLTRB(16, 12, 10, 10),
-                decoration: BoxDecoration(
-                  color: VideoPlatformTheme.bgElevated,
-                  borderRadius: const BorderRadius.vertical(
-                    top: Radius.circular(18),
-                  ),
-                  border: Border(
-                    bottom: BorderSide(color: VideoPlatformTheme.borderSubtle),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.content_paste_go_rounded,
-                      color: VideoPlatformTheme.accent,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        '跨设备剪贴板实时互通 & 历史管理',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w800,
-                          color: VideoPlatformTheme.textPrimary,
-                        ),
-                      ),
-                    ),
-                    if (widget.onOpenFullWorkspace != null)
-                      TextButton.icon(
-                        key: const ValueKey('clip_open_full_workspace_btn'),
-                        onPressed: widget.onOpenFullWorkspace,
-                        icon: const Icon(Icons.open_in_new_rounded, size: 15),
-                        label: const Text('打开完整工作台'),
-                      ),
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      tooltip: '关闭',
-                      onPressed: () => Navigator.of(context).pop(),
-                      icon: const Icon(Icons.close_rounded, size: 19),
-                    ),
-                  ],
-                ),
-              ),
-
-            // Top Sync Settings & Action Bar
-            Container(
+        Widget buildTools() => Container(
               padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
               decoration: BoxDecoration(
                 color: VideoPlatformTheme.bgElevated,
@@ -9278,17 +9345,21 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                                                 : VideoPlatformTheme.textMuted,
                                       ),
                                       const SizedBox(width: 4),
-                                      Text(
-                                        '${p.deviceName} (${p.isLanReachable ? "内网" : "跨网"})',
-                                        style: TextStyle(
-                                          fontSize: 11.5,
-                                          fontWeight: FontWeight.w600,
-                                          color:
-                                              allowed
-                                                  ? VideoPlatformTheme
-                                                      .textPrimary
-                                                  : VideoPlatformTheme
-                                                      .textMuted,
+                                      Flexible(
+                                        child: Text(
+                                          '${p.deviceName} (${p.isLanReachable ? "内网" : "跨网"})',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w600,
+                                            color:
+                                                allowed
+                                                    ? VideoPlatformTheme
+                                                        .textPrimary
+                                                    : VideoPlatformTheme
+                                                        .textMuted,
+                                          ),
                                         ),
                                       ),
                                       const SizedBox(width: 4),
@@ -9312,11 +9383,67 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                     ),
                 ],
               ),
-            ),
+            );
+
+        return Stack(
+          children: [
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+            if (widget.compactDialogMode && !mobile)
+              Container(
+                padding: const EdgeInsets.fromLTRB(16, 12, 10, 10),
+                decoration: BoxDecoration(
+                  color: VideoPlatformTheme.bgElevated,
+                  borderRadius: const BorderRadius.vertical(
+                    top: Radius.circular(18),
+                  ),
+                  border: Border(
+                    bottom: BorderSide(color: VideoPlatformTheme.borderSubtle),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.content_paste_go_rounded,
+                      color: VideoPlatformTheme.accent,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '跨设备剪贴板实时互通 & 历史管理',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w800,
+                          color: VideoPlatformTheme.textPrimary,
+                        ),
+                      ),
+                    ),
+                    if (widget.onOpenFullWorkspace != null)
+                      TextButton.icon(
+                        key: const ValueKey('clip_open_full_workspace_btn'),
+                        onPressed: widget.onOpenFullWorkspace,
+                        icon: const Icon(Icons.open_in_new_rounded, size: 15),
+                        label: const Text('打开完整工作台'),
+                      ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      tooltip: '关闭',
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(Icons.close_rounded, size: 19),
+                    ),
+                  ],
+                ),
+              ),
+
+            if (!mobile) buildTools(),
 
             // Search & Filter Pills Bar
             Container(
-              padding: const EdgeInsets.fromLTRB(14, 8, 14, 8),
+              padding: mobile
+                  ? const EdgeInsets.fromLTRB(10, 4, 6, 6)
+                  : const EdgeInsets.fromLTRB(14, 8, 14, 8),
               decoration: BoxDecoration(
                 color: VideoPlatformTheme.bgCard,
                 border: Border(
@@ -9326,48 +9453,8 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  SizedBox(
-                    height: 34,
-                    child: TextField(
-                      key: const ValueKey('clip_search_input'),
-                      controller: _searchCtrl,
-                      onChanged: (v) => setState(() => _searchQuery = v),
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        color: VideoPlatformTheme.textPrimary,
-                      ),
-                      decoration: InputDecoration(
-                        hintText: '搜索剪贴板文字、网址、流地址或来源设备名称...',
-                        prefixIcon: const Icon(Icons.search_rounded, size: 17),
-                        suffixIcon:
-                            _searchQuery.isNotEmpty
-                                ? IconButton(
-                                  visualDensity: VisualDensity.compact,
-                                  onPressed: () {
-                                    _searchCtrl.clear();
-                                    setState(() => _searchQuery = '');
-                                  },
-                                  icon: const Icon(
-                                    Icons.clear_rounded,
-                                    size: 15,
-                                  ),
-                                )
-                                : null,
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 0,
-                        ),
-                        filled: true,
-                        fillColor: VideoPlatformTheme.bgInput,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide: BorderSide(
-                            color: VideoPlatformTheme.borderSubtle,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
+                  _buildHistorySearch(context, mobile: mobile),
+                  if (!short) ...[
                   const SizedBox(height: 8),
                   SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
@@ -9380,7 +9467,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                               key: ValueKey('clip_filter_${spec.key}'),
                               borderRadius: BorderRadius.circular(14),
                               onTap: () {
-                                setState(() => _filterCategory = spec.key);
+                                _updateFilter(category: spec.key);
                               },
                               child: Container(
                                 padding: const EdgeInsets.symmetric(
@@ -9433,12 +9520,19 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                       ],
                     ),
                   ),
+                  ],
                 ],
               ),
             ),
 
+            if (mobile && _showTools)
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: constraints.maxHeight * .42),
+                child: SingleChildScrollView(primary: false, child: buildTools()),
+              ),
+
             // Drag-and-Drop File & Folder Quick Drop Strip
-            if (!kIsWeb)
+            if (!kIsWeb && !mobile)
               Container(
                 key: const ValueKey('clip_drop_zone_banner'),
                 padding: const EdgeInsets.symmetric(
@@ -9511,6 +9605,8 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                     Expanded(
                       child: Text(
                         _hudMessage!,
+                        maxLines: mobile ? 2 : null,
+                        overflow: mobile ? TextOverflow.ellipsis : null,
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
@@ -9523,7 +9619,9 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
               ),
 
             // Active Clipboard Transfer Summary Banner (Real-Time Progress & Instant Cancel)
-            if (activeTransfers.isNotEmpty)
+            if (activeTransfers.isNotEmpty &&
+                !short &&
+                !(mobile && _showTools && constraints.maxHeight < 400))
               Builder(
                 builder: (_) {
                   final primary = activeTransfers.first;
@@ -9583,7 +9681,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                                 ),
                               ),
                             ),
-                            if (speedLabel.isNotEmpty) ...[
+                            if (!mobile && speedLabel.isNotEmpty) ...[
                               const SizedBox(width: 8),
                               Text(
                                 speedLabel,
@@ -9594,7 +9692,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                                 ),
                               ),
                             ],
-                            if (etaLabel.isNotEmpty) ...[
+                            if (!mobile && etaLabel.isNotEmpty) ...[
                               const SizedBox(width: 8),
                               Text(
                                 etaLabel,
@@ -9663,8 +9761,8 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
               child:
                   filtered.isEmpty
                       ? Center(
-                        child: Padding(
-                          padding: const EdgeInsets.all(24),
+                        child: SingleChildScrollView(
+                          padding: const EdgeInsets.all(20),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
@@ -9687,7 +9785,9 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                               const SizedBox(height: 6),
                               Text(
                                 all.isEmpty
-                                    ? '在任意软件或文件管理器复制文字、链接、截图、文件或文件夹后会自动捕获并同步，也可直接将文件/文件夹拖入此处，或点击上方「添加文件 / 添加文件夹」'
+                                    ? (mobile
+                                        ? '复制内容后可在这里查看，也可以在工具中添加文件或新建片段'
+                                        : '在任意软件或文件管理器复制文字、链接、截图、文件或文件夹后会自动捕获并同步，也可直接将文件/文件夹拖入此处，或点击上方「添加文件 / 添加文件夹」')
                                     : '可尝试清除搜索关键词或切换至「全部」分类',
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
@@ -9701,14 +9801,19 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                         ),
                       )
                       : ListView.separated(
+                        key: const ValueKey('clip_history_list'),
                         controller: _listScrollCtrl,
-                        padding: const EdgeInsets.all(14),
+                        keyboardDismissBehavior: mobile
+                            ? ScrollViewKeyboardDismissBehavior.onDrag
+                            : ScrollViewKeyboardDismissBehavior.manual,
+                        padding: EdgeInsets.all(mobile ? 8 : 14),
                         itemCount: filtered.length,
-                        separatorBuilder: (_, __) => const SizedBox(height: 10),
+                        separatorBuilder: (_, __) => SizedBox(height: mobile ? 6 : 10),
                         itemBuilder: (ctx, index) {
                           final entry = filtered[index];
                           return _buildClipboardHistoryCard(
                             entry,
+                            mobile: mobile,
                             onlinePeers: onlinePeers,
                           );
                         },
@@ -9786,7 +9891,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
           ),
         ],
       );
-      },
+      }),
     );
   }
 
@@ -10003,10 +10108,76 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
     return const SizedBox.shrink();
   }
 
+  Widget _mobileEntryHeader(
+    PeerClipboardEntry entry,
+    IconData kindIcon,
+    Color kindColor,
+    bool expanded,
+  ) {
+    return Row(
+      children: [
+        Icon(kindIcon, size: 16, color: kindColor),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            entry.isFromRemote
+                ? entry.sourceDeviceName
+                : '本机 · ${entry.kindLabel}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 12,
+              color: VideoPlatformTheme.textSecondary,
+            ),
+          ),
+        ),
+        Text(
+          _formatRelativeTime(entry.updatedAt),
+          style: TextStyle(fontSize: 11, color: VideoPlatformTheme.textMuted),
+        ),
+        if (!expanded) ...[
+          IconButton(
+            key: ValueKey('peer_clip_copy_${entry.id}'),
+            tooltip: '复制',
+            visualDensity: VisualDensity.compact,
+            onPressed:
+                entry.isTransferring ? null : () => _handleCopyEntry(entry),
+            icon: const Icon(Icons.copy_rounded, size: 18),
+          ),
+          IconButton(
+            key: ValueKey('peer_clip_pin_${entry.id}'),
+            tooltip: entry.isPinned ? '取消收藏固定' : '收藏固定',
+            visualDensity: VisualDensity.compact,
+            onPressed: () => _mesh.togglePinClipboardEntry(entry.id),
+            icon: Icon(
+              entry.isPinned ? Icons.star_rounded : Icons.star_border_rounded,
+              size: 20,
+              color: entry.isPinned ? const Color(0xFFFACC15) : null,
+            ),
+          ),
+        ],
+        IconButton(
+          key: ValueKey('peer_clip_more_${entry.id}'),
+          visualDensity: VisualDensity.compact,
+          tooltip: expanded ? '收起详情' : '详情与更多操作',
+          onPressed:
+              () => setState(() {
+                _expandedEntryId = expanded ? null : entry.id;
+              }),
+          icon: Icon(
+            expanded ? Icons.expand_less_rounded : Icons.more_horiz_rounded,
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildClipboardHistoryCard(
     PeerClipboardEntry entry, {
+    required bool mobile,
     required List<PeerDeviceNode> onlinePeers,
   }) {
+    final expanded = !mobile || _expandedEntryId == entry.id;
     final Color kindColor = switch (entry.kind) {
       'folder' => const Color(0xFFF59E0B),
       'files' => const Color(0xFF06B6D4),
@@ -10076,7 +10247,9 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
 
     return Container(
       key: ValueKey('peer_clip_card_${entry.id}'),
-      padding: const EdgeInsets.fromLTRB(13, 10, 13, 10),
+      padding: mobile
+          ? const EdgeInsets.fromLTRB(10, 0, 6, 8)
+          : const EdgeInsets.fromLTRB(13, 10, 13, 10),
       decoration: BoxDecoration(
         color: VideoPlatformTheme.bgElevated,
         borderRadius: BorderRadius.circular(13),
@@ -10093,7 +10266,10 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (mobile)
+            _mobileEntryHeader(entry, kindIcon, kindColor, expanded),
           // Header Metadata Row
+          if (expanded)
           Wrap(
             spacing: 7,
             runSpacing: 5,
@@ -10174,17 +10350,21 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                               : VideoPlatformTheme.textSecondary,
                     ),
                     const SizedBox(width: 3.5),
-                    Text(
-                      entry.isFromRemote
-                          ? '来自 ${entry.sourceDeviceName}'
-                          : '本机 · ${entry.sourceDeviceName}',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color:
-                            entry.isFromRemote
-                                ? const Color(0xFF38BDF8)
-                                : VideoPlatformTheme.textSecondary,
+                    Flexible(
+                      child: Text(
+                        entry.isFromRemote
+                            ? '来自 ${entry.sourceDeviceName}'
+                            : '本机 · ${entry.sourceDeviceName}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color:
+                              entry.isFromRemote
+                                  ? const Color(0xFF38BDF8)
+                                  : VideoPlatformTheme.textSecondary,
+                        ),
                       ),
                     ),
                   ],
@@ -10248,7 +10428,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
             ],
           ),
 
-          const SizedBox(height: 8),
+          if (expanded) const SizedBox(height: 8),
 
           // Body Preview (File/Folder Manifest OR Thumbnail Image OR Text/Code/Link Preview)
           if (entry.isFileOrFolder)
@@ -10467,7 +10647,7 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
                     ),
                     child: Text(
                       cappedPreviewText,
-                      maxLines: 4,
+                      maxLines: expanded ? 4 : 3,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 12.5,
@@ -10492,9 +10672,10 @@ class _PeerClipboardManagerViewState extends State<PeerClipboardManagerView> {
               ],
             ),
 
-          const SizedBox(height: 8),
+          if (expanded) const SizedBox(height: 8),
 
           // Action Buttons Row
+          if (expanded)
           Wrap(
             spacing: 8,
             runSpacing: 6,

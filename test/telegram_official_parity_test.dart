@@ -645,12 +645,31 @@ void main() {
           closeTo(2.5, 0.05),
         );
 
+        final photo = find.byKey(const ValueKey('gallery_photo_302'));
+        await tester.drag(photo, const Offset(170, 0));
+        await tester.pump();
+        expect(photo, findsOneWidget);
+
         await tester.tap(find.text('还原 1:1'));
         await tester.pump();
         expect(
           viewerZoomed.transformationController!.value.getMaxScaleOnAxis(),
           closeTo(1.0, 0.05),
         );
+
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.dragFrom(const Offset(24, 350), const Offset(170, 5));
+        await tester.pump();
+        final previous = find.byKey(const ValueKey('gallery_photo_301'));
+        expect(previous, findsOneWidget);
+        await tester.drag(previous, const Offset(-170, 0));
+        await tester.pump();
+        expect(photo, findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('gallery_photo_rot_302_0')),
+          findsOneWidget,
+        );
+        await tester.pump(const Duration(milliseconds: 350));
       },
     );
 

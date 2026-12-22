@@ -13,6 +13,9 @@ class MobileEdgeSwipeBack extends StatefulWidget {
   final VoidCallback onBack;
   final bool enabled;
   final double edgeZoneWidth;
+  final bool mediaMode;
+
+  static const _mediaEdgeWidth = 16.0;
 
   const MobileEdgeSwipeBack({
     super.key,
@@ -20,7 +23,33 @@ class MobileEdgeSwipeBack extends StatefulWidget {
     required this.onBack,
     this.enabled = true,
     this.edgeZoneWidth = 36.0,
+    this.mediaMode = false,
   });
+
+  /// Inline players share the surrounding chat's back listener. Apply the
+  /// narrower gallery edge only to gestures starting on a playing video.
+  static void markMediaPointer(BuildContext context, PointerDownEvent event) {
+    context.findAncestorStateOfType<_MobileEdgeSwipeBackState>()
+        ?._mediaPointer = event.pointer;
+  }
+
+  /// Use the original down position (DragStartBehavior.down), before slop.
+  static bool reservesMediaEdge(
+    BuildContext context,
+    Offset position,
+    PointerDeviceKind? kind,
+  ) {
+    final state = context.findAncestorStateOfType<_MobileEdgeSwipeBackState>();
+    return state != null && state.widget.enabled && isMediaEdge(position, kind);
+  }
+
+  static bool isMediaEdge(Offset position, PointerDeviceKind? kind) =>
+      _supportsBack(kind) && position.dx <= _mediaEdgeWidth;
+
+  static bool _supportsBack(PointerDeviceKind? kind) =>
+      kind == PointerDeviceKind.touch ||
+      kind == PointerDeviceKind.stylus ||
+      kind == PointerDeviceKind.unknown;
 
   @override
   State<MobileEdgeSwipeBack> createState() => _MobileEdgeSwipeBackState();
@@ -32,6 +61,12 @@ class _MobileEdgeSwipeBackState extends State<MobileEdgeSwipeBack> {
   static const double _fastSwipeVelocity = 380.0;
 
   int? _activePointer;
+  int? _mediaPointer;
+  final _galleryPointers = <int>{};
+  bool _mediaGesture = false;
+  Duration _downTime = Duration.zero;
+
+  double get _requiredDistance => _mediaGesture ? 80.0 : _triggerDistance;
   Offset _startPos = Offset.zero;
   DateTime _startTime = DateTime.fromMillisecondsSinceEpoch(0);
   double _dragDx = 0.0;
@@ -57,21 +92,28 @@ class _MobileEdgeSwipeBackState extends State<MobileEdgeSwipeBack> {
     }
   }
 
-  bool _canActivateForEvent(PointerDownEvent event) {
+  bool _canActivateForEvent(PointerDownEvent event, bool media) {
     if (!widget.enabled) return false;
     final route = ModalRoute.of(context);
     if (route != null && !route.isCurrent) return false;
-    if (event.kind != PointerDeviceKind.touch &&
-        event.kind != PointerDeviceKind.stylus &&
-        event.kind != PointerDeviceKind.unknown) {
-      return false;
-    }
-    return event.position.dx <= widget.edgeZoneWidth;
+    if (media) return MobileEdgeSwipeBack.isMediaEdge(event.position, event.kind);
+    return MobileEdgeSwipeBack._supportsBack(event.kind) &&
+        event.position.dx <= widget.edgeZoneWidth;
   }
 
   void _onPointerDown(PointerDownEvent event) {
-    if (_activePointer != null) return;
-    if (!_canActivateForEvent(event)) return;
+    if (widget.mediaMode) {
+      _galleryPointers.add(event.pointer);
+      if (_galleryPointers.length > 1) {
+        _reset();
+        return;
+      }
+    }
+    final media = widget.mediaMode || _mediaPointer == event.pointer;
+    _mediaPointer = null;
+    if (_activePointer != null || !_canActivateForEvent(event, media)) return;
+    _mediaGesture = media;
+    _downTime = event.timeStamp;
     _activePointer = event.pointer;
     _startPos = event.position;
     _startTime = DateTime.now();
@@ -86,6 +128,15 @@ class _MobileEdgeSwipeBackState extends State<MobileEdgeSwipeBack> {
     final dx = event.position.dx - _startPos.dx;
     final dy = (event.position.dy - _startPos.dy).abs();
 
+    if (_mediaGesture) {
+      // A long press or a vertical adjustment must never turn into back.
+      if ((!_isCommitted &&
+              event.timeStamp - _downTime >= const Duration(milliseconds: 450)) ||
+          (dy > 16 && dx < dy * 1.5)) {
+        _reset();
+        return;
+      }
+    }
     if (!_isCommitted) {
       if (dx < -8.0 || (dy > 24.0 && dy > dx * 1.15)) {
         _reset();
@@ -105,6 +156,7 @@ class _MobileEdgeSwipeBackState extends State<MobileEdgeSwipeBack> {
   }
 
   void _onPointerUp(PointerUpEvent event) {
+    _galleryPointers.remove(event.pointer);
     if (!_isTracking || event.pointer != _activePointer) return;
     final committed = _isCommitted;
     final finalDx = _dragDx;
@@ -114,8 +166,9 @@ class _MobileEdgeSwipeBackState extends State<MobileEdgeSwipeBack> {
     _reset();
 
     if (!committed) return;
-    final shouldTrigger = finalDx >= _triggerDistance ||
-        (finalDx >= _minFastSwipeDistance &&
+    final shouldTrigger = finalDx >= _requiredDistance ||
+        (!_mediaGesture &&
+            finalDx >= _minFastSwipeDistance &&
             velocityPxPerSec >= _fastSwipeVelocity);
     if (shouldTrigger && mounted) {
       HapticFeedback.lightImpact();
@@ -124,6 +177,7 @@ class _MobileEdgeSwipeBackState extends State<MobileEdgeSwipeBack> {
   }
 
   void _onPointerCancel(PointerCancelEvent event) {
+    _galleryPointers.remove(event.pointer);
     if (event.pointer == _activePointer) {
       _reset();
     }
@@ -133,8 +187,8 @@ class _MobileEdgeSwipeBackState extends State<MobileEdgeSwipeBack> {
   Widget build(BuildContext context) {
     if (!widget.enabled) return widget.child;
 
-    final progress = (_dragDx / _triggerDistance).clamp(0.0, 1.0);
-    final readyToPop = _dragDx >= _triggerDistance;
+    final progress = (_dragDx / _requiredDistance).clamp(0.0, 1.0);
+    final readyToPop = _dragDx >= _requiredDistance;
 
     return Listener(
       behavior: HitTestBehavior.translucent,

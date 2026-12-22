@@ -11,6 +11,7 @@ import 'package:m3u8_client/services/peer_mesh_service.dart';
 import 'package:m3u8_client/services/tv_platform_service.dart';
 import 'package:m3u8_client/state/app_state.dart';
 import 'package:m3u8_client/ui/main_shell.dart';
+import 'package:m3u8_client/ui/screens/peer_mesh_screen.dart';
 import 'package:m3u8_client/ui/theme.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -280,6 +281,123 @@ void main() {
         });
         expect(blockedResp['ok'], isFalse);
         expect(osClipboardText, 'https://github.com/flutter/flutter');
+      },
+    );
+
+    testWidgets(
+      'Mobile clipboard prioritizes searchable history in both views',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(390, 844);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetViewInsets);
+
+        final state = AppState(customApi: _ClipboardTestApiClient());
+        addTearDown(state.dispose);
+        final mesh = PeerMeshService.instance;
+        await mesh.ensureInitialized();
+        mesh.customClipboardReaderForTesting =
+            () async => (text: null, imageBytes: null, imageName: null);
+        for (var i = 0; i < 24; i++) {
+          await mesh.addManualClipboardText('备忘第 $i 条', copyToSystem: false);
+        }
+        final latest = mesh.clipboardHistory.first;
+        final list = find.byKey(const ValueKey('clip_history_list'));
+        final search = find.byKey(const ValueKey('clip_search_input'));
+        final tools = find.byKey(const ValueKey('clip_toggle_tools'));
+        final manager = find.byType(PeerClipboardManagerView);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: VideoPlatformTheme.buildTheme(),
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => TextButton(
+                  onPressed: () => showGlobalPeerClipboardDialog(
+                    context,
+                    appState: state,
+                    onOpenFullWorkspace: () {},
+                  ),
+                  child: const Text('打开剪贴板'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('打开剪贴板'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(tester.getSize(manager), const Size(390, 844));
+        expect(tester.getSize(list).height, greaterThan(700));
+        expect(find.text('备忘第 17 条').hitTestable(), findsOneWidget);
+        expect(find.byKey(const ValueKey('clip_drop_zone_banner')), findsNothing);
+
+        final more = find.byKey(ValueKey('peer_clip_more_${latest.id}'));
+        final edit = find.byKey(ValueKey('peer_clip_edit_${latest.id}'));
+        expect(edit, findsNothing);
+        await tester.tap(more);
+        await tester.pump();
+        expect(edit.hitTestable(), findsOneWidget);
+        await tester.tap(more);
+        await tester.pump();
+        await tester.tap(find.byKey(ValueKey('peer_clip_pin_${latest.id}')));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('clip_filter_pinned')));
+        await tester.pump();
+        expect(find.text('备忘第 23 条'), findsOneWidget);
+        expect(find.text('备忘第 22 条'), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('clip_filter_all')));
+        await tester.pump();
+        await tester.drag(list, const Offset(0, -630));
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.enterText(search, '第 1 条');
+        tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(tester.getSize(list).height, greaterThan(400));
+        expect(find.text('备忘第 1 条').hitTestable(), findsOneWidget);
+        await tester.enterText(search, '没有这条');
+        await tester.pump();
+        expect(find.text('没有匹配当前筛选条件的剪贴板记录'), findsOneWidget);
+        await tester.enterText(search, '');
+        tester.view.resetViewInsets();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        for (final size in [const Size(320, 568), const Size(844, 390)]) {
+          tester.view.physicalSize = size;
+          await tester.pump();
+          expect(tester.getSize(list).height, greaterThan(size.height * .70));
+          await tester.tap(tools);
+          await tester.pump();
+          expect(find.byKey(const ValueKey('clip_autosync_switch')), findsOneWidget);
+          expect(tester.getSize(list).height, greaterThan(100));
+          await tester.tap(tools);
+          await tester.pump();
+        }
+        await tester.tap(find.byTooltip('关闭'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(manager, findsNothing);
+
+        tester.view.physicalSize = const Size(390, 844);
+        mesh.requestOpenClipboardSyncWindow();
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: VideoPlatformTheme.buildTheme(),
+            home: PeerMeshScreen(appState: state),
+          ),
+        );
+        await tester.pump();
+        expect(tester.getSize(list).height, greaterThan(640));
+        final devices = find.byKey(const ValueKey('clip_toggle_devices'));
+        await tester.tap(devices);
+        await tester.pump();
+        expect(find.byTooltip('收起设备栏'), findsOneWidget);
+        await tester.tap(devices);
+        await tester.pump();
+        expect(tester.getSize(list).height, greaterThan(640));
       },
     );
 

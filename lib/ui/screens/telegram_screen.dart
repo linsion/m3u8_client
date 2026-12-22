@@ -21,6 +21,7 @@ import '../../state/app_state.dart';
 import '../theme.dart';
 import '../widgets/cloud_music_player.dart';
 import '../widgets/mobile_edge_swipe_back.dart';
+import '../widgets/telegram_gallery_gestures.dart';
 import '../widgets/video_115_accelerate_button.dart';
 import '../widgets/video_download_speed_badge.dart';
 import '../widgets/video_proxy_node_selector.dart';
@@ -32254,6 +32255,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
             ? _inlineSeekPreviewPos
             : (_sliderPreviewPos ?? _position);
     final progress = (activePos.inMilliseconds / totalMs).clamp(0.0, 1.0);
+    final canSeek = isVideo && _isInlineMode && _inlinePlayer != null;
 
     return Focus(
       onFocusChange: (focused) {
@@ -32294,9 +32296,16 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
           }
           widget.onOpenGallery(_position);
         },
-        onHorizontalDragStart: (isVideo && _isInlineMode && _inlinePlayer != null)
+        dragStartBehavior: DragStartBehavior.down,
+        onHorizontalDragStart: canSeek
             ? (details) {
-                if (details.globalPosition.dx <= 40.0) return;
+                if (MobileEdgeSwipeBack.reservesMediaEdge(
+                  context,
+                  details.globalPosition,
+                  details.kind,
+                )) {
+                  return;
+                }
                 setState(() {
                   _isInlineHorizontalSeeking = true;
                   _inlineSeekStartPos = _position;
@@ -32304,7 +32313,7 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                 });
               }
             : null,
-        onHorizontalDragUpdate: (isVideo && _isInlineMode && _inlinePlayer != null)
+        onHorizontalDragUpdate: canSeek
             ? (details) {
                 if (!_isInlineHorizontalSeeking) return;
                 final boxWidth = context.size?.width ?? 220.0;
@@ -32323,43 +32332,46 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                 });
               }
             : null,
-        onHorizontalDragEnd: (isVideo && _isInlineMode && _inlinePlayer != null)
+        onHorizontalDragEnd: canSeek
             ? (_) {
                 if (!_isInlineHorizontalSeeking) return;
                 _seekInlineVideo(_inlineSeekPreviewPos);
               }
             : null,
-        onHorizontalDragCancel:
-            (isVideo && _isInlineMode && _inlinePlayer != null)
-                ? () {
-                  if (!_isInlineHorizontalSeeking) return;
-                  setState(() => _isInlineHorizontalSeeking = false);
-                }
-                : null,
+        onHorizontalDragCancel: canSeek
+            ? () {
+                if (!_isInlineHorizontalSeeking) return;
+                setState(() => _isInlineHorizontalSeeking = false);
+              }
+            : null,
         onSecondaryTapDown: (d) => widget.onShowContextMenu(d.globalPosition),
         onLongPressStart: (d) => widget.onShowContextMenu(d.globalPosition),
-        child: Container(
-          decoration: BoxDecoration(
-            borderRadius: widget.borderRadius,
-            border: _isTileFocused
-                ? Border.all(
-                    color: const Color(0xFFFFE066),
-                    width: 2.6,
-                  )
-                : null,
-            boxShadow: _isTileFocused
-                ? [
-                    BoxShadow(
-                      color: widget.tg.tgBlueBright.withValues(alpha: 0.65),
-                      blurRadius: 12,
-                      spreadRadius: 1,
-                    ),
-                  ]
-                : null,
-          ),
-          child: ClipRRect(
-            borderRadius: widget.borderRadius,
-            child: Stack(
+        child: Listener(
+          onPointerDown: canSeek
+              ? (event) => MobileEdgeSwipeBack.markMediaPointer(context, event)
+              : null,
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: widget.borderRadius,
+              border: _isTileFocused
+                  ? Border.all(
+                      color: const Color(0xFFFFE066),
+                      width: 2.6,
+                    )
+                  : null,
+              boxShadow: _isTileFocused
+                  ? [
+                      BoxShadow(
+                        color: widget.tg.tgBlueBright.withValues(alpha: 0.65),
+                        blurRadius: 12,
+                        spreadRadius: 1,
+                      ),
+                    ]
+                  : null,
+            ),
+            child: ClipRRect(
+              borderRadius: widget.borderRadius,
+              child: Stack(
           fit: StackFit.expand,
           children: [
             // 1. Base visual layer: Inline video player OR Thumbnail + Video first-frame fallback
@@ -32946,9 +32958,10 @@ class _TelegramAlbumMediaTileState extends State<_TelegramAlbumMediaTile>
                 ],
               ),
             ),
-          ],
-        ),
-      ),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -34165,9 +34178,12 @@ class _TelegramPhotoGalleryDialogState
     setState(() {
       _currentIndex = clamped;
       _resetPhotoTransform();
+      // A photo has no tap-to-restore gesture when arriving from a video.
+      if (!(list[clamped].attachment?.isVideo ?? false)) _controlsHidden = false;
     });
     _syncVideoPlayerForCurrentItem();
     _scrollActiveThumbnailIntoView(animated: true);
+    _scheduleGalleryAutoHide();
   }
 
   void _step(int delta) {
@@ -34963,9 +34979,10 @@ class _TelegramPhotoGalleryDialogState
           },
           onPointerHover: (_) => _pokeGalleryControls(),
           child: MobileEdgeSwipeBack(
-          enabled: !widget.appState.tvMode,
-          onBack: _handleGalleryBackPress,
-          child: Dialog(
+            enabled: !widget.appState.tvMode,
+            mediaMode: true,
+            onBack: _handleGalleryBackPress,
+            child: Dialog(
         constraints: const BoxConstraints.expand(),
         backgroundColor: isMobileDialog ? Colors.black : Colors.transparent,
         insetPadding:
@@ -35037,14 +35054,54 @@ class _TelegramPhotoGalleryDialogState
                   return KeyEventResult.ignored;
                 },
                 child: isVideo
-                  ? Listener(
+                  ? TelegramVideoVerticalDrag(
+                      key: ValueKey('gallery_drag_${msg.id}'),
                       onPointerSignal: (signal) {
                         if (signal is PointerScrollEvent) {
                           _stepVolume(signal.scrollDelta.dy < 0 ? 5 : -5);
                         }
                       },
+                      onStep: list.length > 1 ? _step : null,
+                      onAdjustStart: (brightness) {
+                        if (_videoPlayer == null) return;
+                        setState(() {
+                          _isGalleryVerticalDragging = true;
+                          _isGalleryBrightness = brightness;
+                        });
+                      },
+                      onAdjustUpdate: (dy) {
+                        if (!_isGalleryVerticalDragging ||
+                            _videoPlayer == null) {
+                          return;
+                        }
+                        final screenH = MediaQuery.sizeOf(context)
+                            .height
+                            .clamp(240.0, 1200.0);
+                        final delta = (-dy / screenH) * 120.0;
+                        if (_isGalleryBrightness) {
+                          setState(() {
+                            _galleryBrightnessPercent =
+                                (_galleryBrightnessPercent + delta)
+                                    .clamp(15.0, 100.0);
+                          });
+                        } else {
+                          final baseVol = GlobalVideoVolumeController
+                              .instance
+                              .effectiveVolume;
+                          final nextVol =
+                              (baseVol + delta).clamp(0.0, 100.0);
+                          GlobalVideoVolumeController.instance.setVolume(
+                            nextVol,
+                          );
+                        }
+                      },
+                      onAdjustEnd: () {
+                        if (!_isGalleryVerticalDragging) return;
+                        setState(() => _isGalleryVerticalDragging = false);
+                      },
                       child: GestureDetector(
                         behavior: HitTestBehavior.opaque,
+                        dragStartBehavior: DragStartBehavior.down,
                         onTap: () {
                           if (_controlsHidden) {
                             _pokeGalleryControls();
@@ -35059,46 +35116,6 @@ class _TelegramPhotoGalleryDialogState
                           }
                         },
                         onDoubleTap: () => _toggleGalleryPlayback(),
-                        onVerticalDragStart: (details) {
-                          if (details.globalPosition.dx <= 40.0) return;
-                          if (_videoPlayer == null) return;
-                          final screenW = MediaQuery.sizeOf(context).width;
-                          setState(() {
-                            _isGalleryVerticalDragging = true;
-                            _isGalleryBrightness =
-                                details.localPosition.dx < (screenW * 0.5);
-                          });
-                        },
-                        onVerticalDragUpdate: (details) {
-                          if (!_isGalleryVerticalDragging ||
-                              _videoPlayer == null) {
-                            return;
-                          }
-                          final screenH = MediaQuery.sizeOf(context)
-                              .height
-                              .clamp(240.0, 1200.0);
-                          final delta = (-details.delta.dy / screenH) * 120.0;
-                          if (_isGalleryBrightness) {
-                            setState(() {
-                              _galleryBrightnessPercent =
-                                  (_galleryBrightnessPercent + delta)
-                                      .clamp(15.0, 100.0);
-                            });
-                          } else {
-                            final baseVol = GlobalVideoVolumeController
-                                .instance
-                                .effectiveVolume;
-                            final nextVol =
-                                (baseVol + delta).clamp(0.0, 100.0);
-                            GlobalVideoVolumeController.instance.setVolume(
-                              nextVol,
-                            );
-                          }
-                        },
-                        onVerticalDragEnd: (_) {
-                          if (!_isGalleryVerticalDragging) return;
-                          setState(() => _isGalleryVerticalDragging = false);
-                        },
                         onLongPressStart: (_) {
                           if (_videoPlayer == null) return;
                           setState(() => _isGalleryLongPressFastForward = true);
@@ -35119,8 +35136,14 @@ class _TelegramPhotoGalleryDialogState
                           _videoPlayer?.setRate(_playbackSpeed);
                         },
                         onHorizontalDragStart: (details) {
-                          if (details.globalPosition.dx <= 40.0) return;
                           if (_videoPlayer == null) return;
+                          if (!widget.appState.tvMode &&
+                              MobileEdgeSwipeBack.isMediaEdge(
+                                details.globalPosition,
+                                details.kind,
+                              )) {
+                            return;
+                          }
                           _galleryAutoHideTimer?.cancel();
                           setState(() {
                             _isGalleryHorizontalSeeking = true;
@@ -35460,7 +35483,10 @@ class _TelegramPhotoGalleryDialogState
                         ),
                       ),
                     )
-                  : Listener(
+                  : TelegramPhotoSwipe(
+                      key: ValueKey('gallery_swipe_${msg.id}'),
+                      controller: _photoZoomController,
+                      onStep: _step,
                       onPointerSignal: (signal) {
                         if (signal is PointerScrollEvent) {
                           final factor = signal.scrollDelta.dy < 0 ? 1.15 : 0.87;
@@ -36216,12 +36242,14 @@ class _TelegramPhotoGalleryDialogState
                                       color: Colors.white54,
                                     ),
                                     const SizedBox(width: 4),
-                                    const Flexible(
+                                    Flexible(
                                       child: Text(
-                                        '按住可拖动进度条 · 遥控器可切换位置或隐藏',
+                                        list.length > 1 && !widget.appState.tvMode
+                                            ? '中间上下滑切换 · 横滑调进度'
+                                            : '按住可拖动进度条 · 遥控器可切换位置或隐藏',
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
+                                        style: const TextStyle(
                                           color: Colors.white54,
                                           fontSize: 10.5,
                                         ),
