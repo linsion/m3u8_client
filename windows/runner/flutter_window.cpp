@@ -2090,6 +2090,29 @@ bool FlutterWindow::OnCreate() {
           result->Success(flutter::EncodableValue(false));
           return;
         }
+        if (call.method_name() == "getDiskUsage") {
+          if (const auto* args = std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it = args->find(flutter::EncodableValue("path"));
+            const auto* path = it == args->end() ? nullptr : std::get_if<std::string>(&it->second);
+            if (path && !path->empty()) {
+              const int len = ::MultiByteToWideChar(CP_UTF8, 0, path->c_str(), -1, nullptr, 0);
+              std::wstring dir(len, L'\0');
+              ULARGE_INTEGER available{}, total{};
+              if (len > 1 && ::MultiByteToWideChar(CP_UTF8, 0, path->c_str(), -1, dir.data(), len) &&
+                  ::GetDiskFreeSpaceExW(dir.c_str(), &available, &total, nullptr)) {
+                const int64_t size = static_cast<int64_t>(total.QuadPart);
+                const int64_t free = static_cast<int64_t>(available.QuadPart);
+                result->Success(flutter::EncodableValue(flutter::EncodableMap{
+                    {flutter::EncodableValue("total_bytes"), flutter::EncodableValue(size)},
+                    {flutter::EncodableValue("used_bytes"), flutter::EncodableValue(size - free)},
+                    {flutter::EncodableValue("available_bytes"), flutter::EncodableValue(free)}}));
+                return;
+              }
+            }
+          }
+          result->Success();
+          return;
+        }
         if (call.method_name() == "openLocalFile") {
           std::string path_utf8;
           bool show_chooser = false;

@@ -979,6 +979,18 @@ class MainActivity : FlutterActivity() {
                     }
                 }
             }
+            "getDiskUsage" -> {
+                val path = call.argument<String>("path").orEmpty()
+                val usage = runCatching {
+                    val disk = android.os.StatFs(path)
+                    mapOf(
+                        "total_bytes" to disk.totalBytes,
+                        "used_bytes" to disk.totalBytes - disk.freeBytes,
+                        "available_bytes" to disk.availableBytes
+                    )
+                }.getOrNull()
+                result.success(usage)
+            }
             "openLocalFile" -> {
                 val rawPath = (call.argument<String>("path") ?: "").trim()
                 val showChooser = call.argument<Boolean>("showChooser") ?: false

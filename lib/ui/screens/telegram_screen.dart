@@ -28,6 +28,7 @@ import '../widgets/video_proxy_node_selector.dart';
 import '../widgets/video_proxy_stats_overlay.dart';
 import '../../services/local_115_direct_service.dart';
 import '../widgets/tv_ink_well.dart';
+import 'telegram_dialogs.dart';
 import 'telegram_seek_guard.dart';
 
 export 'telegram_seek_guard.dart';
@@ -418,6 +419,17 @@ class _TelegramScreenState extends State<TelegramScreen> {
   List<TelegramChat> _chats = [];
   String _nextChatCursor = '';
   bool _isLoadingChats = false;
+  final _localPins = TelegramLocalPins();
+  String get _pinAccount {
+    final account =
+        _accounts.where((a) => a.id == _activeAccountId).firstOrNull;
+    return '$_activeAccountId|${account?.userId ?? ''}';
+  }
+
+  String get _pinFolder => '$_pinAccount|$_selectedFolderKey';
+  int _searchGeneration = 0;
+  AsyncSnapshot<List<TelegramChat>>? _accountResults;
+  final _addingContacts = <String>{};
   String _chatFilter = '';
   bool _isMobileChatSearchOpen = false;
 
@@ -1062,10 +1074,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
         broadcast: result.broadcast || result.isBroadcastChannel,
       );
     }
+    // A verified user and a channel can share the same numeric ID.
+    final knownUser = result.peer.startsWith('user:') &&
+        (result.contact || result.bot || result.username.isNotEmpty);
     final numId = TelegramChat.extractNumericPeerId(result.peer);
     final learnedExact = widget.appState.api
         .learnedTelegramChatMeta['$_activeAccountId|${result.peer}'];
-    final learnedChannel = numId.isNotEmpty
+    final learnedChannel = !knownUser && numId.isNotEmpty
         ? widget.appState.api
             .learnedTelegramChatMeta['$_activeAccountId|channel:$numId']
         : null;
@@ -1110,7 +1125,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
             : result.kind,
       );
     }
-    if (result.peer.startsWith('user:') && numId.isNotEmpty) {
+    if (!knownUser && result.peer.startsWith('user:') && numId.isNotEmpty) {
       for (final c in _chats) {
         final cEff = c.effectivePeer;
         if (cEff == 'channel:$numId' || cEff == 'chat:$numId') {
@@ -1447,6 +1462,29 @@ class _TelegramScreenState extends State<TelegramScreen> {
       }
     }
 
+    // A read on another device clears priority only if it covers our latest
+    // message. Ignore partial or delayed acknowledgements.
+    if (event.readMaxId > 0 && normEventPeer.isNotEmpty) {
+      final index = _chats.indexWhere((c) => c.peer == normEventPeer);
+      if (index >= 0) {
+        final chat = _chats[index];
+        if (chat.unread > 0 &&
+            chat.topMessageId > 0 &&
+            chat.topMessageId <= event.readMaxId) {
+          setState(() {
+            _chats[index] = chat.copyWith(unread: 0);
+            if (_selectedChat?.peer == chat.peer) {
+              _selectedChat = _selectedChat!.copyWith(unread: 0);
+            }
+          });
+          final key = _peerReadKey(chat.peer);
+          _readUpToDateByPeer[key] = max(_readUpToDateByPeer[key] ?? 0, chat.date);
+          unawaited(_persistReadState());
+          _saveCurrentChatToMemoryCache();
+        }
+      }
+    }
+
     // 0. Update read_outbox_max_id in real time when recipient reads our sent messages/files
     if (event.readOutboxMaxId > 0 && event.peer.isNotEmpty) {
       final peerKey = _peerReadKey(event.peer);
@@ -1539,11 +1577,22 @@ class _TelegramScreenState extends State<TelegramScreen> {
               ? resolvedPreview
               : existing.preview;
           final preview = rawPreview.characters.take(120).toString();
+          final isStrictlyNewTopMessage =
+              event.newMessage &&
+              (existing.topMessageId <= 0 || msg.id > existing.topMessageId);
           final nextUnread = isCurrentlyReading
               ? 0
-              : (event.newMessage && !msg.outgoing
+              : (isStrictlyNewTopMessage && !msg.outgoing
                   ? existing.unread + 1
                   : existing.unread);
+          // A newer ID can arrive in the same second as the last read.
+          if (isStrictlyNewTopMessage && !msg.outgoing && !isCurrentlyReading) {
+            final key = _peerReadKey(event.peer);
+            if ((_readUpToDateByPeer[key] ?? 0) >= msg.date && msg.date > 0) {
+              _readUpToDateByPeer[key] = msg.date - 1;
+              unawaited(_persistReadState());
+            }
+          }
           final resolvedChatTitle =
               (!TelegramChat.isRawPeerIdentifier(existing.title) &&
                       existing.title.trim().isNotEmpty)
@@ -1552,9 +1601,6 @@ class _TelegramScreenState extends State<TelegramScreen> {
                           event.chatTitle.trim().isNotEmpty)
                       ? event.chatTitle.trim()
                       : _resolveDisplayChatTitle(existing));
-          final isStrictlyNewTopMessage =
-              event.newMessage &&
-              (existing.topMessageId <= 0 || msg.id > existing.topMessageId);
           final locallyUnmutedNow = widget.appState.telegramNotifications
               .isPeerLocallyUnmuted(_activeAccountId, normEventPeer);
           final effectiveMuted = event.notificationSettingsChanged
@@ -1576,21 +1622,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
             pinned: existing.pinned,
           );
           setState(() {
-            if (updatedChat.pinned) {
-              // Pinned chats always stay in their fixed pinned slot
-              _chats[idx] = updatedChat;
-            } else if (isStrictlyNewTopMessage) {
-              final firstUnpinnedIdx = _chats.indexWhere((c) => !c.pinned);
-              if (firstUnpinnedIdx >= 0 &&
-                  idx > firstUnpinnedIdx &&
-                  updatedChat.date >= _chats[firstUnpinnedIdx].date) {
-                _chats.removeAt(idx);
-                _chats.insert(firstUnpinnedIdx, updatedChat);
-              } else {
-                _chats[idx] = updatedChat;
-              }
-            } else {
-              _chats[idx] = updatedChat;
+            _chats[idx] = updatedChat;
+            if (isStrictlyNewTopMessage && !updatedChat.pinned) {
+              _moveUpdatedChat(idx);
             }
           });
         }
@@ -1974,6 +2008,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
           });
         }
       }
+      _localPins.restore(prefs);
       final rawLocalChatPins = prefs.getString(_prefTgLocalPinnedChatsKey);
       if (rawLocalChatPins != null && rawLocalChatPins.isNotEmpty) {
         final decodedChatPins = jsonDecode(rawLocalChatPins);
@@ -4471,11 +4506,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       }
       if (TvFocusZoneHelper.isFocusInside(_dialogsListZoneKey)) {
         if (_chatFilter.isNotEmpty) {
-          setState(() {
-            _isMobileChatSearchOpen = false;
-            _chatFilter = '';
-            _chatSearchCtrl.clear();
-          });
+          _closeChatSearch();
           return true;
         }
         if (TvFocusZoneHelper.scrollToTopIfScrolled(
@@ -4489,11 +4520,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         }
       }
       if (_chatFilter.isNotEmpty) {
-        setState(() {
-          _isMobileChatSearchOpen = false;
-          _chatFilter = '';
-          _chatSearchCtrl.clear();
-        });
+        _closeChatSearch();
         return true;
       }
       return false;
@@ -4503,11 +4530,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       return true;
     }
     if (_isMobileChatSearchOpen || _chatFilter.isNotEmpty) {
-      setState(() {
-        _isMobileChatSearchOpen = false;
-        _chatFilter = '';
-        _chatSearchCtrl.clear();
-      });
+      _closeChatSearch();
       return true;
     }
     return false;
@@ -4680,6 +4703,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                             : existing.unread),
                   );
                   _chats[chatIdx] = updated;
+                  if (hasNewer && !updated.pinned) _moveUpdatedChat(chatIdx);
                 }
               }
             });
@@ -5079,6 +5103,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final cachedSelected =
         _isMobileLayout ? null : _cachedSelectedChatByAccount[cleanTarget];
 
+    _closeChatSearch();
     setState(() {
       _activeAccountId = cleanTarget;
       _cachedActiveAccountId = cleanTarget;
@@ -5331,6 +5356,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _saveCurrentChatToMemoryCache();
     final cacheKey = '$_activeAccountId|$folderKey';
     final cachedFolderData = _cachedChatsByAccountFolder[cacheKey];
+    _closeChatSearch();
     setState(() {
       _selectedFolderKey = folderKey;
       _cachedSelectedFolderKey = folderKey;
@@ -5353,6 +5379,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
       loadMore: false,
       silent: cachedFolderData != null && cachedFolderData.chats.isNotEmpty,
     );
+  }
+
+  // Keep the date order even for messages delivered out of order.
+  void _moveUpdatedChat(int index) {
+    final updated = _chats.removeAt(index);
+    final target = _chats.indexWhere((c) => !c.pinned && c.date <= updated.date);
+    _chats.insert(target < 0 ? _chats.length : target, updated);
   }
 
   /// Preserves all pinned chats at the top in their pinned order and stably
@@ -5454,17 +5487,25 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
       setState(() {
         if (loadMore) {
-          final existingPeers = _chats.map((c) => c.peer).toSet();
           final incoming = _applyReadStateToChats(
             _applyLocalDialogPinOverrides(
               reqAccountId,
               reqFolderKey,
-              res.chats.where((c) => !existingPeers.contains(c.peer)).toList(),
+              res.chats,
             ),
             activeSelectedPeer: _selectedChat?.peer,
           );
+          // A saved pin may first receive its live metadata on this page.
+          final byPeer = {for (final c in _chats) c.effectivePeer: c};
+          for (final chat in incoming) {
+            final prev = byPeer[chat.effectivePeer];
+            if (prev == null || chat.topMessageId > prev.topMessageId ||
+                (chat.topMessageId == prev.topMessageId && chat.date >= prev.date)) {
+              byPeer[chat.effectivePeer] = chat;
+            }
+          }
           _chats = _sortChatsPreservingPinnedOrder(
-            [..._chats, ...incoming],
+            byPeer.values.toList(),
             previousChats: _chats,
           );
         } else {
@@ -5497,14 +5538,16 @@ class _TelegramScreenState extends State<TelegramScreen> {
             }
             return fresh;
           }).toList();
-          if (silent && previousChats.isNotEmpty) {
+          if ((silent || res.nextCursor.isNotEmpty) && previousChats.isNotEmpty) {
             final freshPeers = mergedRaw.map((c) => c.peer).toSet();
             for (final tailChat in previousChats) {
-              if (!freshPeers.contains(tailChat.peer)) {
+              if ((silent || tailChat.unread > 0) &&
+                  !freshPeers.contains(tailChat.peer)) {
                 mergedRaw.add(tailChat);
               }
             }
           }
+          _localPins.includeMissing(_pinFolder, mergedRaw, previousChats);
           int autoSelectRawUnread = 0;
           if (shouldAutoSelectFirst && mergedRaw.isNotEmpty) {
             final sortedPreview = _sortChatsPreservingPinnedOrder(
@@ -11049,6 +11092,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
       }
 
       _recordDialogDeletedLocally(chat, extraMaxMsgId: maxKnownId);
+      _localPins.removeDialog(_pinAccount, chat);
+      unawaited(_saveCustomPins());
       setState(() {
         _chats.removeWhere(matchesRemovedChat);
         if (_selectedChat != null && matchesRemovedChat(_selectedChat!)) {
@@ -11435,6 +11480,22 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
   }
 
+  Future<void> _saveCustomPins() async {
+    try {
+      if (await _localPins.save()) return;
+    } catch (_) {}
+    if (mounted) _showDownloadHud('本机置顶保存失败，重启后可能丢失', state: 'error');
+  }
+
+  void _toggleCustomPin(TelegramChat chat) {
+    final folder = _pinFolder;
+    setState(() => _localPins.toggle(folder, chat));
+    unawaited(_saveCustomPins());
+    if (_localPins.contains(folder, chat) && _chatListScrollController.hasClients) {
+      _chatListScrollController.jumpTo(0);
+    }
+  }
+
   Future<void> _toggleChatDialogPin(TelegramChat rawChat) async {
     final chat = _reconcileChannelChatIdentity(rawChat);
     final reqAccountId = _activeAccountId;
@@ -11504,7 +11565,11 @@ class _TelegramScreenState extends State<TelegramScreen> {
           nextCursor: _nextChatCursor,
         );
       });
-      _showDownloadHud('会话置顶操作失败：$e', state: 'error');
+      final atLimit = e.toString().contains('置顶会话数量已达到 Telegram 上限');
+      _showDownloadHud(
+        atLimit ? '官方置顶已满，请使用「本机置顶（不限数量）」' : '会话置顶操作失败：$e',
+        state: 'error',
+      );
     }
   }
 
@@ -12475,6 +12540,20 @@ class _TelegramScreenState extends State<TelegramScreen> {
       ),
       items: [
         PopupMenuItem(
+          key: ValueKey('tg_menu_local_pin_${chat.peer}'),
+          value: 'local_pin',
+          child: Row(
+            children: [
+              Icon(Icons.push_pin_rounded, size: 18, color: tg.tgBlueBright),
+              const SizedBox(width: 10),
+              Text(
+                _localPins.contains(_pinFolder, chat) ? '取消本机置顶' : '本机置顶（不限数量）',
+                style: TextStyle(color: tg.textPrimary),
+              ),
+            ],
+          ),
+        ),
+        PopupMenuItem(
           key: ValueKey('tg_menu_toggle_chat_pin_${chat.peer}'),
           value: 'toggle_chat_pin',
           child: Row(
@@ -12611,6 +12690,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
     if (!mounted || selected == null) return;
     switch (selected) {
+      case 'local_pin':
+        _toggleCustomPin(chat);
+        break;
       case 'toggle_chat_pin':
         await _toggleChatDialogPin(chat);
         break;
@@ -12658,12 +12740,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: tg.sidebarBg,
+      isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
       ),
       builder: (sheetCtx) {
         return SafeArea(
-          child: Padding(
+          child: SingleChildScrollView(
             padding: const EdgeInsets.symmetric(vertical: 10),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -12697,6 +12780,18 @@ class _TelegramScreenState extends State<TelegramScreen> {
                   ),
                 ),
                 Divider(height: 1, color: tg.borderLine),
+                ListTile(
+                  key: ValueKey('tg_sheet_local_pin_${chat.peer}'),
+                  leading: Icon(Icons.push_pin_rounded, color: tg.tgBlueBright),
+                  title: Text(
+                    _localPins.contains(_pinFolder, chat) ? '取消本机置顶' : '本机置顶（不限数量）',
+                    style: TextStyle(color: tg.textPrimary),
+                  ),
+                  onTap: () {
+                    Navigator.of(sheetCtx).pop();
+                    _toggleCustomPin(chat);
+                  },
+                ),
                 ListTile(
                   key: ValueKey('tg_sheet_toggle_chat_pin_${chat.peer}'),
                   focusColor: tg.tgBlueBright.withValues(alpha: 0.24),
@@ -12844,15 +12939,214 @@ class _TelegramScreenState extends State<TelegramScreen> {
     );
   }
 
+  void _changeChatFilter(String value) {
+    setState(() {
+      _chatFilter = value;
+      _searchGeneration++;
+      _accountResults = null;
+    });
+  }
+
+  void _closeChatSearch() {
+    _chatSearchCtrl.clear();
+    _isMobileChatSearchOpen = false;
+    _changeChatFilter('');
+  }
+
+  Future<void> _searchAccounts() async {
+    final input = _chatFilter.trim();
+    if (input.isEmpty) return;
+    final name = telegramSearchUsername(input);
+    final query = name.isNotEmpty && input != name ? '@$name' : input;
+    FocusManager.instance.primaryFocus?.unfocus();
+    final generation = ++_searchGeneration;
+    setState(() => _accountResults = const AsyncSnapshot.waiting());
+    try {
+      final users = await widget.appState.api.searchTelegramUsers(
+        accountId: _activeAccountId,
+        query: query,
+      );
+      if (!mounted || generation != _searchGeneration) return;
+      setState(
+        () => _accountResults = AsyncSnapshot.withData(
+          ConnectionState.done,
+          users,
+        ),
+      );
+    } catch (e) {
+      if (!mounted || generation != _searchGeneration) return;
+      setState(
+        () =>
+            _accountResults = AsyncSnapshot.withError(ConnectionState.done, e),
+      );
+    }
+  }
+
+  Future<void> _openAccountResult(TelegramChat user, {bool add = false}) async {
+    final account = _activeAccountId;
+    final request = _searchGeneration;
+    final key = '$account|${user.peer}';
+    if (_addingContacts.contains(key)) return;
+    if (add) {
+      if (user.self ||
+          user.isBot ||
+          user.contact ||
+          !user.effectivePeer.startsWith('user:')) {
+        return;
+      }
+      setState(() => _addingContacts.add(key));
+      try {
+        await widget.appState.api.performTelegramConversationAction(
+          accountId: account,
+          peer: user.effectivePeer,
+          action: 'add_contact',
+        );
+      } catch (e) {
+        if (mounted &&
+            account == _activeAccountId &&
+            request == _searchGeneration) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                e.toString().contains('不支持此操作')
+                    ? '当前服务端暂不支持添加联系人，请先更新服务端'
+                    : '添加联系人失败：$e',
+              ),
+            ),
+          );
+        }
+        return;
+      } finally {
+        if (mounted) setState(() => _addingContacts.remove(key));
+      }
+      if (!mounted ||
+          account != _activeAccountId ||
+          request != _searchGeneration) {
+        return;
+      }
+      user = user.copyWith(contact: true);
+      _showDownloadHud('已添加联系人「${user.title}」', state: 'success');
+    }
+    _clearDialogDeletedLocally(user);
+    final index = _chats.indexWhere(
+      (c) => c.effectivePeer == user.effectivePeer,
+    );
+    if (index >= 0) {
+      final existing = _chats[index];
+      user = existing.copyWith(
+        username: user.username.isEmpty ? existing.username : user.username,
+        contact: user.contact || existing.contact,
+        bot: user.bot || existing.bot,
+      );
+      _chats[index] = user;
+    } else {
+      final first = _chats.indexWhere((c) => !c.pinned);
+      _chats.insert(first < 0 ? _chats.length : first, user);
+    }
+    _closeChatSearch();
+    await _selectChat(user);
+  }
+
+  Widget _buildAccountSearch(_TgPalette tg) {
+    final results = _accountResults;
+    if (results == null) {
+      return TextButton.icon(
+        key: const ValueKey('tg_search_accounts'),
+        onPressed: _searchAccounts,
+        icon: const Icon(Icons.person_search_outlined, size: 19),
+        label: const Text('查找 Telegram 账号'),
+        style: TextButton.styleFrom(foregroundColor: tg.tgBlueBright),
+      );
+    }
+    if (results.connectionState != ConnectionState.done) {
+      return LinearProgressIndicator(color: tg.tgBlueBright);
+    }
+    final users = results.data ?? const <TelegramChat>[];
+    if (users.isEmpty) {
+      return TextButton.icon(
+        onPressed: _searchAccounts,
+        icon: const Icon(Icons.refresh_rounded, size: 17),
+        label: Text(
+          results.hasError ? '查找失败，点击重试 · ${results.error}' : '未找到账号，请检查用户名',
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(color: tg.textSecondary, fontSize: 13),
+        ),
+      );
+    }
+    return Material(
+      color: tg.sidebarBg,
+      child: ListView.builder(
+        shrinkWrap: true,
+        primary: false,
+        itemCount: users.length,
+        itemBuilder: (context, index) {
+          final user = users[index];
+          final adding = _addingContacts.contains(
+            '$_activeAccountId|${user.peer}',
+          );
+          final canAdd = !user.contact && !user.isBot && !user.self;
+          return ListTile(
+            key: ValueKey('tg_account_result_${user.peer}'),
+            contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+            leading: _buildPeerAvatar(
+              user.peer,
+              user.title,
+              avatar: user.avatar,
+              size: 38,
+            ),
+            title: Text(
+              user.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: tg.textPrimary, fontSize: 14),
+            ),
+            subtitle: Text(
+              [
+                if (user.username.isNotEmpty) '@${user.username}',
+                if (user.isBot)
+                  '机器人'
+                else if (user.contact)
+                  '已添加'
+                else
+                  'Telegram 用户',
+              ].join(' · '),
+              style: TextStyle(color: tg.textSecondary, fontSize: 12),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            onTap: adding ? null : () => _openAccountResult(user),
+            trailing: adding
+                ? const SizedBox.square(
+                    dimension: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : TextButton(
+                    onPressed: () => _openAccountResult(user, add: canAdd),
+                    style: TextButton.styleFrom(
+                      foregroundColor: tg.tgBlueBright,
+                    ),
+                    child: Text(canAdd ? '添加联系人' : '打开'),
+                  ),
+          );
+        },
+      ),
+    );
+  }
+
   /// Left dialogs list matching official Telegram Desktop & Official Telegram Mobile
   Widget _buildDialogsSidebar(_TgPalette tg, {required bool isMobile}) {
     final kw = _chatFilter.trim().toLowerCase();
-    final filteredChats = _chats.where((c) {
+    final username = telegramSearchUsername(kw);
+    final handle = username.isEmpty ? kw.replaceFirst('@', '') : username;
+    final pinFolder = _pinFolder;
+    final filteredChats = _localPins.ordered(pinFolder, _chats.where((c) {
       if (kw.isEmpty) return true;
       return c.title.toLowerCase().contains(kw) ||
+          (handle.isNotEmpty && c.username.toLowerCase().contains(handle)) ||
           c.kind.toLowerCase().contains(kw) ||
           c.preview.toLowerCase().contains(kw);
-    }).toList();
+    }));
     final totalUnreadChats = _chats.where((c) => c.unread > 0).length;
     final unmutedUnreadChats =
         _chats.where((c) => c.unread > 0 && !_isChatMuted(c)).length;
@@ -12883,13 +13177,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                       children: [
                         IconButton(
                           tooltip: '关闭搜索',
-                          onPressed: () {
-                            _chatSearchCtrl.clear();
-                            setState(() {
-                              _chatFilter = '';
-                              _isMobileChatSearchOpen = false;
-                            });
-                          },
+                          onPressed: _closeChatSearch,
                           icon: Icon(
                             Icons.arrow_back_rounded,
                             size: 22,
@@ -12898,9 +13186,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         ),
                         Expanded(
                           child: TextField(
+                            key: const ValueKey('tg_dialog_search'),
                             controller: _chatSearchCtrl,
                             autofocus: true,
-                            onChanged: (v) => setState(() => _chatFilter = v),
+                            onChanged: _changeChatFilter,
+                            textInputAction: TextInputAction.search,
+                            onSubmitted: (_) => _searchAccounts(),
                             style: TextStyle(
                               fontSize: 15,
                               color: tg.textPrimary,
@@ -12910,7 +13201,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                               border: InputBorder.none,
                               enabledBorder: InputBorder.none,
                               focusedBorder: InputBorder.none,
-                              hintText: '搜索会话、频道或消息...',
+                              hintText: '搜索会话、消息或 @用户名',
                               hintStyle: TextStyle(
                                 fontSize: 14.5,
                                 color: tg.textMuted,
@@ -12922,7 +13213,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                           IconButton(
                             onPressed: () {
                               _chatSearchCtrl.clear();
-                              setState(() => _chatFilter = '');
+                              _changeChatFilter('');
                             },
                             icon: Icon(
                               Icons.close_rounded,
@@ -13059,15 +13350,18 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         borderRadius: BorderRadius.circular(18),
                       ),
                       child: TextField(
+                        key: const ValueKey('tg_dialog_search'),
                         controller: _chatSearchCtrl,
-                        onChanged: (v) => setState(() => _chatFilter = v),
+                        onChanged: _changeChatFilter,
+                        textInputAction: TextInputAction.search,
+                        onSubmitted: (_) => _searchAccounts(),
                         style: TextStyle(fontSize: 13, color: tg.textPrimary),
                         decoration: InputDecoration(
                           filled: false,
                           border: InputBorder.none,
                           enabledBorder: InputBorder.none,
                           focusedBorder: InputBorder.none,
-                          hintText: '搜索',
+                          hintText: '搜索会话或 @用户名',
                           hintStyle: TextStyle(
                             fontSize: 13,
                             color: tg.textMuted,
@@ -13088,7 +13382,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                   ),
                                   onPressed: () {
                                     _chatSearchCtrl.clear();
-                                    setState(() => _chatFilter = '');
+                                    _changeChatFilter('');
                                   },
                                 )
                               : null,
@@ -13212,9 +13506,18 @@ class _TelegramScreenState extends State<TelegramScreen> {
               ),
             ),
 
+          if (kw.isNotEmpty) ...[
+            if (_accountResults == null)
+              _buildAccountSearch(tg)
+            else
+              Flexible(child: _buildAccountSearch(tg)),
+            Divider(height: 1, color: tg.borderLine),
+          ],
+
           // Dialog rows list
-          Expanded(
-            child: _isLoadingChats && _chats.isEmpty
+          if (filteredChats.isNotEmpty || _accountResults == null)
+            Expanded(
+              child: _isLoadingChats && _chats.isEmpty
                 ? Center(
                     child: CircularProgressIndicator(
                       strokeWidth: 2.2,
@@ -13498,7 +13801,17 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                                       ),
                                                     ),
                                                   ),
-                                                  if (chat.pinned &&
+                                                  if (_localPins.contains(pinFolder, chat)) ...[
+                                                    const SizedBox(width: 6),
+                                                    Tooltip(
+                                                      message: '本机置顶',
+                                                      child: Icon(
+                                                        Icons.push_pin_rounded,
+                                                        size: 15,
+                                                        color: isSelected ? Colors.white : tg.tgBlueBright,
+                                                      ),
+                                                    ),
+                                                  ] else if (chat.pinned &&
                                                       chat.unread <= 0) ...[
                                                     const SizedBox(width: 6),
                                                     Transform.rotate(

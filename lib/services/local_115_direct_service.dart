@@ -4616,6 +4616,28 @@ class Local115DirectService extends ChangeNotifier {
     return hasLocalCookie;
   }
 
+  static StorageUsage? parse115Usage(Object? response) {
+    if (response is! Map || response['state'] == false) return null;
+    final data = response['data'];
+    final space = data is Map ? data['space_info'] : response['space_info'];
+    if (space is! Map) return null;
+    return StorageUsage.fromQuota(
+      total: space['all_total'],
+      used: space['all_use'],
+      available: space['all_remain'],
+    );
+  }
+
+  Future<StorageUsage?> fetch115Usage() async {
+    if (!hasLocalCookie) return null;
+    final cookie = _cookie;
+    final response = await _getJson(
+      Uri.parse('https://webapi.115.com/files/index_info'),
+      timeout: const Duration(seconds: 4),
+    );
+    return cookie == _cookie ? parse115Usage(response) : null;
+  }
+
   Future<FileDirectoryListing> list115Directory({
     required String cid,
     String mountId = 'builtin_115',

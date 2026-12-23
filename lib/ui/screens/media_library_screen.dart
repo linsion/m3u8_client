@@ -47,6 +47,11 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
 
   // Active Directory State
   FileDirectoryListing? _listing;
+  int _directoryRequest = 0;
+  StorageUsage? _usage;
+  final _shareUsage = <String, StorageUsage>{};
+  bool _loadingUsage = false;
+  late String _serverUrl;
   bool _isLoading = false;
   String? _loadError;
   List<({String cid, String name})> _cloud115Breadcrumbs = [
@@ -131,6 +136,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
   void initState() {
     super.initState();
     _mounts = _buildBuiltInMounts();
+    _serverUrl = widget.appState.api.config.normalizedBaseUrl;
     widget.appState.addListener(_onAppStateChanged);
     PeerMeshService.instance.addListener(_onPeerMeshDirChanged);
     NativeUtilsChannelHub.addListener(_handleNativeDropMethodCall);
@@ -168,6 +174,14 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
 
   void _onAppStateChanged() {
     if (!mounted) return;
+    final url = widget.appState.api.config.normalizedBaseUrl;
+    if (url != _serverUrl) {
+      _serverUrl = url;
+      if (_activeMount.kind == StorageSourceKind.server) {
+        _listing = null;
+        unawaited(_switchMount(_activeMountId));
+      }
+    }
     final jump = widget.appState.consumePendingMediaLibraryJumpTarget();
     if (jump != null) {
       unawaited(_applyJumpTarget(jump.mountId, jump.dirPath));
@@ -552,7 +566,17 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
   Future<void> _loadDirectory(String path, {String? folderTitleHint}) async {
     if (!mounted) return;
     final mount = _activeMount;
+    final request = ++_directoryRequest;
+    final mountHint = mount.kind == StorageSourceKind.alist
+        ? _listing?.entries
+              .where((e) => e.mountId == mount.id && e.path == path)
+              .firstOrNull
+              ?.mountUsage
+        : null;
     setState(() {
+      _usage = null;
+      _shareUsage.clear();
+      _loadingUsage = false;
       _isLoading = true;
       _loadError = null;
     });
@@ -572,8 +596,20 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
               .listWebdavDirectory(mount, path);
           break;
         case StorageSourceKind.smb:
-          result =
-              await SmbClientService.instance.listSmbDirectory(mount, path);
+          result = await SmbClientService.instance.listSmbDirectory(
+            mount,
+            path,
+            onShareUsage: (sharePath, usage) {
+              if (!mounted || request != _directoryRequest) return false;
+              if (usage != null) {
+                setState(() {
+                  _shareUsage[sharePath] = usage;
+                  if (_listing?.entries.length == 1) _usage = usage;
+                });
+              }
+              return true;
+            },
+          );
           break;
         case StorageSourceKind.cloud115:
           final targetCid = (path.isEmpty || path == '/') ? '0' : path;
@@ -582,6 +618,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
             mountId: mount.id,
             fallbackServerApi: widget.appState.api,
           );
+          if (!mounted || request != _directoryRequest) return;
           if (targetCid == '0') {
             _cloud115Breadcrumbs = [(cid: '0', name: '115根目录')];
           } else {
@@ -603,17 +640,77 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
           );
           break;
       }
-      if (!mounted) return;
+      if (!mounted || request != _directoryRequest) return;
       setState(() {
         _listing = result;
         _isLoading = false;
+        _usage = result.diskUsage ?? mountHint;
+        _loadingUsage = _usage == null &&
+            mount.kind != StorageSourceKind.server &&
+            mount.kind != StorageSourceKind.smb;
       });
+      if (_loadingUsage) {
+        unawaited(_loadUsage(mount, result.path, request));
+      }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || request != _directoryRequest) return;
       setState(() {
         _loadError = e.toString();
         _isLoading = false;
       });
+    }
+  }
+
+  // Optional quota requests must not delay browsing or overwrite another mount.
+  Future<void> _loadUsage(StorageMount mount, String path, int request) async {
+    StorageUsage? usage;
+    try {
+      final lookup = switch (mount.kind) {
+        StorageSourceKind.localCache => _localUsage(path),
+        StorageSourceKind.cloud115 =>
+          Local115DirectService.instance.fetch115Usage(),
+        StorageSourceKind.alist =>
+          RemoteStorageService.instance.fetchAlistUsage(mount, path),
+        StorageSourceKind.webdav =>
+          RemoteStorageService.instance.fetchWebdavUsage(mount, path),
+        _ => null,
+      };
+      usage = await lookup?.timeout(const Duration(seconds: 8));
+    } catch (_) {
+      // Quota access can be disabled even for a readable folder.
+    }
+    if (!mounted || request != _directoryRequest || mount.id != _activeMountId) {
+      return;
+    }
+    setState(() {
+      _usage = usage;
+      _loadingUsage = false;
+    });
+  }
+
+  Future<StorageUsage?> _localUsage(String path) async {
+    try {
+      final data = await NativeUtilsChannelHub.channel.invokeMethod<Object?>(
+        'getDiskUsage',
+        {'path': path},
+      );
+      return StorageUsage.tryParse(data);
+    } on MissingPluginException {
+      if (!Platform.isLinux) return null;
+      final df = await Process.run(
+        'df',
+        ['-Pk', '--', path],
+        environment: {'LC_ALL': 'C'},
+      );
+      if (df.exitCode != 0) return null;
+      final fields = RegExp(r'\s+(\d+)\s+(\d+)\s+(\d+)\s+\d+%\s+')
+          .firstMatch(df.stdout as String);
+      if (fields == null) return null;
+      return StorageUsage.fromQuota(
+        total: int.parse(fields[1]!) * 1024,
+        used: int.parse(fields[2]!) * 1024,
+        available: int.parse(fields[3]!) * 1024,
+      );
     }
   }
 
@@ -3189,6 +3286,138 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
   // UI Builders
   // ===========================================================================
 
+  Widget _buildStorageUsage() {
+    final mount = _activeMount;
+    final label = switch (mount.kind) {
+      StorageSourceKind.server => '服务器磁盘',
+      StorageSourceKind.cloud115 => '115 网盘',
+      StorageSourceKind.smb => 'SMB 共享',
+      StorageSourceKind.webdav => 'WebDAV',
+      StorageSourceKind.alist => 'AList / OpenList',
+      StorageSourceKind.localCache =>
+        mount.id == 'builtin_peer_receive' ? '接收目录磁盘' : '本机磁盘',
+    };
+    final usage = _usage;
+    if (usage == null) {
+      final hint = _loadingUsage
+          ? '正在读取容量…'
+          : switch (mount.kind) {
+              StorageSourceKind.smb when _shareUsage.isNotEmpty =>
+                '各共享目录的容量见下方列表',
+              StorageSourceKind.smb when _listing?.path == '/' => '进入共享文件夹查看容量',
+              StorageSourceKind.alist
+                  when _listing?.entries.any((e) => e.mountUsage != null) ==
+                      true =>
+                '各挂载目录的容量见下方列表',
+              StorageSourceKind.alist when _listing?.path == '/' =>
+                '请选择具体挂载目录，部分存储不提供容量',
+              _ => '暂时无法获取容量',
+            };
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+        color: VideoPlatformTheme.bgElevated,
+        child: Text(
+          '$label · $hint',
+          style: TextStyle(
+            color: VideoPlatformTheme.textSecondary,
+            fontSize: 12,
+          ),
+        ),
+      );
+    }
+    final fraction = usage.usedBytes / usage.totalBytes;
+    final percent = '${(fraction * 100).toStringAsFixed(1)}%';
+    final color = fraction >= 0.95
+        ? VideoPlatformTheme.danger
+        : fraction >= 0.85
+        ? VideoPlatformTheme.warning
+        : VideoPlatformTheme.accent;
+    final details = Wrap(
+      spacing: 14,
+      runSpacing: 2,
+      children: [
+        Text(
+          '已用 ${StorageUsage.formatBytes(usage.usedBytes)}',
+          style: TextStyle(
+            color: VideoPlatformTheme.textPrimary,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        Text('总容量 ${StorageUsage.formatBytes(usage.totalBytes)}'),
+        Text('可用 ${StorageUsage.formatBytes(usage.availableBytes)}'),
+      ],
+    );
+    return Container(
+      key: ValueKey(
+        mount.kind == StorageSourceKind.server
+            ? 'server_disk_usage'
+            : 'disk_usage_${mount.id}',
+      ),
+      color: VideoPlatformTheme.bgElevated,
+      padding: const EdgeInsets.fromLTRB(16, 9, 16, 4),
+      child: DefaultTextStyle(
+        style: TextStyle(fontSize: 12, color: VideoPlatformTheme.textSecondary),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final compact =
+                constraints.maxWidth <
+                740 * MediaQuery.textScalerOf(context).scale(12) / 12;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.storage_rounded,
+                      size: 16,
+                      color: VideoPlatformTheme.textSecondary,
+                    ),
+                    const SizedBox(width: 6),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: constraints.maxWidth * .5,
+                      ),
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: VideoPlatformTheme.textPrimary),
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    if (!compact) ...[details, const SizedBox(width: 16)],
+                    Expanded(
+                      child: LinearProgressIndicator(
+                        value: fraction,
+                        minHeight: 5,
+                        borderRadius: BorderRadius.circular(4),
+                        color: color,
+                        backgroundColor: VideoPlatformTheme.borderSubtle,
+                        semanticsLabel: '$label使用率',
+                        semanticsValue: percent,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Text(
+                      percent,
+                      style: TextStyle(
+                        color: VideoPlatformTheme.textPrimary,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+                if (compact) ...[const SizedBox(height: 4), details],
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   Widget _buildStorageMountsBar() {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
@@ -3677,6 +3906,10 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
     final entries =
         _getFilteredAndSortedEntries(_listing?.entries ?? const <FileEntry>[]);
     final isBookmarked = _isCurrentDirBookmarked;
+    final showUsage = !_isLoading &&
+        _loadError == null &&
+        _listing != null &&
+        (_activeMount.kind != StorageSourceKind.server || _usage != null);
 
     return Stack(
       children: [
@@ -3688,16 +3921,17 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
               child: _buildStorageMountsBar(),
             ),
 
+            if (showUsage) _buildStorageUsage(),
+
             // 2. Real-Time Upload & Download Progress Banner
             if (_transferTasks.isNotEmpty) _buildLiveTransferProgressBanner(),
 
             // 3. Breadcrumb Path & File Upload/Download Action Toolbar
             TvFocusZone(
               zoneKey: _toolbarZoneKey,
-              child: Builder(
-                builder: (context) {
-                final isCompactToolbar =
-                    MediaQuery.sizeOf(context).width < 720;
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                final isCompactToolbar = constraints.maxWidth < 720;
                 return Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -4823,7 +5057,7 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
                           const SizedBox(height: 4),
                           Text(
                             entry.isDir
-                                ? '文件夹'
+                                ? (entry.mountUsage ?? _shareUsage[entry.path])?.summary ?? '文件夹'
                                 : '${entry.typeTagText} · ${entry.formattedSize}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -5009,11 +5243,10 @@ class _MediaLibraryScreenState extends State<MediaLibraryScreen> {
                             const SizedBox(width: 8),
                             Expanded(
                               child: Text(
-                                entry.modTime.isEmpty
-                                    ? (entry.isDir
-                                        ? '点击进入文件夹'
-                                        : entry.formattedSize)
-                                    : entry.modTime,
+                                (entry.mountUsage ?? _shareUsage[entry.path])?.summary ??
+                                    (entry.modTime.isEmpty
+                                        ? (entry.isDir ? '点击进入文件夹' : entry.formattedSize)
+                                        : entry.modTime),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(

@@ -1209,6 +1209,7 @@ class FileEntry {
   final String pickcode115;
   final String fid115;
   final String cid115;
+  final StorageUsage? mountUsage;
   final String archiveContainerPath;
   final String archiveContainerName;
   final String archiveInnerPath;
@@ -1231,6 +1232,7 @@ class FileEntry {
     this.pickcode115 = '',
     this.fid115 = '',
     this.cid115 = '',
+    this.mountUsage,
     this.archiveContainerPath = '',
     this.archiveContainerName = '',
     this.archiveInnerPath = '',
@@ -1456,17 +1458,91 @@ class FileEntry {
       };
 }
 
+/// Filesystem capacity or account quota in bytes. Reserved space is not used space.
+class StorageUsage {
+  final int totalBytes;
+  final int usedBytes;
+  final int availableBytes;
+
+  const StorageUsage._(this.totalBytes, this.usedBytes, this.availableBytes);
+
+  static String formatBytes(int bytes) {
+    const tebibyte = 1 << 40;
+    if (bytes >= tebibyte) {
+      return '${(bytes / tebibyte).toStringAsFixed(2)} TB';
+    }
+    return FileTransferTask.formatByteCount(bytes);
+  }
+
+  String get summary =>
+      '已用 ${formatBytes(usedBytes)} / ${formatBytes(totalBytes)}';
+
+  // Some cloud providers encode byte counts as strings or integral doubles.
+  static StorageUsage? fromQuota({
+    Object? total,
+    Object? used,
+    Object? available,
+  }) {
+    int? bytes(Object? value) {
+      if (value is Map) value = value['size'];
+      final n = value is num ? value : num.tryParse('$value');
+      if (n == null || !n.isFinite || n < 0 || n != n.toInt()) return null;
+      return n.toInt();
+    }
+
+    final capacity = bytes(total);
+    final consumed = bytes(used);
+    final free = bytes(available);
+    if (total != null && capacity == null ||
+        used != null && consumed == null ||
+        available != null && free == null) {
+      return null;
+    }
+    return tryParse({
+      'total_bytes':
+          capacity ??
+          (consumed != null && free != null ? consumed + free : null),
+      'used_bytes':
+          consumed ??
+          (capacity != null && free != null ? capacity - free : null),
+      'available_bytes':
+          free ??
+          (capacity != null && consumed != null ? capacity - consumed : null),
+    });
+  }
+
+  static StorageUsage? tryParse(Object? raw) {
+    if (raw is! Map) return null;
+    final total = raw['total_bytes'];
+    final used = raw['used_bytes'];
+    final available = raw['available_bytes'];
+    if (total is! int ||
+        total <= 0 ||
+        used is! int ||
+        used < 0 ||
+        used > total ||
+        available is! int ||
+        available < 0 ||
+        available > total - used) {
+      return null;
+    }
+    return StorageUsage._(total, used, available);
+  }
+}
+
 class FileDirectoryListing {
   final String path;
   final String parent;
   final String root;
   final List<FileEntry> entries;
+  final StorageUsage? diskUsage;
 
   const FileDirectoryListing({
     required this.path,
     required this.parent,
     required this.root,
     required this.entries,
+    this.diskUsage,
   });
 
   factory FileDirectoryListing.fromJson(Map<String, dynamic> json) {
@@ -1484,6 +1560,7 @@ class FileDirectoryListing {
       parent: (json['parent'] ?? '').toString(),
       root: (json['root'] ?? '/').toString(),
       entries: entries,
+      diskUsage: StorageUsage.tryParse(json['disk_usage']),
     );
   }
 }

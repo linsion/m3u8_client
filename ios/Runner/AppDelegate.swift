@@ -144,6 +144,20 @@ import UserNotifications
             allowMultiple: allowMultiple,
             result: result
           )
+        case "getDiskUsage":
+          let path = ((call.arguments as? [String: Any])?["path"] as? String) ?? ""
+          DispatchQueue.global(qos: .utility).async {
+            let attributes = try? FileManager.default.attributesOfFileSystem(forPath: path)
+            let total = (attributes?[.systemSize] as? NSNumber)?.int64Value
+            let free = (attributes?[.systemFreeSize] as? NSNumber)?.int64Value
+            DispatchQueue.main.async {
+              guard let total = total, let free = free else {
+                result(nil)
+                return
+              }
+              result(["total_bytes": total, "used_bytes": total - free, "available_bytes": free])
+            }
+          }
         case "openLocalFile":
           let path = (args["path"] as? String) ?? ""
           let showChooser = (args["showChooser"] as? Bool) ?? false

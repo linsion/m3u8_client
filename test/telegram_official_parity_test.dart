@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/gestures.dart';
@@ -17,6 +18,35 @@ class _ParityTelegramApiClient extends ApiClient {
   _ParityTelegramApiClient() : super(const ServerConfig());
 
   List<TelegramChat> chats = [];
+  final userQueries = <String>[];
+  Completer<List<TelegramChat>>? pendingSearch;
+  bool failAdd = false;
+  final actions = <String>[];
+
+  @override
+  Future<List<TelegramChat>> searchTelegramUsers({
+    required String accountId,
+    required String query,
+  }) async {
+    userQueries.add('$accountId|$query');
+    if (pendingSearch != null) return pendingSearch!.future;
+    return const [
+      TelegramChat(peer: 'user:9', title: '小明', username: 'alice_test'),
+      TelegramChat(peer: 'user:10', title: '好友', contact: true),
+      TelegramChat(peer: 'user:11', title: '助手', bot: true),
+    ];
+  }
+
+  @override
+  Future<void> performTelegramConversationAction({
+    required String accountId,
+    required String peer,
+    required String action,
+  }) async {
+    actions.add('$accountId|$peer|$action');
+    if (failAdd) throw const ApiException('添加被拒绝');
+  }
+
   final Map<String, List<TelegramMessage>> messagesByPeer = {};
   final Map<String, TelegramMessage?> pinnedByPeer = {};
   bool enableServerPins = false;
@@ -208,6 +238,180 @@ class _ParityTelegramApiClient extends ApiClient {
 }
 
 void main() {
+  group('Telegram dialog tools', () {
+    late _ParityTelegramApiClient api;
+    late AppState state;
+
+    Finder row(int id) => find.byKey(ValueKey('tg_chat_row_default_user:$id'));
+    double top(WidgetTester tester, int id) => tester.getTopLeft(row(id)).dy;
+
+    Future<void> show(WidgetTester tester, {bool mobile = false}) async {
+      await tester.binding.setSurfaceSize(
+        mobile ? const Size(390, 720) : const Size(1360, 900),
+      );
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      SharedPreferences.setMockInitialValues({});
+      TelegramScreen.resetSessionCacheForTest();
+      api = _ParityTelegramApiClient()
+        ..chats = const [
+          TelegramChat(peer: 'user:1', title: '官方', pinned: true, date: 10),
+          TelegramChat(
+            peer: 'user:2',
+            title: '已读',
+            username: 'oldname',
+            date: 100,
+          ),
+          TelegramChat(peer: 'user:3', title: '未读', unread: 2, date: 70),
+          TelegramChat(peer: 'user:4', title: '较早', date: 40),
+        ];
+      state = AppState(customApi: api);
+      addTearDown(state.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: VideoPlatformTheme.buildTheme(),
+          home: Scaffold(body: TelegramScreen(appState: state)),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('custom pins, SSE arrival and read ordering', (tester) async {
+      await show(tester);
+      expect(top(tester, 1), lessThan(top(tester, 3)));
+      expect(top(tester, 3), lessThan(top(tester, 2)));
+      await tester.tap(row(2), buttons: kSecondaryMouseButton);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('本机置顶（不限数量）'));
+      await tester.pumpAndSettle();
+      expect(top(tester, 2), lessThan(top(tester, 1)));
+      expect(api.dialogPinCalls, isEmpty);
+      state.telegramNotifications.injectSseEventForTesting(
+        'update',
+        jsonEncode({
+          'account_id': 'default',
+          'peer': 'user:4',
+          'new_message': true,
+          'message': {'id': 9, 'date': 80, 'text': '新消息', 'sender': '较早'},
+        }),
+      );
+      await tester.pumpAndSettle();
+      expect(top(tester, 1), lessThan(top(tester, 4)));
+      expect(top(tester, 4), lessThan(top(tester, 3)));
+      await tester.tap(row(4));
+      await tester.pumpAndSettle();
+      expect(top(tester, 3), lessThan(top(tester, 4)));
+      await tester.tap(row(2), buttons: kSecondaryMouseButton);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('取消本机置顶'));
+      await tester.pumpAndSettle();
+      expect(top(tester, 3), lessThan(top(tester, 2)));
+      expect(api.dialogPinCalls, isEmpty);
+    });
+
+    testWidgets('look up an account, add the contact and open the dialog', (
+      tester,
+    ) async {
+      await show(tester);
+      final search = find.byKey(const ValueKey('tg_dialog_search'));
+      await tester.enterText(search, '@oldna');
+      await tester.pump();
+      expect(row(2), findsOneWidget);
+      expect(row(3), findsNothing);
+      expect(api.userQueries, isEmpty);
+      await tester.enterText(search, 'https://t.me/alice_test');
+      await tester.pump();
+      await tester.tap(find.text('查找 Telegram 账号'));
+      await tester.pumpAndSettle();
+      expect(api.userQueries, ['default|@alice_test']);
+      expect(find.text('添加联系人'), findsOneWidget);
+      expect(api.actions, isEmpty);
+      await tester.tap(find.text('添加联系人'));
+      await tester.pumpAndSettle();
+      expect(api.actions, ['default|user:9|add_contact']);
+      expect(row(9), findsOneWidget);
+      expect(find.text('查找 Telegram 账号'), findsNothing);
+    });
+
+    testWidgets(
+      'late search results and failed additions stay out of dialogs',
+      (tester) async {
+        await show(tester);
+        final field = find.byKey(const ValueKey('tg_dialog_search'));
+        api.pendingSearch = Completer<List<TelegramChat>>();
+        await tester.enterText(field, '@first');
+        await tester.pump();
+        await tester.tap(find.text('查找 Telegram 账号'));
+        await tester.pump();
+        await tester.enterText(field, '@second');
+        api.pendingSearch!.complete(const [
+          TelegramChat(peer: 'user:12', title: '旧结果'),
+        ]);
+        api.pendingSearch = null;
+        await tester.pumpAndSettle();
+        expect(find.text('旧结果'), findsNothing);
+        await tester.tap(find.text('查找 Telegram 账号'));
+        await tester.pumpAndSettle();
+        api.failAdd = true;
+        await tester.tap(find.text('添加联系人'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('添加被拒绝'), findsOneWidget);
+        expect(find.text('添加联系人'), findsOneWidget);
+        await tester.enterText(field, '');
+        await tester.pumpAndSettle();
+        expect(row(9), findsNothing);
+      },
+    );
+
+    testWidgets('only full remote reads clear unread priority', (tester) async {
+      await show(tester);
+      final notifications = state.telegramNotifications;
+      notifications.injectSseEventForTesting(
+        'update',
+        jsonEncode({
+          'account_id': 'default',
+          'peer': 'user:4',
+          'new_message': true,
+          'message': {'id': 9, 'date': 80, 'text': '新消息', 'sender': '较早'},
+        }),
+      );
+      await tester.pumpAndSettle();
+      for (final id in [8, 9]) {
+        notifications.injectSseEventForTesting(
+          'update',
+          jsonEncode({
+            'account_id': 'default',
+            'peer': 'user:4',
+            'read_max_id': id,
+          }),
+        );
+        await tester.pumpAndSettle();
+        expect(top(tester, 4) < top(tester, 2), id == 8);
+      }
+    });
+
+    testWidgets('mobile search and local pin via long press', (tester) async {
+      await show(tester, mobile: true);
+      await tester.longPress(row(4));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('本机置顶（不限数量）'));
+      await tester.pumpAndSettle();
+      expect(top(tester, 4), lessThan(top(tester, 1)));
+      await tester.tap(find.byTooltip('搜索会话'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('tg_dialog_search')),
+        '小明',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pumpAndSettle();
+      expect(api.userQueries, ['default|小明']);
+      expect(find.text('添加联系人'), findsOneWidget);
+      await tester.tap(find.byTooltip('关闭搜索'));
+      await tester.pumpAndSettle();
+      expect(find.text('添加联系人'), findsNothing);
+    });
+  });
+
   group('Official Telegram Client Parity Tests', () {
     test(
       'TelegramMessage & TelegramAttachment parse official metadata (forwardedFrom, views, edited, GIF, video_note, resolution)',

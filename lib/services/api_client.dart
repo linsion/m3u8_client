@@ -4972,6 +4972,47 @@ class ApiClient {
     throw const ApiException('无法加载文件预览');
   }
 
+  Future<List<TelegramChat>> searchTelegramUsers({
+    required String accountId,
+    required String query,
+  }) async {
+    try {
+      final data = await _postJson(
+        '/api/telegram/search-users',
+        query: {'account_id': accountId},
+        body: {'query': query.trim()},
+        timeout: const Duration(seconds: 30),
+      );
+      if (data is! Map || data['users'] is! List) {
+        throw const ApiException('无法读取账号搜索结果');
+      }
+      return (data['users'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(TelegramChat.fromJson)
+          .where((c) => !c.self && c.effectivePeer.startsWith('user:'))
+          .toList();
+    } on ApiException catch (e) {
+      if (e.statusCode != HttpStatus.notFound &&
+          e.statusCode != HttpStatus.methodNotAllowed) {
+        rethrow;
+      }
+      // Older servers can still open a public username via resolve-link.
+      final name = query.replaceFirst(RegExp(r'^@'), '');
+      if (!RegExp(r'^[A-Za-z][A-Za-z0-9_]{2,31}$').hasMatch(name)) {
+        throw const ApiException('请更新服务端以支持按姓名搜索');
+      }
+      final result = await resolveTelegramLink(
+        accountId: accountId,
+        url: 'https://t.me/$name',
+      );
+      final chat = result.chat;
+      return [
+        if (!chat.self && chat.effectivePeer.startsWith('user:'))
+          chat.copyWith(username: name),
+      ];
+    }
+  }
+
   /// Resolve a `t.me/...` or `tg://...` link (`/api/telegram/resolve-link`).
   Future<
       ({
@@ -5398,7 +5439,7 @@ class ApiClient {
   }
 
   /// Leave a Telegram channel/supergroup/group (`action = 'leave'`) or
-  /// delete a Telegram contact (`action = 'delete_contact'`).
+  /// add or delete a Telegram contact (`add_contact` / `delete_contact`).
   Future<void> performTelegramConversationAction({
     required String accountId,
     required String peer,

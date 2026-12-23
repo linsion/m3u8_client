@@ -405,6 +405,20 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination, NSDr
         } else {
           result(false)
         }
+      case "getDiskUsage":
+        let path = ((call.arguments as? [String: Any])?["path"] as? String) ?? ""
+        DispatchQueue.global(qos: .utility).async {
+          let attributes = try? FileManager.default.attributesOfFileSystem(forPath: path)
+          let total = (attributes?[.systemSize] as? NSNumber)?.int64Value
+          let free = (attributes?[.systemFreeSize] as? NSNumber)?.int64Value
+          DispatchQueue.main.async {
+            guard let total = total, let free = free else {
+              result(nil)
+              return
+            }
+            result(["total_bytes": total, "used_bytes": total - free, "available_bytes": free])
+          }
+        }
       case "openLocalFile":
         let args = call.arguments as? [String: Any]
         let path = ((args?["path"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2096,6 +2110,34 @@ private final class MacFloatingNotifPanel: NSPanel {
   override var canBecomeMain: Bool { false }
 }
 
+// Resolve both sides of each color pair against the panel's appearance. A
+// behind-window material can turn almost white over a bright desktop.
+private enum MacNotifStyle {
+  static let width: CGFloat = 368
+  static let headerHeight: CGFloat = 36
+
+  static func color(light: Int, dark: Int) -> NSColor {
+    NSColor(name: nil) { appearance in
+      let rgb = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+      return NSColor(
+        srgbRed: CGFloat((rgb >> 16) & 255) / 255,
+        green: CGFloat((rgb >> 8) & 255) / 255,
+        blue: CGFloat(rgb & 255) / 255,
+        alpha: 1
+      )
+    }
+  }
+
+  static let background = color(light: 0xFFFFFF, dark: 0x19232F)
+  static let hover = color(light: 0xEFF6FF, dark: 0x233448)
+  static let header = color(light: 0xF2F5F9, dark: 0x222F3F)
+  static let border = color(light: 0xD2DAE4, dark: 0x425367)
+  static let body = color(light: 0x273548, dark: 0xE6EEF8)
+  static let secondary = color(light: 0x47596E, dark: 0xC9D8EA)
+  static let blue = color(light: 0x005BAE, dark: 0x81C5FF)
+  static let teal = color(light: 0x006B65, dark: 0x69E0D0)
+}
+
 private final class MacNotifCardView: NSView {
   let item: MacFloatingNotifItem
   private let onTap: (MacFloatingNotifItem) -> Void
@@ -2113,78 +2155,72 @@ private final class MacNotifCardView: NSView {
     self.item = item
     self.onTap = onTap
     self.onDismiss = onDismiss
-    super.init(frame: NSRect(x: 0, y: 0, width: width, height: 82))
+    let isPeer = item.category == "peer"
+    let accent = isPeer ? MacNotifStyle.teal : MacNotifStyle.blue
+    let textX: CGFloat = 60
+    let textW = width - textX - 40
+    let bodyLabel = NSTextField(wrappingLabelWithString: item.body)
+    bodyLabel.font = .systemFont(ofSize: 14, weight: .regular)
+    bodyLabel.textColor = MacNotifStyle.body
+    bodyLabel.maximumNumberOfLines = 2
+    bodyLabel.lineBreakMode = .byWordWrapping
+    bodyLabel.cell?.truncatesLastVisibleLine = true
+    bodyLabel.isSelectable = false
+    let bodyWidth = width - textX - 14
+    let bodySize = bodyLabel.sizeThatFits(NSSize(width: bodyWidth, height: .greatestFiniteMagnitude))
+    let bodyHeight = min(40, max(20, ceil(bodySize.height)))
+    let height = 64 + bodyHeight
+    super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
     wantsLayer = true
-    layer?.cornerRadius = 12
-    layer?.masksToBounds = true
-    layer?.borderWidth = 1.2
-    let accent = item.category == "peer"
-      ? NSColor(calibratedRed: 0.15, green: 0.78, blue: 0.85, alpha: 0.78)
-      : NSColor(calibratedRed: 0.24, green: 0.60, blue: 0.93, alpha: 0.78)
-    layer?.borderColor = accent.cgColor
 
-    let effect = NSVisualEffectView(frame: bounds)
-    effect.autoresizingMask = [.width, .height]
-    effect.material = .hudWindow
-    effect.blendingMode = .behindWindow
-    effect.state = .active
-    effect.wantsLayer = true
-    effect.layer?.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.12, blue: 0.16, alpha: 0.86).cgColor
-    addSubview(effect)
-
-    let iconSize: CGFloat = 34
-    let iconBg = NSView(frame: NSRect(x: 12, y: 24, width: iconSize, height: iconSize))
+    let iconBg = NSView(frame: NSRect(x: 14, y: height - 52, width: 36, height: 36))
     iconBg.wantsLayer = true
-    iconBg.layer?.cornerRadius = iconSize / 2
-    iconBg.layer?.backgroundColor = accent.withAlphaComponent(0.24).cgColor
-    let iconView = NSImageView(frame: NSRect(x: 8, y: 8, width: 18, height: 18))
-    if #available(macOS 11.0, *) {
-      let symbolName = item.category == "peer" ? "laptopcomputer.and.iphone" : "paperplane.fill"
-      iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: item.title)
-      iconView.contentTintColor = accent.withAlphaComponent(1.0)
-    }
+    iconBg.layer?.cornerRadius = 18
+    iconBg.layer?.backgroundColor = (isPeer
+      ? NSColor(srgbRed: 0.0, green: 0.47, blue: 0.45, alpha: 1)
+      : NSColor(srgbRed: 0.04, green: 0.42, blue: 0.79, alpha: 1)).cgColor
+    let iconView = NSImageView(frame: NSRect(x: 7, y: 7, width: 22, height: 22))
+    let symbolName = isPeer ? "laptopcomputer.and.iphone" : "paperplane.fill"
+    iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+    iconView.symbolConfiguration = .init(pointSize: 16, weight: .medium)
+    iconView.contentTintColor = .white
     iconBg.addSubview(iconView)
     addSubview(iconBg)
 
-    let textX: CGFloat = 56
-    let textW: CGFloat = width - textX - 34
-
-    let subtitleLabel = NSTextField(labelWithString: item.subtitle.isEmpty ? (item.category == "peer" ? "设备互联" : "Telegram") : item.subtitle)
-    subtitleLabel.frame = NSRect(x: textX, y: 58, width: textW, height: 15)
-    subtitleLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-    subtitleLabel.textColor = accent.withAlphaComponent(1.0)
+    let source = item.subtitle.isEmpty ? (isPeer ? "设备互联" : "Telegram") : item.subtitle
+    let subtitleLabel = NSTextField(labelWithString: source)
+    subtitleLabel.frame = NSRect(x: textX, y: height - 27, width: textW, height: 18)
+    subtitleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+    subtitleLabel.textColor = accent
     subtitleLabel.lineBreakMode = .byTruncatingTail
     addSubview(subtitleLabel)
 
     let titleLabel = NSTextField(labelWithString: item.title)
-    titleLabel.frame = NSRect(x: textX, y: 39, width: textW, height: 18)
-    titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .bold)
-    titleLabel.textColor = .white
+    titleLabel.frame = NSRect(x: textX, y: height - 50, width: textW, height: 22)
+    titleLabel.font = .systemFont(ofSize: 15, weight: .bold)
+    titleLabel.textColor = .labelColor
     titleLabel.lineBreakMode = .byTruncatingTail
     addSubview(titleLabel)
 
-    let bodyLabel = NSTextField(wrappingLabelWithString: item.body)
-    bodyLabel.frame = NSRect(x: textX, y: 7, width: textW, height: 31)
-    bodyLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-    bodyLabel.textColor = NSColor(calibratedWhite: 0.85, alpha: 0.96)
-    bodyLabel.maximumNumberOfLines = 2
-    bodyLabel.cell?.lineBreakMode = .byTruncatingTail
-    bodyLabel.isEditable = false
-    bodyLabel.isSelectable = false
-    bodyLabel.isBordered = false
-    bodyLabel.drawsBackground = false
+    bodyLabel.frame = NSRect(x: textX, y: 11, width: bodyWidth, height: bodyHeight)
     addSubview(bodyLabel)
 
-    let closeBtn = NSButton(frame: NSRect(x: width - 28, y: 52, width: 22, height: 22))
+    let closeBtn = NSButton(frame: NSRect(x: width - 36, y: height - 35, width: 28, height: 28))
     closeBtn.isBordered = false
-    closeBtn.bezelStyle = .shadowlessSquare
-    closeBtn.title = "×"
-    closeBtn.font = NSFont.systemFont(ofSize: 15, weight: .medium)
-    closeBtn.contentTintColor = NSColor(calibratedWhite: 0.8, alpha: 0.75)
+    closeBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭通知")
+    closeBtn.imagePosition = .imageOnly
+    closeBtn.contentTintColor = MacNotifStyle.secondary
     closeBtn.target = self
     closeBtn.action = #selector(handleClose)
     closeBtn.toolTip = "关闭通知"
     addSubview(closeBtn)
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    (isHovered ? MacNotifStyle.hover : MacNotifStyle.background).setFill()
+    bounds.fill()
+    MacNotifStyle.border.setFill()
+    NSRect(x: 0, y: bounds.maxY - 1, width: bounds.width, height: 1).fill()
   }
 
   required init?(coder: NSCoder) {
@@ -2228,22 +2264,20 @@ private final class MacNotifCardView: NSView {
 
   override func mouseEntered(with event: NSEvent) {
     isHovered = true
-    layer?.borderWidth = 1.6
+    needsDisplay = true
   }
 
   override func mouseExited(with event: NSEvent) {
     isHovered = false
-    layer?.borderWidth = 1.2
+    needsDisplay = true
   }
 }
 
 private final class MacSystemNotificationOverlayManager: NSObject, NSWindowDelegate {
   static let shared = MacSystemNotificationOverlayManager()
 
-  private let panelWidth: CGFloat = 340
-  private let headerHeight: CGFloat = 28
-  private let cardHeight: CGFloat = 82
-  private let cardSpacing: CGFloat = 8
+  private let panelWidth = MacNotifStyle.width
+  private let headerHeight = MacNotifStyle.headerHeight
   private let maxVisibleCards = 4
 
   private var panel: MacFloatingNotifPanel?
@@ -2278,7 +2312,9 @@ private final class MacSystemNotificationOverlayManager: NSObject, NSWindowDeleg
 
     let root = MacHoverTrackingView(frame: NSRect(x: 0, y: 0, width: panelWidth, height: 120))
     root.wantsLayer = true
-    root.layer?.backgroundColor = NSColor.clear.cgColor
+    root.layer?.cornerRadius = 14
+    root.layer?.masksToBounds = true
+    root.layer?.borderWidth = 1
     root.onHoverChanged = { [weak self] inside in
       self?.isMouseInside = inside
       if inside {
@@ -2364,11 +2400,15 @@ private final class MacSystemNotificationOverlayManager: NSObject, NSWindowDeleg
     let (p, root) = ensurePanel()
     root.subviews.forEach { $0.removeFromSuperview() }
 
-    let totalHeight =
-      headerHeight +
-      CGFloat(items.count) * cardHeight +
-      CGFloat(max(0, items.count - 1)) * cardSpacing +
-      8
+    let cards = items.map { item in
+      MacNotifCardView(
+        item: item,
+        width: panelWidth,
+        onTap: { [weak self] in self?.onTap?($0) },
+        onDismiss: { [weak self] in self?.dismiss(key: $0) }
+      )
+    }
+    let totalHeight = cards.reduce(headerHeight) { $0 + $1.frame.height }
 
     let targetScreen =
       NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
@@ -2388,49 +2428,26 @@ private final class MacSystemNotificationOverlayManager: NSObject, NSWindowDeleg
     p.setFrame(NSRect(x: origin.x, y: origin.y, width: panelWidth, height: totalHeight), display: true)
     root.frame = NSRect(x: 0, y: 0, width: panelWidth, height: totalHeight)
 
-    // Header pill (drag hint + clear all button)
-    let pill = NSView(frame: NSRect(x: 0, y: totalHeight - 24, width: 136, height: 22))
-    pill.wantsLayer = true
-    pill.layer?.cornerRadius = 11
-    pill.layer?.backgroundColor = NSColor(calibratedRed: 0.09, green: 0.13, blue: 0.17, alpha: 0.9).cgColor
-    pill.layer?.borderWidth = 1
-    pill.layer?.borderColor = NSColor(calibratedRed: 0.24, green: 0.60, blue: 0.93, alpha: 0.45).cgColor
-    let dragLabel = NSTextField(labelWithString: "⠿ 系统通知 (可拖动)")
-    dragLabel.frame = NSRect(x: 10, y: 3, width: 118, height: 15)
-    dragLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-    dragLabel.textColor = NSColor(calibratedRed: 0.72, green: 0.84, blue: 0.93, alpha: 1.0)
-    pill.addSubview(dragLabel)
-    root.addSubview(pill)
+    var y = totalHeight - headerHeight
+    let dragLabel = NSTextField(labelWithString: "⠿  系统通知（可拖动）")
+    dragLabel.frame = NSRect(x: 14, y: y + 9, width: panelWidth - 114, height: 18)
+    dragLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+    dragLabel.textColor = MacNotifStyle.secondary
+    root.addSubview(dragLabel)
 
-    let clearPill = NSButton(frame: NSRect(x: panelWidth - 82, y: totalHeight - 24, width: 82, height: 22))
-    clearPill.isBordered = false
-    clearPill.wantsLayer = true
-    clearPill.layer?.cornerRadius = 11
-    clearPill.layer?.backgroundColor = NSColor(calibratedRed: 0.09, green: 0.13, blue: 0.17, alpha: 0.9).cgColor
-    clearPill.layer?.borderWidth = 1
-    clearPill.layer?.borderColor = NSColor(calibratedRed: 0.24, green: 0.60, blue: 0.93, alpha: 0.45).cgColor
-    clearPill.title = items.count > 1 ? "清除全部" : "关闭通知"
-    clearPill.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-    clearPill.contentTintColor = NSColor(calibratedRed: 0.37, green: 0.71, blue: 0.97, alpha: 1.0)
-    clearPill.target = self
-    clearPill.action = #selector(dismissAll)
-    root.addSubview(clearPill)
+    let clearButton = NSButton(frame: NSRect(x: panelWidth - 86, y: y + 4, width: 78, height: 28))
+    clearButton.isBordered = false
+    clearButton.title = items.count > 1 ? "清除全部" : "关闭通知"
+    clearButton.font = .systemFont(ofSize: 12.5, weight: .semibold)
+    clearButton.contentTintColor = MacNotifStyle.blue
+    clearButton.target = self
+    clearButton.action = #selector(dismissAll)
+    root.addSubview(clearButton)
 
-    var y = totalHeight - headerHeight - cardHeight - 4
-    for item in items {
-      let card = MacNotifCardView(
-        item: item,
-        width: panelWidth,
-        onTap: { [weak self] tapped in
-          self?.onTap?(tapped)
-        },
-        onDismiss: { [weak self] key in
-          self?.dismiss(key: key)
-        }
-      )
+    for card in cards {
+      y -= card.frame.height
       card.frame.origin = NSPoint(x: 0, y: y)
       root.addSubview(card)
-      y -= (cardHeight + cardSpacing)
     }
 
     if !p.isVisible {
@@ -2447,6 +2464,13 @@ private final class MacSystemNotificationOverlayManager: NSObject, NSWindowDeleg
 }
 
 private final class MacHoverTrackingView: NSView {
+  override var wantsUpdateLayer: Bool { true }
+
+  override func updateLayer() {
+    layer?.backgroundColor = MacNotifStyle.header.cgColor
+    layer?.borderColor = MacNotifStyle.border.cgColor
+  }
+
   var onHoverChanged: ((Bool) -> Void)?
   private var areaRef: NSTrackingArea?
 

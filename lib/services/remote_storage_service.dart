@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:xml/xml.dart';
 
 import '../models/models.dart';
 import 'api_client.dart';
@@ -196,6 +197,46 @@ class RemoteStorageService {
     }
   }
 
+  static StorageUsage? alistUsage(Object? data) {
+    if (data is! Map) return null;
+    final details = data['mount_details'] ?? data['storage_details'] ?? data;
+    if (details is! Map) return null;
+    return StorageUsage.fromQuota(
+      total: details['total_space'],
+      used: details['used_space'],
+      available: details['free_space'],
+    );
+  }
+
+  Future<StorageUsage?> fetchAlistUsage(StorageMount mount, String path) async {
+    // A nested virtual mount can be the nearest ancestor with mount_details.
+    // Bound lookups and stay inside the configured directory.
+    final root = normalizePath(mount.rootPath);
+    var candidate = path.trim().isEmpty ? root : normalizePath(path);
+    if (root != '/' && candidate != root && !candidate.startsWith('$root/')) {
+      return null;
+    }
+    for (var depth = 0; depth < 5; depth++) {
+      try {
+        final response = await _alistJsonRequest(
+          mount,
+          '/api/fs/get',
+          {'path': candidate, 'password': ''},
+          timeout: const Duration(seconds: 3),
+          allowRetry: false,
+        );
+        final usage = alistUsage(response['data']);
+        if (usage != null) return usage;
+      } on ApiException {
+        break;
+      }
+      if (candidate == root) break;
+      candidate = parentPathOf(candidate);
+      if (candidate == '/') break;
+    }
+    return null;
+  }
+
   Future<FileDirectoryListing> listAlistDirectory(
     StorageMount mount,
     String path, {
@@ -205,6 +246,7 @@ class RemoteStorageService {
         path.trim().isEmpty ? normalizePath(mount.rootPath) : normalizePath(path);
     final base = cleanBaseUrl(mount.baseUrl);
     final entries = <FileEntry>[];
+    StorageUsage? usage;
     final seenPaths = <String>{};
     const perPage = 500;
 
@@ -221,6 +263,7 @@ class RemoteStorageService {
         },
       );
       final data = root['data'];
+      usage ??= alistUsage(data);
       final content = (data is Map<String, dynamic> && data['content'] is List)
           ? data['content'] as List
           : const [];
@@ -272,6 +315,7 @@ class RemoteStorageService {
             ext: ext,
             mountId: mount.id,
             sourceKind: StorageSourceKind.alist,
+            mountUsage: isDir ? alistUsage(item) : null,
             rawDownloadUrl: directDownload,
             thumbUrl: thumb,
           ),
@@ -290,6 +334,7 @@ class RemoteStorageService {
       parent: parentPathOf(effectivePath),
       root: normalizePath(mount.rootPath),
       entries: entries,
+      diskUsage: usage,
     );
   }
 
@@ -660,6 +705,60 @@ class RemoteStorageService {
     final joined = segs.isEmpty ? '/' : '/${segs.join('/')}';
     final suffix = (isDirectory && !joined.endsWith('/')) ? '$joined/' : joined;
     return Uri.parse('$base$suffix');
+  }
+
+  // RFC 4331 quota properties are not always returned by an allprop listing.
+  // Request just the current collection; child quotas may refer to other disks.
+  Future<StorageUsage?> fetchWebdavUsage(
+    StorageMount mount,
+    String path,
+  ) async {
+    final uri = buildWebdavUri(mount, path, isDirectory: true);
+    final client = _createHttpClient();
+    const timeout = Duration(seconds: 4);
+    try {
+      final req = await client.openUrl('PROPFIND', uri).timeout(timeout);
+      req.headers.set('Depth', '0');
+      req.headers.set('Content-Type', 'application/xml; charset=utf-8');
+      webdavAuthHeaders(mount).forEach(req.headers.set);
+      const body =
+          '<d:propfind xmlns:d="DAV:"><d:prop>'
+          '<d:quota-used-bytes/><d:quota-available-bytes/>'
+          '</d:prop></d:propfind>';
+      req.contentLength = body.length;
+      req.write(body);
+      final response = await req.close().timeout(timeout);
+      if (response.statusCode < 200 || response.statusCode >= 300) return null;
+      final xml = await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(timeout);
+      final document = XmlDocument.parse(xml);
+      final resource = document
+          .findAllElements('response', namespace: 'DAV:')
+          .firstOrNull;
+      if (resource == null) return null;
+      String? used, available;
+      for (final block in resource.findElements(
+        'propstat',
+        namespace: 'DAV:',
+      )) {
+        final status = block.getElement('status', namespace: 'DAV:')?.innerText;
+        if (status == null || !status.contains(' 200')) continue;
+        final prop = block.getElement('prop', namespace: 'DAV:');
+        used ??= prop
+            ?.getElement('quota-used-bytes', namespace: 'DAV:')
+            ?.innerText
+            .trim();
+        available ??= prop
+            ?.getElement('quota-available-bytes', namespace: 'DAV:')
+            ?.innerText
+            .trim();
+      }
+      return StorageUsage.fromQuota(used: used, available: available);
+    } finally {
+      client.close(force: true);
+    }
   }
 
   Future<FileDirectoryListing> listWebdavDirectory(

@@ -743,10 +743,38 @@ class SmbClientService {
   // Directory Listing & Share Enumeration
   // ===========================================================================
 
+  /// SMB2 QUERY_INFO response for FileFsSizeInformation (MS-FSCC 2.5.8).
+  static StorageUsage? parseVolumeSize(Uint8List packet) {
+    if (packet.length < 72) return null;
+    final data = ByteData.sublistView(packet);
+    final offset = data.getUint16(66, Endian.little);
+    final length = data.getUint32(68, Endian.little);
+    if (offset < 72 || length < 24 || offset + length > packet.length) {
+      return null;
+    }
+    final units = data.getInt64(offset, Endian.little);
+    final available = data.getInt64(offset + 8, Endian.little);
+    final unitBytes =
+        data.getUint32(offset + 16, Endian.little) *
+        data.getUint32(offset + 20, Endian.little);
+    if (unitBytes <= 0 ||
+        units <= 0 ||
+        available < 0 ||
+        available > units ||
+        units > 0x7fffffffffffffff ~/ unitBytes) {
+      return null;
+    }
+    return StorageUsage.fromQuota(
+      total: units * unitBytes,
+      available: available * unitBytes,
+    );
+  }
+
   Future<FileDirectoryListing> listSmbDirectory(
     StorageMount mount,
-    String path,
-  ) async {
+    String path, {
+    bool Function(String path, StorageUsage? usage)? onShareUsage,
+  }) async {
     registerMount(mount);
     await _ensureProxyServerStarted();
 
@@ -762,6 +790,7 @@ class SmbClientService {
       password: mount.password,
       domainHint: mount.token,
     );
+    var readingShares = false;
     try {
       // 1. If at root `/` with no share specified, enumerate SMB shares via SRVSVC over IPC$
       if (target.share.isEmpty) {
@@ -781,6 +810,12 @@ class SmbClientService {
               ),
             )
             .toList();
+        if (onShareUsage != null && shares.isNotEmpty) {
+          // Reuse the listing session. A server can expose several shares
+          // backed by the same volume, so never sum their capacities.
+          readingShares = true;
+          unawaited(conn.readShareSizes(shares, onShareUsage));
+        }
         return FileDirectoryListing(
           path: '/',
           parent: '',
@@ -791,7 +826,11 @@ class SmbClientService {
 
       // 2. Connect to `\\host\share` and query directory entries
       await conn.treeConnect(target.share);
-      final rawEntries = await conn.queryDirectory(target.relPath);
+      final directory = await conn.queryDirectory(
+        target.relPath,
+        includeUsage: onShareUsage != null,
+      );
+      final rawEntries = directory.entries;
       final entries = <FileEntry>[];
       for (final item in rawEntries) {
         if (item.name == '.' ||
@@ -836,9 +875,10 @@ class SmbClientService {
         parent: RemoteStorageService.parentPathOf(target.virtualPath),
         root: rootNorm,
         entries: entries,
+        diskUsage: directory.usage,
       );
     } finally {
-      await conn.close();
+      if (!readingShares) await conn.close();
     }
   }
 
@@ -1562,16 +1602,79 @@ class _Smb2Connection {
     return shares;
   }
 
-  Future<List<_SmbRawDirEntry>> queryDirectory(String relPath) async {
-    final cleanRel = relPath.replaceAll('/', r'\').replaceAll(RegExp(r'^\\+|\\+$'), '');
-    final opened = await _createRaw(
+  Future<void> readShareSizes(
+    List<String> shares,
+    bool Function(String, StorageUsage?) onUsage,
+  ) async {
+    try {
+      for (final share in shares) {
+        StorageUsage? usage;
+        try {
+          _treeId = 0;
+          await treeConnect(share);
+          final root = await _openDirectory('');
+          try {
+            usage = await _volumeSize(root.fileId);
+          } finally {
+            if (!isClosed) await closeFile(root.fileId);
+          }
+        } on ApiException {
+          // An enumerated share need not grant read access to its volume.
+        }
+        if (!onUsage('/$share', usage)) break;
+      }
+    } on TimeoutException {
+      // Do not reuse a timed out session for subsequent shares.
+    } on IOException {
+      // The directory listing has already been delivered.
+    } on StateError {
+      // A disconnected socket can be closed before the next share request.
+    } finally {
+      await close();
+    }
+  }
+
+  Future<StorageUsage?> _volumeSize(Uint8List fileId) async {
+    final body = Uint8List(41);
+    final fields = ByteData.sublistView(body);
+    fields.setUint16(0, 41, Endian.little);
+    fields.setUint8(2, 2); // SMB2_0_INFO_FILESYSTEM
+    fields.setUint8(3, 3); // FileFsSizeInformation
+    fields.setUint32(4, 24, Endian.little);
+    body.setRange(24, 40, fileId);
+    try {
+      final response = await _sendAndReceive(
+        command: 0x0010,
+        body: body,
+      ).timeout(const Duration(seconds: 3));
+      return SmbClientService.parseVolumeSize(response);
+    } on TimeoutException {
+      // A late response would corrupt the next exchange on this connection.
+      await close();
+      rethrow;
+    }
+  }
+
+  Future<({Uint8List fileId, int fileSize, bool isDir})> _openDirectory(
+    String cleanRel,
+  ) {
+    return _createRaw(
       path: cleanRel,
-      desiredAccess: 0x00120089, // FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+      desiredAccess:
+          0x00120089, // FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE
       fileAttributes: 0x00000010,
       shareAccess: 0x00000007,
       createDisposition: 1, // FILE_OPEN
       createOptions: 0x00000001, // FILE_DIRECTORY_FILE
     );
+  }
+
+  Future<({List<_SmbRawDirEntry> entries, StorageUsage? usage})> queryDirectory(
+    String relPath, {
+    bool includeUsage = false,
+  }) async {
+    final cleanRel = relPath.replaceAll('/', r'\').replaceAll(RegExp(r'^\\+|\\+$'), '');
+    final opened = await _openDirectory(cleanRel);
     final entries = <_SmbRawDirEntry>[];
     try {
       bool firstCall = true;
@@ -1607,10 +1710,18 @@ class _Smb2Connection {
         final dirBuf = Uint8List.sublistView(resp, outOffset, outOffset + outLen);
         _parseFileIdBothDirInfo(dirBuf, entries);
       }
-      return entries;
+      StorageUsage? usage;
+      if (includeUsage) {
+        try {
+          usage = await _volumeSize(opened.fileId);
+        } catch (_) {
+          // Some shares allow directory listing but deny volume queries.
+        }
+      }
+      return (entries: entries, usage: usage);
     } finally {
       try {
-        await closeFile(opened.fileId);
+        if (!isClosed) await closeFile(opened.fileId);
       } catch (_) {}
     }
   }
@@ -1700,7 +1811,7 @@ class _Smb2Connection {
   Future<void> deleteEntryRecursive(String relPath, {required bool isDir}) async {
     final cleanRel = relPath.replaceAll('/', r'\').replaceAll(RegExp(r'^\\+|\\+$'), '');
     if (isDir) {
-      final children = await queryDirectory(cleanRel);
+      final children = (await queryDirectory(cleanRel)).entries;
       for (final child in children) {
         if (child.name == '.' || child.name == '..') continue;
         await deleteEntryRecursive(
