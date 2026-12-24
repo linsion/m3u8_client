@@ -105,4 +105,33 @@ void main() {
       expect(restored.contains('b|0', chats[2]), isTrue);
     },
   );
+
+  test(
+    'ordered selection matches canonical effectivePeer without duplicating rows',
+    () {
+      final pins = TelegramLocalPins();
+      const canonical = TelegramChat(
+        peer: 'channel:42',
+        title: '群组',
+        date: 100,
+      );
+      const aliasedSelection = TelegramChat(
+        peer: 'supergroup:42',
+        title: '群组',
+        date: 100,
+      );
+      const other = TelegramChat(
+        peer: 'user:1',
+        title: '未读好友',
+        unread: 3,
+        date: 50,
+      );
+      final ordered = pins.ordered(
+        'a|0',
+        const [canonical, other],
+        selection: (chat: aliasedSelection, index: 1),
+      );
+      expect(ordered.map((c) => c.effectivePeer), ['user:1', 'channel:42']);
+    },
+  );
 }

@@ -544,22 +544,8 @@ class AppState extends ChangeNotifier {
       return;
     }
     final acc = accountId.trim().isNotEmpty ? accountId.trim() : 'default';
-    if (normPeer.startsWith('channel:') || normPeer.startsWith('chat:')) {
-      final numId = TelegramChat.extractNumericPeerId(normPeer);
-      if (numId.isNotEmpty) {
-        _knownTelegramChatTitles.remove('$acc|user:$numId');
-        _knownTelegramChatTitles.remove('*|user:$numId');
-      }
-    } else if (normPeer.startsWith('user:')) {
-      final numId = TelegramChat.extractNumericPeerId(normPeer);
-      if (numId.isNotEmpty &&
-          (_knownTelegramChatTitles.containsKey('$acc|channel:$numId') ||
-              _knownTelegramChatTitles.containsKey('*|channel:$numId') ||
-              _knownTelegramChatTitles.containsKey('$acc|chat:$numId') ||
-              _knownTelegramChatTitles.containsKey('*|chat:$numId'))) {
-        return;
-      }
-    }
+    // A user and a group/channel may share the same numeric ID. Keep their
+    // titles independent, including when the user has no public username.
     final prevExact = _knownTelegramChatTitles['$acc|$normPeer'];
     final prevGlobal = _knownTelegramChatTitles['*|$normPeer'];
     if (prevExact == clean && prevGlobal == clean) return;

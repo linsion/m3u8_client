@@ -13,6 +13,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/models.dart';
 import '../../services/desktop_stream_flow.dart';
+import '../../services/localsend_v2_service.dart';
 import '../../services/peer_mesh_service.dart';
 import '../../services/remote_storage_service.dart';
 import '../../services/tv_platform_service.dart';
@@ -2622,6 +2623,8 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
               zoneKey: _peersZoneKey,
               child: _buildMobilePeerHorizontalStrip(),
             ),
+          if (_mesh.pendingLocalSendRequest != null)
+            _buildLocalSendIncomingBanner(_mesh.pendingLocalSendRequest!),
           Expanded(
             child: Row(
               children: [
@@ -3177,7 +3180,11 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                       ),
                                       decoration: BoxDecoration(
                                         color:
-                                            peer.isLanReachable
+                                            peer.isLocalSendPeer
+                                                ? const Color(
+                                                  0xFF14B8A6,
+                                                ).withValues(alpha: 0.16)
+                                                : peer.isLanReachable
                                                 ? const Color(
                                                   0xFF22C55E,
                                                 ).withValues(alpha: 0.14)
@@ -3191,7 +3198,9 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                           fontSize: 10,
                                           fontWeight: FontWeight.w700,
                                           color:
-                                              peer.isLanReachable
+                                              peer.isLocalSendPeer
+                                                  ? const Color(0xFF14B8A6)
+                                                  : peer.isLanReachable
                                                   ? const Color(0xFF22C55E)
                                                   : VideoPlatformTheme.accent,
                                         ),
@@ -5879,6 +5888,297 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
     );
   }
 
+  Widget _buildLocalSendIncomingBanner(LocalSendIncomingRequest req) {
+    final previewNames = req.files.take(3).map((f) => f.displayName).join('、');
+    final extra = req.files.length > 3 ? ' 等 ${req.files.length} 个文件' : '';
+    return Container(
+      key: const ValueKey('localsend_incoming_banner'),
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFF14B8A6).withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: const Color(0xFF14B8A6).withValues(alpha: 0.55),
+        ),
+      ),
+      child: Row(
+        children: [
+          const Icon(
+            Icons.wifi_tethering_rounded,
+            size: 20,
+            color: Color(0xFF14B8A6),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '收到来自「${req.senderName}」的 LocalSend 文件（${_formatBytes(req.totalBytes)}）',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: VideoPlatformTheme.textPrimary,
+                  ),
+                ),
+                Text(
+                  '$previewNames$extra',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: VideoPlatformTheme.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          TextButton(
+            onPressed:
+                () => _mesh.respondLocalSendRequest(
+                  req.requestId,
+                  accept: false,
+                ),
+            child: const Text('拒绝'),
+          ),
+          const SizedBox(width: 6),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF14B8A6),
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () {
+              _mesh.respondLocalSendRequest(req.requestId, accept: true);
+              if (mounted && _workspaceTabIndex != 2) {
+                setState(() => _workspaceTabIndex = 2);
+              }
+            },
+            child: const Text('接收'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showLocalSendSettingsDialog() async {
+    final hostCtrl = TextEditingController();
+    final portCtrl = TextEditingController(text: '$kLocalSendDefaultPort');
+    bool probing = false;
+    String? probeStatus;
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            return AnimatedBuilder(
+              animation: _mesh,
+              builder: (_, __) {
+                final running = _mesh.isLocalSendRunning;
+                final proto = _mesh.isLocalSendHttps ? 'HTTPS (TLS 指纹校验)' : 'HTTP';
+                return AlertDialog(
+                  backgroundColor: VideoPlatformTheme.bgCard,
+                  title: const Row(
+                    children: [
+                      Icon(
+                        Icons.wifi_tethering_rounded,
+                        size: 20,
+                        color: Color(0xFF14B8A6),
+                      ),
+                      SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'LocalSend v2 局域网互传',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  content: SizedBox(
+                    width: 440,
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '兼容 nekodrop 与官方 LocalSend 客户端（iOS / Android / macOS / Windows / Linux），无需安装驱动。',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: VideoPlatformTheme.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('启用 LocalSend v2 互传'),
+                            subtitle: Text(
+                              running
+                                  ? '运行中 · 端口 ${_mesh.localSendPort} · $proto'
+                                  : (_mesh.localSendLastError ?? '未启动'),
+                              style: const TextStyle(fontSize: 11.5),
+                            ),
+                            value: _mesh.localSendEnabled,
+                            onChanged: (v) async {
+                              await _mesh.setLocalSendEnabled(v);
+                              setDialogState(() {});
+                            },
+                          ),
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('自动接收文件'),
+                            subtitle: const Text(
+                              '开启后来自 LocalSend / nekodrop 的文件将直接保存到接收目录',
+                              style: TextStyle(fontSize: 11.5),
+                            ),
+                            value: _mesh.localSendAutoAccept,
+                            onChanged: (v) async {
+                              await _mesh.setLocalSendAutoAccept(v);
+                              setDialogState(() {});
+                            },
+                          ),
+                          if (_mesh.localSendFingerprint.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 10),
+                              child: Text(
+                                '本机 TLS 指纹：${_mesh.localSendFingerprint}',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: VideoPlatformTheme.textMuted,
+                                  fontFamily: 'monospace',
+                                ),
+                              ),
+                            ),
+                          const Divider(height: 16),
+                          const Text(
+                            '手动连接设备（适用于多播受限网络）',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                flex: 3,
+                                child: TextField(
+                                  controller: hostCtrl,
+                                  decoration: const InputDecoration(
+                                    hintText: '设备 IP（如 192.168.1.25）',
+                                    isDense: true,
+                                    border: OutlineInputBorder(),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                flex: 1,
+                                child: TextField(
+                                  controller: portCtrl,
+                                  keyboardType: TextInputType.number,
+                                  decoration: const InputDecoration(
+                                    hintText: '端口',
+                                    isDense: true,
+                                    border: OutlineInputBorder(),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (probeStatus != null) ...[
+                            const SizedBox(height: 8),
+                            Text(
+                              probeStatus!,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color:
+                                    probeStatus!.startsWith('已发现')
+                                        ? const Color(0xFF22C55E)
+                                        : VideoPlatformTheme.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                  actions: [
+                    TextButton.icon(
+                      onPressed: () async {
+                        await _mesh.refreshLocalSendDiscovery();
+                        setDialogState(() {
+                          probeStatus = '已发送局域网多播发现广播（224.0.0.167:$kLocalSendDefaultPort）';
+                        });
+                      },
+                      icon: const Icon(Icons.refresh_rounded, size: 16),
+                      label: const Text('刷新发现'),
+                    ),
+                    FilledButton.tonal(
+                      onPressed:
+                          probing
+                              ? null
+                              : () async {
+                                final host = hostCtrl.text.trim();
+                                final port =
+                                    int.tryParse(portCtrl.text.trim()) ??
+                                    kLocalSendDefaultPort;
+                                if (host.isEmpty) {
+                                  setDialogState(
+                                    () => probeStatus = '请输入对方局域网 IP 地址',
+                                  );
+                                  return;
+                                }
+                                setDialogState(() {
+                                  probing = true;
+                                  probeStatus = '正在探测 $host:$port ...';
+                                });
+                                final peer = await _mesh.probeLocalSendPeer(
+                                  host,
+                                  port: port,
+                                );
+                                if (!ctx.mounted) return;
+                                setDialogState(() {
+                                  probing = false;
+                                  probeStatus =
+                                      peer != null
+                                          ? '已发现并添加「${peer.deviceName}」(${peer.host}:${peer.port})'
+                                          : '未响应，请确认对方已打开 nekodrop / LocalSend 且处于同一局域网';
+                                });
+                                if (peer != null && mounted) {
+                                  setState(() {
+                                    _selectedPeerId = peer.deviceId;
+                                    _workspaceTabIndex = 2;
+                                  });
+                                }
+                              },
+                      child: const Text('探测添加'),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.of(dialogCtx).pop(),
+                      child: const Text('关闭'),
+                    ),
+                  ],
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+    hostCtrl.dispose();
+    portCtrl.dispose();
+  }
+
   // ===========================================================================
   // Tab 2: File Transfer & Remote Shared Files (`传输文件`)
   // ===========================================================================
@@ -6874,6 +7174,23 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                       onPressed: () => _openReceiveFolder(),
                       icon: const Icon(Icons.folder_open_rounded, size: 16),
                       label: const Text('打开接收文件夹'),
+                    ),
+                    OutlinedButton.icon(
+                      key: const ValueKey('peer_localsend_settings_button'),
+                      onPressed: _showLocalSendSettingsDialog,
+                      icon: Icon(
+                        Icons.wifi_tethering_rounded,
+                        size: 16,
+                        color:
+                            _mesh.isLocalSendRunning
+                                ? const Color(0xFF14B8A6)
+                                : VideoPlatformTheme.textMuted,
+                      ),
+                      label: Text(
+                        _mesh.isLocalSendRunning
+                            ? 'LocalSend 已就绪'
+                            : 'LocalSend 设置',
+                      ),
                     ),
                   ],
                 );

@@ -434,6 +434,30 @@ class _TelegramScreenState extends State<TelegramScreen> {
   bool _isMobileChatSearchOpen = false;
 
   TelegramChat? _selectedChat;
+  int? _selectedDialogIndex;
+  int _conversationEpoch = 0;
+  bool _restoredConversation = false;
+
+  // Message IDs and album keys are local to a dialog. Start a fresh visit even
+  // when returning to the same peer after a quick switch to another dialog.
+  void _beginConversation(
+    TelegramChat? chat, {
+    bool restored = false,
+    int? sidebarIndex,
+  }) {
+    _conversationEpoch++;
+    _restoredConversation = restored;
+    _selectedChat = chat;
+    _selectedDialogIndex = sidebarIndex;
+    _messages = [];
+    _nextMessageOffset = 0;
+    _isLoadingMessages = false;
+    _messageItemKeys.clear();
+    _highlightMessageTimer?.cancel();
+    _highlightedMessageId = null;
+    _showScrollToBottomBtn = false;
+  }
+
   bool _userExitedChat = false;
 
   bool _isDisposing = false;
@@ -494,7 +518,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _stopOutgoingTyping();
     setState(() {
       _userExitedChat = true;
-      _selectedChat = null;
+      _beginConversation(null);
       _showRightInfoPanel = false;
       _selectionMode = false;
       _selectedMessageIds.clear();
@@ -1032,7 +1056,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     if (existingChat.isNotEmpty) {
       final chat = _reconcileChannelChatIdentity(existingChat.first);
       await _selectChat(chat);
-      if (target.messageId > 0) {
+      if (mounted && _selectedChat?.peer == chat.peer && target.messageId > 0) {
         await _jumpToMessageInChat(chat, target.messageId);
       }
       return;
@@ -1051,7 +1075,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
       ),
     );
     await _selectChat(fallbackChat);
-    if (target.messageId > 0) {
+    if (mounted && _selectedChat?.peer == fallbackChat.peer &&
+        target.messageId > 0) {
       await _jumpToMessageInChat(fallbackChat, target.messageId);
     }
   }
@@ -1074,31 +1099,15 @@ class _TelegramScreenState extends State<TelegramScreen> {
         broadcast: result.broadcast || result.isBroadcastChannel,
       );
     }
-    // A verified user and a channel can share the same numeric ID.
-    final knownUser = result.peer.startsWith('user:') &&
-        (result.contact || result.bot || result.username.isNotEmpty);
-    final numId = TelegramChat.extractNumericPeerId(result.peer);
-    final learnedExact = widget.appState.api
+    // The numeric portions of user, basic group and channel IDs overlap.
+    // Only metadata belonging to this exact peer may enrich the clicked row.
+    final learned = widget.appState.api
         .learnedTelegramChatMeta['$_activeAccountId|${result.peer}'];
-    final learnedChannel = !knownUser && numId.isNotEmpty
-        ? widget.appState.api
-            .learnedTelegramChatMeta['$_activeAccountId|channel:$numId']
-        : null;
-    final learned = (learnedChannel != null &&
-            (result.peer.startsWith('user:') ||
-                result.isBroadcastChannel ||
-                learnedChannel.isBroadcastChannel ||
-                learnedChannel.isSupergroup))
-        ? learnedChannel
-        : learnedExact;
-    if (learned != null &&
-        (learned.isBroadcastChannel ||
-            learned.isSupergroup ||
-            learned.isBasicGroup)) {
+    if (learned == null || learned.effectivePeer != result.peer) return result;
+    if (learned.isBroadcastChannel ||
+        learned.isSupergroup ||
+        learned.isBasicGroup) {
       result = result.copyWith(
-        peer: learned.effectivePeer.isNotEmpty
-            ? learned.effectivePeer
-            : result.peer,
         kind: result.kind.isNotEmpty && result.kind != '联系人'
             ? result.kind
             : learned.kind,
@@ -1108,14 +1117,13 @@ class _TelegramScreenState extends State<TelegramScreen> {
             ? result.memberCount
             : learned.memberCount,
       );
-    } else if (learnedExact != null &&
-        result.peer.startsWith('user:') &&
+    } else if (result.peer.startsWith('user:') &&
         !result.self &&
-        (learnedExact.isBot || learnedExact.username.isNotEmpty)) {
-      final mergedBot = result.isBot || learnedExact.isBot;
+        (learned.isBot || learned.username.isNotEmpty)) {
+      final mergedBot = result.isBot || learned.isBot;
       final mergedUsername = result.username.isNotEmpty
           ? result.username
-          : learnedExact.username;
+          : learned.username;
       result = result.copyWith(
         bot: mergedBot,
         username: mergedUsername,
@@ -1124,21 +1132,6 @@ class _TelegramScreenState extends State<TelegramScreen> {
             ? '机器人'
             : result.kind,
       );
-    }
-    if (!knownUser && result.peer.startsWith('user:') && numId.isNotEmpty) {
-      for (final c in _chats) {
-        final cEff = c.effectivePeer;
-        if (cEff == 'channel:$numId' || cEff == 'chat:$numId') {
-          result = result.copyWith(
-            peer: cEff,
-            kind: c.kind.isNotEmpty ? c.kind : result.kind,
-            broadcast: c.broadcast || result.broadcast,
-            readOnly: c.readOnly || result.readOnly,
-            memberCount: c.memberCount > 0 ? c.memberCount : result.memberCount,
-          );
-          break;
-        }
-      }
     }
     return result;
   }
@@ -1862,7 +1855,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       _restoreChatListScrollOffsetIfNeeded();
     }
     if (cachedSel != null) {
-      _selectedChat = cachedSel;
+      _beginConversation(cachedSel, restored: true);
       final peerKey = _peerReadKey(cachedSel.peer);
       final cachedMsgs = _cachedMessagesByPeer[peerKey];
       if (cachedMsgs != null) {
@@ -1870,8 +1863,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
         _nextMessageOffset = cachedMsgs.nextOffset;
         final savedScroll = cachedMsgs.scrollOffset;
         if (savedScroll != null) {
+          final visit = _conversationEpoch;
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!mounted || !_messageScrollController.hasClients) return;
+            if (!mounted || visit != _conversationEpoch ||
+                !_messageScrollController.hasClients) {
+              return;
+            }
             final maxExt = _messageScrollController.position.maxScrollExtent;
             _messageScrollController.jumpTo(savedScroll.clamp(0.0, maxExt));
           });
@@ -4002,8 +3999,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
   }
 
   void _scrollToBottom({bool animated = true}) {
+    final visit = _conversationEpoch;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_messageScrollController.hasClients) return;
+      if (!mounted || visit != _conversationEpoch ||
+          !_messageScrollController.hasClients) {
+        return;
+      }
       if (animated) {
         _messageScrollController.animateTo(
           0.0,
@@ -4569,6 +4570,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _isPollingLiveUpdates = true;
     final pollAccountId = _activeAccountId;
     final pollEpoch = _accountSwitchEpoch;
+    final pollVisit = _conversationEpoch;
     try {
       final activeChat = _selectedChat;
       if (activeChat != null) {
@@ -4588,6 +4590,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         if (!mounted ||
             _accountSwitchEpoch != pollEpoch ||
             _activeAccountId != pollAccountId ||
+            pollVisit != _conversationEpoch ||
             _selectedChat?.peer != activeChat.peer) {
           return;
         }
@@ -5126,7 +5129,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
           activeSelectedPeer: targetSel?.peer,
         );
         _nextChatCursor = cachedChatData.nextCursor;
-        _selectedChat = targetSel;
+        _beginConversation(targetSel, restored: true);
         _isLoadingChats = false;
         _statusIsError = false;
         _statusBanner = '${_chats.length} 个会话';
@@ -5136,21 +5139,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
           if (cachedMsgs != null && cachedMsgs.messages.isNotEmpty) {
             _messages = List<TelegramMessage>.from(cachedMsgs.messages);
             _nextMessageOffset = cachedMsgs.nextOffset;
-            _isLoadingMessages = false;
-          } else {
-            _messages = [];
-            _nextMessageOffset = 0;
           }
-        } else {
-          _messages = [];
-          _nextMessageOffset = 0;
         }
       } else {
         _chats = [];
         _nextChatCursor = '';
-        _selectedChat = null;
-        _messages = [];
-        _nextMessageOffset = 0;
+        _beginConversation(null);
         _isLoadingChats = true;
         _statusIsError = false;
         _statusBanner = '正在切换账号...';
@@ -5218,8 +5212,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         setState(() {
           _isLoadingChats = false;
           _chats = [];
-          _messages = [];
-          _selectedChat = null;
+          _beginConversation(null);
           _statusBanner = status.configured ? '待验证码登录' : '未配置 API';
         });
         _syncDropAvailability();
@@ -5323,8 +5316,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         setState(() {
           _isLoadingChats = false;
           _chats = [];
-          _messages = [];
-          _selectedChat = null;
+          _beginConversation(null);
           _statusBanner = status.configured ? '待验证码登录' : '未配置 API';
         });
         _syncDropAvailability();
@@ -5360,6 +5352,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     setState(() {
       _selectedFolderKey = folderKey;
       _cachedSelectedFolderKey = folderKey;
+      _selectedDialogIndex = null;
       if (cachedFolderData != null && cachedFolderData.chats.isNotEmpty) {
         _chats = _applyReadStateToChats(
           cachedFolderData.chats,
@@ -5377,6 +5370,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _restoreChatListScrollOffsetIfNeeded(folderKey: folderKey);
     _loadFoldersAndChats(
       loadMore: false,
+      switchingFolder: true,
       silent: cachedFolderData != null && cachedFolderData.chats.isNotEmpty,
     );
   }
@@ -5424,7 +5418,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
   Future<void> _loadFoldersAndChats({
     bool loadMore = false,
     bool silent = false,
+    bool switchingFolder = false,
   }) async {
+    final visit = _conversationEpoch;
     final reqAccountId = _activeAccountId;
     final reqFolderKey = _selectedFolderKey;
     final reqEpoch = _accountSwitchEpoch;
@@ -5509,15 +5505,14 @@ class _TelegramScreenState extends State<TelegramScreen> {
             previousChats: _chats,
           );
         } else {
-          final currentSelBelongsToList = _selectedChat != null &&
-              res.chats.any((c) => c.peer == _selectedChat!.peer);
-          final shouldAutoSelectFirst = !_isMobileLayout &&
+          // A page is only a slice of the folder. Its first row must never
+          // replace a selection made while this request was in flight.
+          final selected = _selectedChat;
+          final revalidateCache = _restoredConversation && res.nextCursor.isEmpty;
+          final chooseFirst = !_isMobileLayout &&
               !_userExitedChat &&
-              (_selectedChat == null || (!silent && !currentSelBelongsToList)) &&
-              res.chats.isNotEmpty;
-          final initialTargetPeer = shouldAutoSelectFirst
-              ? res.chats.first.peer
-              : _selectedChat?.peer;
+              visit == _conversationEpoch &&
+              (selected == null || (!silent && (switchingFolder || revalidateCache)));
           final previousChats = List<TelegramChat>.from(_chats);
           final existingByPeer = <String, TelegramChat>{
             for (final c in previousChats) c.peer: c,
@@ -5539,39 +5534,42 @@ class _TelegramScreenState extends State<TelegramScreen> {
             return fresh;
           }).toList();
           if ((silent || res.nextCursor.isNotEmpty) && previousChats.isNotEmpty) {
-            final freshPeers = mergedRaw.map((c) => c.peer).toSet();
+            String canonicalPeer(TelegramChat c) =>
+                c.effectivePeer.isNotEmpty ? c.effectivePeer : c.peer;
+            final freshPeers = mergedRaw.map(canonicalPeer).toSet();
+            final selectedPeer =
+                selected == null ? '' : canonicalPeer(selected);
             for (final tailChat in previousChats) {
-              if ((silent || tailChat.unread > 0) &&
-                  !freshPeers.contains(tailChat.peer)) {
+              final tailPeer = canonicalPeer(tailChat);
+              if ((silent ||
+                      tailChat.unread > 0 ||
+                      (selectedPeer.isNotEmpty && tailPeer == selectedPeer)) &&
+                  !freshPeers.contains(tailPeer)) {
                 mergedRaw.add(tailChat);
               }
             }
           }
           _localPins.includeMissing(_pinFolder, mergedRaw, previousChats);
-          int autoSelectRawUnread = 0;
-          if (shouldAutoSelectFirst && mergedRaw.isNotEmpty) {
-            final sortedPreview = _sortChatsPreservingPinnedOrder(
-              mergedRaw,
-              previousChats: previousChats,
-            );
-            if (sortedPreview.isNotEmpty) {
-              autoSelectRawUnread = sortedPreview.first.unread;
-            }
-          }
           final processed = _applyReadStateToChats(
             _applyLocalDialogPinOverrides(
               reqAccountId,
               reqFolderKey,
               mergedRaw,
             ),
-            activeSelectedPeer: initialTargetPeer,
+            activeSelectedPeer: selected?.peer,
           );
           _chats = _sortChatsPreservingPinnedOrder(
             processed,
             previousChats: previousChats,
           );
-          if (shouldAutoSelectFirst && _chats.isNotEmpty) {
-            _selectedChat = _chats.first;
+          if (chooseFirst && _chats.isNotEmpty &&
+              !_chats.any((c) => c.peer == selected?.peer)) {
+            // Keep the existing default dialog. Promoting unread rows in the
+            // sidebar must not mark a different conversation read on startup.
+            final first = _chats.first;
+            final autoSelectRawUnread = first.unread;
+            _beginConversation(first);
+            _syncReadingContext();
             unawaited(_refreshChatPinnedMessages(_selectedChat!));
             if (_selectedChat!.peer.startsWith('user:') &&
                 !_selectedChat!.self) {
@@ -5594,8 +5592,6 @@ class _TelegramScreenState extends State<TelegramScreen> {
               _applyPendingUnreadDividerIfNeeded(autoPeerKey, _messages);
               _loadMessages(loadOlder: false, silent: true);
             } else {
-              _messages = [];
-              _nextMessageOffset = 0;
               _loadMessages(loadOlder: false);
             }
           } else if (_selectedChat != null) {
@@ -5671,7 +5667,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     _unreadDividerCountByPeerKey[peerKey] = pendingUnread;
   }
 
-  Future<void> _selectChat(TelegramChat rawChat) async {
+  Future<void> _selectChat(TelegramChat rawChat, {int? sidebarIndex}) async {
     final chat = _reconcileChannelChatIdentity(rawChat);
     final nextPeerKey = _peerReadKey(chat.peer);
     if (_selectedChat?.peer != chat.peer) {
@@ -5693,6 +5689,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       }
     }
     _userExitedChat = false;
+    _restoredConversation = false;
     _saveCurrentDraft();
     _saveCurrentChatToMemoryCache();
     _stopOutgoingTyping();
@@ -5700,6 +5697,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final hadUnread = chat.unread > 0;
     _markChatAsRead(chat);
     if (_selectedChat?.peer == chat.peer && _messages.isNotEmpty) {
+      if (sidebarIndex != null) _selectedDialogIndex = sidebarIndex;
       _scrollToBottom(animated: true);
       return;
     }
@@ -5708,11 +5706,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final cached = _cachedMessagesByPeer[peerKey];
     if (cached != null && cached.messages.isNotEmpty) {
       setState(() {
-        _selectedChat = cleanChat;
+        _beginConversation(cleanChat, sidebarIndex: sidebarIndex);
         _messages = List<TelegramMessage>.from(cached.messages);
         _nextMessageOffset = cached.nextOffset;
         _applyPendingUnreadDividerIfNeeded(peerKey, _messages);
-        _isLoadingMessages = false;
         _selectedMessageIds.clear();
         _selectionMode = false;
         _mediaTypeFilter = 'all';
@@ -5724,8 +5721,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
       final savedScroll = cached.scrollOffset;
       if (!hadUnread && savedScroll != null) {
+        final visit = _conversationEpoch;
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || !_messageScrollController.hasClients) return;
+          if (!mounted || visit != _conversationEpoch ||
+              !_messageScrollController.hasClients) {
+            return;
+          }
           final maxExt = _messageScrollController.position.maxScrollExtent;
           _messageScrollController.jumpTo(savedScroll.clamp(0.0, maxExt));
         });
@@ -5754,9 +5755,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
 
     setState(() {
-      _selectedChat = cleanChat;
-      _messages = [];
-      _nextMessageOffset = 0;
+      _beginConversation(cleanChat, sidebarIndex: sidebarIndex);
       _selectedMessageIds.clear();
       _selectionMode = false;
       _mediaTypeFilter = 'all';
@@ -5767,8 +5766,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
     if (cleanChat.peer.startsWith('user:') && !cleanChat.self) {
       unawaited(_ensureUserPeerBotProfileResolved(cleanChat));
     }
+    final visit = _conversationEpoch;
     await _loadMessages(loadOlder: false);
-    if (mounted && _showRightInfoPanel && _isGroupConversation(cleanChat)) {
+    if (mounted && visit == _conversationEpoch &&
+        _showRightInfoPanel && _isGroupConversation(cleanChat)) {
       unawaited(_ensureGroupMembersPopulated(cleanChat));
     }
   }
@@ -5782,6 +5783,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
     if (loadOlder && (_isLoadingMessages || _nextMessageOffset <= 0)) return;
     final reqAccountId = _activeAccountId;
     final reqEpoch = _accountSwitchEpoch;
+    final visit = _conversationEpoch;
+    bool stillCurrent() => mounted &&
+        _accountSwitchEpoch == reqEpoch &&
+        _activeAccountId == reqAccountId &&
+        _conversationEpoch == visit &&
+        _selectedChat?.peer == chat.peer;
 
     if (!silent) {
       setState(() {
@@ -5800,12 +5807,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         offsetId: loadOlder ? _nextMessageOffset : 0,
         markRead: shouldMarkRead,
       );
-      if (!mounted ||
-          _accountSwitchEpoch != reqEpoch ||
-          _activeAccountId != reqAccountId ||
-          _selectedChat?.peer != chat.peer) {
-        return;
-      }
+      if (!stillCurrent()) return;
 
       int addedOlderCount = 0;
       bool shouldChainLoadOlder = false;
@@ -5887,25 +5889,6 @@ class _TelegramScreenState extends State<TelegramScreen> {
         if (_messages.isNotEmpty) {
           final lastMsg = _messages.last;
           var reconciledChat = _reconcileChannelChatIdentity(chat);
-          final chatNumId =
-              TelegramChat.extractNumericPeerId(reconciledChat.peer);
-          if (reconciledChat.peer.startsWith('user:') && chatNumId.isNotEmpty) {
-            final hasChannelSenderMatch = res.messages.any(
-              (m) =>
-                  TelegramChat.normalizePeerIdentifier(m.sender) ==
-                  'channel:$chatNumId',
-            );
-            if (hasChannelSenderMatch) {
-              reconciledChat = reconciledChat.copyWith(
-                peer: 'channel:$chatNumId',
-                broadcast: true,
-                kind: reconciledChat.kind.isEmpty ||
-                        reconciledChat.kind == '联系人'
-                    ? '频道'
-                    : reconciledChat.kind,
-              );
-            }
-          }
           if (reconciledChat.peer.startsWith('user:') &&
               !reconciledChat.self &&
               !reconciledChat.isBot &&
@@ -6028,7 +6011,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         unawaited(_loadMessages(loadOlder: true));
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!stillCurrent()) return;
       if (!silent) {
         setState(() {
           _isLoadingMessages = false;
@@ -7815,8 +7798,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
     if (targetMessageId <= 0) return;
     if (_selectedChat?.peer != chat.peer) {
       await _selectChat(chat);
-      if (!mounted) return;
+      if (!mounted || _selectedChat?.peer != chat.peer) return;
     }
+    final visit = _conversationEpoch;
 
     if (_mediaTypeFilter != 'all' || _messageFilter.isNotEmpty) {
       setState(() {
@@ -7849,7 +7833,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
             res = fallbackRes;
           }
         }
-        if (!mounted || _selectedChat?.peer != chat.peer) {
+        if (!mounted || visit != _conversationEpoch) {
           _clearDownloadHud();
           return;
         }
@@ -7894,7 +7878,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       } catch (_) {}
     }
 
-    if (!mounted) return;
+    if (!mounted || visit != _conversationEpoch) return;
     if (!hasTarget) {
       _showDownloadHud('未找到原消息 #$targetMessageId（可能已被删除）', state: 'error');
       return;
@@ -7934,7 +7918,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
     }
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (!mounted) return;
+      if (!mounted || visit != _conversationEpoch) return;
       final itemKey = _messageItemKeys[entryHeadId] ??
           _messageItemKeys[targetMessageId];
       if (itemKey?.currentContext != null) {
@@ -7959,9 +7943,9 @@ class _TelegramScreenState extends State<TelegramScreen> {
         duration: const Duration(milliseconds: 240),
         curve: Curves.easeOutCubic,
       );
-      if (!mounted) return;
+      if (!mounted || visit != _conversationEpoch) return;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
+        if (!mounted || visit != _conversationEpoch) return;
         final keyAfterScroll = _messageItemKeys[entryHeadId] ??
             _messageItemKeys[targetMessageId];
         if (keyAfterScroll?.currentContext != null) {
@@ -8349,7 +8333,8 @@ class _TelegramScreenState extends State<TelegramScreen> {
             );
         if (matchingChat != null) {
           await _selectChat(matchingChat);
-          if (localTarget.messageId > 0) {
+          if (mounted && _selectedChat?.peer == matchingChat.peer &&
+              localTarget.messageId > 0) {
             await _jumpToMessageInChat(matchingChat, localTarget.messageId);
           }
           return;
@@ -8365,11 +8350,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
                 trimmed.startsWith('telegram://')
             ? trimmed
             : 'https://$trimmed';
+        final visit = _conversationEpoch;
         final resolved = await widget.appState.api.resolveTelegramLink(
           accountId: _activeAccountId,
           url: normalizedUrl,
         );
-        if (!mounted) return;
+        if (!mounted || visit != _conversationEpoch) return;
         final normalizedMsgs = resolved.messages
             .map(
               (m) => _normalizeIncomingMessageSender(
@@ -8420,11 +8406,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
               _chats = [..._chats, cleanResolvedChat];
             }
           }
-          _selectedChat = cleanResolvedChat;
+          _beginConversation(cleanResolvedChat);
           _messages = normalizedMsgs;
           _nextMessageOffset = resolved.nextOffset;
         });
         _saveCurrentChatToMemoryCache();
+        _syncReadingContext();
         _markChatAsRead(cleanResolvedChat);
         final botStartParam = _extractTelegramBotStartParameter(normalizedUrl);
         if (botStartParam != null &&
@@ -11097,15 +11084,12 @@ class _TelegramScreenState extends State<TelegramScreen> {
       setState(() {
         _chats.removeWhere(matchesRemovedChat);
         if (_selectedChat != null && matchesRemovedChat(_selectedChat!)) {
-          _selectedChat = _chats.isNotEmpty && !_isMobileLayout
-              ? _chats.first
-              : null;
+          _beginConversation(
+            _chats.isNotEmpty && !_isMobileLayout ? _chats.first : null,
+          );
           _showRightInfoPanel = false;
           _selectionMode = false;
           _selectedMessageIds.clear();
-          if (_selectedChat == null) {
-            _messages = [];
-          }
         }
       });
       _cachedChatsByAccountFolder.updateAll((key, value) {
@@ -11121,6 +11105,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
       );
       _cachedMessagesByPeer.remove(_peerReadKey(rawChat.peer));
       _cachedMessagesByPeer.remove(_peerReadKey(targetPeer));
+      _syncReadingContext();
       if (_selectedChat != null) {
         _loadMessages(loadOlder: false);
       }
@@ -11489,7 +11474,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
 
   void _toggleCustomPin(TelegramChat chat) {
     final folder = _pinFolder;
-    setState(() => _localPins.toggle(folder, chat));
+    setState(() {
+      if (_selectedChat?.peer == chat.peer) _selectedDialogIndex = null;
+      _localPins.toggle(folder, chat);
+    });
     unawaited(_saveCustomPins());
     if (_localPins.contains(folder, chat) && _chatListScrollController.hasClients) {
       _chatListScrollController.jumpTo(0);
@@ -11523,6 +11511,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
         );
       }
       if (_selectedChat?.peer == chat.peer) {
+        _selectedDialogIndex = null;
         _selectedChat = _selectedChat!.copyWith(pinned: nextPinned);
       }
       _cachedChatsByAccountFolder['$reqAccountId|$reqFolderKey'] = (
@@ -12942,6 +12931,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
   void _changeChatFilter(String value) {
     setState(() {
       _chatFilter = value;
+      _selectedDialogIndex = null;
       _searchGeneration++;
       _accountResults = null;
     });
@@ -12985,6 +12975,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
   Future<void> _openAccountResult(TelegramChat user, {bool add = false}) async {
     final account = _activeAccountId;
     final request = _searchGeneration;
+    final visit = _conversationEpoch;
     final key = '$account|${user.peer}';
     if (_addingContacts.contains(key)) return;
     if (add) {
@@ -13042,6 +13033,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
     } else {
       final first = _chats.indexWhere((c) => !c.pinned);
       _chats.insert(first < 0 ? _chats.length : first, user);
+    }
+    if (visit != _conversationEpoch) {
+      setState(() {});
+      return;
     }
     _closeChatSearch();
     await _selectChat(user);
@@ -13140,13 +13135,37 @@ class _TelegramScreenState extends State<TelegramScreen> {
     final username = telegramSearchUsername(kw);
     final handle = username.isEmpty ? kw.replaceFirst('@', '') : username;
     final pinFolder = _pinFolder;
-    final filteredChats = _localPins.ordered(pinFolder, _chats.where((c) {
+    final matching = _chats.where((c) {
       if (kw.isEmpty) return true;
       return c.title.toLowerCase().contains(kw) ||
           (handle.isNotEmpty && c.username.toLowerCase().contains(handle)) ||
           c.kind.toLowerCase().contains(kw) ||
           c.preview.toLowerCase().contains(kw);
-    }));
+    }).toList();
+    final active = _selectedChat;
+    final index = _selectedDialogIndex;
+    final activePeer = active == null
+        ? ''
+        : (active.effectivePeer.isNotEmpty ? active.effectivePeer : active.peer);
+    final keepActive = !isMobile &&
+        active != null &&
+        index != null &&
+        (kw.isEmpty ||
+            matching.any(
+              (c) =>
+                  (c.effectivePeer.isNotEmpty ? c.effectivePeer : c.peer) ==
+                  activePeer,
+            ));
+    final filteredChats = _localPins.ordered(
+      pinFolder,
+      matching,
+      selection: keepActive ? (chat: active, index: index) : null,
+    );
+    final account = _activeAccountId;
+    Key rowKey(TelegramChat chat) => ValueKey('tg_chat_row_${account}_${chat.peer}');
+    final rowIndices = <Key, int>{
+      for (var i = 0; i < filteredChats.length; i++) rowKey(filteredChats[i]): i,
+    };
     final totalUnreadChats = _chats.where((c) => c.unread > 0).length;
     final unmutedUnreadChats =
         _chats.where((c) => c.unread > 0 && !_isChatMuted(c)).length;
@@ -13557,6 +13576,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 'tg_chat_list_${_activeAccountId}_$_selectedFolderKey',
                               ),
                               controller: _chatListScrollController,
+                              findChildIndexCallback: (key) => rowIndices[key],
                               cacheExtent: 350,
                               physics: const AlwaysScrollableScrollPhysics(),
                               itemCount: filteredChats.length +
@@ -13582,9 +13602,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                 !isMobile && _selectedChat?.peer == chat.peer;
 
                             return Material(
-                              key: ValueKey(
-                                'tg_chat_row_${_activeAccountId}_${chat.peer}',
-                              ),
+                              key: rowKey(chat),
                               color: isSelected
                                   ? tg.sidebarSelected
                                   : Colors.transparent,
@@ -13606,7 +13624,10 @@ class _TelegramScreenState extends State<TelegramScreen> {
                                           setRowState(() {});
                                         }
                                       },
-                                      onTap: () => _selectChat(chat),
+                                      onTap: () => _selectChat(
+                                        chat,
+                                        sidebarIndex: isMobile ? null : idx,
+                                      ),
                                       onLongPress: () =>
                                           _showMobileChatRowContextSheet(
                                         tg,
@@ -15178,6 +15199,7 @@ class _TelegramScreenState extends State<TelegramScreen> {
                         child: Align(
                           alignment: Alignment.topCenter,
                           child: ListView.builder(
+                            key: ValueKey(_peerReadKey(chat.peer)),
                             controller: _messageScrollController,
                             reverse: true,
                             shrinkWrap: groupedEntries.length <= 8 &&

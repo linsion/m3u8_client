@@ -17,6 +17,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_client.dart';
 import 'desktop_stream_flow.dart';
+import 'localsend_v2_service.dart';
 import 'remote_storage_service.dart';
 import 'tv_platform_service.dart';
 
@@ -62,7 +63,13 @@ class PeerDeviceNode {
     this.publicUdpEndpoint = '',
   });
 
-  bool get isOnline => DateTime.now().difference(lastSeenAt).inSeconds < 25;
+  bool get isLocalSendPeer =>
+      directPathType == 'localsend' ||
+      deviceId.startsWith(kLocalSendPeerPrefix);
+
+  bool get isOnline =>
+      DateTime.now().difference(lastSeenAt).inSeconds <
+      (isLocalSendPeer ? 75 : 25);
 
   bool get isIpv6Host => host.contains(':');
 
@@ -70,6 +77,7 @@ class PeerDeviceNode {
       (host.contains(':') && !host.startsWith('[')) ? '[$host]' : host;
 
   String get connectionModeLabel {
+    if (isLocalSendPeer) return 'LocalSend 互传';
     if (isLanReachable) {
       if (directPathType == 'ipv6' || isIpv6Host) return '跨网 IPv6 直连';
       if (directPathType == 'domain' || scheme == 'https') return '跨网公网直连';
@@ -2844,6 +2852,8 @@ class PeerMeshService extends ChangeNotifier {
   static const _prefClipboardBlockedPeersKey =
       'm3u8_peer_clip_blocked_peers_v1';
   static const _prefClipboardHistoryJsonKey = 'm3u8_peer_clip_history_v1';
+  static const _prefLocalSendEnabledKey = 'm3u8_peer_localsend_enabled_v1';
+  static const _prefLocalSendAutoAcceptKey = 'm3u8_peer_localsend_auto_accept_v1';
 
   /// Inline RPC payload threshold for clipboard file/folder sync (3 MB).
   /// Payloads above this threshold stream automatically over Direct HTTP / WAN File Tunnel.
@@ -2882,6 +2892,12 @@ class PeerMeshService extends ChangeNotifier {
   int _listenPort = defaultHttpPort;
   bool _allowRemoteControl = true;
   bool _allowDesktopCapture = true;
+  bool _localSendEnabled = true;
+  bool _localSendAutoAccept = false;
+  LocalSendV2Service? _localSendService;
+  final Map<String, LocalSendPeer> _localSendPeersById = {};
+  final Map<String, PeerFileTransferTask> _incomingLocalSendTasks = {};
+  LocalSendIncomingRequest? _pendingLocalSendRequest;
   bool _isPeerScreenActive = false;
   int _unreadMessageCount = 0;
 
@@ -3539,6 +3555,9 @@ class PeerMeshService extends ChangeNotifier {
 
       _allowRemoteControl = prefs.getBool(_prefAllowRemoteControlKey) ?? true;
       _allowDesktopCapture = prefs.getBool(_prefAllowDesktopCaptureKey) ?? true;
+      _localSendEnabled = prefs.getBool(_prefLocalSendEnabledKey) ?? true;
+      _localSendAutoAccept =
+          prefs.getBool(_prefLocalSendAutoAcceptKey) ?? false;
       _wanEnabled = prefs.getBool(_prefWanEnabledKey) ?? true;
       _hasCustomPairingCode =
           prefs.getBool(_prefCustomPairingCodeSetKey) ?? false;
@@ -3662,7 +3681,291 @@ class PeerMeshService extends ChangeNotifier {
 
     unawaited(_broadcastPresence());
     unawaited(_probeKnownPeers());
+    if (_localSendEnabled) {
+      unawaited(_startLocalSendEngine());
+    }
     notifyListeners();
+  }
+
+  // ===========================================================================
+  // LocalSend v2.1 Bridge (Compatible with nekodrop & official LocalSend apps)
+  // ===========================================================================
+
+  bool get localSendEnabled => _localSendEnabled;
+  bool get localSendAutoAccept => _localSendAutoAccept;
+  bool get isLocalSendRunning => _localSendService?.isRunning ?? false;
+  bool get isLocalSendHttps => _localSendService?.isHttps ?? false;
+  int get localSendPort => _localSendService?.port ?? 0;
+  String get localSendFingerprint => _localSendService?.shortFingerprint ?? '';
+  String? get localSendLastError => _localSendService?.lastError;
+  LocalSendIncomingRequest? get pendingLocalSendRequest =>
+      _pendingLocalSendRequest;
+
+  LocalSendV2Service _ensureLocalSendService() {
+    final existing = _localSendService;
+    if (existing != null) return existing;
+    final svc = LocalSendV2Service(
+      alias: _deviceName.isEmpty ? _buildDefaultDeviceName() : _deviceName,
+      deviceModel: switch (currentPlatformName) {
+        'macos' => 'macOS',
+        'ios' => 'iPhone/iPad',
+        'android' => (getIsTvMode?.call() == true) ? 'Android TV' : 'Android',
+        'windows' => 'Windows',
+        'linux' => 'Linux',
+        _ => 'Computer',
+      },
+      deviceType: switch (currentPlatformName) {
+        'ios' => 'mobile',
+        'android' => (getIsTvMode?.call() == true) ? 'desktop' : 'mobile',
+        _ => 'desktop',
+      },
+      resolveReceiveDir: getPeerDownloadsDirectory,
+    );
+    svc.updateProfile(
+      discoverable: _localSendEnabled,
+      autoAccept: _localSendAutoAccept,
+    );
+    svc.onPeerUpsert = (lsPeer) {
+      _localSendPeersById[lsPeer.id] = lsPeer;
+      _upsertPeerNode(
+        PeerDeviceNode(
+          deviceId: lsPeer.id,
+          deviceName: lsPeer.alias,
+          platform: lsPeer.platformHint,
+          host: lsPeer.host,
+          port: lsPeer.port,
+          scheme: lsPeer.scheme,
+          activeTabName: lsPeer.deviceModel,
+          lastSeenAt: lsPeer.lastSeenAt,
+          isLanReachable: true,
+          directPathType: 'localsend',
+          supportsDesktopCapture: false,
+        ),
+      );
+    };
+    svc.onPeerExpired = (peerId) {
+      _localSendPeersById.remove(peerId);
+      if (_peers.remove(peerId) != null) {
+        _peerDiscoveryOrder.remove(peerId);
+        notifyListeners();
+      }
+    };
+    svc.onIncomingRequest = (req) {
+      _pendingLocalSendRequest = req;
+      notifyListeners();
+    };
+    svc.onIncomingRequestCleared = (reqId) {
+      if (_pendingLocalSendRequest?.requestId == reqId) {
+        _pendingLocalSendRequest = null;
+        notifyListeners();
+      }
+    };
+    svc.onIncomingFileStarted = (
+      requestId,
+      fileName,
+      totalBytes,
+      senderName,
+      peerId,
+    ) {
+      final taskId = 'ls_in_${requestId}_$fileName';
+      final task = PeerFileTransferTask(
+        id: taskId,
+        activeWireId: requestId,
+        peerId: peerId ?? requestId,
+        peerName: senderName,
+        fileName: fileName,
+        totalBytes: totalBytes,
+        isUpload: false,
+        status: 'transferring',
+        createdAt: DateTime.now(),
+      );
+      _incomingLocalSendTasks[taskId] = task;
+      _activeTransferAborters[taskId] = () {
+        svc.respondIncomingRequest(requestId, accept: false);
+      };
+      _transfers.insert(0, task);
+      notifyListeners();
+    };
+    svc.onIncomingFileProgress = (
+      requestId,
+      fileName,
+      transferredBytes,
+      totalBytes,
+      speed,
+    ) {
+      final taskId = 'ls_in_${requestId}_$fileName';
+      final task = _incomingLocalSendTasks[taskId];
+      if (task == null) return;
+      task.transferredBytes = transferredBytes;
+      task.totalBytes = totalBytes;
+      task.speedBytesPerSec = speed;
+      notifyListeners();
+    };
+    svc.onIncomingFileCompleted = (
+      requestId,
+      fileName,
+      savedPath,
+      totalBytes,
+      senderName,
+      peerId,
+    ) {
+      final taskId = 'ls_in_${requestId}_$fileName';
+      _activeTransferAborters.remove(taskId);
+      var task = _incomingLocalSendTasks.remove(taskId);
+      if (task == null) {
+        task = PeerFileTransferTask(
+          id: taskId,
+          activeWireId: requestId,
+          peerId: peerId ?? requestId,
+          peerName: senderName,
+          fileName: fileName,
+          totalBytes: totalBytes,
+          transferredBytes: totalBytes,
+          isUpload: false,
+          status: 'completed',
+          savedPath: savedPath,
+          createdAt: DateTime.now(),
+        );
+        _transfers.insert(0, task);
+      } else {
+        task.transferredBytes = totalBytes;
+        task.savedPath = savedPath;
+        task.speedBytesPerSec = 0;
+        task.status = 'completed';
+      }
+      notifyListeners();
+    };
+    svc.onIncomingSessionFailed = (requestId, reason) {
+      final matching =
+          _incomingLocalSendTasks.entries
+              .where((e) => e.value.activeWireId == requestId)
+              .toList();
+      for (final entry in matching) {
+        _activeTransferAborters.remove(entry.key);
+        final task = _incomingLocalSendTasks.remove(entry.key);
+        if (task != null && task.status == 'transferring') {
+          task.status =
+              reason == 'cancelled' || reason == 'declined'
+                  ? 'cancelled'
+                  : 'failed';
+          task.error =
+              reason == 'cancelled' || reason == 'declined' ? null : reason;
+          task.speedBytesPerSec = 0;
+        }
+      }
+      if (matching.isNotEmpty) notifyListeners();
+    };
+    svc.onStatusChanged = notifyListeners;
+    _localSendService = svc;
+    return svc;
+  }
+
+  Future<void> _startLocalSendEngine() async {
+    final isFlutterTest =
+        !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
+    if (isFlutterTest) return;
+    final svc = _ensureLocalSendService();
+    await svc.start();
+    notifyListeners();
+  }
+
+  Future<void> setLocalSendEnabled(bool enabled) async {
+    if (_localSendEnabled == enabled &&
+        (!enabled || isLocalSendRunning)) {
+      return;
+    }
+    _localSendEnabled = enabled;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_prefLocalSendEnabledKey, enabled);
+    } catch (_) {}
+    if (enabled) {
+      await _startLocalSendEngine();
+    } else {
+      await _localSendService?.stop();
+    }
+    notifyListeners();
+  }
+
+  Future<void> setLocalSendAutoAccept(bool autoAccept) async {
+    _localSendAutoAccept = autoAccept;
+    _localSendService?.updateProfile(autoAccept: autoAccept);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_prefLocalSendAutoAcceptKey, autoAccept);
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  void respondLocalSendRequest(String requestId, {required bool accept}) {
+    _localSendService?.respondIncomingRequest(requestId, accept: accept);
+    if (_pendingLocalSendRequest?.requestId == requestId) {
+      _pendingLocalSendRequest = null;
+      notifyListeners();
+    }
+  }
+
+  Future<void> refreshLocalSendDiscovery() async {
+    if (!_localSendEnabled) return;
+    final svc = _ensureLocalSendService();
+    if (!svc.isRunning) {
+      await _startLocalSendEngine();
+    }
+    await svc.broadcastAnnouncement(announce: true);
+  }
+
+  Future<PeerDeviceNode?> probeLocalSendPeer(
+    String host, {
+    int port = kLocalSendDefaultPort,
+  }) async {
+    if (!_localSendEnabled) {
+      await setLocalSendEnabled(true);
+    }
+    final svc = _ensureLocalSendService();
+    final lsPeer = await svc.probeAndRegisterPeer(host, port: port);
+    if (lsPeer == null) return null;
+    return _peers[lsPeer.id];
+  }
+
+  @visibleForTesting
+  void attachLocalSendServiceForTesting(LocalSendV2Service service) {
+    _localSendService = service;
+    _localSendEnabled = true;
+    service.onPeerUpsert = (lsPeer) {
+      _localSendPeersById[lsPeer.id] = lsPeer;
+      _upsertPeerNode(
+        PeerDeviceNode(
+          deviceId: lsPeer.id,
+          deviceName: lsPeer.alias,
+          platform: lsPeer.platformHint,
+          host: lsPeer.host,
+          port: lsPeer.port,
+          scheme: lsPeer.scheme,
+          activeTabName: lsPeer.deviceModel,
+          lastSeenAt: lsPeer.lastSeenAt,
+          isLanReachable: true,
+          directPathType: 'localsend',
+          supportsDesktopCapture: false,
+        ),
+      );
+    };
+    service.onPeerExpired = (peerId) {
+      _localSendPeersById.remove(peerId);
+      if (_peers.remove(peerId) != null) {
+        _peerDiscoveryOrder.remove(peerId);
+        notifyListeners();
+      }
+    };
+    service.onIncomingRequest = (req) {
+      _pendingLocalSendRequest = req;
+      notifyListeners();
+    };
+    service.onIncomingRequestCleared = (reqId) {
+      if (_pendingLocalSendRequest?.requestId == reqId) {
+        _pendingLocalSendRequest = null;
+        notifyListeners();
+      }
+    };
   }
 
   String _buildDefaultDeviceName() {
@@ -3720,6 +4023,7 @@ class PeerMeshService extends ChangeNotifier {
     final clean = newName.trim();
     if (clean.isEmpty || clean == _deviceName) return;
     _deviceName = clean;
+    _localSendService?.updateProfile(alias: _deviceName);
     notifyListeners();
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -6026,6 +6330,7 @@ class PeerMeshService extends ChangeNotifier {
     }
     for (final entry in _peers.entries) {
       final p = entry.value;
+      if (p.isLocalSendPeer) continue;
       if (p.isLanReachable || p.isManual) {
         final prefix = p.scheme == 'https' ? 'https://' : '';
         endpoints['$prefix${p.formattedHost}:${p.port}'] = entry.key;
@@ -8647,6 +8952,68 @@ switch ('$type') {
     );
   }
 
+  Future<PeerFileTransferTask> _executeLocalSendOutgoingTransfer({
+    required PeerFileTransferTask task,
+    required PeerDeviceNode peer,
+    required File? fileObj,
+    required Uint8List? rawBytes,
+    required int totalBytes,
+    void Function(int transferredBytes, int totalBytes, double speedBytesPerSec)?
+    onProgress,
+  }) async {
+    final lsPeer =
+        _localSendPeersById[peer.deviceId] ??
+        LocalSendPeer(
+          id: peer.deviceId,
+          fingerprint: peer.deviceId.replaceFirst(kLocalSendPeerPrefix, ''),
+          alias: peer.deviceName,
+          deviceModel: peer.activeTabName,
+          deviceType: 'desktop',
+          host: peer.host,
+          port: peer.port,
+          https: peer.scheme == 'https',
+          lastSeenAt: peer.lastSeenAt,
+        );
+    final svc = _ensureLocalSendService();
+    final res = await svc.sendFiles(
+      peer: lsPeer,
+      files: [
+        LocalSendOutgoingFile(
+          fileName: task.fileName,
+          localFilePath: fileObj?.path,
+          rawBytes: fileObj == null ? rawBytes : null,
+          size: totalBytes,
+        ),
+      ],
+      isCancelled: () => task.isCancelled,
+      onRegisterAborter: (abort) {
+        _activeTransferAborters[task.id] = abort;
+      },
+      onProgress: (done, total, speed) {
+        task.transferredBytes = done;
+        task.totalBytes = total;
+        task.speedBytesPerSec = speed;
+        onProgress?.call(done, total, speed);
+        notifyListeners();
+      },
+    );
+    _activeTransferAborters.remove(task.id);
+    if (res.cancelled || task.isCancelled) {
+      task.status = 'cancelled';
+      task.error = null;
+    } else if (res.ok) {
+      task.transferredBytes = res.bytesTransferred;
+      task.status = 'completed';
+      task.error = null;
+    } else {
+      task.status = 'failed';
+      task.error = res.error ?? (res.declined ? '对方已拒绝接收' : 'LocalSend 传输失败');
+    }
+    task.speedBytesPerSec = 0;
+    notifyListeners();
+    return task;
+  }
+
   /// Sends a local file, byte buffer, or remote media library stream to [peer]
   /// via LAN/IPv6 Direct HTTP (with multi-IP failover & proxy bypass) or
   /// Cross-Network WAN Encrypted Tunnel (with reverse HTTP pull & windowed ACK).
@@ -8754,6 +9121,17 @@ switch ('$type') {
       task.status = 'cancelled';
       notifyListeners();
       return task;
+    }
+
+    if (peer.isLocalSendPeer) {
+      return _executeLocalSendOutgoingTransfer(
+        task: task,
+        peer: peer,
+        fileObj: fileObj,
+        rawBytes: rawBytes,
+        totalBytes: totalBytes,
+        onProgress: onProgress,
+      );
     }
 
     final startedAtMs = DateTime.now().millisecondsSinceEpoch;

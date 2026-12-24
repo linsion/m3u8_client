@@ -18,7 +18,14 @@ class _ParityTelegramApiClient extends ApiClient {
   _ParityTelegramApiClient() : super(const ServerConfig());
 
   List<TelegramChat> chats = [];
+  List<TelegramFolder> folders = const [
+    TelegramFolder(key: '0', title: '全部会话'),
+  ];
+  final chatsByFolder = <String, List<TelegramChat>>{};
   final userQueries = <String>[];
+  Completer<List<TelegramChat>>? pendingDialogs;
+  final pendingMessages = <String, Completer<List<TelegramMessage>>>{};
+  final historyRequests = <String>[];
   Completer<List<TelegramChat>>? pendingSearch;
   bool failAdd = false;
   final actions = <String>[];
@@ -101,7 +108,7 @@ class _ParityTelegramApiClient extends ApiClient {
   @override
   Future<List<TelegramFolder>> fetchTelegramFolders([
     String? accountId,
-  ]) async => const [TelegramFolder(key: '0', title: '全部会话')];
+  ]) async => folders;
 
   @override
   Future<({List<TelegramChat> chats, String nextCursor})> fetchTelegramChats({
@@ -109,7 +116,14 @@ class _ParityTelegramApiClient extends ApiClient {
     String folder = '0',
     String cursor = '',
     int limit = 50,
-  }) async => (chats: chats, nextCursor: '');
+  }) async {
+    final pending = pendingDialogs;
+    final folderChats = chatsByFolder[folder] ?? chats;
+    return (
+      chats: pending == null ? folderChats : await pending.future,
+      nextCursor: '',
+    );
+  }
 
   @override
   Future<({List<TelegramMessage> messages, int nextOffset})>
@@ -119,10 +133,16 @@ class _ParityTelegramApiClient extends ApiClient {
     int offsetId = 0,
     int limit = 50,
     bool markRead = false,
-  }) async => (
-    messages: List<TelegramMessage>.of(messagesByPeer[peer] ?? const []),
-    nextOffset: 0,
-  );
+  }) async {
+    historyRequests.add(peer);
+    final pending = pendingMessages.remove(peer);
+    return (
+      messages: pending == null
+          ? List<TelegramMessage>.of(messagesByPeer[peer] ?? const [])
+          : await pending.future,
+      nextOffset: 0,
+    );
+  }
 
   @override
   Future<
@@ -246,10 +266,9 @@ void main() {
     double top(WidgetTester tester, int id) => tester.getTopLeft(row(id)).dy;
 
     Future<void> show(WidgetTester tester, {bool mobile = false}) async {
-      await tester.binding.setSurfaceSize(
-        mobile ? const Size(390, 720) : const Size(1360, 900),
-      );
-      addTearDown(() => tester.binding.setSurfaceSize(null));
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = mobile ? const Size(390, 720) : const Size(1360, 900);
+      addTearDown(tester.view.reset);
       SharedPreferences.setMockInitialValues({});
       TelegramScreen.resetSessionCacheForTest();
       api = _ParityTelegramApiClient()
@@ -275,6 +294,307 @@ void main() {
       await tester.pumpAndSettle();
     }
 
+    // The same text can be present in a sidebar preview. Assert the bubble.
+    Finder inPane(String text) => find.descendant(
+      of: find.byWidgetPredicate(
+        (widget) => widget is ListView && widget.reverse,
+      ),
+      matching: find.text(text),
+    );
+
+    testWidgets('a late first page cannot replace a clicked local pin', (
+      tester,
+    ) async {
+      await show(tester);
+      api.messagesByPeer['user:4'] = const [
+        TelegramMessage(id: 4, text: '会话四的正文'),
+      ];
+      await tester.tap(row(4), buttons: kSecondaryMouseButton);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('本机置顶（不限数量）'));
+      await tester.pumpAndSettle();
+      final pending = api.pendingDialogs = Completer<List<TelegramChat>>();
+      final refresh = tester
+          .widget<RefreshIndicator>(
+            find
+                .ancestor(of: row(4), matching: find.byType(RefreshIndicator))
+                .first,
+          )
+          .onRefresh();
+      await tester.pump();
+      await tester.tap(row(4));
+      await tester.pump();
+      expect(state.activeTelegramWritableChatTitle, '较早');
+      pending.complete(api.chats.take(3).toList());
+      await refresh;
+      await tester.pumpAndSettle();
+      expect(find.text('较早'), findsNWidgets(2));
+      expect(inPane('会话四的正文'), findsOneWidget);
+      expect(api.historyRequests.last, 'user:4');
+    });
+
+    testWidgets('switching back ignores history from the previous visit', (
+      tester,
+    ) async {
+      await show(tester);
+      final slow = api.pendingMessages['user:2'] =
+          Completer<List<TelegramMessage>>();
+      api.messagesByPeer['user:2'] = const [
+        TelegramMessage(id: 22, text: '本次历史'),
+      ];
+      await tester.tap(row(2));
+      await tester.pump();
+      await tester.tap(row(3));
+      await tester.pump();
+      await tester.tap(row(2));
+      await tester.pumpAndSettle();
+      expect(inPane('本次历史'), findsOneWidget);
+      slow.complete(const [TelegramMessage(id: 21, text: '上次过期历史')]);
+      await tester.pumpAndSettle();
+      expect(find.text('上次过期历史'), findsNothing);
+      expect(inPane('本次历史'), findsOneWidget);
+    });
+
+    testWidgets('a user and channel sharing a number open separate windows', (
+      tester,
+    ) async {
+      await show(tester);
+      api.learnedTelegramChatMeta['default|channel:3'] = const TelegramChat(
+        peer: 'channel:3',
+        title: '另一个频道',
+        broadcast: true,
+      );
+      api.messagesByPeer['user:3'] = const [
+        TelegramMessage(id: 7, text: '私聊的正文'),
+      ];
+      await tester.tap(row(3));
+      await tester.pumpAndSettle();
+      expect(api.historyRequests.last, 'user:3');
+      expect(inPane('私聊的正文'), findsOneWidget);
+      state.registerTelegramChatTitle('default', 'channel:3', '另一个频道');
+      expect(state.resolveTelegramChatTitle('default', 'user:3'), '未读');
+      expect(state.resolveTelegramChatTitle('default', 'channel:3'), '另一个频道');
+    });
+
+    testWidgets('a live reorder during pointer down keeps the pressed dialog', (
+      tester,
+    ) async {
+      await show(tester);
+      api.messagesByPeer['user:3'] = const [
+        TelegramMessage(id: 7, text: '已点会话'),
+      ];
+      final gesture = await tester.startGesture(tester.getCenter(row(3)));
+      state.telegramNotifications.injectSseEventForTesting(
+        'update',
+        jsonEncode({
+          'account_id': 'default',
+          'peer': 'user:4',
+          'new_message': true,
+          'message': {'id': 9, 'date': 180, 'text': '实时消息', 'sender': '较早'},
+        }),
+      );
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(api.historyRequests.last, 'user:3');
+      expect(inPane('已点会话'), findsOneWidget);
+    });
+
+    for (final mobile in [false, true]) {
+      testWidgets(
+        'reading keeps the active desktop row in place, mobile=$mobile',
+        (tester) async {
+          await show(tester, mobile: mobile);
+          api.messagesByPeer['user:2'] = const [
+            TelegramMessage(id: 7, text: '第二个会话正文'),
+          ];
+          api.messagesByPeer['user:3'] = const [
+            TelegramMessage(id: 7, text: '第三个会话正文'),
+          ];
+          final location = tester.getCenter(row(3));
+          await tester.tapAt(location);
+          await tester.pumpAndSettle();
+          expect(inPane('第三个会话正文'), findsOneWidget);
+          expect(state.activeTelegramWritableChatTitle, '未读');
+          if (mobile) {
+            await tester.tap(find.byTooltip('返回会话列表'));
+            await tester.pumpAndSettle();
+          }
+          if (mobile) {
+            expect(tester.getCenter(row(2)), location);
+          } else {
+            expect(tester.getCenter(row(3)), location);
+          }
+          final nextLocation = tester.getCenter(row(2));
+          await tester.tapAt(nextLocation);
+          await tester.pumpAndSettle();
+          if (!mobile) expect(tester.getCenter(row(2)), nextLocation);
+          expect(state.activeTelegramWritableChatTitle, '已读');
+          expect(inPane('第三个会话正文'), findsNothing);
+          expect(inPane('第二个会话正文'), findsOneWidget);
+          expect(api.historyRequests.last, 'user:2');
+        },
+      );
+    }
+
+    testWidgets(
+      'reading an old unread dialog keeps it visible in a long desktop list',
+      (tester) async {
+        await show(tester);
+        Future<void> refresh() async {
+          final sidebar = find.byKey(
+            const PageStorageKey<String>('tg_chat_list_default_0'),
+          );
+          await tester
+              .widget<RefreshIndicator>(
+                find
+                    .ancestor(
+                      of: sidebar,
+                      matching: find.byType(RefreshIndicator),
+                    )
+                    .first,
+              )
+              .onRefresh();
+          await tester.pumpAndSettle();
+        }
+
+        api.chats = [
+          api.chats.first,
+          for (var id = 5; id <= 84; id++)
+            TelegramChat(
+              peer: 'user:$id',
+              title: '对话$id',
+              date: id,
+              unread: id <= 25 ? 6 : 0,
+            ),
+        ];
+        api.messagesByPeer['user:9'] = const [
+          TelegramMessage(id: 91, text: '第九个会话的历史'),
+        ];
+        await refresh();
+        await tester.drag(row(24), const Offset(0, -850));
+        await tester.pumpAndSettle();
+        expect(row(9).hitTestable(), findsOneWidget);
+        final center = tester.getCenter(row(9));
+        final badge = find.descendant(of: row(9), matching: find.text('6'));
+        expect(badge, findsOneWidget);
+        await tester.tapAt(center);
+        await tester.pumpAndSettle();
+        expect(inPane('第九个会话的历史'), findsOneWidget);
+        expect(row(9).hitTestable(), findsOneWidget);
+        expect(tester.getCenter(row(9)), center);
+        expect(badge, findsNothing);
+
+        // A server-side unread filter can omit the newly read dialog.
+        api.chats.removeWhere((chat) => chat.peer == 'user:9');
+        await refresh();
+        expect(tester.getCenter(row(9)), center);
+        state.telegramNotifications.injectSseEventForTesting(
+          'update',
+          jsonEncode({
+            'account_id': 'default',
+            'peer': 'user:84',
+            'new_message': true,
+            'message': {
+              'id': 999,
+              'date': 999,
+              'text': '新增未读',
+              'sender': '对话84',
+            },
+          }),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.getCenter(row(9)), center);
+        expect(inPane('第九个会话的历史'), findsOneWidget);
+        expect(badge, findsNothing);
+        final nextCenter = tester.getCenter(row(10));
+        await tester.tapAt(nextCenter);
+        await tester.pumpAndSettle();
+        expect(tester.getCenter(row(10)), nextCenter);
+        expect(row(9).hitTestable(), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'switching folders clears previous dialog slot and search drops non-matching active chat',
+      (tester) async {
+        await show(tester);
+        api.folders = const [
+          TelegramFolder(key: '0', title: '全部会话'),
+          TelegramFolder(key: '2', title: '群组'),
+        ];
+        api.chatsByFolder['2'] = const [
+          TelegramChat(peer: 'user:10', title: '群聊A', date: 90),
+          TelegramChat(peer: 'user:11', title: '群聊B', date: 80),
+        ];
+        final sidebar = find.byKey(
+          const PageStorageKey<String>('tg_chat_list_default_0'),
+        );
+        await tester
+            .widget<RefreshIndicator>(
+              find
+                  .ancestor(of: sidebar, matching: find.byType(RefreshIndicator))
+                  .first,
+            )
+            .onRefresh();
+        await tester.pumpAndSettle();
+
+        // Click row 3 in folder 0, then switch to folder 2 (which omits user:3).
+        await tester.tap(row(3));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('群组'));
+        await tester.pumpAndSettle();
+        expect(row(3), findsNothing);
+        expect(row(10), findsOneWidget);
+
+        // Return to folder 0, search by preview, click matching chat, then update preview.
+        await tester.tap(find.text('全部会话'));
+        await tester.pumpAndSettle();
+        api.chats = [
+          const TelegramChat(peer: 'user:1', title: '官方', pinned: true, date: 10),
+          const TelegramChat(
+            peer: 'user:2',
+            title: '已读',
+            preview: 'alpha_token',
+            date: 100,
+          ),
+          const TelegramChat(peer: 'user:3', title: '未读', unread: 2, date: 70),
+        ];
+        await tester
+            .widget<RefreshIndicator>(
+              find
+                  .ancestor(of: sidebar, matching: find.byType(RefreshIndicator))
+                  .first,
+            )
+            .onRefresh();
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('tg_dialog_search')),
+          'alpha_token',
+        );
+        await tester.pumpAndSettle();
+        expect(row(2), findsOneWidget);
+        await tester.tap(row(2));
+        await tester.pumpAndSettle();
+        state.telegramNotifications.injectSseEventForTesting(
+          'update',
+          jsonEncode({
+            'account_id': 'default',
+            'peer': 'user:2',
+            'new_message': true,
+            'message': {
+              'id': 500,
+              'date': 500,
+              'text': 'completely_different',
+              'sender': '已读',
+            },
+          }),
+        );
+        await tester.pumpAndSettle();
+        expect(row(2), findsNothing);
+      },
+    );
+
     testWidgets('custom pins, SSE arrival and read ordering', (tester) async {
       await show(tester);
       expect(top(tester, 1), lessThan(top(tester, 3)));
@@ -297,7 +617,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(top(tester, 1), lessThan(top(tester, 4)));
       expect(top(tester, 4), lessThan(top(tester, 3)));
+      final selectedY = top(tester, 4);
       await tester.tap(row(4));
+      await tester.pumpAndSettle();
+      expect(top(tester, 4), selectedY);
+      await tester.tap(row(1));
       await tester.pumpAndSettle();
       expect(top(tester, 3), lessThan(top(tester, 4)));
       await tester.tap(row(2), buttons: kSecondaryMouseButton);
