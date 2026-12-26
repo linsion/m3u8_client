@@ -3019,6 +3019,185 @@ class TelegramTextLink {
       };
 }
 
+class TelegramWebPage {
+  final String url;
+  final String displayUrl;
+  final String siteName;
+  final String title;
+  final String description;
+  final String type;
+  final String author;
+  final String imageUrl;
+  final String thumbnail;
+  final String faviconUrl;
+  final String extra;
+  final int duration;
+  final bool isLargeImage;
+
+  const TelegramWebPage({
+    required this.url,
+    this.displayUrl = '',
+    this.siteName = '',
+    this.title = '',
+    this.description = '',
+    this.type = '',
+    this.author = '',
+    this.imageUrl = '',
+    this.thumbnail = '',
+    this.faviconUrl = '',
+    this.extra = '',
+    this.duration = 0,
+    this.isLargeImage = false,
+  });
+
+  bool get isValid => url.trim().isNotEmpty;
+
+  bool get hasUsefulMetadata =>
+      title.trim().isNotEmpty ||
+      description.trim().isNotEmpty ||
+      siteName.trim().isNotEmpty ||
+      hasImage;
+
+  bool get hasImage => imageUrl.trim().isNotEmpty || thumbnail.trim().isNotEmpty;
+
+  String get resolvedImageSource =>
+      imageUrl.trim().isNotEmpty ? imageUrl.trim() : thumbnail.trim();
+
+  String get resolvedDisplayUrl {
+    final explicit = displayUrl.trim();
+    if (explicit.isNotEmpty) return explicit;
+    final uri = Uri.tryParse(url.contains('://') ? url : 'https://$url');
+    if (uri == null || uri.host.isEmpty) return url.trim();
+    return uri.host.replaceFirst(RegExp(r'^www\.'), '');
+  }
+
+  String get resolvedSiteName {
+    final s = siteName.trim();
+    if (s.isNotEmpty) return s;
+    final uri = Uri.tryParse(url.contains('://') ? url : 'https://$url');
+    if (uri == null || uri.host.isEmpty) return '';
+    final host = uri.host.replaceFirst(RegExp(r'^www\.'), '');
+    if (host == 't.me' || host == 'telegram.me' || host == 'telegram.dog') {
+      return 'Telegram';
+    }
+    return host;
+  }
+
+  TelegramWebPage copyWith({
+    String? url,
+    String? displayUrl,
+    String? siteName,
+    String? title,
+    String? description,
+    String? type,
+    String? author,
+    String? imageUrl,
+    String? thumbnail,
+    String? faviconUrl,
+    String? extra,
+    int? duration,
+    bool? isLargeImage,
+  }) {
+    return TelegramWebPage(
+      url: url ?? this.url,
+      displayUrl: displayUrl ?? this.displayUrl,
+      siteName: siteName ?? this.siteName,
+      title: title ?? this.title,
+      description: description ?? this.description,
+      type: type ?? this.type,
+      author: author ?? this.author,
+      imageUrl: imageUrl ?? this.imageUrl,
+      thumbnail: thumbnail ?? this.thumbnail,
+      faviconUrl: faviconUrl ?? this.faviconUrl,
+      extra: extra ?? this.extra,
+      duration: duration ?? this.duration,
+      isLargeImage: isLargeImage ?? this.isLargeImage,
+    );
+  }
+
+  factory TelegramWebPage.fromJson(Map<String, dynamic> json) {
+    String pickString(List<String> keys) {
+      for (final k in keys) {
+        final v = json[k];
+        if (v != null) {
+          final s = v.toString().trim();
+          if (s.isNotEmpty) return s;
+        }
+      }
+      return '';
+    }
+
+    final rawPhoto = json['photo'];
+    String nestedImage = '';
+    String nestedThumb = '';
+    if (rawPhoto is String) {
+      if (rawPhoto.startsWith('data:') || rawPhoto.length > 160) {
+        nestedThumb = rawPhoto.trim();
+      } else {
+        nestedImage = rawPhoto.trim();
+      }
+    } else if (rawPhoto is Map) {
+      nestedImage = (rawPhoto['url'] ??
+              rawPhoto['image_url'] ??
+              rawPhoto['photo_url'] ??
+              '')
+          .toString()
+          .trim();
+      nestedThumb = (rawPhoto['thumbnail'] ?? rawPhoto['thumb'] ?? '')
+          .toString()
+          .trim();
+    }
+
+    final rawUrl = TelegramTextLink.sanitizeUrl(
+      pickString(['url', 'href', 'link', 'display_url']),
+    );
+    final rawImage = pickString(['image_url', 'photo_url', 'image', 'cover']);
+    final rawThumb = pickString(['thumbnail', 'thumb', 'preview_image']);
+    final rawWidth = int.tryParse(
+          (json['width'] ?? json['embed_width'] ?? 0).toString(),
+        ) ??
+        0;
+    final rawHeight = int.tryParse(
+          (json['height'] ?? json['embed_height'] ?? 0).toString(),
+        ) ??
+        0;
+
+    return TelegramWebPage(
+      url: rawUrl,
+      displayUrl: pickString(['display_url', 'displayUrl', 'host', 'domain']),
+      siteName: pickString(['site_name', 'siteName', 'site', 'publisher']),
+      title: pickString(['title', 'name']),
+      description: pickString(['description', 'summary', 'excerpt']),
+      type: pickString(['type', 'kind']),
+      author: pickString(['author', 'creator']),
+      imageUrl: rawImage.isNotEmpty ? rawImage : nestedImage,
+      thumbnail: rawThumb.isNotEmpty ? rawThumb : nestedThumb,
+      faviconUrl: pickString(['favicon_url', 'favicon', 'icon', 'icon_url']),
+      extra: pickString(['extra', 'subtitle', 'meta']),
+      duration: int.tryParse((json['duration'] ?? 0).toString()) ?? 0,
+      isLargeImage: json['is_large_image'] == true ||
+          json['large_media'] == true ||
+          (rawWidth >= 320 && rawWidth > rawHeight),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'url': url,
+        if (displayUrl.isNotEmpty) 'display_url': displayUrl,
+        if (siteName.isNotEmpty) 'site_name': siteName,
+        if (title.isNotEmpty) 'title': title,
+        if (description.isNotEmpty) 'description': description,
+        if (type.isNotEmpty) 'type': type,
+        if (author.isNotEmpty) 'author': author,
+        if (imageUrl.isNotEmpty) 'image_url': imageUrl,
+        if (thumbnail.isNotEmpty) 'thumbnail': thumbnail,
+        if (faviconUrl.isNotEmpty) 'favicon_url': faviconUrl,
+        if (extra.isNotEmpty) 'extra': extra,
+        if (duration > 0) 'duration': duration,
+        if (isLargeImage) 'is_large_image': true,
+      };
+}
+
 class TelegramMessage {
   final int id;
   final int date;
@@ -3035,11 +3214,13 @@ class TelegramMessage {
   final List<TelegramTextLink> textLinks;
   final List<List<TelegramMessageButton>> buttons;
   final TelegramAttachment? attachment;
+  final TelegramWebPage? webPage;
   final String actionType;
   final String callReason;
   final int callDuration;
   final bool callVideo;
   final String forwardedFrom;
+  final String forwardedFromPeer;
   final int views;
   final bool edited;
   final bool pinned;
@@ -3060,11 +3241,13 @@ class TelegramMessage {
     this.textLinks = const [],
     this.buttons = const [],
     this.attachment,
+    this.webPage,
     this.actionType = '',
     this.callReason = '',
     this.callDuration = 0,
     this.callVideo = false,
     this.forwardedFrom = '',
+    this.forwardedFromPeer = '',
     this.views = 0,
     this.edited = false,
     this.pinned = false,
@@ -3364,6 +3547,7 @@ class TelegramMessage {
   bool get hasRenderableContent =>
       text.trim().isNotEmpty ||
       (attachment != null && attachment!.isValid) ||
+      (webPage != null && webPage!.isValid) ||
       hasButtons ||
       links.isNotEmpty ||
       textLinks.isNotEmpty ||
@@ -3386,11 +3570,13 @@ class TelegramMessage {
     List<TelegramTextLink>? textLinks,
     List<List<TelegramMessageButton>>? buttons,
     TelegramAttachment? attachment,
+    TelegramWebPage? webPage,
     String? actionType,
     String? callReason,
     int? callDuration,
     bool? callVideo,
     String? forwardedFrom,
+    String? forwardedFromPeer,
     int? views,
     bool? edited,
     bool? pinned,
@@ -3411,11 +3597,13 @@ class TelegramMessage {
       textLinks: textLinks ?? this.textLinks,
       buttons: buttons ?? this.buttons,
       attachment: attachment ?? this.attachment,
+      webPage: webPage ?? this.webPage,
       actionType: actionType ?? this.actionType,
       callReason: callReason ?? this.callReason,
       callDuration: callDuration ?? this.callDuration,
       callVideo: callVideo ?? this.callVideo,
       forwardedFrom: forwardedFrom ?? this.forwardedFrom,
+      forwardedFromPeer: forwardedFromPeer ?? this.forwardedFromPeer,
       views: views ?? this.views,
       edited: edited ?? this.edited,
       pinned: pinned ?? this.pinned,
@@ -3595,6 +3783,11 @@ class TelegramMessage {
       }
     }
     String parsedForwardedFrom = '';
+    String parsedForwardedFromPeer = (json['forwarded_from_peer'] ??
+            json['forward_from_peer'] ??
+            '')
+        .toString()
+        .trim();
     final rawFwd =
         json['forwarded_from'] ??
         json['fwd_from'] ??
@@ -3611,6 +3804,29 @@ class TelegramMessage {
                   '')
               .toString()
               .trim();
+      if (parsedForwardedFromPeer.isEmpty) {
+        parsedForwardedFromPeer =
+            (rawFwd['peer'] ?? rawFwd['from_id'] ?? '').toString().trim();
+      }
+    }
+    parsedForwardedFromPeer =
+        TelegramChat.normalizePeerIdentifier(parsedForwardedFromPeer);
+    TelegramWebPage? parsedWebPage;
+    final rawWebPage = json['web_page'] ??
+        json['webpage'] ??
+        json['link_preview'] ??
+        (json['media'] is Map
+            ? ((json['media'] as Map)['web_page'] ??
+                (json['media'] as Map)['webpage'])
+            : null);
+    if (rawWebPage is Map) {
+      final wp = TelegramWebPage.fromJson(Map<String, dynamic>.from(rawWebPage));
+      if (wp.isValid) {
+        parsedWebPage = wp;
+        if (!links.contains(wp.url)) {
+          links.add(wp.url);
+        }
+      }
     }
     final parsedViews = int.tryParse((json['views'] ?? 0).toString()) ?? 0;
     final parsedEditDate =
@@ -3638,6 +3854,7 @@ class TelegramMessage {
       textLinks: textLinks,
       buttons: buttons,
       attachment: (parsedAtt != null && parsedAtt.isValid) ? parsedAtt : null,
+      webPage: parsedWebPage,
       actionType: (json['action'] ?? json['service_type'] ?? json['kind'] ?? '')
           .toString()
           .trim(),
@@ -3647,6 +3864,7 @@ class TelegramMessage {
               0,
       callVideo: json['call_video'] == true || json['video_call'] == true,
       forwardedFrom: parsedForwardedFrom,
+      forwardedFromPeer: parsedForwardedFromPeer,
       views: parsedViews,
       edited: parsedEdited,
       pinned: json['pinned'] == true || json['is_pinned'] == true,

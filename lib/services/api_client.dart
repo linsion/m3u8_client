@@ -5648,8 +5648,8 @@ class ApiClient {
   String buildTelegramAvatarUrl({
     required String accountId,
     required String peer,
-    required String photoId,
-    required int dcId,
+    String photoId = '',
+    int dcId = 0,
   }) {
     return _buildUri('/api/telegram/avatar', {
       'account_id': accountId,

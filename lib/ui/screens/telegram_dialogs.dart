@@ -101,9 +101,8 @@ class TelegramLocalPins {
   }
 
   /// The input already has server pins in server order and the other rows
-  /// in date order. Partition without changing the server's pinned order.
-  /// While a desktop dialog is open, reading it must not move its row off
-  /// screen. Keep just that row at the clicked index, below any pinned rows.
+  /// in date order. Partition only by local pin and official pin—never move
+  /// rows based on read/unread state.
   List<TelegramChat> ordered(
     String folder,
     Iterable<TelegramChat> chats, {
@@ -112,8 +111,7 @@ class TelegramLocalPins {
     final pins = _folders[folder];
     final local = <String, TelegramChat>{};
     final official = <TelegramChat>[];
-    final unread = <TelegramChat>[];
-    final read = <TelegramChat>[];
+    final unpinned = <TelegramChat>[];
     // A refreshed unread-only folder can omit the just-read conversation.
     // Use it only for display, without adding it back to the folder cache.
     var active = selection?.chat;
@@ -132,12 +130,8 @@ class TelegramLocalPins {
         local[chat.effectivePeer] = chat;
       } else if (chat.pinned) {
         official.add(chat);
-      } else if (selected) {
-        active = chat;
-      } else if (chat.unread > 0) {
-        unread.add(chat);
       } else {
-        read.add(chat);
+        unpinned.add(chat);
       }
     }
     final rows = [
@@ -145,8 +139,7 @@ class TelegramLocalPins {
         for (final peer in pins!.keys.toList().reversed)
           if (local[peer] case final chat?) chat,
       ...official,
-      ...unread,
-      ...read,
+      ...unpinned,
     ];
     if (selection != null && active != null) {
       final firstUnpinned = local.length + official.length;

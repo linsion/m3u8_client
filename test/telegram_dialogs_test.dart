@@ -131,7 +131,50 @@ void main() {
         const [canonical, other],
         selection: (chat: aliasedSelection, index: 1),
       );
-      expect(ordered.map((c) => c.effectivePeer), ['user:1', 'channel:42']);
+      expect(ordered.map((c) => c.effectivePeer), ['channel:42', 'user:1']);
+    },
+  );
+
+  test(
+    'ordered never reorders unpinned conversations by read or unread state',
+    () {
+      final pins = TelegramLocalPins();
+      const pinned = TelegramChat(
+        peer: 'user:1',
+        title: '官方置顶',
+        pinned: true,
+        date: 10,
+      );
+      const readNewest = TelegramChat(
+        peer: 'user:2',
+        title: '最新已读',
+        unread: 0,
+        date: 100,
+      );
+      const unreadOlder = TelegramChat(
+        peer: 'user:3',
+        title: '较早未读',
+        unread: 5,
+        date: 70,
+      );
+      const readOldest = TelegramChat(
+        peer: 'user:4',
+        title: '最早已读',
+        unread: 0,
+        date: 40,
+      );
+
+      final before = pins.ordered(
+        'a|0',
+        const [pinned, readNewest, unreadOlder, readOldest],
+      );
+      expect(before.map((c) => c.peer), ['user:1', 'user:2', 'user:3', 'user:4']);
+
+      final afterRead = pins.ordered(
+        'a|0',
+        [pinned, readNewest, unreadOlder.copyWith(unread: 0), readOldest],
+      );
+      expect(afterRead.map((c) => c.peer), ['user:1', 'user:2', 'user:3', 'user:4']);
     },
   );
 }

@@ -8406,6 +8406,35 @@ class ProxyRoutingService extends ChangeNotifier {
     return bridge.ensureStarted();
   }
 
+  /// Ensures a dedicated local HTTP CONNECT bridge bound strictly to [nodeId]
+  /// (or the current [activeNode] when [nodeId] is empty). Unlike scenario
+  /// routing bridges, this works even when the global proxy switch is off so
+  /// individual SSH terminal profiles can explicitly opt into a proxy node.
+  Future<int> ensurePinnedProxyBridgePort({String nodeId = ''}) async {
+    if (_disposed) return 0;
+    final cleanId = nodeId.trim();
+    final ProxyNode? targetNode = cleanId.isEmpty
+        ? activeNode
+        : _nodes.where((n) => n.id == cleanId).firstOrNull;
+    if (targetNode == null) return 0;
+    final bridgeKey = '__pinned__${targetNode.id}';
+    var bridge = _nodeBridges[bridgeKey];
+    if (bridge == null) {
+      bridge = LocalProxyTunnelBridge(
+        resolveDefaultNode: () => _nodes.firstWhere(
+          (n) => n.id == targetNode.id,
+          orElse: () => targetNode,
+        ),
+        resolveFallbackNodes: () => const <ProxyNode>[],
+        resolveEmergencyFallbackNodes: () => const <ProxyNode>[],
+        onNodeFeedback: _handleNodeRuntimeFeedback,
+        resolveServerVodProxy: (u, h) => _serverVodProxyResolver?.call(u, h),
+      );
+      _nodeBridges[bridgeKey] = bridge;
+    }
+    return bridge.ensureStarted();
+  }
+
   int _getBridgePortForNode(ProxyNode node) {
     if (node.id == activeNode?.id && _localBridge.port > 0) {
       return _localBridge.port;

@@ -10,6 +10,7 @@ import 'package:xterm/xterm.dart';
 
 import '../../models/models.dart';
 import '../../services/remote_storage_service.dart';
+import '../../services/terminal_network_connector.dart';
 import '../../services/tv_platform_service.dart';
 import '../../state/app_state.dart';
 import '../theme.dart';
@@ -39,6 +40,15 @@ class TerminalHostProfile {
   final String passphrase;
   final String initialSftpPath;
   final String startupCommand;
+  final String notes;
+  final bool useSystemDns;
+  final String customDns;
+  final String proxyMode; // 'none', 'socks5', 'http', 'appGlobal'
+  final String proxyHost;
+  final int proxyPort;
+  final String proxyUsername;
+  final String proxyPassword;
+  final String proxyNodeId;
 
   const TerminalHostProfile({
     required this.id,
@@ -54,10 +64,107 @@ class TerminalHostProfile {
     this.passphrase = '',
     this.initialSftpPath = '/',
     this.startupCommand = '',
+    this.notes = '',
+    this.useSystemDns = true,
+    this.customDns = '',
+    this.proxyMode = 'none',
+    this.proxyHost = '',
+    this.proxyPort = 1080,
+    this.proxyUsername = '',
+    this.proxyPassword = '',
+    this.proxyNodeId = '',
   });
 
   bool get isBuiltIn =>
       id == 'builtin_backend_ws' || id == 'builtin_local_shell';
+
+  bool get usesCustomNetwork =>
+      !useSystemDns || parseTerminalProxyMode(proxyMode) != TerminalProxyMode.none;
+
+  String get dnsSummary {
+    if (useSystemDns) return '系统 DNS';
+    final custom = customDns.trim();
+    if (custom.isNotEmpty) return 'DNS: $custom';
+    return 'DoH 免污染';
+  }
+
+  String get proxySummary {
+    switch (parseTerminalProxyMode(proxyMode)) {
+      case TerminalProxyMode.socks5:
+        return proxyHost.trim().isEmpty
+            ? 'SOCKS5'
+            : 'SOCKS5 ${proxyHost.trim()}:$proxyPort';
+      case TerminalProxyMode.http:
+        return proxyHost.trim().isEmpty
+            ? 'HTTP 代理'
+            : 'HTTP ${proxyHost.trim()}:$proxyPort';
+      case TerminalProxyMode.appGlobal:
+        return proxyNodeId.trim().isEmpty ? '流光当前节点' : '流光指定节点';
+      case TerminalProxyMode.none:
+        return '直连';
+    }
+  }
+
+  TerminalConnectionOptions toConnectionOptions() => TerminalConnectionOptions(
+        useSystemDns: useSystemDns,
+        customDns: customDns,
+        proxyMode: proxyMode,
+        proxyHost: proxyHost,
+        proxyPort: proxyPort,
+        proxyUsername: proxyUsername,
+        proxyPassword: proxyPassword,
+        proxyNodeId: proxyNodeId,
+      );
+
+  TerminalHostProfile copyWith({
+    String? id,
+    String? name,
+    String? group,
+    TerminalHostKind? kind,
+    String? host,
+    int? port,
+    String? username,
+    String? authType,
+    String? password,
+    String? privateKeyPem,
+    String? passphrase,
+    String? initialSftpPath,
+    String? startupCommand,
+    String? notes,
+    bool? useSystemDns,
+    String? customDns,
+    String? proxyMode,
+    String? proxyHost,
+    int? proxyPort,
+    String? proxyUsername,
+    String? proxyPassword,
+    String? proxyNodeId,
+  }) {
+    return TerminalHostProfile(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      group: group ?? this.group,
+      kind: kind ?? this.kind,
+      host: host ?? this.host,
+      port: port ?? this.port,
+      username: username ?? this.username,
+      authType: authType ?? this.authType,
+      password: password ?? this.password,
+      privateKeyPem: privateKeyPem ?? this.privateKeyPem,
+      passphrase: passphrase ?? this.passphrase,
+      initialSftpPath: initialSftpPath ?? this.initialSftpPath,
+      startupCommand: startupCommand ?? this.startupCommand,
+      notes: notes ?? this.notes,
+      useSystemDns: useSystemDns ?? this.useSystemDns,
+      customDns: customDns ?? this.customDns,
+      proxyMode: proxyMode ?? this.proxyMode,
+      proxyHost: proxyHost ?? this.proxyHost,
+      proxyPort: proxyPort ?? this.proxyPort,
+      proxyUsername: proxyUsername ?? this.proxyUsername,
+      proxyPassword: proxyPassword ?? this.proxyPassword,
+      proxyNodeId: proxyNodeId ?? this.proxyNodeId,
+    );
+  }
 
   String get subtitle {
     switch (kind) {
@@ -84,7 +191,27 @@ class TerminalHostProfile {
         'passphrase': passphrase,
         'initialSftpPath': initialSftpPath,
         'startupCommand': startupCommand,
+        'notes': notes,
+        'useSystemDns': useSystemDns,
+        'customDns': customDns,
+        'proxyMode': proxyMode,
+        'proxyHost': proxyHost,
+        'proxyPort': proxyPort,
+        'proxyUsername': proxyUsername,
+        'proxyPassword': proxyPassword,
+        'proxyNodeId': proxyNodeId,
       };
+
+  static bool _parseBool(dynamic v, {required bool fallback}) {
+    if (v is bool) return v;
+    if (v is num) return v != 0;
+    if (v is String) {
+      final s = v.trim().toLowerCase();
+      if (s == 'true' || s == '1' || s == 'yes') return true;
+      if (s == 'false' || s == '0' || s == 'no') return false;
+    }
+    return fallback;
+  }
 
   factory TerminalHostProfile.fromJson(Map<String, dynamic> json) {
     final kindStr = (json['kind'] ?? 'ssh2').toString();
@@ -92,6 +219,10 @@ class TerminalHostProfile {
       (k) => k.name == kindStr,
       orElse: () => TerminalHostKind.ssh2,
     );
+    final rawProxyMode = (json['proxyMode'] ?? 'none').toString();
+    final normalizedProxyMode = parseTerminalProxyMode(rawProxyMode).name;
+    final parsedProxyPort =
+        int.tryParse((json['proxyPort'] ?? 1080).toString()) ?? 1080;
     return TerminalHostProfile(
       id: (json['id'] ?? 'ssh_${DateTime.now().millisecondsSinceEpoch}')
           .toString(),
@@ -107,6 +238,15 @@ class TerminalHostProfile {
       passphrase: (json['passphrase'] ?? '').toString(),
       initialSftpPath: (json['initialSftpPath'] ?? '/').toString(),
       startupCommand: (json['startupCommand'] ?? '').toString(),
+      notes: (json['notes'] ?? '').toString(),
+      useSystemDns: _parseBool(json['useSystemDns'], fallback: true),
+      customDns: (json['customDns'] ?? '').toString(),
+      proxyMode: normalizedProxyMode,
+      proxyHost: (json['proxyHost'] ?? '').toString(),
+      proxyPort: parsedProxyPort.clamp(1, 65535),
+      proxyUsername: (json['proxyUsername'] ?? '').toString(),
+      proxyPassword: (json['proxyPassword'] ?? '').toString(),
+      proxyNodeId: (json['proxyNodeId'] ?? '').toString(),
     );
   }
 }
@@ -933,8 +1073,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
         final decoded = jsonDecode(savedHostsRaw);
         if (decoded is List) {
           for (final item in decoded) {
-            if (item is Map<String, dynamic>) {
-              final p = TerminalHostProfile.fromJson(item);
+            if (item is Map) {
+              final p = TerminalHostProfile.fromJson(
+                Map<String, dynamic>.from(item),
+              );
               if (!p.isBuiltIn) customHosts.add(p);
             }
           }
@@ -1136,11 +1278,23 @@ class _TerminalScreenState extends State<TerminalScreen> {
       tab.terminal.write(
         '\x1b[36m正在建立 SSH2 加密连接 ${p.username}@${p.host}:${p.port} ...\x1b[0m\r\n',
       );
-      final socket = await SSHSocket.connect(
-        p.host.trim(),
-        p.port,
+      tab.terminal.write(
+        '\x1b[90m  网络策略: DNS=${p.dnsSummary} | 代理=${p.proxySummary}\x1b[0m\r\n',
+      );
+      final conn = await TerminalNetworkConnector.connectSshSocket(
+        host: p.host.trim(),
+        port: p.port,
+        options: p.toConnectionOptions(),
+        resolveAppProxyPort: (nodeId) => widget.appState.proxyService
+            .ensurePinnedProxyBridgePort(nodeId: nodeId),
         timeout: const Duration(seconds: 15),
       );
+      if (conn.resolvedIp != null) {
+        tab.terminal.write(
+          '\x1b[90m  域名解析: ${p.host.trim()} -> ${conn.resolvedIp}\x1b[0m\r\n',
+        );
+      }
+      final socket = conn.socket;
 
       List<SSHKeyPair>? keyPairs;
       if (p.authType == 'privateKey' && p.privateKeyPem.trim().isNotEmpty) {
@@ -2734,8 +2888,639 @@ echo "KERN:$(uname -sr 2>/dev/null)"
   }
 
   // ===========================================================================
-  // SSH Host Manager Dialog (Add / Edit / Delete SSH2 + SFTP Hosts)
+  // SSH Host Manager & Editor Dialogs (Multi-Host Save / Clone / Import / Export)
   // ===========================================================================
+
+  List<TerminalHostProfile> get _customHostProfiles =>
+      _hostProfiles.where((p) => !p.isBuiltIn).toList(growable: false);
+
+  Widget _buildNetworkBadgesRow(
+    TerminalHostProfile p, {
+    bool showDefaults = false,
+  }) {
+    if (p.kind != TerminalHostKind.ssh2) return const SizedBox.shrink();
+    final badges = <Widget>[];
+    if (showDefaults || !p.useSystemDns) {
+      badges.add(
+        _buildCompactInfoChip(
+          icon: p.useSystemDns
+              ? Icons.dns_outlined
+              : Icons.shield_outlined,
+          label: p.dnsSummary,
+          color: p.useSystemDns
+              ? VideoPlatformTheme.textMuted
+              : VideoPlatformTheme.accent,
+        ),
+      );
+    }
+    final mode = parseTerminalProxyMode(p.proxyMode);
+    if (showDefaults || mode != TerminalProxyMode.none) {
+      badges.add(
+        _buildCompactInfoChip(
+          icon: mode == TerminalProxyMode.none
+              ? Icons.route_outlined
+              : Icons.vpn_lock_rounded,
+          label: p.proxySummary,
+          color: mode == TerminalProxyMode.none
+              ? VideoPlatformTheme.textMuted
+              : VideoPlatformTheme.warning,
+        ),
+      );
+    }
+    if (badges.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 4,
+        children: badges,
+      ),
+    );
+  }
+
+  Widget _buildCompactInfoChip({
+    required IconData icon,
+    required String label,
+    required Color color,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: color.withValues(alpha: 0.3)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 11, color: color),
+          const SizedBox(width: 3),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 165),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: color,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _duplicateHostProfile(TerminalHostProfile source) async {
+    final copy = source.copyWith(
+      id: 'ssh_${DateTime.now().millisecondsSinceEpoch}_${_customHostProfiles.length}',
+      name: '${source.name} (副本)',
+    );
+    setState(() {
+      _hostProfiles.add(copy);
+    });
+    await _persistCustomHosts();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已复制终端配置「${copy.name}」')),
+      );
+    }
+  }
+
+  Future<void> _exportHostsToClipboard() async {
+    final custom = _customHostProfiles.map((p) => p.toJson()).toList();
+    if (custom.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('暂无已保存的自定义终端配置可导出')),
+      );
+      return;
+    }
+    final payload = const JsonEncoder.withIndent('  ').convert(custom);
+    await Clipboard.setData(ClipboardData(text: payload));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已复制 ${custom.length} 条终端配置 JSON 到剪贴板（含密码/代理等）')),
+      );
+    }
+  }
+
+  Future<void> _showImportHostsDialog() async {
+    final ctrl = TextEditingController();
+    String? errorMsg;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => _DisposableControllersScope(
+        disposables: [ctrl],
+        child: StatefulBuilder(
+        builder: (ctx, setModalState) => AlertDialog(
+          backgroundColor: VideoPlatformTheme.bgElevated,
+          title: const Text(
+            '导入终端配置 (JSON)',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+          ),
+          content: SizedBox(
+            width: 480,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '粘贴导出的 JSON 数组（同 ID 会更新，新 ID 会追加保存）',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: VideoPlatformTheme.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: ctrl,
+                  maxLines: 8,
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontFamily: 'Cascadia Mono',
+                    fontFamilyFallback:
+                        VideoPlatformTheme.monospaceFontFallback,
+                  ),
+                  decoration: InputDecoration(
+                    hintText: '[{"name":"服务器1","host":"1.2.3.4",...}]',
+                    errorText: errorMsg,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () async {
+                final data = await Clipboard.getData(Clipboard.kTextPlain);
+                if (data?.text != null && data!.text!.trim().isNotEmpty) {
+                  ctrl.text = data.text!;
+                  setModalState(() => errorMsg = null);
+                }
+              },
+              child: const Text('粘贴剪贴板'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton.icon(
+              onPressed: () async {
+                final raw = ctrl.text.trim();
+                if (raw.isEmpty) {
+                  setModalState(() => errorMsg = '请先粘贴 JSON 配置');
+                  return;
+                }
+                try {
+                  final decoded = jsonDecode(raw);
+                  final List<dynamic> list = decoded is List
+                      ? decoded
+                      : (decoded is Map && decoded['hosts'] is List
+                          ? decoded['hosts'] as List<dynamic>
+                          : throw const FormatException('JSON 顶层必须是数组'));
+                  var imported = 0;
+                  final nowMs = DateTime.now().millisecondsSinceEpoch;
+                  final nextList = List<TerminalHostProfile>.from(_hostProfiles);
+                  for (var i = 0; i < list.length; i++) {
+                    final item = list[i];
+                    if (item is! Map) continue;
+                    final map = Map<String, dynamic>.from(item);
+                    final host = (map['host'] ?? '').toString().trim();
+                    if (host.isEmpty) continue;
+                    map['id'] ??= 'ssh_${nowMs}_$i';
+                    final prof = TerminalHostProfile.fromJson(map);
+                    if (prof.isBuiltIn || prof.kind != TerminalHostKind.ssh2) {
+                      continue;
+                    }
+                    final idx = nextList.indexWhere((h) => h.id == prof.id);
+                    if (idx >= 0) {
+                      nextList[idx] = prof;
+                    } else {
+                      nextList.add(prof);
+                    }
+                    imported++;
+                  }
+                  if (imported == 0) {
+                    setModalState(() => errorMsg = '未找到有效的 SSH 终端配置条目');
+                    return;
+                  }
+                  Navigator.of(ctx).pop();
+                  setState(() => _hostProfiles = nextList);
+                  await _persistCustomHosts();
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('已导入/更新 $imported 条终端配置')),
+                    );
+                  }
+                } catch (e) {
+                  setModalState(() => errorMsg = 'JSON 解析失败：$e');
+                }
+              },
+              icon: const Icon(Icons.download_done_rounded, size: 16),
+              label: const Text('确认导入'),
+            ),
+          ],
+        ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showHostManagerDialog() async {
+    final searchCtrl = TextEditingController();
+    String selectedGroup = '全部';
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => _DisposableControllersScope(
+        disposables: [searchCtrl],
+        child: StatefulBuilder(
+        builder: (ctx, setModalState) {
+          final allCustom = _customHostProfiles;
+          final groups = <String>{
+            '全部',
+            ...allCustom.map((p) => p.group.trim().isEmpty ? '默认分组' : p.group.trim()),
+          }.toList();
+          if (!groups.contains(selectedGroup)) {
+            selectedGroup = '全部';
+          }
+          final query = searchCtrl.text.trim().toLowerCase();
+          final filtered = allCustom.where((p) {
+            final grp = p.group.trim().isEmpty ? '默认分组' : p.group.trim();
+            if (selectedGroup != '全部' && grp != selectedGroup) return false;
+            if (query.isEmpty) return true;
+            return p.name.toLowerCase().contains(query) ||
+                p.host.toLowerCase().contains(query) ||
+                p.username.toLowerCase().contains(query) ||
+                grp.toLowerCase().contains(query) ||
+                p.notes.toLowerCase().contains(query) ||
+                p.proxySummary.toLowerCase().contains(query) ||
+                p.dnsSummary.toLowerCase().contains(query);
+          }).toList();
+          final isCompact = MediaQuery.sizeOf(ctx).width < 640;
+
+          return AlertDialog(
+            backgroundColor: VideoPlatformTheme.bgElevated,
+            insetPadding: EdgeInsets.symmetric(
+              horizontal: isCompact ? 10 : 32,
+              vertical: isCompact ? 14 : 24,
+            ),
+            contentPadding: EdgeInsets.fromLTRB(
+              isCompact ? 12 : 20,
+              12,
+              isCompact ? 12 : 20,
+              8,
+            ),
+            title: Row(
+              children: [
+                Icon(
+                  Icons.storage_rounded,
+                  color: VideoPlatformTheme.accent,
+                  size: 20,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '已保存终端管理 (${allCustom.length})',
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '导出全部 JSON 到剪贴板',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: _exportHostsToClipboard,
+                  icon: const Icon(Icons.upload_file_rounded, size: 18),
+                ),
+                IconButton(
+                  tooltip: '导入 JSON 配置',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () async {
+                    await _showImportHostsDialog();
+                    if (ctx.mounted) setModalState(() {});
+                  },
+                  icon: const Icon(Icons.download_rounded, size: 18),
+                ),
+              ],
+            ),
+            content: SizedBox(
+              width: 660,
+              height: isCompact ? 420 : 460,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: searchCtrl,
+                    onChanged: (_) => setModalState(() {}),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                      hintText: '搜索名称、IP、账号、分组、备注、DNS 或代理...',
+                      suffixIcon: searchCtrl.text.isEmpty
+                          ? null
+                          : IconButton(
+                              icon: const Icon(Icons.close_rounded, size: 16),
+                              onPressed: () {
+                                searchCtrl.clear();
+                                setModalState(() {});
+                              },
+                            ),
+                    ),
+                  ),
+                  if (groups.length > 2) ...[
+                    const SizedBox(height: 8),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: groups.map((g) {
+                          final selected = g == selectedGroup;
+                          return Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text(
+                                g,
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                              selected: selected,
+                              onSelected: (_) =>
+                                  setModalState(() => selectedGroup = g),
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  Expanded(
+                    child: filtered.isEmpty
+                        ? Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.dns_outlined,
+                                  size: 36,
+                                  color: VideoPlatformTheme.textMuted,
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  allCustom.isEmpty
+                                      ? '尚未保存任何远程终端配置，点击下方「新增终端」开始保存'
+                                      : '没有匹配筛选条件的终端',
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    color: VideoPlatformTheme.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        : ListView.separated(
+                            itemCount: filtered.length,
+                            separatorBuilder: (_, __) =>
+                                const SizedBox(height: 8),
+                            itemBuilder: (_, idx) {
+                              final p = filtered[idx];
+                              return Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: VideoPlatformTheme.bgCard,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: VideoPlatformTheme.borderSubtle,
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Icon(
+                                          Icons.dns_rounded,
+                                          size: 18,
+                                          color: VideoPlatformTheme.accent,
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Row(
+                                                children: [
+                                                  Flexible(
+                                                    child: Text(
+                                                      p.name,
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 13.5,
+                                                        fontWeight:
+                                                            FontWeight.w700,
+                                                        color:
+                                                            VideoPlatformTheme
+                                                                .textPrimary,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 6),
+                                                  Container(
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                      horizontal: 5,
+                                                      vertical: 1,
+                                                    ),
+                                                    decoration: BoxDecoration(
+                                                      color: VideoPlatformTheme
+                                                          .accent
+                                                          .withValues(
+                                                              alpha: 0.14),
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                              4),
+                                                    ),
+                                                    child: Text(
+                                                      p.group,
+                                                      style: TextStyle(
+                                                        fontSize: 10,
+                                                        color:
+                                                            VideoPlatformTheme
+                                                                .accent,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                              Text(
+                                                p.subtitle,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  color: VideoPlatformTheme
+                                                      .textSecondary,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    if (p.notes.trim().isNotEmpty) ...[
+                                      const SizedBox(height: 5),
+                                      Text(
+                                        '备注：${p.notes.trim()}',
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: VideoPlatformTheme.textMuted,
+                                        ),
+                                      ),
+                                    ],
+                                    _buildNetworkBadgesRow(
+                                      p,
+                                      showDefaults: true,
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Row(
+                                      mainAxisAlignment: MainAxisAlignment.end,
+                                      children: [
+                                        TextButton.icon(
+                                          style: TextButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            foregroundColor:
+                                                VideoPlatformTheme.danger,
+                                          ),
+                                          onPressed: () async {
+                                            setState(() {
+                                              _hostProfiles.removeWhere(
+                                                (h) => h.id == p.id,
+                                              );
+                                              if (_selectedProfileIdForNewConnect ==
+                                                  p.id) {
+                                                _selectedProfileIdForNewConnect =
+                                                    'builtin_backend_ws';
+                                              }
+                                            });
+                                            await _persistCustomHosts();
+                                            if (ctx.mounted) {
+                                              setModalState(() {});
+                                            }
+                                          },
+                                          icon: const Icon(
+                                            Icons.delete_outline_rounded,
+                                            size: 14,
+                                          ),
+                                          label: const Text(
+                                            '删除',
+                                            style: TextStyle(fontSize: 12),
+                                          ),
+                                        ),
+                                        TextButton.icon(
+                                          style: TextButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                          ),
+                                          onPressed: () async {
+                                            await _duplicateHostProfile(p);
+                                            if (ctx.mounted) {
+                                              setModalState(() {});
+                                            }
+                                          },
+                                          icon: const Icon(
+                                            Icons.copy_rounded,
+                                            size: 14,
+                                          ),
+                                          label: const Text(
+                                            '复制',
+                                            style: TextStyle(fontSize: 12),
+                                          ),
+                                        ),
+                                        TextButton.icon(
+                                          style: TextButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                          ),
+                                          onPressed: () async {
+                                            await _showHostProfileEditorDialog(
+                                              existing: p,
+                                            );
+                                            if (ctx.mounted) {
+                                              setModalState(() {});
+                                            }
+                                          },
+                                          icon: const Icon(
+                                            Icons.edit_outlined,
+                                            size: 14,
+                                          ),
+                                          label: const Text(
+                                            '编辑',
+                                            style: TextStyle(fontSize: 12),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 4),
+                                        FilledButton.tonalIcon(
+                                          style: FilledButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                          ),
+                                          onPressed: () {
+                                            Navigator.of(ctx).pop();
+                                            _connectTab(
+                                              _activeTab,
+                                              overrideProfile: p,
+                                            );
+                                          },
+                                          icon: const Icon(
+                                            Icons.bolt_rounded,
+                                            size: 14,
+                                          ),
+                                          label: const Text(
+                                            '连接',
+                                            style: TextStyle(fontSize: 12),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('关闭'),
+              ),
+              FilledButton.icon(
+                onPressed: () async {
+                  await _showHostProfileEditorDialog();
+                  if (ctx.mounted) setModalState(() {});
+                },
+                icon: const Icon(Icons.add_rounded, size: 16),
+                label: const Text('新增终端'),
+              ),
+            ],
+          );
+        },
+        ),
+      ),
+    );
+  }
 
   Future<void> _showHostProfileEditorDialog({
     TerminalHostProfile? existing,
@@ -2752,14 +3537,55 @@ echo "KERN:$(uname -sr 2>/dev/null)"
         TextEditingController(text: existing?.initialSftpPath ?? '/root');
     final startupCmdCtrl =
         TextEditingController(text: existing?.startupCommand ?? '');
+    final notesCtrl = TextEditingController(text: existing?.notes ?? '');
+    final customDnsCtrl =
+        TextEditingController(text: existing?.customDns ?? '');
+    final proxyHostCtrl =
+        TextEditingController(text: existing?.proxyHost ?? '');
+    final proxyPortCtrl = TextEditingController(
+      text: '${existing?.proxyPort ?? 1080}',
+    );
+    final proxyUserCtrl =
+        TextEditingController(text: existing?.proxyUsername ?? '');
+    final proxyPassCtrl =
+        TextEditingController(text: existing?.proxyPassword ?? '');
+
     String authType = existing?.authType ?? 'password';
+    bool useSystemDns = existing?.useSystemDns ?? true;
+    String proxyMode = parseTerminalProxyMode(existing?.proxyMode).name;
+    String proxyNodeId = existing?.proxyNodeId ?? '';
+    bool obscurePassword = true;
+    bool obscurePassphrase = true;
+    bool obscureProxyPassword = true;
+    String? validationError;
+
+    final availableProxyNodes = widget.appState.proxyService.nodes;
 
     await showDialog<void>(
       context: context,
       builder: (ctx) {
         final dialogScreenW = MediaQuery.sizeOf(ctx).width;
         final isCompactModal = dialogScreenW < 640;
-        return StatefulBuilder(
+        return _DisposableControllersScope(
+          disposables: [
+            nameCtrl,
+            groupCtrl,
+            hostCtrl,
+            portCtrl,
+            userCtrl,
+            passCtrl,
+            keyCtrl,
+            phraseCtrl,
+            sftpPathCtrl,
+            startupCmdCtrl,
+            notesCtrl,
+            customDnsCtrl,
+            proxyHostCtrl,
+            proxyPortCtrl,
+            proxyUserCtrl,
+            proxyPassCtrl,
+          ],
+          child: StatefulBuilder(
           builder: (ctx, setModalState) => AlertDialog(
             backgroundColor: VideoPlatformTheme.bgElevated,
             insetPadding: EdgeInsets.symmetric(
@@ -2796,7 +3622,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
               ],
             ),
             content: SizedBox(
-              width: 560,
+              width: 580,
               child: SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -2921,9 +3747,21 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                     if (authType == 'password')
                       TextField(
                         controller: passCtrl,
-                        obscureText: true,
-                        decoration: const InputDecoration(
+                        obscureText: obscurePassword,
+                        decoration: InputDecoration(
                           labelText: 'SSH 登录密码',
+                          suffixIcon: IconButton(
+                            tooltip: obscurePassword ? '显示密码' : '隐藏密码',
+                            icon: Icon(
+                              obscurePassword
+                                  ? Icons.visibility_outlined
+                                  : Icons.visibility_off_outlined,
+                              size: 18,
+                            ),
+                            onPressed: () => setModalState(
+                              () => obscurePassword = !obscurePassword,
+                            ),
+                          ),
                         ),
                       )
                     else ...[
@@ -2933,7 +3771,8 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                         style: const TextStyle(
                           fontSize: 11.5,
                           fontFamily: 'Cascadia Mono',
-fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
+                          fontFamilyFallback:
+                              VideoPlatformTheme.monospaceFontFallback,
                         ),
                         decoration: const InputDecoration(
                           labelText:
@@ -2943,12 +3782,33 @@ fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                       const SizedBox(height: 8),
                       TextField(
                         controller: phraseCtrl,
-                        obscureText: true,
-                        decoration: const InputDecoration(
+                        obscureText: obscurePassphrase,
+                        decoration: InputDecoration(
                           labelText: '私钥密码 Passphrase (无密码留空)',
+                          suffixIcon: IconButton(
+                            tooltip: obscurePassphrase ? '显示密码' : '隐藏密码',
+                            icon: Icon(
+                              obscurePassphrase
+                                  ? Icons.visibility_outlined
+                                  : Icons.visibility_off_outlined,
+                              size: 18,
+                            ),
+                            onPressed: () => setModalState(
+                              () => obscurePassphrase = !obscurePassphrase,
+                            ),
+                          ),
                         ),
                       ),
                     ],
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: notesCtrl,
+                      maxLines: 2,
+                      decoration: const InputDecoration(
+                        labelText: '备注信息 (选填)',
+                        hintText: '例如：生产环境 / 跳板机 / 账号到期时间 / 注意事项',
+                      ),
+                    ),
                     const SizedBox(height: 10),
                     if (isCompactModal) ...[
                       TextField(
@@ -2986,6 +3846,292 @@ fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                           ),
                         ],
                       ),
+                    const SizedBox(height: 12),
+                    Material(
+                      color: VideoPlatformTheme.bgCard,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        side: BorderSide(
+                          color: VideoPlatformTheme.borderSubtle,
+                        ),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                Icons.tune_rounded,
+                                size: 16,
+                                color: VideoPlatformTheme.accent,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                '网络设置：DNS 与代理',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: VideoPlatformTheme.textPrimary,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          SwitchListTile.adaptive(
+                            contentPadding: EdgeInsets.zero,
+                            dense: true,
+                            title: const Text(
+                              '使用系统 DNS',
+                              style: TextStyle(fontSize: 13),
+                            ),
+                            subtitle: Text(
+                              useSystemDns
+                                  ? '使用操作系统默认 DNS 解析主机域名'
+                                  : '跳过系统 DNS（防止 Fake-IP / 污染），使用 DoH 或自定义 DNS',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: VideoPlatformTheme.textMuted,
+                              ),
+                            ),
+                            value: useSystemDns,
+                            onChanged: (v) => setModalState(() {
+                              useSystemDns = v;
+                              validationError = null;
+                            }),
+                          ),
+                          if (!useSystemDns) ...[
+                            const SizedBox(height: 6),
+                            TextField(
+                              controller: customDnsCtrl,
+                              onChanged: (_) {
+                                if (validationError != null) {
+                                  setModalState(() => validationError = null);
+                                }
+                              },
+                              decoration: const InputDecoration(
+                                isDense: true,
+                                labelText: '自定义 DNS 服务器 (选填，留空使用内置 DoH)',
+                                hintText:
+                                    '例如：223.5.5.5 / 1.1.1.1 / https://dns.alidns.com/resolve',
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 10),
+                          Text(
+                            '代理方式',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: VideoPlatformTheme.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              ChoiceChip(
+                                visualDensity: VisualDensity.compact,
+                                label: const Text('直连'),
+                                selected: proxyMode == 'none',
+                                onSelected: (_) => setModalState(() {
+                                  proxyMode = 'none';
+                                  validationError = null;
+                                }),
+                              ),
+                              ChoiceChip(
+                                visualDensity: VisualDensity.compact,
+                                label: const Text('SOCKS5'),
+                                selected: proxyMode == 'socks5',
+                                onSelected: (_) => setModalState(() {
+                                  proxyMode = 'socks5';
+                                  if (proxyPortCtrl.text.trim() == '8080') {
+                                    proxyPortCtrl.text = '1080';
+                                  }
+                                  validationError = null;
+                                }),
+                              ),
+                              ChoiceChip(
+                                visualDensity: VisualDensity.compact,
+                                label: const Text('HTTP 代理'),
+                                selected: proxyMode == 'http',
+                                onSelected: (_) => setModalState(() {
+                                  proxyMode = 'http';
+                                  if (proxyPortCtrl.text.trim() == '1080') {
+                                    proxyPortCtrl.text = '8080';
+                                  }
+                                  validationError = null;
+                                }),
+                              ),
+                              ChoiceChip(
+                                visualDensity: VisualDensity.compact,
+                                label: const Text('流光代理节点'),
+                                selected: proxyMode == 'appGlobal',
+                                onSelected: (_) => setModalState(() {
+                                  proxyMode = 'appGlobal';
+                                  validationError = null;
+                                }),
+                              ),
+                            ],
+                          ),
+                          if (proxyMode == 'socks5' || proxyMode == 'http') ...[
+                            const SizedBox(height: 10),
+                            Row(
+                              children: [
+                                Expanded(
+                                  flex: 3,
+                                  child: TextField(
+                                    controller: proxyHostCtrl,
+                                    decoration: const InputDecoration(
+                                      isDense: true,
+                                      labelText: '代理地址 / IP',
+                                      hintText: '127.0.0.1',
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: TextField(
+                                    controller: proxyPortCtrl,
+                                    keyboardType: TextInputType.number,
+                                    decoration: const InputDecoration(
+                                      isDense: true,
+                                      labelText: '端口',
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            if (isCompactModal) ...[
+                              TextField(
+                                controller: proxyUserCtrl,
+                                decoration: const InputDecoration(
+                                  isDense: true,
+                                  labelText: '代理账号 (选填)',
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              TextField(
+                                controller: proxyPassCtrl,
+                                obscureText: obscureProxyPassword,
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  labelText: '代理密码 (选填)',
+                                  suffixIcon: IconButton(
+                                    icon: Icon(
+                                      obscureProxyPassword
+                                          ? Icons.visibility_outlined
+                                          : Icons.visibility_off_outlined,
+                                      size: 16,
+                                    ),
+                                    onPressed: () => setModalState(
+                                      () => obscureProxyPassword =
+                                          !obscureProxyPassword,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ] else
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: TextField(
+                                      controller: proxyUserCtrl,
+                                      decoration: const InputDecoration(
+                                        isDense: true,
+                                        labelText: '代理账号 (选填)',
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: TextField(
+                                      controller: proxyPassCtrl,
+                                      obscureText: obscureProxyPassword,
+                                      decoration: InputDecoration(
+                                        isDense: true,
+                                        labelText: '代理密码 (选填)',
+                                        suffixIcon: IconButton(
+                                          icon: Icon(
+                                            obscureProxyPassword
+                                                ? Icons.visibility_outlined
+                                                : Icons.visibility_off_outlined,
+                                            size: 16,
+                                          ),
+                                          onPressed: () => setModalState(
+                                            () => obscureProxyPassword =
+                                                !obscureProxyPassword,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                          ] else if (proxyMode == 'appGlobal') ...[
+                            const SizedBox(height: 10),
+                            DropdownButtonFormField<String>(
+                              initialValue: (proxyNodeId.isEmpty ||
+                                      availableProxyNodes
+                                          .any((n) => n.id == proxyNodeId))
+                                  ? proxyNodeId
+                                  : '',
+                              isExpanded: true,
+                              dropdownColor: VideoPlatformTheme.bgElevated,
+                              decoration: const InputDecoration(
+                                isDense: true,
+                                labelText: '选择流光代理节点',
+                              ),
+                              items: [
+                                const DropdownMenuItem<String>(
+                                  value: '',
+                                  child: Text('跟随当前全局活动节点'),
+                                ),
+                                ...availableProxyNodes.map(
+                                  (n) => DropdownMenuItem<String>(
+                                    value: n.id,
+                                    child: Text(
+                                      '${n.name} (${n.protocol.toUpperCase()})',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                              onChanged: (v) =>
+                                  setModalState(() => proxyNodeId = v ?? ''),
+                            ),
+                            if (availableProxyNodes.isEmpty)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: Text(
+                                  '提示：当前还没有导入流光代理节点，可先在「代理服务」页添加，或改用 SOCKS5 / HTTP 代理。',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: VideoPlatformTheme.warning,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ],
+                        ),
+                      ),
+                    ),
+                    if (validationError != null) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        validationError!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: VideoPlatformTheme.danger,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -3015,8 +4161,36 @@ fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
               FilledButton.icon(
                 onPressed: () async {
                   final host = hostCtrl.text.trim();
-                  if (host.isEmpty) return;
+                  if (host.isEmpty) {
+                    setModalState(() => validationError = '请填写主机 IP 或域名');
+                    return;
+                  }
                   final port = int.tryParse(portCtrl.text.trim()) ?? 22;
+                  if (port < 1 || port > 65535) {
+                    setModalState(() => validationError = 'SSH 端口必须在 1-65535 之间');
+                    return;
+                  }
+                  if (!useSystemDns) {
+                    final dnsErr = validateCustomDnsInput(customDnsCtrl.text);
+                    if (dnsErr != null) {
+                      setModalState(() => validationError = dnsErr);
+                      return;
+                    }
+                  }
+                  final parsedProxyPort =
+                      int.tryParse(proxyPortCtrl.text.trim()) ?? 0;
+                  if (proxyMode == 'socks5' || proxyMode == 'http') {
+                    if (proxyHostCtrl.text.trim().isEmpty) {
+                      setModalState(() => validationError = '请填写代理服务器地址或 IP');
+                      return;
+                    }
+                    if (parsedProxyPort < 1 || parsedProxyPort > 65535) {
+                      setModalState(
+                        () => validationError = '代理端口必须在 1-65535 之间',
+                      );
+                      return;
+                    }
+                  }
                   final user = userCtrl.text.trim().isEmpty
                       ? 'root'
                       : userCtrl.text.trim();
@@ -3042,6 +4216,17 @@ fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                         ? '/'
                         : sftpPathCtrl.text.trim(),
                     startupCommand: startupCmdCtrl.text.trim(),
+                    notes: notesCtrl.text.trim(),
+                    useSystemDns: useSystemDns,
+                    customDns: customDnsCtrl.text.trim(),
+                    proxyMode: proxyMode,
+                    proxyHost: proxyHostCtrl.text.trim(),
+                    proxyPort: parsedProxyPort > 0
+                        ? parsedProxyPort
+                        : (proxyMode == 'http' ? 8080 : 1080),
+                    proxyUsername: proxyUserCtrl.text.trim(),
+                    proxyPassword: proxyPassCtrl.text,
+                    proxyNodeId: proxyMode == 'appGlobal' ? proxyNodeId : '',
                   );
                   Navigator.of(ctx).pop();
                   setState(() {
@@ -3064,6 +4249,7 @@ fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                 label: const Text('保存配置'),
               ),
             ],
+          ),
           ),
         );
       },
@@ -3811,6 +4997,17 @@ fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                         ),
                         ActionChip(
                           avatar: const Icon(
+                            Icons.storage_rounded,
+                            size: 16,
+                          ),
+                          label: Text('主机管理 (${_customHostProfiles.length})'),
+                          onPressed: () {
+                            Navigator.pop(ctx);
+                            _showHostManagerDialog();
+                          },
+                        ),
+                        ActionChip(
+                          avatar: const Icon(
                             Icons.add_moderator_rounded,
                             size: 16,
                           ),
@@ -4185,6 +5382,12 @@ fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
               ),
             ),
             const SizedBox(width: 4),
+            IconButton(
+              tooltip: '管理已保存终端主机 (${_customHostProfiles.length})',
+              visualDensity: VisualDensity.compact,
+              onPressed: _showHostManagerDialog,
+              icon: const Icon(Icons.storage_rounded, size: 16),
+            ),
             IconButton(
               tooltip: '添加 SSH2 / SFTP 远程服务器',
               visualDensity: VisualDensity.compact,
@@ -4981,6 +6184,20 @@ fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                                                       .textMuted,
                                                 ),
                                               ),
+                                              if (p.notes.trim().isNotEmpty)
+                                                Text(
+                                                  '备注：${p.notes.trim()}',
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    fontSize:
+                                                        isMobile ? 10.5 : 11,
+                                                    color: VideoPlatformTheme
+                                                        .textSecondary,
+                                                  ),
+                                                ),
+                                              _buildNetworkBadgesRow(p),
                                             ],
                                           ),
                                         ),
@@ -5027,29 +6244,58 @@ fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                           ),
                           SizedBox(height: isMobile ? 12 : 14),
                           if (isMobile)
-                            Row(
+                            Column(
+                              mainAxisSize: MainAxisSize.min,
                               children: [
-                                Expanded(
-                                  child: OutlinedButton.icon(
-                                    style: OutlinedButton.styleFrom(
-                                      visualDensity: VisualDensity.compact,
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 8,
-                                        vertical: 10,
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: OutlinedButton.icon(
+                                        style: OutlinedButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 10,
+                                          ),
+                                        ),
+                                        onPressed: _showHostManagerDialog,
+                                        icon: const Icon(
+                                          Icons.storage_rounded,
+                                          size: 15,
+                                        ),
+                                        label: Text(
+                                          '管理 (${_customHostProfiles.length})',
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
                                       ),
                                     ),
-                                    onPressed: () =>
-                                        _showHostProfileEditorDialog(),
-                                    icon:
-                                        const Icon(Icons.add_rounded, size: 15),
-                                    label: const Text(
-                                      '新增 SSH 主机',
-                                      style: TextStyle(fontSize: 12),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: OutlinedButton.icon(
+                                        style: OutlinedButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 10,
+                                          ),
+                                        ),
+                                        onPressed: () =>
+                                            _showHostProfileEditorDialog(),
+                                        icon: const Icon(
+                                          Icons.add_rounded,
+                                          size: 15,
+                                        ),
+                                        label: const Text(
+                                          '新增 SSH 主机',
+                                          style: TextStyle(fontSize: 12),
+                                        ),
+                                      ),
                                     ),
-                                  ),
+                                  ],
                                 ),
-                                const SizedBox(width: 8),
-                                Expanded(
+                                const SizedBox(height: 8),
+                                SizedBox(
+                                  width: double.infinity,
                                   child: FilledButton.icon(
                                     style: FilledButton.styleFrom(
                                       visualDensity: VisualDensity.compact,
@@ -5088,13 +6334,31 @@ fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
                                 alignment: WrapAlignment.spaceBetween,
                                 crossAxisAlignment: WrapCrossAlignment.center,
                                 children: [
-                                  OutlinedButton.icon(
-                                    onPressed: () =>
-                                        _showHostProfileEditorDialog(),
-                                    icon:
-                                        const Icon(Icons.add_rounded, size: 16),
-                                    label:
-                                        const Text('新增 SSH / SFTP 远程服务器'),
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
+                                    children: [
+                                      OutlinedButton.icon(
+                                        onPressed: _showHostManagerDialog,
+                                        icon: const Icon(
+                                          Icons.storage_rounded,
+                                          size: 16,
+                                        ),
+                                        label: Text(
+                                          '管理终端 (${_customHostProfiles.length})',
+                                        ),
+                                      ),
+                                      OutlinedButton.icon(
+                                        onPressed: () =>
+                                            _showHostProfileEditorDialog(),
+                                        icon: const Icon(
+                                          Icons.add_rounded,
+                                          size: 16,
+                                        ),
+                                        label:
+                                            const Text('新增 SSH / SFTP 远程服务器'),
+                                      ),
+                                    ],
                                   ),
                                   FilledButton.icon(
                                     style: FilledButton.styleFrom(
@@ -6074,4 +7338,34 @@ fontFamilyFallback: VideoPlatformTheme.monospaceFontFallback,
       ],
     );
   }
+}
+
+/// Disposes dialog controllers only after the route widget tree is unmounted
+/// (after the closing transition animation finishes).
+class _DisposableControllersScope extends StatefulWidget {
+  final List<ChangeNotifier> disposables;
+  final Widget child;
+
+  const _DisposableControllersScope({
+    required this.disposables,
+    required this.child,
+  });
+
+  @override
+  State<_DisposableControllersScope> createState() =>
+      _DisposableControllersScopeState();
+}
+
+class _DisposableControllersScopeState
+    extends State<_DisposableControllersScope> {
+  @override
+  void dispose() {
+    for (final d in widget.disposables) {
+      d.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

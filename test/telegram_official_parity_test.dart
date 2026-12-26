@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -23,6 +24,9 @@ class _ParityTelegramApiClient extends ApiClient {
   ];
   final chatsByFolder = <String, List<TelegramChat>>{};
   final userQueries = <String>[];
+  final groupMembersByPeer = <String, List<TelegramGroupParticipant>>{};
+  final avatarDownloadUrls = <String>[];
+  int failNextAvatarStatus = 0;
   Completer<List<TelegramChat>>? pendingDialogs;
   final pendingMessages = <String, Completer<List<TelegramMessage>>>{};
   final historyRequests = <String>[];
@@ -141,6 +145,33 @@ class _ParityTelegramApiClient extends ApiClient {
           ? List<TelegramMessage>.of(messagesByPeer[peer] ?? const [])
           : await pending.future,
       nextOffset: 0,
+    );
+  }
+
+  @override
+  Future<({List<TelegramGroupParticipant> members, int totalCount})>
+  fetchTelegramGroupMembers({
+    required String accountId,
+    required String peer,
+    int limit = 200,
+    int offset = 0,
+  }) async {
+    final members = groupMembersByPeer[peer] ?? const [];
+    return (members: members, totalCount: members.length);
+  }
+
+  @override
+  Future<Uint8List> downloadTelegramBytes(String fullUrl) async {
+    avatarDownloadUrls.add(fullUrl);
+    if (failNextAvatarStatus > 0) {
+      final code = failNextAvatarStatus;
+      failNextAvatarStatus = 0;
+      throw ApiException('下载失败 (HTTP $code)');
+    }
+    return Uint8List.fromList(
+      base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+      ),
     );
   }
 
@@ -420,11 +451,7 @@ void main() {
             await tester.tap(find.byTooltip('返回会话列表'));
             await tester.pumpAndSettle();
           }
-          if (mobile) {
-            expect(tester.getCenter(row(2)), location);
-          } else {
-            expect(tester.getCenter(row(3)), location);
-          }
+          expect(tester.getCenter(row(3)), location);
           final nextLocation = tester.getCenter(row(2));
           await tester.tapAt(nextLocation);
           await tester.pumpAndSettle();
@@ -460,7 +487,7 @@ void main() {
 
         api.chats = [
           api.chats.first,
-          for (var id = 5; id <= 84; id++)
+          for (var id = 84; id >= 5; id--)
             TelegramChat(
               peer: 'user:$id',
               title: '对话$id',
@@ -472,7 +499,7 @@ void main() {
           TelegramMessage(id: 91, text: '第九个会话的历史'),
         ];
         await refresh();
-        await tester.drag(row(24), const Offset(0, -850));
+        await tester.drag(row(80), const Offset(0, -4500));
         await tester.pumpAndSettle();
         expect(row(9).hitTestable(), findsOneWidget);
         final center = tester.getCenter(row(9));
@@ -595,10 +622,12 @@ void main() {
       },
     );
 
-    testWidgets('custom pins, SSE arrival and read ordering', (tester) async {
+    testWidgets('custom pins, SSE arrival and strict date ordering', (tester) async {
       await show(tester);
-      expect(top(tester, 1), lessThan(top(tester, 3)));
-      expect(top(tester, 3), lessThan(top(tester, 2)));
+      // Date order is preserved regardless of unread state: pinned(1), read(2,d=100), unread(3,d=70), read(4,d=40).
+      expect(top(tester, 1), lessThan(top(tester, 2)));
+      expect(top(tester, 2), lessThan(top(tester, 3)));
+      expect(top(tester, 3), lessThan(top(tester, 4)));
       await tester.tap(row(2), buttons: kSecondaryMouseButton);
       await tester.pumpAndSettle();
       await tester.tap(find.text('本机置顶（不限数量）'));
@@ -623,12 +652,14 @@ void main() {
       expect(top(tester, 4), selectedY);
       await tester.tap(row(1));
       await tester.pumpAndSettle();
-      expect(top(tester, 3), lessThan(top(tester, 4)));
+      // Reading user:4 never moves it below user:3 (date 80 > date 70).
+      expect(top(tester, 4), lessThan(top(tester, 3)));
       await tester.tap(row(2), buttons: kSecondaryMouseButton);
       await tester.pumpAndSettle();
       await tester.tap(find.text('取消本机置顶'));
       await tester.pumpAndSettle();
-      expect(top(tester, 3), lessThan(top(tester, 2)));
+      expect(top(tester, 2), lessThan(top(tester, 4)));
+      expect(top(tester, 4), lessThan(top(tester, 3)));
       expect(api.dialogPinCalls, isEmpty);
     });
 
@@ -686,7 +717,7 @@ void main() {
       },
     );
 
-    testWidgets('only full remote reads clear unread priority', (tester) async {
+    testWidgets('only full remote reads clear unread badge without reordering', (tester) async {
       await show(tester);
       final notifications = state.telegramNotifications;
       notifications.injectSseEventForTesting(
@@ -699,6 +730,8 @@ void main() {
         }),
       );
       await tester.pumpAndSettle();
+      final badge = find.descendant(of: row(4), matching: find.text('1'));
+      expect(badge, findsOneWidget);
       for (final id in [8, 9]) {
         notifications.injectSseEventForTesting(
           'update',
@@ -709,9 +742,88 @@ void main() {
           }),
         );
         await tester.pumpAndSettle();
-        expect(top(tester, 4) < top(tester, 2), id == 8);
+        expect(badge, id == 8 ? findsOneWidget : findsNothing);
+        // Strict date order: user:2 (100) stays above user:4 (80) regardless of unread state.
+        expect(top(tester, 2), lessThan(top(tester, 4)));
+        expect(top(tester, 4), lessThan(top(tester, 3)));
       }
     });
+
+    testWidgets(
+      'group message bubbles upgrade participant avatars to HD by peer and retry transient errors',
+      (tester) async {
+        await show(tester);
+        api.chats = const [
+          TelegramChat(
+            peer: 'chat:500',
+            title: '清晰头像群',
+            kind: '群组',
+            date: 200,
+          ),
+        ];
+        api.groupMembersByPeer['chat:500'] = const [
+          TelegramGroupParticipant(
+            peer: 'user:777',
+            name: '小明',
+            avatar: _kTinyPngDataUri,
+            avatarPhotoId: '123456789',
+            avatarDcId: 5,
+          ),
+        ];
+        api.messagesByPeer['chat:500'] = const [
+          TelegramMessage(
+            id: 1,
+            sender: 'user:777',
+            date: 190,
+            text: '群里发消息测试头像清晰度',
+          ),
+        ];
+        api.failNextAvatarStatus = 503;
+
+        final sidebar = find.byKey(
+          const PageStorageKey<String>('tg_chat_list_default_0'),
+        );
+        await tester
+            .widget<RefreshIndicator>(
+              find
+                  .ancestor(of: sidebar, matching: find.byType(RefreshIndicator))
+                  .first,
+            )
+            .onRefresh();
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('tg_chat_row_default_chat:500')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          api.avatarDownloadUrls.any(
+            (u) =>
+                u.contains('/api/telegram/avatar') &&
+                u.contains('peer=user%3A777') &&
+                u.contains('photo_id=123456789') &&
+                u.contains('dc_id=5'),
+          ),
+          isTrue,
+        );
+        final firstAttempts = api.avatarDownloadUrls.length;
+        // Re-mounting the same chat retries after a transient 503 instead of blacklisting forever.
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: VideoPlatformTheme.buildTheme(),
+            home: const Scaffold(body: SizedBox.shrink()),
+          ),
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: VideoPlatformTheme.buildTheme(),
+            home: Scaffold(body: TelegramScreen(appState: state)),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(api.avatarDownloadUrls.length, greaterThan(firstAttempts));
+      },
+    );
 
     testWidgets('mobile search and local pin via long press', (tester) async {
       await show(tester, mobile: true);
