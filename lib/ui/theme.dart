@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 /// Snaps logical font sizes on Windows so that `scaledLogicalSize * devicePixelRatio`
 /// always lands on an exact integer physical pixel (`ppem`).
@@ -282,11 +283,70 @@ class VideoPlatformTheme {
   /// on Windows) instead of thin Japanese (`Yu Gothic`) or bitmap `SimSun` fallbacks.
   static const Locale cjkShapingLocale = Locale('zh', 'CN');
 
-  /// Primary UI font family on Windows (`msyh.ttc` TrueType hinted screen font).
+  /// Primary UI font family on Windows (`msyh.ttc` fallback when bundled font
+  /// files are absent).
   static const String windowsPrimaryFontFamily = 'Microsoft YaHei';
+
+  /// Bundled SIL-OFL Simplified Chinese UI font loaded dynamically at startup
+  /// on Windows from `data\fonts\` so Android / iOS / macOS bundles stay lean.
+  /// Provides crisp grayscale-AA strokes and true Regular (400) / Medium (500) /
+  /// Bold (700) weights.
+  static const String windowsBundledFontFamily = 'Noto Sans SC';
+  static bool _windowsBundledFontLoaded = false;
+
+  static bool get windowsBundledFontLoaded => _windowsBundledFontLoaded;
+
+  @visibleForTesting
+  static void setWindowsBundledFontLoadedForTest(bool loaded) {
+    _windowsBundledFontLoaded = loaded;
+  }
+
+  /// Loads Windows-only bundled Noto Sans SC font files from `<exeDir>\data\fonts\`
+  /// via [FontLoader]. Safe no-op on non-Windows platforms or when files are absent.
+  static Future<bool> loadBundledWindowsFonts() async {
+    if (kIsWeb || !Platform.isWindows) return false;
+    try {
+      final exeDir = File(Platform.resolvedExecutable).parent.path;
+      final fontsDir = Directory('$exeDir\\data\\fonts');
+      if (!fontsDir.existsSync()) return false;
+
+      const candidateNames = <String>[
+        'NotoSansSC-Regular.ttf',
+        'NotoSansSC-Medium.ttf',
+        'NotoSansSC-Bold.ttf',
+        'NotoSansSC-Regular.otf',
+        'NotoSansSC-Medium.otf',
+        'NotoSansSC-Bold.otf',
+      ];
+      final filesToLoad = <File>[];
+      for (final name in candidateNames) {
+        final f = File('${fontsDir.path}\\$name');
+        if (f.existsSync() && f.lengthSync() > 100 * 1024) {
+          filesToLoad.add(f);
+        }
+      }
+      if (filesToLoad.isEmpty) return false;
+
+      final loader = FontLoader(windowsBundledFontFamily);
+      for (final f in filesToLoad) {
+        final bytes = await f.readAsBytes();
+        loader.addFont(
+          Future<ByteData>.value(
+            ByteData.sublistView(Uint8List.fromList(bytes)),
+          ),
+        );
+      }
+      await loader.load();
+      _windowsBundledFontLoaded = true;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
 
   /// Ordered CJK & UI fallback chain for Windows 10 / Windows 11.
   static const List<String> windowsFontFamilyFallback = <String>[
+    'Noto Sans SC',
     'Microsoft YaHei',
     'Microsoft YaHei UI',
     '微软雅黑',
@@ -296,6 +356,8 @@ class VideoPlatformTheme {
     'Source Han Sans SC',
     'DengXian',
     'Segoe UI',
+    'Segoe UI Emoji',
+    'Segoe UI Symbol',
     'sans-serif',
   ];
 
@@ -328,6 +390,8 @@ class VideoPlatformTheme {
     'Microsoft YaHei',
     'Microsoft YaHei UI',
     'PingFang SC',
+    'Segoe UI Emoji',
+    'Segoe UI Symbol',
     'monospace',
   ];
 
@@ -366,8 +430,11 @@ class VideoPlatformTheme {
     final isLight = p.brightness == Brightness.light;
     final targetPlatform = resolveEffectivePlatform(platformOverride);
     final isWindows = targetPlatform == TargetPlatform.windows;
-    final String? primaryFontFamily =
-        isWindows ? windowsPrimaryFontFamily : null;
+    final String? primaryFontFamily = isWindows
+        ? (_windowsBundledFontLoaded
+            ? windowsBundledFontFamily
+            : windowsPrimaryFontFamily)
+        : null;
     final List<String> fontFallback = switch (targetPlatform) {
       TargetPlatform.windows => windowsFontFamilyFallback,
       TargetPlatform.macOS || TargetPlatform.iOS => appleFontFamilyFallback,

@@ -19,6 +19,7 @@ import 'api_client.dart';
 import 'desktop_stream_flow.dart';
 import 'localsend_v2_service.dart';
 import 'remote_storage_service.dart';
+import 'terminal_host_sync_service.dart';
 import 'tv_platform_service.dart';
 
 class PeerDeviceNode {
@@ -3316,6 +3317,13 @@ class PeerMeshService extends ChangeNotifier {
         existing.isPlaying != node.isPlaying;
     if (visibleChanged) {
       notifyListeners();
+    }
+    final becameOnline = (existing == null || !existing.isOnline) && node.isOnline;
+    if (becameOnline &&
+        _initialized &&
+        !_localSendPeersById.containsKey(node.deviceId) &&
+        TerminalHostSyncService.instance.autoSyncEnabled) {
+      _scheduleTerminalHostSyncDebounced();
     }
   }
 
@@ -7188,6 +7196,13 @@ if ($displayIndex -ge 0 -and $displayIndex -lt \$screens.Length) {
   customControlInterceptorForTesting;
 
   @visibleForTesting
+  Future<Map<String, dynamic>?> Function(
+    PeerDeviceNode peer,
+    Map<String, dynamic> payload,
+  )?
+  customControlRpcInterceptorForTesting;
+
+  @visibleForTesting
   PeerCrossNetworkStreamHandle? Function({
     required PeerDeviceNode peer,
     required String mode,
@@ -7614,6 +7629,12 @@ if ($displayIndex -ge 0 -and $displayIndex -lt \$screens.Length) {
     }
     if (action == 'cancel_clipboard_entry') {
       return _handleIncomingCancelClipboardEntryCommand(payload);
+    }
+    if (action == 'get_terminal_hosts') {
+      return _handleIncomingGetTerminalHostsCommand(payload);
+    }
+    if (action == 'sync_terminal_hosts') {
+      return _handleIncomingSyncTerminalHostsCommand(payload);
     }
     if (!_allowRemoteControl) {
       return {'ok': false, 'error': '对方设备已关闭远程控制权限'};
@@ -12198,6 +12219,293 @@ switch ('$type') {
             'transferId': wireTransferId,
         }),
       );
+    }
+  }
+
+  // ===========================================================================
+  // Cross-Platform Terminal Host Profile Sync (LAN HTTP + Encrypted WAN RPC)
+  // ===========================================================================
+
+  Timer? _terminalHostSyncDebounceTimer;
+  bool _terminalHostSyncInFlight = false;
+
+  /// Online native Liuguang peers eligible for terminal host profile sync
+  /// (excludes third-party LocalSend peers).
+  List<PeerDeviceNode> get terminalSyncEligiblePeers => _peers.values
+      .where(
+        (p) => p.isOnline && !_localSendPeersById.containsKey(p.deviceId),
+      )
+      .toList(growable: false);
+
+  void _scheduleTerminalHostSyncDebounced() {
+    _terminalHostSyncDebounceTimer?.cancel();
+    _terminalHostSyncDebounceTimer = Timer(const Duration(seconds: 2), () {
+      unawaited(syncTerminalHostsWithPeers(silent: true));
+    });
+  }
+
+  Future<Map<String, dynamic>?> _sendPeerControlRpc(
+    PeerDeviceNode peer,
+    Map<String, dynamic> payload, {
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    final fullPayload = <String, dynamic>{
+      ...payload,
+      'senderId': _deviceId,
+      'senderName': _deviceName,
+      'senderPlatform': currentPlatformName,
+    };
+    final hook = customControlRpcInterceptorForTesting;
+    if (hook != null) {
+      return hook(peer, fullPayload);
+    }
+    if (peer.isLanReachable) {
+      try {
+        final uri = Uri.parse('${peer.baseUrl}/api/peer/control');
+        final req = await _httpClient
+            .postUrl(uri)
+            .timeout(const Duration(seconds: 4));
+        req.headers.contentType = ContentType.json;
+        final bodyBytes = utf8.encode(jsonEncode(fullPayload));
+        req.contentLength = bodyBytes.length;
+        req.add(bodyBytes);
+        final resp = await req.close().timeout(timeout);
+        if (resp.statusCode == HttpStatus.ok) {
+          final raw = await utf8.decoder.bind(resp).join();
+          final decoded = jsonDecode(raw);
+          if (decoded is Map) {
+            return Map<String, dynamic>.from(decoded);
+          }
+        } else {
+          await resp.drain<void>();
+        }
+      } catch (_) {}
+    }
+    if (_isWanConnected) {
+      return _sendWanRpcRequest(
+        peer.deviceId,
+        {
+          'rpc': 'control',
+          'payload': fullPayload,
+        },
+        timeout: timeout,
+      );
+    }
+    return null;
+  }
+
+  Future<Map<String, dynamic>> _handleIncomingGetTerminalHostsCommand(
+    Map<String, dynamic> payload,
+  ) async {
+    final syncSvc = TerminalHostSyncService.instance;
+    await syncSvc.ensureLoaded();
+    if (!syncSvc.autoSyncEnabled) {
+      return {
+        'ok': false,
+        'disabled': true,
+        'error': '对方设备已关闭终端配置同步',
+      };
+    }
+    final snapshot = await syncSvc.loadLocalSnapshot();
+    return {
+      'ok': true,
+      ...snapshot.toPayload(),
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleIncomingSyncTerminalHostsCommand(
+    Map<String, dynamic> payload,
+  ) async {
+    final syncSvc = TerminalHostSyncService.instance;
+    await syncSvc.ensureLoaded();
+    if (!syncSvc.autoSyncEnabled) {
+      return {
+        'ok': false,
+        'disabled': true,
+        'error': '对方设备已关闭终端配置同步',
+      };
+    }
+    final senderName = (payload['senderName'] ?? '远端设备').toString();
+    final result = await syncSvc.applyRemoteSnapshot(
+      payload,
+      sourceName: senderName,
+    );
+    return {
+      'ok': true,
+      'localChanged': result.localChanged,
+      'added': result.addedCount,
+      'updated': result.updatedCount,
+      'deleted': result.deletedCount,
+      ...result.merged.toPayload(),
+    };
+  }
+
+  /// Pushes the current local terminal host snapshot to all online peers
+  /// without triggering re-broadcast loops.
+  Future<int> broadcastTerminalHostsToPeers({bool silent = true}) async {
+    final syncSvc = TerminalHostSyncService.instance;
+    await syncSvc.ensureLoaded();
+    if (silent && !syncSvc.autoSyncEnabled) return 0;
+    final targets = terminalSyncEligiblePeers;
+    if (targets.isEmpty) return 0;
+    final snapshot = await syncSvc.loadLocalSnapshot();
+    final payload = <String, dynamic>{
+      'action': 'sync_terminal_hosts',
+      ...snapshot.toPayload(),
+    };
+    var pushed = 0;
+    await Future.wait(
+      targets.map((peer) async {
+        final resp = await _sendPeerControlRpc(
+          peer,
+          payload,
+          timeout: const Duration(seconds: 5),
+        );
+        if (resp != null && resp['ok'] == true) {
+          pushed++;
+          // If the peer had newer entries, fold them back locally cleanly.
+          if (resp['hosts'] is List) {
+            await syncSvc.applyRemoteSnapshot(
+              resp,
+              sourceName: peer.deviceName,
+            );
+          }
+        }
+      }),
+    );
+    if (pushed > 0) {
+      await syncSvc.markSynced(summary: '已推送至 $pushed 台在线设备');
+    }
+    return pushed;
+  }
+
+  /// Bidirectional LWW + tombstone sync with all online native Liuguang peers:
+  /// pulls each peer's snapshot, merges locally, and pushes merged updates back
+  /// to any peer that was missing additions, edits, or deletions.
+  Future<({int peersSynced, int added, int updated, int deleted, String message})>
+      syncTerminalHostsWithPeers({bool silent = false}) async {
+    final syncSvc = TerminalHostSyncService.instance;
+    await syncSvc.ensureLoaded();
+    if (silent && !syncSvc.autoSyncEnabled) {
+      return (
+        peersSynced: 0,
+        added: 0,
+        updated: 0,
+        deleted: 0,
+        message: '已关闭自动同步',
+      );
+    }
+    if (_terminalHostSyncInFlight) {
+      return (
+        peersSynced: 0,
+        added: 0,
+        updated: 0,
+        deleted: 0,
+        message: '正在同步中…',
+      );
+    }
+    final targets = terminalSyncEligiblePeers;
+    if (targets.isEmpty) {
+      const msg = '暂无其他在线设备，本地已保存，连线后自动同步';
+      if (!silent) {
+        await syncSvc.markSynced(summary: msg);
+      }
+      return (
+        peersSynced: 0,
+        added: 0,
+        updated: 0,
+        deleted: 0,
+        message: msg,
+      );
+    }
+
+    _terminalHostSyncInFlight = true;
+    syncSvc.setSyncing(true);
+    try {
+      var peersSynced = 0;
+      var totalAdded = 0;
+      var totalUpdated = 0;
+      var totalDeleted = 0;
+      var disabledCount = 0;
+      var pushedPeers = 0;
+
+      // Pass 1: Pull and merge snapshots from every online peer.
+      final peerSnapshots = <({PeerDeviceNode peer, TerminalHostSyncSnapshot snap})>[];
+      for (final peer in targets) {
+        final resp = await _sendPeerControlRpc(
+          peer,
+          const {'action': 'get_terminal_hosts'},
+          timeout: const Duration(seconds: 6),
+        );
+        if (resp == null) continue;
+        if (resp['disabled'] == true) {
+          disabledCount++;
+          continue;
+        }
+        if (resp['ok'] != true) continue;
+        final remoteSnap = TerminalHostSyncSnapshot.fromPayload(resp);
+        peerSnapshots.add((peer: peer, snap: remoteSnap));
+        final mergeRes = await syncSvc.applyRemoteSnapshot(
+          resp,
+          sourceName: peer.deviceName,
+        );
+        totalAdded += mergeRes.addedCount;
+        totalUpdated += mergeRes.updatedCount;
+        totalDeleted += mergeRes.deletedCount;
+        peersSynced++;
+      }
+
+      // Pass 2: Push the converged snapshot to every peer whose snapshot is behind.
+      if (peerSnapshots.isNotEmpty) {
+        final converged = await syncSvc.loadLocalSnapshot();
+        for (final entry in peerSnapshots) {
+          final check = TerminalHostSyncService.mergeSnapshots(
+            local: converged,
+            remote: entry.snap,
+          );
+          if (check.remoteNeedsUpdate) {
+            final pushResp = await _sendPeerControlRpc(
+              entry.peer,
+              {
+                'action': 'sync_terminal_hosts',
+                ...converged.toPayload(),
+              },
+              timeout: const Duration(seconds: 6),
+            );
+            if (pushResp != null && pushResp['ok'] == true) {
+              pushedPeers++;
+            }
+          }
+        }
+      }
+
+      final parts = <String>[];
+      if (totalAdded > 0) parts.add('新增 $totalAdded');
+      if (totalUpdated > 0) parts.add('更新 $totalUpdated');
+      if (totalDeleted > 0) parts.add('删除 $totalDeleted');
+      if (pushedPeers > 0) parts.add('推送 $pushedPeers 台设备');
+
+      final String message;
+      if (peersSynced == 0) {
+        message = disabledCount > 0
+            ? '在线设备均已关闭终端配置同步'
+            : '未能连接在线设备，请确认对方已更新并处于同一局域网或跨网房间';
+      } else if (parts.isEmpty) {
+        message = '已与 $peersSynced 台在线设备同步一致';
+      } else {
+        message = '已同步 $peersSynced 台设备（${parts.join('，')}）';
+      }
+      await syncSvc.markSynced(summary: message);
+      return (
+        peersSynced: peersSynced,
+        added: totalAdded,
+        updated: totalUpdated,
+        deleted: totalDeleted,
+        message: message,
+      );
+    } finally {
+      _terminalHostSyncInFlight = false;
+      syncSvc.setSyncing(false);
     }
   }
 

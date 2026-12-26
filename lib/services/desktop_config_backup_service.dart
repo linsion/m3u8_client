@@ -26,6 +26,7 @@ class DesktopConfigBackupService {
     'flutter.m3u8_proxy_nodes_v2',
     'flutter.m3u8_proxy_scenario_rules_v2',
     'flutter.m3u8_terminal_ssh_hosts_v1',
+    'flutter.m3u8_terminal_ssh_hosts_deleted_v1',
     'flutter.m3u8_ai_api_key_v1',
     'flutter.m3u8_ai_provider_v1',
     'flutter.m3u8_ai_base_url_v1',

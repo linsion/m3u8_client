@@ -6054,7 +6054,10 @@ class _PeerMeshScreenState extends State<PeerMeshScreen> {
                                 style: TextStyle(
                                   fontSize: 11.5,
                                   color: VideoPlatformTheme.textMuted,
-                                  fontFamily: 'monospace',
+                                  fontFamily:
+                                      VideoPlatformTheme.monospaceFontFamily,
+                                  fontFamilyFallback:
+                                      VideoPlatformTheme.monospaceFontFallback,
                                 ),
                               ),
                             ),

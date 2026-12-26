@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag version (e.g. v1.5.12)'
+        description: 'Release tag version (e.g. v1.5.13)'
         required: false
-        default: 'v1.5.12'
+        default: 'v1.5.13'
 
 permissions:
   contents: write
 
 env:
-  VERSION_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v1.5.12' }}
+  VERSION_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v1.5.13' }}
 
 jobs:
   build-android:
@@ -260,6 +260,37 @@ jobs:
             fi
           done
           flutter build windows --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
+          # Bundle Windows-only SIL-OFL Noto Sans SC (Regular / Medium / Bold) into data/fonts/
+          # so Flutter's grayscale Skia renderer on Windows renders crisp, full-bodied CJK text
+          # with true w400/w500/w700 weights without bloating Android/iOS/macOS packages.
+          FONTS_DIR="build/windows/x64/runner/Release/data/fonts"
+          mkdir -p "$FONTS_DIR"
+          download_font() {
+            local out="$1"
+            local url_primary="$2"
+            local url_fallback="$3"
+            local out_fallback="$4"
+            if curl -fsSL --retry 3 --connect-timeout 15 "$url_primary" -o "$FONTS_DIR/$out" && [ "$(wc -c < "$FONTS_DIR/$out")" -gt 5000000 ]; then
+              echo "Bundled font: $out"
+            else
+              rm -f "$FONTS_DIR/$out"
+              curl -fsSL --retry 3 --connect-timeout 15 "$url_fallback" -o "$FONTS_DIR/$out_fallback"
+              [ "$(wc -c < "$FONTS_DIR/$out_fallback")" -gt 5000000 ]
+              echo "Bundled fallback font: $out_fallback"
+            fi
+          }
+          download_font "NotoSansSC-Regular.ttf" \
+            "https://fonts.gstatic.com/s/notosanssc/v41/k3kCo84MPvpLmixcA63oeAL7Iqp5IZJF9bmaG9_FnYw.ttf" \
+            "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf" \
+            "NotoSansSC-Regular.otf"
+          download_font "NotoSansSC-Medium.ttf" \
+            "https://fonts.gstatic.com/s/notosanssc/v41/k3kCo84MPvpLmixcA63oeAL7Iqp5IZJF9bmaG-3FnYw.ttf" \
+            "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/SubsetOTF/SC/NotoSansSC-Medium.otf" \
+            "NotoSansSC-Medium.otf"
+          download_font "NotoSansSC-Bold.ttf" \
+            "https://fonts.gstatic.com/s/notosanssc/v41/k3kCo84MPvpLmixcA63oeAL7Iqp5IZJF9bmaGzjCnYw.ttf" \
+            "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/SubsetOTF/SC/NotoSansSC-Bold.otf" \
+            "NotoSansSC-Bold.otf"
           mkdir -p dist
           (cd build/windows/x64/runner/Release && 7z a -tzip "$GITHUB_WORKSPACE/dist/LiuguangVideo-Windows-x64-${VERSION_TAG}.zip" .)
       - uses: actions/upload-artifact@v4

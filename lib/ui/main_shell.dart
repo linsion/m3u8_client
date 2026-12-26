@@ -3511,10 +3511,13 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       label,
                       style: TextStyle(
                         fontSize: 13,
-                        fontWeight:
-                            (selected || isFocused)
-                                ? FontWeight.w600
-                                : FontWeight.w400,
+                        fontWeight: (selected || isFocused)
+                            ? (VideoPlatformTheme.windowsBundledFontLoaded
+                                ? FontWeight.w700
+                                : FontWeight.w600)
+                            : (VideoPlatformTheme.windowsBundledFontLoaded
+                                ? FontWeight.w500
+                                : FontWeight.w400),
                         color:
                             (selected || isFocused)
                                 ? VideoPlatformTheme.accent

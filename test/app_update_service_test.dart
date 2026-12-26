@@ -604,4 +604,56 @@ b4e6d9f2e0c1357924680ce013579bdf24680ce013579bdf24680ce013579bdf *dist/LiuguangV
       },
     );
   });
+
+  group('Windows Self-Updater Script Generation', () {
+    test('PowerShell updater escapes paths, waits cleanly without find/timeout, retries copy, preserves backup and relaunches with cwd', () {
+      final script = AppUpdateService.buildWindowsPowerShellUpdateScript(
+        currentPid: 22800,
+        sourceDirPath: r"C:\Users\O'Brien\AppData\Local\Temp\stage_1",
+        appDirPath: r"D:\流光视频\App's",
+        exePath: r"D:\流光视频\App's\m3u8_client.exe",
+        stageDirPath: r"C:\Users\O'Brien\AppData\Local\Temp\stage_1",
+        logPath: r"C:\Users\O'Brien\AppData\Local\Temp\last_win_update.log",
+        scriptPath: r"C:\Users\O'Brien\AppData\Local\Temp\apply_22800.ps1",
+      );
+
+      // Must never contain the legacy hanging `find /I` or broken `set /aTRIES=0` or `timeout /t`
+      expect(script, isNot(contains('find /I')));
+      expect(script, isNot(contains('set /aTRIES')));
+      expect(script, isNot(contains('timeout /t')));
+
+      // Single quotes properly escaped for PowerShell
+      expect(script, contains(r"C:\Users\O''Brien\AppData\Local\Temp\stage_1"));
+      expect(script, contains(r"D:\流光视频\App''s\m3u8_client.exe"));
+
+      // Uses native Get-Process wait, Stop-Process fallback, retry loop, backup preservation & Start-Process with WorkingDirectory
+      expect(script, contains('Get-Process -Id \$oldPid'));
+      expect(script, contains('Stop-Process -Id \$oldPid -Force'));
+      expect(script, contains(r'data\shared_preferences_backup.json'));
+      expect(
+        script,
+        contains(r'Start-Process -FilePath $launchExe -WorkingDirectory $appDir'),
+      );
+      expect(script, contains('Copy-Item -LiteralPath'));
+    });
+
+    test('Fallback CMD updater fixes set /a typo and avoids find /I and timeout /t', () {
+      final cmd = AppUpdateService.buildWindowsFallbackCmdScript(
+        currentPid: 22800,
+        sourceDirPath: r'C:\Temp\stage',
+        appDirPath: r'D:\流光视频',
+        exePath: r'D:\流光视频\m3u8_client.exe',
+        stageDirPath: r'C:\Temp\stage',
+        logPath: r'C:\Temp\last_win_update.log',
+      );
+
+      expect(cmd, contains('set /a TRIES=0'));
+      expect(cmd, isNot(contains('set /aTRIES=0')));
+      expect(cmd, isNot(contains('find /I')));
+      expect(cmd, isNot(contains('timeout /t')));
+      expect(cmd, contains('findstr.exe'));
+      expect(cmd, contains('PING.EXE'));
+      expect(cmd, contains('start "" /D "D:\\流光视频" "D:\\流光视频\\m3u8_client.exe"'));
+    });
+  });
 }

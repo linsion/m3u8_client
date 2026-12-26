@@ -180,4 +180,38 @@ void main() {
       await tester.pump(const Duration(seconds: 25));
     },
   );
+
+  test(
+    'VideoPlatformTheme prefers bundled Noto Sans SC on Windows when dynamically loaded',
+    () {
+      VideoPlatformTheme.setWindowsBundledFontLoadedForTest(true);
+      addTearDown(
+        () => VideoPlatformTheme.setWindowsBundledFontLoadedForTest(false),
+      );
+
+      final winTheme = VideoPlatformTheme.buildTheme(
+        'daylight_clean',
+        false,
+        TargetPlatform.windows,
+      );
+      expect(
+        winTheme.textTheme.bodyMedium?.fontFamily,
+        VideoPlatformTheme.windowsBundledFontFamily,
+      );
+      expect(
+        winTheme.textTheme.bodyMedium?.fontFamilyFallback,
+        containsAll(<String>[
+          'Noto Sans SC',
+          'Microsoft YaHei',
+          'Segoe UI Emoji',
+          'Segoe UI Symbol',
+        ]),
+      );
+      expect(
+        winTheme.textTheme.bodyMedium?.locale,
+        const Locale('zh', 'CN'),
+      );
+      expect(winTheme.textTheme.bodyMedium?.letterSpacing, 0.0);
+    },
+  );
 }

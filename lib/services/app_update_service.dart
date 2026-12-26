@@ -12,6 +12,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'desktop_config_backup_service.dart';
 import 'proxy_routing_service.dart';
 
 enum AppUpdateTargetPlatform {
@@ -2941,36 +2942,81 @@ rm -f "\$0" 2>/dev/null || true
         sourceDir = topEntries.first as Directory;
       }
 
-      final currentPid = pid;
-      final batFile =
-          File('${updateDir.path}\\apply_win_update_$currentPid.cmd');
-      final batContent = <String>[
-        '@echo off',
-        'chcp 65001 >nul',
-        'set /aTRIES=0',
-        ':WAIT_LOOP',
-        'tasklist /FI "PID eq $currentPid" 2>NUL | find /I "$currentPid" >NUL',
-        'if "%ERRORLEVEL%"=="0" (',
-        '  set /a TRIES+=1',
-        '  if %TRIES% LSS 30 (',
-        '    timeout /t 1 /nobreak >nul',
-        '    goto WAIT_LOOP',
-        '  )',
-        ')',
-        'xcopy "${sourceDir.path}\\*" "$appDir\\" /E /Y /I /Q >nul',
-        'start "" "$exePath"',
-        'rmdir /S /Q "${stageDir.path}" >nul 2>&1',
-        'del "%~f0" >nul 2>&1',
-      ].join('\r\n');
+      // Resolve the Windows PowerShell executable explicitly when available so
+      // detached launch never pops up a Windows Terminal window or relies on
+      // PATH entries (like Git Bash's `find`).
+      final sysRoot = Platform.environment['SystemRoot'] ?? r'C:\Windows';
+      final fullPsPath =
+          '$sysRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+      final psExecutable = File(fullPsPath).existsSync()
+          ? fullPsPath
+          : 'powershell.exe';
 
-      await batFile.writeAsString(batContent, flush: true);
-      await Process.start(
-        'cmd.exe',
-        ['/c', batFile.path],
-        mode: ProcessStartMode.detached,
+      final currentPid = pid;
+      final logFilePath = '${updateDir.path}\\last_win_update.log';
+      final psFile =
+          File('${updateDir.path}\\apply_win_update_$currentPid.ps1');
+      final psContent = buildWindowsPowerShellUpdateScript(
+        currentPid: currentPid,
+        sourceDirPath: sourceDir.path,
+        appDirPath: appDir,
+        exePath: exePath,
+        stageDirPath: stageDir.path,
+        logPath: logFilePath,
+        scriptPath: psFile.path,
       );
 
-      await Future<void>.delayed(const Duration(milliseconds: 250));
+      // Write UTF-8 with BOM so Windows PowerShell 5.1 reads Chinese/Unicode
+      // paths (e.g. 流光视频) accurately instead of assuming system ANSI codepage.
+      await psFile.writeAsBytes(
+        <int>[0xEF, 0xBB, 0xBF, ...utf8.encode(psContent)],
+        flush: true,
+      );
+
+      // Flush latest desktop config backup before terminating.
+      await DesktopConfigBackupService.syncBackupNow();
+
+      var launched = false;
+      try {
+        await Process.start(
+          psExecutable,
+          <String>[
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-WindowStyle',
+            'Hidden',
+            '-File',
+            psFile.path,
+          ],
+          mode: ProcessStartMode.detached,
+          runInShell: false,
+        );
+        launched = true;
+      } catch (_) {}
+
+      if (!launched) {
+        final batFile =
+            File('${updateDir.path}\\apply_win_update_$currentPid.cmd');
+        final batContent = buildWindowsFallbackCmdScript(
+          currentPid: currentPid,
+          sourceDirPath: sourceDir.path,
+          appDirPath: appDir,
+          exePath: exePath,
+          stageDirPath: stageDir.path,
+          logPath: logFilePath,
+        );
+        await batFile.writeAsString(batContent, flush: true);
+        await Process.start(
+          '$sysRoot\\System32\\cmd.exe',
+          ['/c', batFile.path],
+          mode: ProcessStartMode.detached,
+          runInShell: false,
+        );
+      }
+
+      await Future<void>.delayed(const Duration(milliseconds: 400));
       exit(0);
     } catch (e) {
       _status = AppUpdateStatus.error;
@@ -2979,6 +3025,156 @@ rm -f "\$0" 2>/dev/null || true
       notifyListeners();
       return false;
     }
+  }
+
+  /// Generates a hidden, stdin-free PowerShell script that cleanly waits for
+  /// [currentPid] to exit, retries copying over locked DLLs/EXEs, preserves
+  /// `data\shared_preferences_backup.json`, launches the updated executable
+  /// with the correct working directory, and records a diagnostic log.
+  @visibleForTesting
+  static String buildWindowsPowerShellUpdateScript({
+    required int currentPid,
+    required String sourceDirPath,
+    required String appDirPath,
+    required String exePath,
+    required String stageDirPath,
+    required String logPath,
+    required String scriptPath,
+  }) {
+    String q(String value) => value.replaceAll("'", "''");
+    final lines = <String>[
+      r'$ErrorActionPreference = "Stop"',
+      "\$oldPid = $currentPid",
+      "\$sourceDir = '${q(sourceDirPath)}'",
+      "\$appDir = '${q(appDirPath)}'",
+      "\$exePath = '${q(exePath)}'",
+      "\$stageDir = '${q(stageDirPath)}'",
+      "\$logPath = '${q(logPath)}'",
+      "\$scriptPath = '${q(scriptPath)}'",
+      r'function Write-UpdateLog([string]$msg) {',
+      r'  try {',
+      r'    $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss.fff")',
+      r'    Add-Content -LiteralPath $logPath -Value "[$ts] $msg" -Encoding UTF8',
+      r'  } catch {}',
+      r'}',
+      r'Write-UpdateLog "Start update: pid=$oldPid source=$sourceDir target=$appDir exe=$exePath"',
+      r'$deadline = (Get-Date).AddSeconds(30)',
+      r'while ((Get-Date) -lt $deadline) {',
+      r'  $proc = Get-Process -Id $oldPid -ErrorAction SilentlyContinue',
+      r'  if (-not $proc) { break }',
+      r'  Start-Sleep -Milliseconds 300',
+      r'}',
+      r'$stillRunning = Get-Process -Id $oldPid -ErrorAction SilentlyContinue',
+      r'if ($stillRunning) {',
+      r'  Write-UpdateLog "Old process still alive after 30s; forcing stop"',
+      r'  try { Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue } catch {}',
+      r'  Start-Sleep -Milliseconds 500',
+      r'}',
+      r'Start-Sleep -Milliseconds 500',
+      r'$copyOk = $false',
+      r'$lastErr = ""',
+      r'for ($attempt = 1; $attempt -le 20; $attempt++) {',
+      r'  try {',
+      r'    $items = Get-ChildItem -LiteralPath $sourceDir -Recurse -Force',
+      r'    foreach ($item in $items) {',
+      r'      $rel = $item.FullName.Substring($sourceDir.Length).TrimStart("\", "/")',
+      r'      if ([string]::IsNullOrEmpty($rel)) { continue }',
+      r'      $dest = Join-Path $appDir $rel',
+      r'      if ($item.PSIsContainer) {',
+      r'        if (-not (Test-Path -LiteralPath $dest)) {',
+      r'          New-Item -ItemType Directory -Path $dest -Force | Out-Null',
+      r'        }',
+      r'      } else {',
+      r'        if ($rel -ieq "data\shared_preferences_backup.json" -and (Test-Path -LiteralPath $dest)) {',
+      r'          continue',
+      r'        }',
+      r'        $destParent = Split-Path -Parent $dest',
+      r'        if (-not (Test-Path -LiteralPath $destParent)) {',
+      r'          New-Item -ItemType Directory -Path $destParent -Force | Out-Null',
+      r'        }',
+      r'        Copy-Item -LiteralPath $item.FullName -Destination $dest -Force -ErrorAction Stop',
+      r'      }',
+      r'    }',
+      r'    $copyOk = $true',
+      r'    Write-UpdateLog "Copy completed on attempt $attempt"',
+      r'    break',
+      r'  } catch {',
+      r'    $lastErr = $_.Exception.Message',
+      r'    Write-UpdateLog "Copy attempt $attempt failed: $lastErr"',
+      r'    Start-Sleep -Milliseconds 500',
+      r'  }',
+      r'}',
+      r'$launchExe = $exePath',
+      r'$exeLeaf = Split-Path -Leaf $exePath',
+      r'$expectedInSource = Join-Path $sourceDir $exeLeaf',
+      r'if (-not (Test-Path -LiteralPath $expectedInSource)) {',
+      r'  $candidateExe = Get-ChildItem -LiteralPath $sourceDir -Filter "*.exe" -File | Where-Object { $_.Name -notmatch "^unins" } | Select-Object -First 1',
+      r'  if ($candidateExe) {',
+      r'    $launchExe = Join-Path $appDir $candidateExe.Name',
+      r'  }',
+      r'}',
+      r'if (-not $copyOk) {',
+      r'  Write-UpdateLog "Update copy failed after retries: $lastErr"',
+      r'}',
+      r'if (Test-Path -LiteralPath $launchExe) {',
+      r'  Write-UpdateLog "Launching updated app: $launchExe (cwd=$appDir)"',
+      r'  try {',
+      r'    Start-Process -FilePath $launchExe -WorkingDirectory $appDir',
+      r'  } catch {',
+      r'    Write-UpdateLog "Start-Process failed: $($_.Exception.Message)"',
+      r'  }',
+      r'} else {',
+      r'  Write-UpdateLog "Launch target missing: $launchExe"',
+      r'}',
+      r'if ($copyOk) {',
+      r'  try { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}',
+      r'}',
+      r'try { Remove-Item -LiteralPath $scriptPath -Force -ErrorAction SilentlyContinue } catch {}',
+    ];
+    return '${lines.join('\r\n')}\r\n';
+  }
+
+  /// Fallback `.cmd` updater used only if `powershell.exe` fails to launch.
+  /// Avoids `find /I` (which can hang detached on stdin), `timeout` (which fails
+  /// with redirected stdin), and the previous `set /aTRIES=0` typo.
+  @visibleForTesting
+  static String buildWindowsFallbackCmdScript({
+    required int currentPid,
+    required String sourceDirPath,
+    required String appDirPath,
+    required String exePath,
+    required String stageDirPath,
+    required String logPath,
+  }) {
+    return <String>[
+      '@echo off',
+      'chcp 65001 >nul',
+      'set /a TRIES=0',
+      'set /a COPY_TRIES=0',
+      ':WAIT_LOOP',
+      '"%SystemRoot%\\System32\\tasklist.exe" /FI "PID eq $currentPid" /FO CSV /NH <NUL 2>NUL | "%SystemRoot%\\System32\\findstr.exe" /L /C:",\\"$currentPid\\"," >NUL',
+      'if not errorlevel 1 (',
+      '  set /a TRIES+=1',
+      '  if %TRIES% LSS 30 (',
+      '    "%SystemRoot%\\System32\\PING.EXE" -n 2 127.0.0.1 >NUL',
+      '    goto WAIT_LOOP',
+      '  )',
+      ')',
+      '"%SystemRoot%\\System32\\PING.EXE" -n 2 127.0.0.1 >NUL',
+      ':COPY_LOOP',
+      '"%SystemRoot%\\System32\\xcopy.exe" "$sourceDirPath\\*" "$appDirPath\\" /E /Y /I /Q >>"$logPath" 2>&1',
+      'if errorlevel 1 (',
+      '  set /a COPY_TRIES+=1',
+      '  if %COPY_TRIES% LSS 12 (',
+      '    "%SystemRoot%\\System32\\PING.EXE" -n 2 127.0.0.1 >NUL',
+      '    goto COPY_LOOP',
+      '  )',
+      ')',
+      'start "" /D "$appDirPath" "$exePath"',
+      'rmdir /S /Q "$stageDirPath" >NUL 2>&1',
+      'del "%~f0" >NUL 2>&1',
+      '',
+    ].join('\r\n');
   }
 
   /// Linux x64 in-place bundle update & automatic relaunch!

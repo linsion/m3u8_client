@@ -9,7 +9,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xterm/xterm.dart';
 
 import '../../models/models.dart';
+import '../../services/peer_mesh_service.dart';
 import '../../services/remote_storage_service.dart';
+import '../../services/terminal_geo_ip_service.dart';
+import '../../services/terminal_host_sync_service.dart';
 import '../../services/terminal_network_connector.dart';
 import '../../services/tv_platform_service.dart';
 import '../../state/app_state.dart';
@@ -49,6 +52,7 @@ class TerminalHostProfile {
   final String proxyUsername;
   final String proxyPassword;
   final String proxyNodeId;
+  final int updatedAtMs;
 
   const TerminalHostProfile({
     required this.id,
@@ -73,6 +77,7 @@ class TerminalHostProfile {
     this.proxyUsername = '',
     this.proxyPassword = '',
     this.proxyNodeId = '',
+    this.updatedAtMs = 0,
   });
 
   bool get isBuiltIn =>
@@ -139,6 +144,7 @@ class TerminalHostProfile {
     String? proxyUsername,
     String? proxyPassword,
     String? proxyNodeId,
+    int? updatedAtMs,
   }) {
     return TerminalHostProfile(
       id: id ?? this.id,
@@ -153,7 +159,7 @@ class TerminalHostProfile {
       privateKeyPem: privateKeyPem ?? this.privateKeyPem,
       passphrase: passphrase ?? this.passphrase,
       initialSftpPath: initialSftpPath ?? this.initialSftpPath,
-      startupCommand: startupCommand ?? this.startupCommand,
+      startupCommand: startupCmdOrDefault(startupCommand, this.startupCommand),
       notes: notes ?? this.notes,
       useSystemDns: useSystemDns ?? this.useSystemDns,
       customDns: customDns ?? this.customDns,
@@ -163,8 +169,12 @@ class TerminalHostProfile {
       proxyUsername: proxyUsername ?? this.proxyUsername,
       proxyPassword: proxyPassword ?? this.proxyPassword,
       proxyNodeId: proxyNodeId ?? this.proxyNodeId,
+      updatedAtMs: updatedAtMs ?? this.updatedAtMs,
     );
   }
+
+  static String startupCmdOrDefault(String? next, String current) =>
+      next ?? current;
 
   String get subtitle {
     switch (kind) {
@@ -200,6 +210,7 @@ class TerminalHostProfile {
         'proxyUsername': proxyUsername,
         'proxyPassword': proxyPassword,
         'proxyNodeId': proxyNodeId,
+        'updatedAtMs': updatedAtMs,
       };
 
   static bool _parseBool(dynamic v, {required bool fallback}) {
@@ -247,6 +258,7 @@ class TerminalHostProfile {
       proxyUsername: (json['proxyUsername'] ?? '').toString(),
       proxyPassword: (json['proxyPassword'] ?? '').toString(),
       proxyNodeId: (json['proxyNodeId'] ?? '').toString(),
+      updatedAtMs: int.tryParse((json['updatedAtMs'] ?? 0).toString()) ?? 0,
     );
   }
 }
@@ -975,11 +987,24 @@ class _TerminalScreenState extends State<TerminalScreen> {
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _loadSavedPreferencesAndHosts();
+      unawaited(TerminalHostSyncService.instance.ensureLoaded());
+      unawaited(PeerMeshService.instance.syncTerminalHostsWithPeers(silent: true));
+      unawaited(TerminalGeoIpService.instance.ensureCacheLoaded().then((_) {
+        if (mounted) _prefetchGeoForProfiles();
+      }));
     });
+    TerminalHostSyncService.instance.revision.addListener(
+      _onExternalHostsSynced,
+    );
+    TerminalGeoIpService.instance.addListener(_onGeoCacheUpdated);
   }
 
   @override
   void dispose() {
+    TerminalGeoIpService.instance.removeListener(_onGeoCacheUpdated);
+    TerminalHostSyncService.instance.revision.removeListener(
+      _onExternalHostsSynced,
+    );
     NativeUtilsChannelHub.removeListener(_handleNativePtyMethodCall);
     _searchCtrl.dispose();
     _sftpPathCtrl.dispose();
@@ -1096,6 +1121,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
             _commandHistory = savedHistory;
           }
         });
+        _prefetchGeoForProfiles();
       }
 
       final rawSnippets = prefs.getString(_prefCustomSnippetsKey);
@@ -1120,15 +1146,132 @@ class _TerminalScreenState extends State<TerminalScreen> {
     } catch (_) {}
   }
 
-  Future<void> _persistCustomHosts() async {
+  void _onGeoCacheUpdated() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  String _resolveGeoHostForProfile(TerminalHostProfile p) {
+    if (p.kind == TerminalHostKind.localShell) return '';
+    if (p.kind == TerminalHostKind.backendWs) {
+      final base = widget.appState.api.config.normalizedBaseUrl.trim();
+      final uri = Uri.tryParse(base);
+      return uri?.host.trim() ?? '';
+    }
+    return p.host.trim();
+  }
+
+  TerminalGeoInfo? _peekGeoForProfile(TerminalHostProfile p) {
+    if (p.kind == TerminalHostKind.localShell) return null;
+    final host = _resolveGeoHostForProfile(p);
+    if (host.isEmpty) return null;
+    return TerminalGeoIpService.instance.peek(
+      host,
+      useSystemDns: p.kind == TerminalHostKind.ssh2 ? p.useSystemDns : true,
+      customDns: p.kind == TerminalHostKind.ssh2 ? p.customDns : '',
+    );
+  }
+
+  void _prefetchGeoForProfiles({bool forceRefresh = false}) {
+    for (final p in _hostProfiles) {
+      if (p.kind == TerminalHostKind.localShell) continue;
+      final host = _resolveGeoHostForProfile(p);
+      if (host.isEmpty) continue;
+      unawaited(
+        TerminalGeoIpService.instance.lookup(
+          host,
+          useSystemDns: p.kind == TerminalHostKind.ssh2 ? p.useSystemDns : true,
+          customDns: p.kind == TerminalHostKind.ssh2 ? p.customDns : '',
+          forceRefresh: forceRefresh,
+        ),
+      );
+    }
+  }
+
+  String _hostDropdownDisplayLabel(TerminalHostProfile p) {
+    if (p.kind == TerminalHostKind.localShell) return '${p.name} · 本机';
+    final geo = _peekGeoForProfile(p);
+    if (geo != null && geo.isValid) {
+      return '${p.name} · ${geo.compactLabel}';
+    }
+    return p.name;
+  }
+
+  Future<void> _onExternalHostsSynced() async {
+    await _reloadHostsFromPrefs();
+  }
+
+  Future<void> _reloadHostsFromPrefs() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      final savedHostsRaw = prefs.getString(_prefSshHostsKey);
+      final customHosts = <TerminalHostProfile>[];
+      if (savedHostsRaw != null && savedHostsRaw.isNotEmpty) {
+        final decoded = jsonDecode(savedHostsRaw);
+        if (decoded is List) {
+          for (final item in decoded) {
+            if (item is Map) {
+              final p = TerminalHostProfile.fromJson(
+                Map<String, dynamic>.from(item),
+              );
+              if (!p.isBuiltIn) customHosts.add(p);
+            }
+          }
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _hostProfiles = [..._buildBuiltInHostProfiles(), ...customHosts];
+        if (!_hostProfiles.any((h) => h.id == _selectedProfileIdForNewConnect)) {
+          _selectedProfileIdForNewConnect = _hostProfiles.first.id;
+        }
+        for (final tab in _tabs) {
+          if (!tab.isConnected && !tab.isConnecting && !tab.hostProfile.isBuiltIn) {
+            final updated = _hostProfiles
+                .where((h) => h.id == tab.hostProfile.id)
+                .firstOrNull;
+            if (updated != null) {
+              tab.hostProfile = updated;
+              tab.label = '${updated.name} #${tab.id}';
+            } else {
+              tab.hostProfile = _hostProfiles.first;
+              tab.label = '${_hostProfiles.first.name} #${tab.id}';
+            }
+          }
+        }
+      });
+      _prefetchGeoForProfiles();
+    } catch (_) {}
+  }
+
+  Future<void> _persistCustomHosts({
+    Iterable<String> deletedIds = const [],
+    bool broadcast = true,
+  }) async {
+    try {
       final custom = _hostProfiles
           .where((p) => !p.isBuiltIn)
           .map((p) => p.toJson())
           .toList();
-      await prefs.setString(_prefSshHostsKey, jsonEncode(custom));
+      await TerminalHostSyncService.instance.saveLocalHosts(
+        custom,
+        deletedIds: deletedIds,
+      );
+      if (broadcast) {
+        unawaited(PeerMeshService.instance.broadcastTerminalHostsToPeers());
+      }
     } catch (_) {}
+  }
+
+  Future<void> _triggerManualTerminalHostSync() async {
+    final result = await PeerMeshService.instance.syncTerminalHostsWithPeers();
+    await _reloadHostsFromPrefs();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(result.message)),
+      );
+    }
   }
 
   Future<void> _saveCustomSnippets() async {
@@ -2898,34 +3041,84 @@ echo "KERN:$(uname -sr 2>/dev/null)"
     TerminalHostProfile p, {
     bool showDefaults = false,
   }) {
-    if (p.kind != TerminalHostKind.ssh2) return const SizedBox.shrink();
     final badges = <Widget>[];
-    if (showDefaults || !p.useSystemDns) {
+    if (p.kind == TerminalHostKind.localShell) {
       badges.add(
         _buildCompactInfoChip(
-          icon: p.useSystemDns
-              ? Icons.dns_outlined
-              : Icons.shield_outlined,
-          label: p.dnsSummary,
-          color: p.useSystemDns
-              ? VideoPlatformTheme.textMuted
-              : VideoPlatformTheme.accent,
+          icon: Icons.computer_rounded,
+          label: '本机',
+          color: VideoPlatformTheme.textMuted,
         ),
       );
+    } else {
+      final geoHost = _resolveGeoHostForProfile(p);
+      if (geoHost.isNotEmpty) {
+        final useSys = p.kind == TerminalHostKind.ssh2 ? p.useSystemDns : true;
+        final cDns = p.kind == TerminalHostKind.ssh2 ? p.customDns : '';
+        final geo = TerminalGeoIpService.instance.peek(
+          geoHost,
+          useSystemDns: useSys,
+          customDns: cDns,
+        );
+        final loading = TerminalGeoIpService.instance.isLoading(
+          geoHost,
+          useSystemDns: useSys,
+          customDns: cDns,
+        );
+        if (geo != null && geo.isValid) {
+          badges.add(
+            Tooltip(
+              message: geo.tooltipText,
+              child: _buildCompactInfoChip(
+                icon: geo.isPrivate
+                    ? Icons.home_outlined
+                    : Icons.location_on_rounded,
+                label: geo.compactLabel,
+                color: geo.isPrivate
+                    ? VideoPlatformTheme.textMuted
+                    : VideoPlatformTheme.success,
+              ),
+            ),
+          );
+        } else if (loading) {
+          badges.add(
+            _buildCompactInfoChip(
+              icon: Icons.location_searching_rounded,
+              label: '定位查询中…',
+              color: VideoPlatformTheme.textMuted,
+            ),
+          );
+        }
+      }
     }
-    final mode = parseTerminalProxyMode(p.proxyMode);
-    if (showDefaults || mode != TerminalProxyMode.none) {
-      badges.add(
-        _buildCompactInfoChip(
-          icon: mode == TerminalProxyMode.none
-              ? Icons.route_outlined
-              : Icons.vpn_lock_rounded,
-          label: p.proxySummary,
-          color: mode == TerminalProxyMode.none
-              ? VideoPlatformTheme.textMuted
-              : VideoPlatformTheme.warning,
-        ),
-      );
+    if (p.kind == TerminalHostKind.ssh2) {
+      if (showDefaults || !p.useSystemDns) {
+        badges.add(
+          _buildCompactInfoChip(
+            icon: p.useSystemDns
+                ? Icons.dns_outlined
+                : Icons.shield_outlined,
+            label: p.dnsSummary,
+            color: p.useSystemDns
+                ? VideoPlatformTheme.textMuted
+                : VideoPlatformTheme.accent,
+          ),
+        );
+      }
+      final mode = parseTerminalProxyMode(p.proxyMode);
+      if (showDefaults || mode != TerminalProxyMode.none) {
+        badges.add(
+          _buildCompactInfoChip(
+            icon: mode == TerminalProxyMode.none
+                ? Icons.route_outlined
+                : Icons.vpn_lock_rounded,
+            label: p.proxySummary,
+            color: mode == TerminalProxyMode.none
+                ? VideoPlatformTheme.textMuted
+                : VideoPlatformTheme.warning,
+          ),
+        );
+      }
     }
     if (badges.isEmpty) return const SizedBox.shrink();
     return Padding(
@@ -2977,6 +3170,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
     final copy = source.copyWith(
       id: 'ssh_${DateTime.now().millisecondsSinceEpoch}_${_customHostProfiles.length}',
       name: '${source.name} (副本)',
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
     );
     setState(() {
       _hostProfiles.add(copy);
@@ -3090,6 +3284,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                     final host = (map['host'] ?? '').toString().trim();
                     if (host.isEmpty) continue;
                     map['id'] ??= 'ssh_${nowMs}_$i';
+                    map['updatedAtMs'] ??= nowMs;
                     final prof = TerminalHostProfile.fromJson(map);
                     if (prof.isBuiltIn || prof.kind != TerminalHostKind.ssh2) {
                       continue;
@@ -3136,8 +3331,14 @@ echo "KERN:$(uname -sr 2>/dev/null)"
       context: context,
       builder: (ctx) => _DisposableControllersScope(
         disposables: [searchCtrl],
-        child: StatefulBuilder(
-        builder: (ctx, setModalState) {
+        child: ListenableBuilder(
+          listenable: Listenable.merge([
+            TerminalHostSyncService.instance,
+            PeerMeshService.instance,
+            TerminalGeoIpService.instance,
+          ]),
+          builder: (ctx, _) => StatefulBuilder(
+            builder: (ctx, setModalState) {
           final allCustom = _customHostProfiles;
           final groups = <String>{
             '全部',
@@ -3151,13 +3352,18 @@ echo "KERN:$(uname -sr 2>/dev/null)"
             final grp = p.group.trim().isEmpty ? '默认分组' : p.group.trim();
             if (selectedGroup != '全部' && grp != selectedGroup) return false;
             if (query.isEmpty) return true;
+            final geo = _peekGeoForProfile(p);
             return p.name.toLowerCase().contains(query) ||
                 p.host.toLowerCase().contains(query) ||
                 p.username.toLowerCase().contains(query) ||
                 grp.toLowerCase().contains(query) ||
                 p.notes.toLowerCase().contains(query) ||
                 p.proxySummary.toLowerCase().contains(query) ||
-                p.dnsSummary.toLowerCase().contains(query);
+                p.dnsSummary.toLowerCase().contains(query) ||
+                (geo != null &&
+                    (geo.location.toLowerCase().contains(query) ||
+                        geo.resolvedIp.toLowerCase().contains(query) ||
+                        geo.isp.toLowerCase().contains(query)));
           }).toList();
           final isCompact = MediaQuery.sizeOf(ctx).width < 640;
 
@@ -3191,6 +3397,15 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                   ),
                 ),
                 IconButton(
+                  tooltip: '刷新全部主机地理位置',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () {
+                    _prefetchGeoForProfiles(forceRefresh: true);
+                    setModalState(() {});
+                  },
+                  icon: const Icon(Icons.travel_explore_rounded, size: 18),
+                ),
+                IconButton(
                   tooltip: '导出全部 JSON 到剪贴板',
                   visualDensity: VisualDensity.compact,
                   onPressed: _exportHostsToClipboard,
@@ -3219,7 +3434,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                     decoration: InputDecoration(
                       isDense: true,
                       prefixIcon: const Icon(Icons.search_rounded, size: 18),
-                      hintText: '搜索名称、IP、账号、分组、备注、DNS 或代理...',
+                      hintText: '搜索名称、IP、地区、账号、分组、备注或代理...',
                       suffixIcon: searchCtrl.text.isEmpty
                           ? null
                           : IconButton(
@@ -3231,6 +3446,8 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                             ),
                     ),
                   ),
+                  const SizedBox(height: 8),
+                  _buildTerminalSyncStatusBar(),
                   if (groups.length > 2) ...[
                     const SizedBox(height: 8),
                     SingleChildScrollView(
@@ -3412,7 +3629,9 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                                                     'builtin_backend_ws';
                                               }
                                             });
-                                            await _persistCustomHosts();
+                                            await _persistCustomHosts(
+                                              deletedIds: [p.id],
+                                            );
                                             if (ctx.mounted) {
                                               setModalState(() {});
                                             }
@@ -3517,6 +3736,108 @@ echo "KERN:$(uname -sr 2>/dev/null)"
             ],
           );
         },
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTerminalSyncStatusBar() {
+    final syncSvc = TerminalHostSyncService.instance;
+    final onlinePeers = PeerMeshService.instance.terminalSyncEligiblePeers;
+    return Material(
+      color: VideoPlatformTheme.bgCard,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(8),
+        side: BorderSide(color: VideoPlatformTheme.borderSubtle),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          alignment: WrapAlignment.spaceBetween,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  onlinePeers.isNotEmpty
+                      ? Icons.sync_rounded
+                      : Icons.devices_rounded,
+                  size: 15,
+                  color: onlinePeers.isNotEmpty
+                      ? VideoPlatformTheme.success
+                      : VideoPlatformTheme.textMuted,
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    onlinePeers.isNotEmpty
+                        ? '${onlinePeers.length} 台在线设备 · ${syncSvc.formatLastSyncTime()}'
+                        : '暂无其他在线设备 · ${syncSvc.formatLastSyncTime()}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: VideoPlatformTheme.textSecondary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '自动同步',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: VideoPlatformTheme.textMuted,
+                  ),
+                ),
+                Transform.scale(
+                  scale: 0.78,
+                  child: Switch.adaptive(
+                    value: syncSvc.autoSyncEnabled,
+                    onChanged: (v) async {
+                      await syncSvc.setAutoSyncEnabled(v);
+                      if (v) {
+                        unawaited(
+                          PeerMeshService.instance
+                              .syncTerminalHostsWithPeers(silent: true),
+                        );
+                      }
+                    },
+                  ),
+                ),
+                FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                  ),
+                  onPressed: syncSvc.isSyncing
+                      ? null
+                      : _triggerManualTerminalHostSync,
+                  icon: syncSvc.isSyncing
+                      ? const SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.sync_rounded, size: 14),
+                  label: Text(
+                    syncSvc.isSyncing ? '同步中' : '立即同步',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ),
       ),
     );
@@ -3558,6 +3879,11 @@ echo "KERN:$(uname -sr 2>/dev/null)"
     bool obscurePassphrase = true;
     bool obscureProxyPassword = true;
     String? validationError;
+    TerminalGeoInfo? editorGeoPreview =
+        (existing != null && existing.host.trim().isNotEmpty)
+            ? _peekGeoForProfile(existing)
+            : null;
+    bool queryingEditorGeo = false;
 
     final availableProxyNodes = widget.appState.proxyService.nodes;
 
@@ -3672,8 +3998,47 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                           flex: 3,
                           child: TextField(
                             controller: hostCtrl,
-                            decoration: const InputDecoration(
+                            decoration: InputDecoration(
                               labelText: '主机 IP 或域名',
+                              suffixIcon: queryingEditorGeo
+                                  ? const Padding(
+                                      padding: EdgeInsets.all(12),
+                                      child: SizedBox(
+                                        width: 14,
+                                        height: 14,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      ),
+                                    )
+                                  : IconButton(
+                                      tooltip: '查询该 IP / 域名地理位置',
+                                      icon: const Icon(
+                                        Icons.travel_explore_rounded,
+                                        size: 18,
+                                      ),
+                                      onPressed: () async {
+                                        final q = hostCtrl.text.trim();
+                                        if (q.isEmpty) return;
+                                        setModalState(() {
+                                          queryingEditorGeo = true;
+                                        });
+                                        final info =
+                                            await TerminalGeoIpService.instance
+                                                .lookup(
+                                          q,
+                                          useSystemDns: useSystemDns,
+                                          customDns: customDnsCtrl.text.trim(),
+                                          forceRefresh: true,
+                                        );
+                                        if (ctx.mounted) {
+                                          setModalState(() {
+                                            queryingEditorGeo = false;
+                                            editorGeoPreview = info;
+                                          });
+                                        }
+                                      },
+                                    ),
                             ),
                           ),
                         ),
@@ -3689,6 +4054,37 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                         ),
                       ],
                     ),
+                    if (editorGeoPreview != null &&
+                        editorGeoPreview!.isValid) ...[
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Icon(
+                            editorGeoPreview!.isPrivate
+                                ? Icons.home_outlined
+                                : Icons.location_on_rounded,
+                            size: 13,
+                            color: editorGeoPreview!.isPrivate
+                                ? VideoPlatformTheme.textMuted
+                                : VideoPlatformTheme.success,
+                          ),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              '${editorGeoPreview!.compactLabel}'
+                              '${editorGeoPreview!.resolvedIp.isNotEmpty ? " (${editorGeoPreview!.resolvedIp})" : ""}'
+                              '${editorGeoPreview!.isp.isNotEmpty ? " · ${editorGeoPreview!.isp}" : ""}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: VideoPlatformTheme.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                     const SizedBox(height: 10),
                     if (isCompactModal) ...[
                       TextField(
@@ -4150,7 +4546,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                         _selectedProfileIdForNewConnect = 'builtin_backend_ws';
                       }
                     });
-                    await _persistCustomHosts();
+                    await _persistCustomHosts(deletedIds: [existing.id]);
                   },
                   child: const Text('删除主机'),
                 ),
@@ -4227,6 +4623,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                     proxyUsername: proxyUserCtrl.text.trim(),
                     proxyPassword: proxyPassCtrl.text,
                     proxyNodeId: proxyMode == 'appGlobal' ? proxyNodeId : '',
+                    updatedAtMs: DateTime.now().millisecondsSinceEpoch,
                   );
                   Navigator.of(ctx).pop();
                   setState(() {
@@ -4243,6 +4640,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                       _activeTab.label = '${newProfile.name} #${_activeTab.id}';
                     }
                   });
+                  _prefetchGeoForProfiles();
                   await _persistCustomHosts();
                 },
                 icon: const Icon(Icons.save_rounded, size: 16),
@@ -4682,7 +5080,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                                     return DropdownMenuItem<String>(
                                       value: p.id,
                                       child: Text(
-                                        p.name,
+                                        _hostDropdownDisplayLabel(p),
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                       ),
@@ -5004,6 +5402,17 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                           onPressed: () {
                             Navigator.pop(ctx);
                             _showHostManagerDialog();
+                          },
+                        ),
+                        ActionChip(
+                          avatar: const Icon(
+                            Icons.sync_rounded,
+                            size: 16,
+                          ),
+                          label: const Text('多端同步'),
+                          onPressed: () {
+                            Navigator.pop(ctx);
+                            _triggerManualTerminalHostSync();
                           },
                         ),
                         ActionChip(
@@ -5360,7 +5769,14 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                             color: VideoPlatformTheme.accent,
                           ),
                           const SizedBox(width: 6),
-                          Text(p.name),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 240),
+                            child: Text(
+                              _hostDropdownDisplayLabel(p),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
                         ],
                       ),
                     );
@@ -5382,6 +5798,12 @@ echo "KERN:$(uname -sr 2>/dev/null)"
               ),
             ),
             const SizedBox(width: 4),
+            IconButton(
+              tooltip: '多端同步终端配置 (局域网 / 跨网加密房间)',
+              visualDensity: VisualDensity.compact,
+              onPressed: _triggerManualTerminalHostSync,
+              icon: const Icon(Icons.sync_rounded, size: 16),
+            ),
             IconButton(
               tooltip: '管理已保存终端主机 (${_customHostProfiles.length})',
               visualDensity: VisualDensity.compact,
@@ -5998,26 +6420,21 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                     padding: EdgeInsets.all(isMobile ? 8 : 12),
                     cursorType: _cursorType,
                     alwaysShowCursor: true,
-                    textScaler: TextScaler.noScaling,
+                    textScaler:
+                        VideoPlatformTheme.resolveEffectivePlatform() ==
+                                TargetPlatform.windows
+                            ? WindowsPixelSnapTextScaler(
+                                baseScaler: TextScaler.noScaling,
+                                devicePixelRatio:
+                                    MediaQuery.devicePixelRatioOf(context),
+                              )
+                            : TextScaler.noScaling,
                     textStyle: TerminalStyle(
                       fontSize: _fontSize,
                       height: 1.2,
-                      fontFamily: Platform.isMacOS ? 'Menlo' : 'Consolas',
-                      fontFamilyFallback: const [
-                        'Menlo',
-                        'Monaco',
-                        'Consolas',
-                        'Cascadia Mono',
-                        'Liberation Mono',
-                        'Sarasa Mono SC',
-                        'Noto Sans Mono CJK SC',
-                        'PingFang SC',
-                        'Heiti SC',
-                        'Microsoft YaHei Mono',
-                        'Microsoft YaHei',
-                        'Microsoft YaHei UI',
-                        'monospace',
-                      ],
+                      fontFamily: VideoPlatformTheme.monospaceFontFamily,
+                      fontFamilyFallback:
+                          VideoPlatformTheme.monospaceFontFallback,
                     ),
                     onSecondaryTapDown: (details, offset) async {
                       final selection = t.controller.selection;
@@ -6111,7 +6528,7 @@ echo "KERN:$(uname -sr 2>/dev/null)"
                           SizedBox(height: isMobile ? 12 : 16),
                           ConstrainedBox(
                             constraints: BoxConstraints(
-                              maxHeight: isMobile ? 260 : 230,
+                              maxHeight: isMobile ? 300 : 340,
                             ),
                             child: ListView.separated(
                               shrinkWrap: true,

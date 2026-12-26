@@ -117,6 +117,7 @@ Future<void> main() async {
 
   final appState = AppState();
   AppHttpOverrides.installFor(() => appState.api);
+  await VideoPlatformTheme.loadBundledWindowsFonts();
   await appState.initialize();
   TvImeGate.tvModeActive = appState.tvMode;
   FocusManager.instance.highlightStrategy = appState.tvMode
