@@ -45,6 +45,13 @@ android {
             signingConfig = signingConfigs.getByName("release")
         }
     }
+
+    packaging {
+        jniLibs {
+            // Required so Android 10+ extracts libmydouyinweb.so into nativeLibraryDir for execve.
+            useLegacyPackaging = true
+        }
+    }
 }
 
 kotlin {

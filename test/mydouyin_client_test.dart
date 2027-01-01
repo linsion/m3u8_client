@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -1167,6 +1168,70 @@ void main() {
       // Second load returns empty -> stops trying.
       final callsAfterEmpty = loadCalls;
       expect(callsAfterEmpty, 2);
+    });
+
+    testWidgets('TV mode allows D-Pad focus traversal across immersive action buttons',
+        (tester) async {
+      final client = MockClient((req) async {
+        if (req.url.path.contains('/detail')) {
+          return jsonResp({
+            'card': {'source': 'douyin', 'id': 'd1', 'title': 'TV测试', 'isVertical': true},
+            'routes': [],
+          });
+        }
+        if (req.url.path == '/api/v1/play') {
+          return jsonResp({
+            'sessionId': 'sess-tv',
+            'source': 'douyin',
+            'id': 'd1',
+            'title': 'TV测试',
+            'author': '主播',
+            'isVertical': true,
+            'streamUrl': '/media/s/tv/stream.mp4',
+            'actions': {'canLike': true, 'likeCount': 12, 'commentCount': 3},
+          });
+        }
+        return jsonResp({'ok': true});
+      });
+
+      final service = MyDouyinService(httpClient: client);
+      service.configureForTest(
+        const MyDouyinServerConfig(
+          baseUrl: 'http://127.0.0.1:9999',
+          authMode: MyDouyinAuthMode.bearer,
+          secret: 'tok',
+        ),
+      );
+      final appState = AppState();
+      await appState.setTvMode(true);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MyDouyinPlayerScreen(
+            appState: appState,
+            service: service,
+            testSkipPlayerInit: true,
+            card: const MyDouyinMediaCard(source: 'douyin', id: 'd1', title: 'TV测试', isVertical: true),
+            playlist: const [
+              MyDouyinMediaCard(source: 'douyin', id: 'd1', title: 'TV测试', isVertical: true),
+              MyDouyinMediaCard(source: 'douyin', id: 'd2', title: '第二条', isVertical: true),
+            ],
+            initialPlaylistIndex: 0,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Pressing ArrowRight / ArrowDown in TV mode while HUD is visible must NOT switch video;
+      // it keeps d1 playing and allows focus traversal to buttons.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(find.text('@主播'), findsOneWidget);
+      expect(find.text('12'), findsOneWidget);
+      expect(find.text('3'), findsOneWidget);
     });
   });
 }

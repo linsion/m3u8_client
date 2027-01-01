@@ -40,6 +40,10 @@ build_target() {
     ext=".exe"
   fi
   local out_file="$OUT_DIR/${bin_base}-${goos}-${goarch}${ext}"
+  if [[ "$goos" == "android" && "$goarch" == "arm64" ]]; then
+    out_file="./android/app/src/main/jniLibs/arm64-v8a/libmydouyinweb.so"
+    mkdir -p "$(dirname "$out_file")"
+  fi
   local web_ver
   web_ver="$(awk -F '"' '/"version"/ {print $4; exit}' "$SRC_DIR/mygo.json" 2>/dev/null || echo "dev")"
   echo "Building $out_file (version=$web_ver) ..."

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -47,12 +48,37 @@ class MyDouyinService extends ChangeNotifier {
   Stream<MyDouyinCoreEvent> get events => _eventsController.stream;
   bool get eventsConnected => _eventsWs != null;
 
+  static const MethodChannel _androidLocalChannel =
+      MethodChannel('com.linsion.m3u8_client/mydouyin_local');
+
+  bool get usesAndroidLocalChannel => !kIsWeb && Platform.isAndroid;
   bool get canManageLocalProcess =>
-      !kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
+      !kIsWeb &&
+      (Platform.isMacOS ||
+          Platform.isWindows ||
+          Platform.isLinux ||
+          Platform.isAndroid);
   String get localBinaryPath => _localBinaryPath;
   String get localProcessStatus => _localProcessStatus;
   bool get localProcessRunning => _localProcessRunning;
   List<String> get localLogTail => List.unmodifiable(_localLogTail);
+
+  Future<bool> checkAndroidLocalAvailable() async {
+    if (!usesAndroidLocalChannel) return false;
+    try {
+      final res = await _androidLocalChannel.invokeMapMethod<String, dynamic>(
+        'isAvailable',
+      );
+      final available = res?['available'] == true;
+      final path = (res?['path'] ?? '').toString();
+      if (available && path.isNotEmpty) {
+        _localBinaryPath = path;
+      }
+      return available;
+    } catch (_) {
+      return false;
+    }
+  }
 
   bool _isLoopbackUrl(String rawUrl) {
     final uri = Uri.tryParse(rawUrl);
@@ -102,8 +128,8 @@ class MyDouyinService extends ChangeNotifier {
     if (!_isLoopbackUrl(base)) return false;
     final uri = Uri.tryParse(base);
     if (uri == null) return false;
-    final bin = detectLocalBinaryPath();
-    if (bin.isEmpty) return false;
+    final bin = usesAndroidLocalChannel ? _localBinaryPath : detectLocalBinaryPath();
+    if (!usesAndroidLocalChannel && bin.isEmpty) return false;
 
     final future = () async {
       if (await _probeHealthz(base)) {
@@ -308,6 +334,9 @@ class MyDouyinService extends ChangeNotifier {
       final secret = prefs.getString(_prefSecret) ?? '';
       _selectedModeId = prefs.getString(_prefLastMode) ?? '';
       _localBinaryPath = prefs.getString(_prefLocalBin) ?? '';
+      if (usesAndroidLocalChannel) {
+        await checkAndroidLocalAvailable();
+      }
       _config = MyDouyinServerConfig(
         baseUrl: baseUrl,
         authMode: MyDouyinAuthMode.fromValue(modeRaw),
@@ -432,8 +461,10 @@ class MyDouyinService extends ChangeNotifier {
           _isLoopbackUrl(normalized.normalizedBaseUrl) &&
           _isConnectionRefusedError(e) &&
           uri != null) {
-        final bin = detectLocalBinaryPath();
-        if (bin.isNotEmpty) {
+        final bin = usesAndroidLocalChannel
+            ? _localBinaryPath
+            : detectLocalBinaryPath();
+        if (usesAndroidLocalChannel || bin.isNotEmpty) {
           _autoStartingLocal = true;
           try {
             final ok = await startLocalWebProcess(
@@ -1478,7 +1509,7 @@ class MyDouyinService extends ChangeNotifier {
   /// Launches a user-supplied `mydouyin-web` binary locally on Desktop
   /// (macOS / Windows / Linux) listening on loopback `127.0.0.1:<port>`.
   Future<bool> startLocalWebProcess({
-    required String binaryPath,
+    String binaryPath = '',
     int port = 8080,
     String password = '',
     String dataDir = '',
@@ -1501,6 +1532,49 @@ class MyDouyinService extends ChangeNotifier {
           secret: password,
         ),
       );
+    }
+    if (usesAndroidLocalChannel) {
+      try {
+        String effectiveDataDir = dataDir.trim();
+        if (effectiveDataDir.isEmpty) {
+          try {
+            final supportDir = await getApplicationSupportDirectory();
+            effectiveDataDir =
+                '${supportDir.path}${Platform.pathSeparator}mydouyin_data';
+          } catch (_) {}
+        }
+        final res = await _androidLocalChannel.invokeMapMethod<String, dynamic>(
+          'start',
+          {
+            'port': port,
+            'password': password,
+            'dataDir': effectiveDataDir,
+          },
+        );
+        final path = (res?['path'] ?? '').toString();
+        if (path.isNotEmpty) _localBinaryPath = path;
+        _localProcessRunning = res?['started'] == true;
+        _localProcessStatus = '已在 127.0.0.1:$port 启动本机引擎';
+        notifyListeners();
+        bool connected = false;
+        for (var i = 0; i < 15; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 400));
+          connected = await connect(
+            MyDouyinServerConfig(
+              baseUrl: baseUrl,
+              authMode: MyDouyinAuthMode.web,
+              secret: password,
+            ),
+          );
+          if (connected) break;
+        }
+        return connected;
+      } catch (e) {
+        _localProcessRunning = false;
+        _localProcessStatus = '启动本机引擎失败：$e';
+        notifyListeners();
+        return false;
+      }
     }
     final trimmed = binaryPath.trim();
     if (trimmed.isEmpty || !File(trimmed).existsSync()) {
@@ -1608,6 +1682,15 @@ class MyDouyinService extends ChangeNotifier {
   }
 
   Future<void> stopLocalWebProcess() async {
+    if (usesAndroidLocalChannel) {
+      try {
+        await _androidLocalChannel.invokeMethod('stop');
+      } catch (_) {}
+      _localProcessRunning = false;
+      _localProcessStatus = '已停止';
+      notifyListeners();
+      return;
+    }
     final proc = _localProcess;
     _localProcess = null;
     if (proc != null) {

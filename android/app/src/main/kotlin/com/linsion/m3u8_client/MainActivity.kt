@@ -117,6 +117,9 @@ class MainActivity : FlutterActivity() {
     private val mediaSessionChannelName = "com.linsion.m3u8_client/media_session"
     private val utilsChannelName = "com.linsion.m3u8_client/native_utils"
     private val appUpdaterChannelName = "com.linsion.m3u8_client/app_updater"
+    private val myDouyinLocalChannelName = "com.linsion.m3u8_client/mydouyin_local"
+    private var myDouyinLocalProcess: Process? = null
+    private var myDouyinLocalPort: Int = 18081
     private val telegramChannelId = "telegram_messages_channel"
     private val musicChannelId = "cloud_music_playback_channel"
     private val musicNotificationId = 880102
@@ -240,6 +243,7 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         isActivityStarted = false
         stopAllPlaybackOnExitOrTvBackground("appExit")
+        stopMyDouyinLocalProcess()
         unregisterMediaControlReceiver()
         super.onDestroy()
     }
@@ -339,6 +343,107 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 handleAppUpdaterMethodCall(call, result)
             }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, myDouyinLocalChannelName)
+            .setMethodCallHandler { call, result ->
+                handleMyDouyinLocalMethodCall(call, result)
+            }
+    }
+
+    private fun myDouyinLocalBinary(): java.io.File {
+        return java.io.File(applicationInfo.nativeLibraryDir, "libmydouyinweb.so")
+    }
+
+    private fun stopMyDouyinLocalProcess() {
+        val proc = myDouyinLocalProcess
+        myDouyinLocalProcess = null
+        if (proc != null) {
+            try {
+                proc.destroy()
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun handleMyDouyinLocalMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "isAvailable" -> {
+                val bin = myDouyinLocalBinary()
+                result.success(
+                    mapOf(
+                        "available" to (bin.exists() && bin.canExecute()),
+                        "path" to bin.absolutePath
+                    )
+                )
+            }
+            "status" -> {
+                val bin = myDouyinLocalBinary()
+                val proc = myDouyinLocalProcess
+                val alive = proc?.let {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) it.isAlive else true
+                } ?: false
+                result.success(
+                    mapOf(
+                        "running" to alive,
+                        "port" to myDouyinLocalPort,
+                        "binaryFound" to (bin.exists() && bin.canExecute()),
+                        "path" to bin.absolutePath
+                    )
+                )
+            }
+            "stop" -> {
+                stopMyDouyinLocalProcess()
+                result.success(true)
+            }
+            "start" -> {
+                val bin = myDouyinLocalBinary()
+                if (!bin.exists()) {
+                    result.error("not_bundled", "未内置 libmydouyinweb.so：${bin.absolutePath}", null)
+                    return
+                }
+                val port = (call.argument<Int>("port") ?: 18081).coerceIn(1024, 65535)
+                val password = call.argument<String>("password") ?: ""
+                val dataDirArg = call.argument<String>("dataDir")?.trim() ?: ""
+                val dataDir = if (dataDirArg.isNotEmpty()) {
+                    java.io.File(dataDirArg)
+                } else {
+                    java.io.File(filesDir, "mydouyin_data")
+                }
+                try {
+                    stopMyDouyinLocalProcess()
+                    dataDir.mkdirs()
+                    val logFile = java.io.File(dataDir, "mydouyin-web.log")
+                    if (logFile.exists() && logFile.length() > 1024 * 1024) {
+                        logFile.writeText("")
+                    }
+                    val pb = ProcessBuilder(bin.absolutePath)
+                    pb.directory(dataDir)
+                    pb.redirectErrorStream(true)
+                    pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile))
+                    val env = pb.environment()
+                    env["MYDOUYIN_WEB_ADDR"] = "127.0.0.1:$port"
+                    env["MYDOUYIN_DATA_DIR"] = dataDir.absolutePath
+                    env["HOME"] = dataDir.absolutePath
+                    if (password.isNotEmpty()) {
+                        env["MYDOUYIN_WEB_PASSWORD"] = password
+                    }
+                    val proc = pb.start()
+                    myDouyinLocalProcess = proc
+                    myDouyinLocalPort = port
+                    result.success(
+                        mapOf(
+                            "started" to true,
+                            "port" to port,
+                            "path" to bin.absolutePath,
+                            "dataDir" to dataDir.absolutePath
+                        )
+                    )
+                } catch (e: Throwable) {
+                    myDouyinLocalProcess = null
+                    result.error("start_failed", e.message ?: e.javaClass.simpleName, null)
+                }
+            }
+            else -> result.notImplemented()
+        }
     }
 
     private fun handleAppUpdaterMethodCall(call: MethodCall, result: MethodChannel.Result) {

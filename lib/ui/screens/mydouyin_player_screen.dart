@@ -75,6 +75,8 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
   final FocusNode _verticalFocusNode = FocusNode();
   DateTime _lastWheelSwitchAt = DateTime.fromMillisecondsSinceEpoch(0);
   double _wheelDeltaAccum = 0;
+  bool _controlsVisible = true;
+  Timer? _controlsHideTimer;
 
   MyDouyinMediaCard? _activeCard;
   MyDouyinDetail? _detail;
@@ -219,12 +221,22 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
         if (playing && _isCompleted) {
           _isCompleted = false;
         }
+        if (playing) {
+          _scheduleControlsAutoHide();
+        } else {
+          _controlsHideTimer?.cancel();
+          _controlsVisible = true;
+        }
         setState(() {});
       });
       _completedSub = player.stream.completed.listen((completed) {
         if (!mounted) return;
         if (completed && !(_session?.isLive ?? false)) {
-          setState(() => _isCompleted = true);
+          _controlsHideTimer?.cancel();
+          setState(() {
+            _isCompleted = true;
+            _controlsVisible = true;
+          });
         }
       });
     } catch (e) {
@@ -236,6 +248,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
   void dispose() {
     _progressTimer?.cancel();
     _danmakuTickTimer?.cancel();
+    _controlsHideTimer?.cancel();
     unawaited(_reportCurrentProgress(flush: true));
     unawaited(_closeLiveDanmaku());
     if (_session != null && _session!.sessionId.isNotEmpty) {
@@ -1174,6 +1187,42 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
     return null;
   }
 
+  void _scheduleControlsAutoHide() {
+    _controlsHideTimer?.cancel();
+    if (!_isPlaying || _isCompleted || _loadingStream) return;
+    if (!_isImmersiveMode && !_isFullscreen) return;
+    final delay = Duration(seconds: widget.appState.tvMode ? 5 : 4);
+    _controlsHideTimer = Timer(delay, () {
+      if (!mounted || !_isPlaying || _isCompleted || _loadingStream) return;
+      if (_isImmersiveMode || _isFullscreen) {
+        setState(() => _controlsVisible = false);
+      }
+    });
+  }
+
+  void _wakeControls({bool scheduleHide = true}) {
+    if (!mounted) return;
+    if (!_controlsVisible) {
+      setState(() => _controlsVisible = true);
+    }
+    if (scheduleHide) {
+      _scheduleControlsAutoHide();
+    } else {
+      _controlsHideTimer?.cancel();
+    }
+  }
+
+  Widget _hudLayer({required bool visible, required Widget child}) {
+    return IgnorePointer(
+      ignoring: !visible,
+      child: AnimatedOpacity(
+        opacity: visible ? 1.0 : 0.0,
+        duration: const Duration(milliseconds: 240),
+        child: child,
+      ),
+    );
+  }
+
   void _handleVerticalPointerSignal(PointerSignalEvent event) {
     if (event is! PointerScrollEvent) return;
     if (_loadingStream) return;
@@ -1699,16 +1748,41 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
             Positioned(
               top: 16,
               right: 16,
-              child: IconButton.filledTonal(
-                onPressed: () => setState(() => _isFullscreen = false),
-                icon: const Icon(Icons.fullscreen_exit_rounded),
+              child: _hudLayer(
+                visible: _controlsVisible || !_isPlaying || _isCompleted,
+                child: IconButton.filledTonal(
+                  onPressed: () {
+                    _controlsHideTimer?.cancel();
+                    setState(() {
+                      _isFullscreen = false;
+                      _controlsVisible = true;
+                    });
+                  },
+                  icon: const Icon(Icons.fullscreen_exit_rounded),
+                ),
               ),
             ),
         ],
       ),
     );
 
-    if (fullscreen) return box;
+    if (fullscreen) {
+      return MouseRegion(
+        onHover: (_) => _wakeControls(),
+        onEnter: (_) => _wakeControls(),
+        child: GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onTap: () {
+            if (!_controlsVisible) {
+              _wakeControls();
+            } else {
+              _scheduleControlsAutoHide();
+            }
+          },
+          child: box,
+        ),
+      );
+    }
     return ClipRRect(
       borderRadius: BorderRadius.circular(12),
       child: AspectRatio(
@@ -2714,6 +2788,11 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
         .toDouble()
         .clamp(0.0, totalMs > 0 ? totalMs : 1.0);
     final isWide = MediaQuery.sizeOf(context).width >= 720;
+    final showHud = _controlsVisible ||
+        !_isPlaying ||
+        _isCompleted ||
+        _loadingStream ||
+        (_errorMessage.isNotEmpty && session == null);
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -2722,17 +2801,60 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
         autofocus: true,
         onKeyEvent: (node, event) {
           if (event is! KeyDownEvent) return KeyEventResult.ignored;
-          if (event.logicalKey == LogicalKeyboardKey.arrowDown ||
-              event.logicalKey == LogicalKeyboardKey.pageDown) {
+          final key = event.logicalKey;
+          final isDirectional = key == LogicalKeyboardKey.arrowUp ||
+              key == LogicalKeyboardKey.arrowDown ||
+              key == LogicalKeyboardKey.arrowLeft ||
+              key == LogicalKeyboardKey.arrowRight;
+          final isConfirm = key == LogicalKeyboardKey.select ||
+              key == LogicalKeyboardKey.enter ||
+              key == LogicalKeyboardKey.numpadEnter ||
+              key == LogicalKeyboardKey.gameButtonA;
+
+          // If controls are hidden: Up/Down switch videos, any other key wakes controls first.
+          if (!showHud) {
+            if (key == LogicalKeyboardKey.arrowDown ||
+                key == LogicalKeyboardKey.pageDown) {
+              _wakeControls();
+              unawaited(_playNextTarget());
+              return KeyEventResult.handled;
+            }
+            if (key == LogicalKeyboardKey.arrowUp ||
+                key == LogicalKeyboardKey.pageUp) {
+              _wakeControls();
+              unawaited(_playPreviousTarget());
+              return KeyEventResult.handled;
+            }
+            if (isDirectional || isConfirm || key == LogicalKeyboardKey.space) {
+              _wakeControls();
+              if (key == LogicalKeyboardKey.space) {
+                if (_isCompleted) {
+                  unawaited(_replayCurrent());
+                } else if (_isPlaying) {
+                  _player?.pause();
+                } else {
+                  _player?.play();
+                }
+              }
+              return KeyEventResult.handled;
+            }
+            return KeyEventResult.ignored;
+          }
+
+          // Controls are visible: keep timer alive and let TV D-Pad move focus freely across buttons!
+          _scheduleControlsAutoHide();
+          if (key == LogicalKeyboardKey.pageDown) {
             unawaited(_playNextTarget());
             return KeyEventResult.handled;
           }
-          if (event.logicalKey == LogicalKeyboardKey.arrowUp ||
-              event.logicalKey == LogicalKeyboardKey.pageUp) {
+          if (key == LogicalKeyboardKey.pageUp) {
             unawaited(_playPreviousTarget());
             return KeyEventResult.handled;
           }
-          if (event.logicalKey == LogicalKeyboardKey.space) {
+          if (key == LogicalKeyboardKey.space) {
+            if (!_verticalFocusNode.hasPrimaryFocus) {
+              return KeyEventResult.ignored;
+            }
             if (_isCompleted) {
               unawaited(_replayCurrent());
             } else if (_isPlaying) {
@@ -2742,10 +2864,41 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
             }
             return KeyEventResult.handled;
           }
+          // When TV mode is active, allow D-Pad arrows to traverse between HUD buttons.
+          if (widget.appState.tvMode && isDirectional) {
+            if (_verticalFocusNode.hasPrimaryFocus) {
+              FocusScope.of(context).focusInDirection(
+                switch (key) {
+                  LogicalKeyboardKey.arrowUp => TraversalDirection.up,
+                  LogicalKeyboardKey.arrowDown => TraversalDirection.down,
+                  LogicalKeyboardKey.arrowLeft => TraversalDirection.left,
+                  _ => TraversalDirection.right,
+                },
+              );
+              return KeyEventResult.handled;
+            }
+            return KeyEventResult.ignored;
+          }
+          // Non-TV desktop: Up/Down switch videos when no specific child button holds focus.
+          if (!_verticalFocusNode.hasPrimaryFocus && isDirectional) {
+            return KeyEventResult.ignored;
+          }
+          if (key == LogicalKeyboardKey.arrowDown) {
+            unawaited(_playNextTarget());
+            return KeyEventResult.handled;
+          }
+          if (key == LogicalKeyboardKey.arrowUp) {
+            unawaited(_playPreviousTarget());
+            return KeyEventResult.handled;
+          }
           return KeyEventResult.ignored;
         },
-        child: SafeArea(
-          child: Stack(
+        child: MouseRegion(
+          onHover: (_) => _wakeControls(),
+          onEnter: (_) => _wakeControls(),
+          child: SafeArea(
+            child: FocusTraversalGroup(
+              child: Stack(
             fit: StackFit.expand,
             children: [
               // Ambient blurred cover backdrop on wide desktop screens (Douyin/Hongguo web look)
@@ -2780,6 +2933,11 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                       }
                       return;
                     }
+                    if (!showHud) {
+                      _wakeControls();
+                      return;
+                    }
+                    _wakeControls();
                     if (_player != null) {
                       if (_isPlaying) {
                         _player!.pause();
@@ -2972,16 +3130,19 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                 right: 0,
                 bottom: 0,
                 height: 220,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [
-                          Colors.transparent,
-                          Colors.black.withValues(alpha: 0.78),
-                        ],
+                child: _hudLayer(
+                  visible: showHud,
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            Colors.transparent,
+                            Colors.black.withValues(alpha: 0.78),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -2992,7 +3153,9 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                 left: 8,
                 right: 8,
                 top: 8,
-                child: Row(
+                child: _hudLayer(
+                  visible: showHud,
+                  child: Row(
                   children: [
                     IconButton(
                       onPressed: () => Navigator.of(context).maybePop(),
@@ -3096,6 +3259,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                     ),
                   ],
                 ),
+                ),
               ),
               // Desktop floating prev/next vertical switcher (just like Douyin Web)
               if (isWide && (prevTarget != null || nextTarget != null || _canAttemptLoadMore))
@@ -3103,7 +3267,9 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                   right: 22,
                   top: 0,
                   bottom: 0,
-                  child: Center(
+                  child: _hudLayer(
+                    visible: showHud,
+                    child: Center(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -3150,12 +3316,15 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                       ],
                     ),
                   ),
+                  ),
                 ),
               // Right-side official Douyin / Hongguo vertical action rail
               Positioned(
                 right: isWide ? 82 : 12,
                 bottom: 52,
-                child: Column(
+                child: _hudLayer(
+                  visible: showHud,
+                  child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     // Author avatar + follow badge
@@ -3194,25 +3363,41 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                             if (_actions.canFollow)
                               Positioned(
                                 bottom: 0,
-                                child: GestureDetector(
+                                child: TvInkWell(
+                                  borderRadius: BorderRadius.circular(99),
+                                  onFocusChange: (focused) {
+                                    if (focused) _wakeControls();
+                                  },
                                   onTap: () =>
                                       unawaited(_toggleInteraction('follow')),
-                                  child: Container(
-                                    width: 22,
-                                    height: 22,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: _actions.followed
-                                          ? Colors.green
-                                          : const Color(0xFFFE2C55),
-                                    ),
-                                    child: Icon(
-                                      _actions.followed
-                                          ? Icons.check_rounded
-                                          : Icons.add_rounded,
-                                      size: 14,
-                                      color: Colors.white,
-                                    ),
+                                  child: Builder(
+                                    builder: (ctx) {
+                                      final focused =
+                                          Focus.of(ctx).hasPrimaryFocus;
+                                      return Container(
+                                        width: 24,
+                                        height: 24,
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: _actions.followed
+                                              ? Colors.green
+                                              : const Color(0xFFFE2C55),
+                                          border: focused
+                                              ? Border.all(
+                                                  color: const Color(0xFFFFE066),
+                                                  width: 2.2,
+                                                )
+                                              : null,
+                                        ),
+                                        child: Icon(
+                                          _actions.followed
+                                              ? Icons.check_rounded
+                                              : Icons.add_rounded,
+                                          size: 14,
+                                          color: Colors.white,
+                                        ),
+                                      );
+                                    },
                                   ),
                                 ),
                               ),
@@ -3283,13 +3468,16 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                       ),
                   ],
                 ),
+                ),
               ),
               // Bottom-left metadata block (Douyin / Hongguo official layout)
               Positioned(
                 left: 16,
                 right: isWide ? 150 : 80,
                 bottom: 34,
-                child: Column(
+                child: _hudLayer(
+                  visible: showHud,
+                  child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -3441,6 +3629,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                     ],
                   ],
                 ),
+                ),
               ),
               // Slim progress bar pinned to bottom edge
               if (totalMs > 0 &&
@@ -3450,7 +3639,9 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                   left: 10,
                   right: 10,
                   bottom: 6,
-                  child: Row(
+                  child: _hudLayer(
+                    visible: showHud,
+                    child: Row(
                     children: [
                       Text(
                         myDouyinFormatDuration(_position.inSeconds),
@@ -3492,12 +3683,15 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                       ),
                     ],
                   ),
+                  ),
                 ),
               if (_isCompleted &&
                   !(session?.isLive ?? false) &&
                   (session?.photos.isEmpty ?? true))
                 _buildCompletionOverlay(),
             ],
+          ),
+          ),
           ),
         ),
       ),
@@ -3511,34 +3705,57 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
     required VoidCallback onTap,
   }) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 14),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              icon,
-              size: 32,
-              color: color,
-              shadows: const [
-                Shadow(blurRadius: 6, color: Colors.black54),
-              ],
-            ),
-            const SizedBox(height: 2),
-            Text(
-              label,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 11.5,
-                fontWeight: FontWeight.w600,
-                shadows: [
-                  Shadow(blurRadius: 4, color: Colors.black87),
+      padding: const EdgeInsets.only(bottom: 12),
+      child: TvInkWell(
+        borderRadius: BorderRadius.circular(12),
+        onFocusChange: (focused) {
+          if (focused) _wakeControls();
+        },
+        onTap: () {
+          _wakeControls();
+          onTap();
+        },
+        child: Builder(
+          builder: (ctx) {
+            final isFocused = Focus.of(ctx).hasPrimaryFocus;
+            return Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              decoration: BoxDecoration(
+                color: isFocused
+                    ? Colors.black.withValues(alpha: 0.65)
+                    : Colors.transparent,
+                borderRadius: BorderRadius.circular(12),
+                border: isFocused
+                    ? Border.all(color: const Color(0xFFFFE066), width: 2.2)
+                    : null,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    icon,
+                    size: 30,
+                    color: color,
+                    shadows: const [
+                      Shadow(blurRadius: 6, color: Colors.black54),
+                    ],
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    label,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      shadows: [
+                        Shadow(blurRadius: 4, color: Colors.black87),
+                      ],
+                    ),
+                  ),
                 ],
               ),
-            ),
-          ],
+            );
+          },
         ),
       ),
     );

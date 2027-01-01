@@ -468,16 +468,18 @@ class _MyDouyinScreenState extends State<MyDouyinScreen> {
   }
 
   Future<void> _switchToLocalEngine() async {
-    final bin = _localBinController.text.trim().isNotEmpty
-        ? _localBinController.text.trim()
-        : _service.detectLocalBinaryPath();
-    if (bin.isEmpty) {
+    final bin = _service.usesAndroidLocalChannel
+        ? _service.localBinaryPath
+        : (_localBinController.text.trim().isNotEmpty
+            ? _localBinController.text.trim()
+            : _service.detectLocalBinaryPath());
+    if (!_service.usesAndroidLocalChannel && bin.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('未找到本机 mydouyin-web，请在连接设置中指定路径')),
       );
       return;
     }
-    _localBinController.text = bin;
+    if (bin.isNotEmpty) _localBinController.text = bin;
     final ok = await _service.startLocalWebProcess(
       binaryPath: bin,
       port: 18081,
@@ -741,7 +743,9 @@ class _MyDouyinScreenState extends State<MyDouyinScreen> {
                   const Divider(height: 1),
                   const SizedBox(height: 12),
                   Text(
-                    '桌面端可选：本地拉起 mydouyin-web 进程',
+                    _service.usesAndroidLocalChannel
+                        ? '本机解析服务（Android / TV 内置 127.0.0.1:18081）'
+                        : '桌面端可选：本地拉起 mydouyin-web 进程',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -751,29 +755,38 @@ class _MyDouyinScreenState extends State<MyDouyinScreen> {
                   const SizedBox(height: 6),
                   Row(
                     children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _localBinController,
-                          style: const TextStyle(fontSize: 12.5),
-                          decoration: InputDecoration(
-                            hintText: '/path/to/mydouyin-web',
-                            isDense: true,
-                            filled: true,
-                            fillColor: VideoPlatformTheme.bgInput,
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8),
-                              borderSide: BorderSide(color: VideoPlatformTheme.borderSubtle),
+                      if (!_service.usesAndroidLocalChannel) ...[
+                        Expanded(
+                          child: TextField(
+                            controller: _localBinController,
+                            style: const TextStyle(fontSize: 12.5),
+                            decoration: InputDecoration(
+                              hintText: '/path/to/mydouyin-web',
+                              isDense: true,
+                              filled: true,
+                              fillColor: VideoPlatformTheme.bgInput,
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(8),
+                                borderSide: BorderSide(color: VideoPlatformTheme.borderSubtle),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 8),
+                        const SizedBox(width: 8),
+                      ] else
+                        Expanded(
+                          child: Text(
+                            '使用 App 内置 libmydouyinweb.so 在本机 127.0.0.1:18081 解析（arm64-v8a）',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: VideoPlatformTheme.textSecondary,
+                            ),
+                          ),
+                        ),
                       OutlinedButton(
                         onPressed: _service.localProcessRunning
                             ? () => unawaited(_service.stopLocalWebProcess())
-                            : () => unawaited(
-                                  _switchToLocalEngine(),
-                                ),
+                            : () => unawaited(_switchToLocalEngine()),
                         child: Text(_service.localProcessRunning ? '停止' : '启动本机解析'),
                       ),
                     ],
@@ -788,6 +801,15 @@ class _MyDouyinScreenState extends State<MyDouyinScreen> {
                       ),
                     ),
                   ],
+                ] else ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    '提示：当前系统（如 iOS / tvOS）禁止启动本地子进程，推荐使用 m3u8_server 代理或局域网 http://192.168.x.x:18081。',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: VideoPlatformTheme.textMuted,
+                    ),
+                  ),
                 ],
               ],
             ),
@@ -1108,6 +1130,22 @@ class _MyDouyinScreenState extends State<MyDouyinScreen> {
                   foregroundColor: VideoPlatformTheme.accent,
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                 ),
+              )
+            else if (_service.hasServerApi &&
+                _service.config.authMode == MyDouyinAuthMode.web)
+              TextButton.icon(
+                onPressed: () async {
+                  final ok = await _service.connectViaServerProxy();
+                  if (mounted && ok && _service.selectedMode != null) {
+                    await _loadMode(_service.selectedMode!.id);
+                  }
+                },
+                icon: const Icon(Icons.cloud_outlined, size: 17),
+                label: const Text('切回代理', style: TextStyle(fontSize: 12)),
+                style: TextButton.styleFrom(
+                  foregroundColor: VideoPlatformTheme.textSecondary,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
               ),
             IconButton(
               tooltip: '离线下载队列',
@@ -1160,6 +1198,15 @@ class _MyDouyinScreenState extends State<MyDouyinScreen> {
               icon: const Icon(Icons.more_vert_rounded, size: 20),
               onSelected: (key) {
                 switch (key) {
+                  case 'local_engine':
+                    unawaited(_switchToLocalEngine());
+                  case 'proxy_engine':
+                    unawaited(() async {
+                      final ok = await _service.connectViaServerProxy();
+                      if (mounted && ok && _service.selectedMode != null) {
+                        await _loadMode(_service.selectedMode!.id);
+                      }
+                    }());
                   case 'downloads':
                     _openDownloadsDialog();
                   case 'tvbox':
@@ -1176,14 +1223,26 @@ class _MyDouyinScreenState extends State<MyDouyinScreen> {
                     _openConnectionDialog();
                 }
               },
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: 'downloads', child: Text('离线下载队列')),
-                PopupMenuItem(value: 'tvbox', child: Text('TVBox 片源管理')),
-                PopupMenuItem(value: 'dms', child: Text('抖音私信')),
-                PopupMenuItem(value: 'auth', child: Text('账号登录 / 切换')),
-                PopupMenuItem(value: 'plugins', child: Text('插件市场')),
-                PopupMenuItem(value: 'settings', child: Text('核心设置与 WebDAV 同步')),
-                PopupMenuItem(value: 'conn', child: Text('服务连接设置')),
+              itemBuilder: (_) => [
+                if (_service.canManageLocalProcess &&
+                    _service.config.authMode == MyDouyinAuthMode.serverProxy)
+                  const PopupMenuItem(
+                    value: 'local_engine',
+                    child: Text('切到本机解析 (127.0.0.1:18081)'),
+                  ),
+                if (_service.hasServerApi &&
+                    _service.config.authMode == MyDouyinAuthMode.web)
+                  const PopupMenuItem(
+                    value: 'proxy_engine',
+                    child: Text('切回服务端代理'),
+                  ),
+                const PopupMenuItem(value: 'downloads', child: Text('离线下载队列')),
+                const PopupMenuItem(value: 'tvbox', child: Text('TVBox 片源管理')),
+                const PopupMenuItem(value: 'dms', child: Text('抖音私信')),
+                const PopupMenuItem(value: 'auth', child: Text('账号登录 / 切换')),
+                const PopupMenuItem(value: 'plugins', child: Text('插件市场')),
+                const PopupMenuItem(value: 'settings', child: Text('核心设置与 WebDAV 同步')),
+                const PopupMenuItem(value: 'conn', child: Text('服务连接设置')),
               ],
             ),
           ],
