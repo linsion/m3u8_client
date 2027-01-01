@@ -113,6 +113,121 @@ class VodPlaybackProgress {
   }
 }
 
+class AppNavItemConfig {
+  final int tabIndex;
+  final String customTitle;
+  final bool visible;
+
+  const AppNavItemConfig({
+    required this.tabIndex,
+    this.customTitle = '',
+    this.visible = true,
+  });
+
+  AppNavItemConfig copyWith({
+    String? customTitle,
+    bool? visible,
+  }) {
+    return AppNavItemConfig(
+      tabIndex: tabIndex,
+      customTitle: customTitle ?? this.customTitle,
+      visible: visible ?? this.visible,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'tabIndex': tabIndex,
+    'title': customTitle,
+    'visible': visible,
+  };
+
+  factory AppNavItemConfig.fromJson(Map<String, dynamic> json) {
+    return AppNavItemConfig(
+      tabIndex: int.tryParse((json['tabIndex'] ?? '').toString()) ?? -1,
+      customTitle: (json['title'] ?? '').toString().trim(),
+      visible: json['visible'] != false,
+    );
+  }
+
+  static const List<AppNavItemConfig> defaults = [
+    AppNavItemConfig(tabIndex: 0),
+    AppNavItemConfig(tabIndex: 1),
+    AppNavItemConfig(tabIndex: 4),
+    AppNavItemConfig(tabIndex: 2),
+    AppNavItemConfig(tabIndex: 3),
+    AppNavItemConfig(tabIndex: 9),
+    AppNavItemConfig(tabIndex: 12),
+    AppNavItemConfig(tabIndex: 5),
+    AppNavItemConfig(tabIndex: 11),
+    AppNavItemConfig(tabIndex: 10),
+    AppNavItemConfig(tabIndex: 6),
+    AppNavItemConfig(tabIndex: 7),
+    AppNavItemConfig(tabIndex: 8),
+  ];
+
+  static String defaultTitle(int tabIndex) {
+    return switch (tabIndex) {
+      0 => '影视片库',
+      1 => '电视直播',
+      2 => '下载工作台',
+      3 => '视频资料库',
+      4 => '历史与收藏',
+      5 => 'Telegram 会话',
+      6 => '代理服务器',
+      7 => '终端命令行',
+      8 => '偏好设置',
+      9 => '流光音乐',
+      10 => '设备互联',
+      11 => '微信客户端',
+      12 => 'MyDouyin 聚合',
+      _ => '影视片库',
+    };
+  }
+
+  static String defaultShortTitle(int tabIndex) {
+    return switch (tabIndex) {
+      0 => '媒体库',
+      1 => '直播',
+      2 => '下载',
+      3 => '本地库',
+      4 => '片单',
+      5 => '聊天',
+      6 => '代理',
+      7 => '终端',
+      8 => '设置',
+      9 => '音乐',
+      10 => '互联',
+      11 => '微信',
+      12 => 'MyDouyin',
+      _ => '导航',
+    };
+  }
+
+  static List<AppNavItemConfig> mergeWithDefaults(
+    List<AppNavItemConfig> saved,
+  ) {
+    final validTabs = defaults.map((e) => e.tabIndex).toSet();
+    final seen = <int>{};
+    final result = <AppNavItemConfig>[];
+    for (final item in saved) {
+      if (validTabs.contains(item.tabIndex) && seen.add(item.tabIndex)) {
+        result.add(
+          item.tabIndex == 8 ? item.copyWith(visible: true) : item,
+        );
+      }
+    }
+    for (final def in defaults) {
+      if (seen.add(def.tabIndex)) {
+        result.add(def);
+      }
+    }
+    if (!result.any((e) => e.visible)) {
+      result[0] = result[0].copyWith(visible: true);
+    }
+    return result;
+  }
+}
+
 class AppState extends ChangeNotifier {
   PackageInfo? _packageInfo;
 
@@ -163,6 +278,7 @@ class AppState extends ChangeNotifier {
       'm3u8_watch_history_disabled_since_ms_v1';
   static const _prefWatchHistoryToggledAtMsKey =
       'm3u8_watch_history_toggled_at_ms_v1';
+  static const _prefCustomNavItemsKey = 'm3u8_custom_nav_items_v1';
 
   ServerConfig _serverConfig = const ServerConfig();
   late final ApiClient api;
@@ -183,6 +299,8 @@ class AppState extends ChangeNotifier {
   bool _isHardwareTv = false;
   bool _isImmersiveFullscreen = false;
   bool _supportsAirPlay = false;
+  List<AppNavItemConfig> _navItems =
+      List<AppNavItemConfig>.from(AppNavItemConfig.defaults);
   bool _initialized = false;
   bool _isAuthenticated = false;
   bool _isConnecting = false;
@@ -952,6 +1070,20 @@ class AppState extends ChangeNotifier {
       _aiBaseUrl = prefs.getString(_prefAiBaseUrlKey) ?? '';
       _aiModel = prefs.getString(_prefAiModelKey) ?? '';
 
+      final rawNavItems = prefs.getString(_prefCustomNavItemsKey);
+      if (rawNavItems != null && rawNavItems.isNotEmpty) {
+        try {
+          final decodedNav = jsonDecode(rawNavItems);
+          if (decodedNav is List) {
+            final parsed = decodedNav
+                .whereType<Map>()
+                .map((e) => AppNavItemConfig.fromJson(Map<String, dynamic>.from(e)))
+                .toList();
+            _navItems = AppNavItemConfig.mergeWithDefaults(parsed);
+          }
+        } catch (_) {}
+      }
+
       final rawTgTitles = prefs.getString(_prefTelegramChatTitlesKey);
       if (rawTgTitles != null && rawTgTitles.isNotEmpty) {
         final decodedTitles = jsonDecode(rawTgTitles);
@@ -1066,6 +1198,52 @@ class AppState extends ChangeNotifier {
     } catch (_) {}
     notifyListeners();
     return connectAndBootstrap();
+  }
+
+  List<AppNavItemConfig> get navItems => List.unmodifiable(_navItems);
+  List<AppNavItemConfig> get visibleNavItems =>
+      _navItems.where((e) => e.visible).toList(growable: false);
+  List<AppNavItemConfig> get hiddenNavItems =>
+      _navItems.where((e) => !e.visible).toList(growable: false);
+
+  String navTitleForTab(int tabIndex, {bool short = false}) {
+    for (final item in _navItems) {
+      if (item.tabIndex == tabIndex && item.customTitle.trim().isNotEmpty) {
+        return item.customTitle.trim();
+      }
+    }
+    return short
+        ? AppNavItemConfig.defaultShortTitle(tabIndex)
+        : AppNavItemConfig.defaultTitle(tabIndex);
+  }
+
+  bool isNavTabVisible(int tabIndex) {
+    if (tabIndex == 8) return true;
+    for (final item in _navItems) {
+      if (item.tabIndex == tabIndex) return item.visible;
+    }
+    return true;
+  }
+
+  Future<void> saveNavItems(List<AppNavItemConfig> items) async {
+    _navItems = AppNavItemConfig.mergeWithDefaults(items);
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _prefCustomNavItemsKey,
+        jsonEncode(_navItems.map((e) => e.toJson()).toList()),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> resetNavItems() async {
+    _navItems = List<AppNavItemConfig>.from(AppNavItemConfig.defaults);
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_prefCustomNavItemsKey);
+    } catch (_) {}
   }
 
   Future<void> setThemeId(String id) async {

@@ -5709,6 +5709,268 @@ class ApiClient {
       'account_id': accountId,
     });
   }
+
+  // ---------------------------------------------------------------------------
+  // Server-side WeChat Client (/api/wechat/* powered by agent-wechat)
+  // ---------------------------------------------------------------------------
+
+  Future<Map<String, dynamic>> fetchWeChatStatus({String accountId = ''}) async {
+    final data = await _getJson(
+      '/api/wechat/status',
+      query: {if (accountId.isNotEmpty) 'account_id': accountId},
+    );
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<Map<String, dynamic>> fetchWeChatAccounts() async {
+    final data = await _getJson('/api/wechat/accounts');
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<Map<String, dynamic>> createWeChatAccount(String name) async {
+    final data = await _postJson('/api/wechat/accounts', body: {'name': name});
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<void> setActiveWeChatAccount(String accountId) async {
+    await _postJson(
+      '/api/wechat/accounts/active',
+      body: {'account_id': accountId},
+    );
+  }
+
+  Future<void> deleteWeChatAccount(String accountId) async {
+    await _deleteJson('/api/wechat/accounts/${Uri.encodeComponent(accountId)}');
+  }
+
+  Future<Map<String, dynamic>> fetchWeChatHubConfig() async {
+    final data = await _getJson('/api/wechat/hub-config');
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<Map<String, dynamic>> saveWeChatHubConfig({
+    required bool enabled,
+    required String baseUrl,
+    required String token,
+    String accountId = '',
+  }) async {
+    final data = await _postJson(
+      '/api/wechat/hub-config',
+      body: {
+        'enabled': enabled,
+        'base_url': baseUrl,
+        'token': token,
+        'account_id': accountId,
+      },
+    );
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<Map<String, dynamic>> fetchWeChatState({String accountId = ''}) async {
+    final data = await _getJson(
+      '/api/wechat/state',
+      query: {if (accountId.isNotEmpty) 'account_id': accountId},
+    );
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<Map<String, dynamic>> fetchWeChatMessages({
+    required String accountId,
+    required String chatId,
+  }) async {
+    final data = await _getJson(
+      '/api/wechat/messages',
+      query: {
+        if (accountId.isNotEmpty) 'account_id': accountId,
+        'chat_id': chatId,
+      },
+    );
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<void> markWeChatChatRead({
+    required String accountId,
+    required String chatId,
+  }) async {
+    await _postJson(
+      '/api/wechat/chats/read',
+      body: {
+        if (accountId.isNotEmpty) 'account_id': accountId,
+        'chat_id': chatId,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> startWeChatQrLogin({
+    required String accountId,
+    String computerName = 'Liuguang Server',
+  }) async {
+    final data = await _postJson(
+      '/api/wechat/login/qr',
+      body: {
+        if (accountId.isNotEmpty) 'account_id': accountId,
+        'computer_name': computerName,
+      },
+      timeout: const Duration(seconds: 50),
+    );
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<Map<String, dynamic>> startWeChatSavedDeviceLogin({
+    required String accountId,
+    String computerName = 'Liuguang Server',
+  }) async {
+    final data = await _postJson(
+      '/api/wechat/login/saved-device',
+      body: {
+        if (accountId.isNotEmpty) 'account_id': accountId,
+        'computer_name': computerName,
+      },
+      timeout: const Duration(seconds: 50),
+    );
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<Map<String, dynamic>> resumeWeChatAccount({
+    required String accountId,
+  }) async {
+    final data = await _postJson(
+      '/api/wechat/login/resume',
+      body: {if (accountId.isNotEmpty) 'account_id': accountId},
+      timeout: const Duration(seconds: 50),
+    );
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<void> cancelWeChatLogin({required String accountId}) async {
+    await _postJson(
+      '/api/wechat/login/cancel',
+      body: {if (accountId.isNotEmpty) 'account_id': accountId},
+    );
+  }
+
+  Future<Map<String, dynamic>> syncWeChat({
+    required String accountId,
+    int maxPages = 6,
+  }) async {
+    final data = await _postJson(
+      '/api/wechat/sync',
+      body: {
+        if (accountId.isNotEmpty) 'account_id': accountId,
+        'max_pages': maxPages,
+      },
+      timeout: const Duration(seconds: 65),
+    );
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<Map<String, dynamic>> initWeChatContacts({
+    required String accountId,
+  }) async {
+    final data = await _postJson(
+      '/api/wechat/contacts/init',
+      body: {if (accountId.isNotEmpty) 'account_id': accountId},
+      timeout: const Duration(seconds: 95),
+    );
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<Map<String, dynamic>> fetchWeChatRoomRoster({
+    required String accountId,
+    required String roomId,
+  }) async {
+    final data = await _getJson(
+      '/api/wechat/rooms/${Uri.encodeComponent(roomId)}',
+      query: {if (accountId.isNotEmpty) 'account_id': accountId},
+    );
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<Map<String, dynamic>> sendWeChatText({
+    required String accountId,
+    required String chatId,
+    required String text,
+  }) async {
+    final data = await _postJson(
+      '/api/wechat/messages/send',
+      body: {
+        if (accountId.isNotEmpty) 'account_id': accountId,
+        'chat_id': chatId,
+        'text': text,
+      },
+    );
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<Map<String, dynamic>> recallWeChatMessage({
+    required String accountId,
+    required String chatId,
+    required String serverId,
+    int localId = 1,
+    int createdAt = 0,
+  }) async {
+    final data = await _postJson(
+      '/api/wechat/messages/recall',
+      body: {
+        if (accountId.isNotEmpty) 'account_id': accountId,
+        'chat_id': chatId,
+        'server_id': serverId,
+        'local_id': localId,
+        'created_at': createdAt,
+      },
+    );
+    return data is Map<String, dynamic>
+        ? data
+        : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  }
+
+  Future<void> logoutWeChat({required String accountId}) async {
+    await _postJson(
+      '/api/wechat/logout',
+      body: {if (accountId.isNotEmpty) 'account_id': accountId},
+    );
+  }
+
+  Future<void> forgetWeChatAccount({required String accountId}) async {
+    await _postJson(
+      '/api/wechat/forget',
+      body: {if (accountId.isNotEmpty) 'account_id': accountId},
+    );
+  }
+
+  Uri buildWeChatEventsUri({String accountId = ''}) {
+    return _buildUri('/api/wechat/events', {
+      if (accountId.isNotEmpty) 'account_id': accountId,
+    });
+  }
 }
 
 class _TelegramProgressMultipartRequest extends http.MultipartRequest {

@@ -14,15 +14,18 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../models/models.dart';
 import '../services/app_update_service.dart';
 import '../services/local_115_direct_service.dart';
+import '../services/mydouyin_service.dart';
 import '../services/peer_mesh_service.dart';
 import '../services/proxy_routing_service.dart';
 import '../services/tv_platform_service.dart';
+import '../services/wechat_protocol_service.dart';
 import '../state/app_state.dart';
 import 'screens/downloads_screen.dart';
 import 'screens/library_history_screen.dart';
 import 'screens/live_tv_screen.dart';
 import 'screens/login_screen.dart';
 import 'screens/media_library_screen.dart';
+import 'screens/mydouyin_screen.dart';
 import 'screens/peer_mesh_screen.dart';
 import 'screens/proxy_server_screen.dart';
 import 'screens/settings_screen.dart';
@@ -30,6 +33,7 @@ import 'screens/telegram_screen.dart';
 import 'screens/terminal_screen.dart';
 import 'screens/vod_detail_player_screen.dart';
 import 'screens/vod_home_screen.dart';
+import 'screens/wechat_screen.dart';
 import 'theme.dart';
 import 'widgets/app_brand_logo.dart';
 import 'widgets/app_update_dialog.dart';
@@ -66,26 +70,117 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Timer? _startupUpdateCheckTimer;
   final GlobalKey _sidebarContainerKey = GlobalKey();
   final Map<int, FocusNode> _sidebarTabFocusNodes = {
-    for (int i = 0; i <= 10; i++) i: FocusNode(debugLabel: 'SidebarTab_$i'),
+    for (int i = 0; i <= 12; i++) i: FocusNode(debugLabel: 'SidebarTab_$i'),
   };
 
   static bool _isUtilityTab(int index) => index == 6 || index == 8;
 
-  static String _tabDisplayName(int index) {
+  String _tabDisplayName(int index, {bool short = false}) {
+    return widget.appState.navTitleForTab(index, short: short);
+  }
+
+  ({IconData icon, IconData activeIcon, int badgeCount, String subtitle})
+      _navMetaForTab(int index, AppState state) {
+    final proxyEnabled = state.proxyService.proxyEnabled;
+    final activeProxy = state.proxyService.activeNode;
     return switch (index) {
-      0 => '影视片库',
-      1 => '电视直播',
-      2 => '下载工作台',
-      3 => '视频资料库',
-      4 => '历史与收藏',
-      5 => 'Telegram 会话',
-      6 => '代理服务器',
-      7 => '终端命令行',
-      8 => '偏好设置',
-      9 => '流光音乐',
-      10 => '设备互联',
-      _ => '影视片库',
+      0 => (
+        icon: Icons.home_filled,
+        activeIcon: Icons.video_library_rounded,
+        badgeCount: 0,
+        subtitle: '浏览点播电影、剧集、综艺、动漫',
+      ),
+      1 => (
+        icon: Icons.live_tv_rounded,
+        activeIcon: Icons.live_tv_rounded,
+        badgeCount: 0,
+        subtitle: '观看央视、卫视及全球 IPTV 直播',
+      ),
+      2 => (
+        icon: Icons.download_for_offline_outlined,
+        activeIcon: Icons.downloading_rounded,
+        badgeCount: state.activeTasksCount,
+        subtitle: state.activeTasksCount > 0
+            ? '${state.activeTasksCount} 个任务下载中'
+            : '管理 M3U8 缓存与嗅探',
+      ),
+      3 => (
+        icon: Icons.folder_copy_outlined,
+        activeIcon: Icons.folder_copy_rounded,
+        badgeCount: 0,
+        subtitle: '已下载与云端归档视频',
+      ),
+      4 => (
+        icon: Icons.bookmarks_outlined,
+        activeIcon: Icons.bookmarks_rounded,
+        badgeCount: 0,
+        subtitle: '${state.history.length} 条记录 · ${state.favorites.length} 收藏',
+      ),
+      5 => (
+        icon: Icons.send_rounded,
+        activeIcon: Icons.forum_rounded,
+        badgeCount: state.telegramNotifications.totalUnreadNotificationCount,
+        subtitle: '收发 Telegram 消息、相册与视频',
+      ),
+      6 => (
+        icon: Icons.swap_horiz_rounded,
+        activeIcon: Icons.bolt_rounded,
+        badgeCount: 0,
+        subtitle: proxyEnabled
+            ? (activeProxy?.displayTitle ?? '代理已开启')
+            : '点击管理节点与分流',
+      ),
+      7 => (
+        icon: Icons.terminal_rounded,
+        activeIcon: Icons.terminal_rounded,
+        badgeCount: 0,
+        subtitle: '远程 SSH / Shell 控制台',
+      ),
+      8 => (
+        icon: Icons.settings_outlined,
+        activeIcon: Icons.settings_rounded,
+        badgeCount: AppUpdateService.instance.shouldShowBadge ? 1 : 0,
+        subtitle: '片源 · 播放器 · 去广告设置',
+      ),
+      9 => (
+        icon: Icons.album_rounded,
+        activeIcon: Icons.album_rounded,
+        badgeCount: 0,
+        subtitle: '开源无损音源 · 115/AList/压缩包',
+      ),
+      10 => (
+        icon: Icons.hub_rounded,
+        activeIcon: Icons.hub_rounded,
+        badgeCount: PeerMeshService.instance.unreadMessageCount +
+            PeerMeshService.instance.unreadRemoteClipboardCount,
+        subtitle: '远程桌面 · 传文件 · 跨端消息',
+      ),
+      11 => (
+        icon: Icons.wechat_rounded,
+        activeIcon: Icons.wechat_rounded,
+        badgeCount: WeChatProtocolService.instance.totalUnreadCount,
+        subtitle: 'agent-wechat 原生协议',
+      ),
+      12 => (
+        icon: Icons.video_library_rounded,
+        activeIcon: Icons.video_library_rounded,
+        badgeCount: 0,
+        subtitle: '抖音 · 红果 · B站 · YouTube · 小说',
+      ),
+      _ => (
+        icon: Icons.home_filled,
+        activeIcon: Icons.home_filled,
+        badgeCount: 0,
+        subtitle: '',
+      ),
     };
+  }
+
+  Future<void> _openNavBarCustomizeDialog(AppState state) async {
+    await showDialog<void>(
+      context: context,
+      builder: (_) => AppNavBarCustomizeDialog(appState: state),
+    );
   }
 
   int _resolvePreviousTabIndex() {
@@ -134,6 +229,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     };
     final mesh = PeerMeshService.instance;
     mesh.addListener(_onPeerMeshUpdated);
+    WeChatProtocolService.instance.addListener(_onWeChatUpdated);
+    MyDouyinService.instance.bindServerApi(widget.appState.api);
     NativeUtilsChannelHub.addListener(_handleGlobalNativeDropCall);
     mesh.getServerApi = () => widget.appState.api;
     mesh.getActiveTabIndex = () => _selectedIndex;
@@ -252,6 +349,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   }
 
   void _onPeerMeshUpdated() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _onWeChatUpdated() {
     if (mounted) {
       setState(() {});
     }
@@ -475,6 +578,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     AppUpdateService.instance.removeListener(_onAppUpdateChanged);
     final mesh = PeerMeshService.instance;
     mesh.removeListener(_onPeerMeshUpdated);
+    WeChatProtocolService.instance.removeListener(_onWeChatUpdated);
     mesh.onIncomingToastNotification = null;
     mesh.onDismissToastNotification = null;
     if (widget.appState.onNavigateToTab != null) {
@@ -1795,7 +1899,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     final proxySvc = state.proxyService;
     final proxyEnabled = proxySvc.proxyEnabled;
     final activeProxyNode = proxySvc.activeNode;
-    final tgUnread = state.telegramNotifications.totalUnreadNotificationCount;
     final mqSize = MediaQuery.sizeOf(context);
     final isCompactTv = mqSize.width < 1160 || mqSize.height < 600;
     final isVeryNarrowTv = mqSize.width < 1040;
@@ -1914,88 +2017,26 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        _buildTvNavTabButton(
-                          index: 0,
-                          icon: Icons.video_library_rounded,
-                          label: '媒体库',
+                        for (final nav in state.visibleNavItems) ...[
+                          _buildTvNavTabButton(
+                            index: nav.tabIndex,
+                            icon: _navMetaForTab(nav.tabIndex, state).icon,
+                            label: state.navTitleForTab(nav.tabIndex, short: true),
+                            badgeCount:
+                                _navMetaForTab(nav.tabIndex, state).badgeCount,
+                            pillHeight: pillHeight,
+                            compact: isCompactTv,
+                          ),
+                          const SizedBox(width: 4),
+                        ],
+                        _buildTvHeaderActionPill(
+                          icon: Icons.tune_rounded,
+                          label: '编辑',
+                          highlighted: false,
                           pillHeight: pillHeight,
                           compact: isCompactTv,
-                        ),
-                        const SizedBox(width: 4),
-                        _buildTvNavTabButton(
-                          index: 1,
-                          icon: Icons.live_tv_rounded,
-                          label: '电视直播',
-                          pillHeight: pillHeight,
-                          compact: isCompactTv,
-                        ),
-                        const SizedBox(width: 4),
-                        _buildTvNavTabButton(
-                          index: 4,
-                          icon: Icons.bookmarks_rounded,
-                          label: '我的片单',
-                          pillHeight: pillHeight,
-                          compact: isCompactTv,
-                        ),
-                        const SizedBox(width: 4),
-                        _buildTvNavTabButton(
-                          index: 3,
-                          icon: Icons.folder_copy_outlined,
-                          label: '本地视频',
-                          pillHeight: pillHeight,
-                          compact: isCompactTv,
-                        ),
-                        const SizedBox(width: 4),
-                        _buildTvNavTabButton(
-                          index: 9,
-                          icon: Icons.album_rounded,
-                          label: '流光音乐',
-                          pillHeight: pillHeight,
-                          compact: isCompactTv,
-                        ),
-                        const SizedBox(width: 4),
-                        _buildTvNavTabButton(
-                          index: 5,
-                          icon: Icons.send_rounded,
-                          label: 'Telegram',
-                          badgeCount: tgUnread,
-                          pillHeight: pillHeight,
-                          compact: isCompactTv,
-                        ),
-                        const SizedBox(width: 4),
-                        _buildTvNavTabButton(
-                          index: 2,
-                          icon: Icons.downloading_rounded,
-                          label: '下载',
-                          badgeCount: state.activeTasksCount,
-                          pillHeight: pillHeight,
-                          compact: isCompactTv,
-                        ),
-                        const SizedBox(width: 4),
-                        _buildTvNavTabButton(
-                          index: 6,
-                          icon: Icons.bolt_rounded,
-                          label: '代理加速',
-                          pillHeight: pillHeight,
-                          compact: isCompactTv,
-                        ),
-                        const SizedBox(width: 4),
-                        _buildTvNavTabButton(
-                          index: 10,
-                          icon: Icons.hub_rounded,
-                          label: '设备互联',
-                          badgeCount:
-                              PeerMeshService.instance.unreadMessageCount,
-                          pillHeight: pillHeight,
-                          compact: isCompactTv,
-                        ),
-                        const SizedBox(width: 4),
-                        _buildTvNavTabButton(
-                          index: 8,
-                          icon: Icons.settings_outlined,
-                          label: '设置',
-                          pillHeight: pillHeight,
-                          compact: isCompactTv,
+                          iconOnlyWhenUnfocused: true,
+                          onTap: () => _openNavBarCustomizeDialog(state),
                         ),
                       ],
                     ),
@@ -3031,7 +3072,21 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   ),
                 ),
                 const Spacer(),
-                if (onCollapse != null)
+                IconButton(
+                  key: const ValueKey('sidebar_customize_nav_btn'),
+                  tooltip: '自定义导航栏（修改标题/增减项目）',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  onPressed: () => _openNavBarCustomizeDialog(state),
+                  icon: Icon(
+                    Icons.tune_rounded,
+                    size: 16,
+                    color: VideoPlatformTheme.textSecondary,
+                  ),
+                ),
+                if (onCollapse != null) ...[
+                  const SizedBox(width: 4),
                   TvInkWell(
                     borderRadius: BorderRadius.circular(5),
                     onFocusChange: (_) {
@@ -3090,6 +3145,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       },
                     ),
                   ),
+                ],
               ],
             ),
           ),
@@ -3099,59 +3155,15 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _buildSidebarSectionTitle('视频中心'),
-                  _buildSidebarItem(
-                    index: 0,
-                    icon: Icons.home_filled,
-                    label: '影视片库',
-                  ),
-                  _buildSidebarItem(
-                    index: 1,
-                    icon: Icons.live_tv_rounded,
-                    label: '电视直播',
-                  ),
-                  _buildSidebarItem(
-                    index: 4,
-                    icon: Icons.bookmarks_outlined,
-                    label: '历史与收藏',
-                  ),
-                  const SizedBox(height: 8),
-                  _buildSidebarSectionTitle('下载与媒体'),
-                  _buildSidebarItem(
-                    index: 2,
-                    icon: Icons.download_for_offline_outlined,
-                    label: '下载工作台',
-                    badgeCount: state.activeTasksCount,
-                  ),
-                  _buildSidebarItem(
-                    index: 3,
-                    icon: Icons.folder_copy_outlined,
-                    label: '视频资料库',
-                  ),
-                  _buildSidebarItem(
-                    index: 9,
-                    icon: Icons.album_rounded,
-                    label: '流光音乐',
-                  ),
-                  _buildSidebarItem(
-                    index: 5,
-                    icon: Icons.send_rounded,
-                    label: 'Telegram 会话',
-                    badgeCount:
-                        state
-                            .telegramNotifications
-                            .totalUnreadNotificationCount,
-                  ),
-                  const SizedBox(height: 8),
-                  _buildSidebarSectionTitle('网络与系统'),
-                  _buildSidebarItem(
-                    index: 10,
-                    icon: Icons.hub_rounded,
-                    label: '设备互联',
-                    badgeCount:
-                        PeerMeshService.instance.unreadMessageCount +
-                        PeerMeshService.instance.unreadRemoteClipboardCount,
-                  ),
+                  for (final nav in state.visibleNavItems)
+                    if (nav.tabIndex != 8)
+                      _buildSidebarItem(
+                        index: nav.tabIndex,
+                        icon: _navMetaForTab(nav.tabIndex, state).icon,
+                        label: state.navTitleForTab(nav.tabIndex),
+                        badgeCount:
+                            _navMetaForTab(nav.tabIndex, state).badgeCount,
+                      ),
                   Padding(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 10,
@@ -3225,16 +3237,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       ),
                     ),
                   ),
-                  _buildSidebarItem(
-                    index: 6,
-                    icon: Icons.swap_horiz_rounded,
-                    label: '代理服务器',
-                  ),
-                  _buildSidebarItem(
-                    index: 7,
-                    icon: Icons.terminal_rounded,
-                    label: '终端命令行',
-                  ),
                 ],
               ),
             ),
@@ -3303,7 +3305,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           _buildSidebarItem(
             index: 8,
             icon: Icons.settings_outlined,
-            label: '偏好设置',
+            label: state.navTitleForTab(8),
             badgeCount: AppUpdateService.instance.shouldShowBadge ? 1 : 0,
           ),
           if (AppUpdateService.instance.shouldShowBadge &&
@@ -3436,20 +3438,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildSidebarSectionTitle(String title) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 6, 12, 4),
-      child: Text(
-        title,
-        style: TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w600,
-          color: VideoPlatformTheme.textMuted,
-        ),
-      ),
-    );
-  }
-
   Widget _buildSidebarItem({
     required int index,
     required IconData icon,
@@ -3554,24 +3542,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   }
 
   Widget _buildPhoneLandscapeNavRail(AppState state) {
-    final unreadCount =
-        state.telegramNotifications.totalUnreadNotificationCount;
     final activeTasks = state.activeTasksCount;
-    final moreSelected =
-        _selectedIndex != 0 &&
-        _selectedIndex != 1 &&
-        _selectedIndex != 5 &&
-        _selectedIndex != 9;
-    final moreLabel = switch (_selectedIndex) {
-      2 => '下载',
-      3 => '本地',
-      4 => '片单',
-      6 => '代理',
-      7 => '终端',
-      8 => '设置',
-      10 => '互联',
-      _ => '更多',
-    };
+    final railTabIds = state.visibleNavItems
+        .map((e) => e.tabIndex)
+        .where((id) => id != 8)
+        .take(4)
+        .toList();
+    final moreSelected = !railTabIds.contains(_selectedIndex);
+    final moreLabel = moreSelected
+        ? state.navTitleForTab(_selectedIndex, short: true)
+        : '更多';
 
     final items = <
       ({
@@ -3583,38 +3563,15 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         VoidCallback onTap,
       })
     >[
-      (
-        icon: Icons.video_library_outlined,
-        activeIcon: Icons.video_library_rounded,
-        label: '媒体库',
-        selected: _selectedIndex == 0,
-        badge: 0,
-        onTap: () => _selectTab(0),
-      ),
-      (
-        icon: Icons.live_tv_outlined,
-        activeIcon: Icons.live_tv_rounded,
-        label: '直播',
-        selected: _selectedIndex == 1,
-        badge: 0,
-        onTap: () => _selectTab(1),
-      ),
-      (
-        icon: Icons.forum_outlined,
-        activeIcon: Icons.forum_rounded,
-        label: '聊天',
-        selected: _selectedIndex == 5,
-        badge: unreadCount,
-        onTap: () => _selectTab(5),
-      ),
-      (
-        icon: Icons.album_outlined,
-        activeIcon: Icons.album_rounded,
-        label: '音乐',
-        selected: _selectedIndex == 9,
-        badge: 0,
-        onTap: () => _selectTab(9),
-      ),
+      for (final tabId in railTabIds)
+        (
+          icon: _navMetaForTab(tabId, state).icon,
+          activeIcon: _navMetaForTab(tabId, state).activeIcon,
+          label: state.navTitleForTab(tabId, short: true),
+          selected: _selectedIndex == tabId,
+          badge: _navMetaForTab(tabId, state).badgeCount,
+          onTap: () => _selectTab(tabId),
+        ),
       (
         icon: Icons.apps_rounded,
         activeIcon: Icons.apps_rounded,
@@ -3723,29 +3680,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   }
 
   Widget _buildMobileBottomBar(AppState state) {
-    int navIdx;
-    if (_selectedIndex == 0) {
-      navIdx = 0; // 媒体库
-    } else if (_selectedIndex == 1) {
-      navIdx = 1; // 直播
-    } else if (_selectedIndex == 5) {
-      navIdx = 2; // 聊天 (Telegram)
-    } else {
-      // Tabs 2 (下载), 3 (本地视频), 4 (片单), 6 (代理), 7 (终端), 8 (设置) highlight "设置"
-      navIdx = 3;
-    }
-
-    final moreLabel = switch (_selectedIndex) {
-      2 => '下载',
-      3 => '本地库',
-      4 => '片单',
-      6 => '代理',
-      7 => '终端',
-      8 => '设置',
-      9 => '音乐',
-      10 => '互联',
-      _ => '设置',
-    };
+    final primaryTabIds = state.visibleNavItems
+        .map((e) => e.tabIndex)
+        .where((id) => id != 8)
+        .take(3)
+        .toList();
+    final primaryIdx = primaryTabIds.indexOf(_selectedIndex);
+    final navIdx = primaryIdx >= 0 ? primaryIdx : primaryTabIds.length;
+    final moreLabel = primaryIdx >= 0
+        ? state.navTitleForTab(8, short: true)
+        : state.navTitleForTab(_selectedIndex, short: true);
 
     final isDark = VideoPlatformTheme.isDark;
     final accentColor = VideoPlatformTheme.accent;
@@ -3769,8 +3713,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       ),
     ];
 
-    final unreadCount =
-        state.telegramNotifications.totalUnreadNotificationCount;
     final activeTasks = state.activeTasksCount;
 
     final tabs = <
@@ -3783,35 +3725,22 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         VoidCallback onTap,
       })
     >[
-      (
-        icon: Icons.video_library_rounded,
-        activeIcon: Icons.video_library_rounded,
-        label: '媒体库',
-        badgeCount: 0,
-        badgeColor: accentColor,
-        onTap: () => _selectTab(0),
-      ),
-      (
-        icon: Icons.live_tv_rounded,
-        activeIcon: Icons.live_tv_rounded,
-        label: '直播',
-        badgeCount: 0,
-        badgeColor: accentColor,
-        onTap: () => _selectTab(1),
-      ),
-      (
-        icon: Icons.forum_rounded,
-        activeIcon: Icons.forum_rounded,
-        label: '聊天',
-        badgeCount: unreadCount,
-        badgeColor: accentColor,
-        onTap: () {
-          if (_selectedIndex == 5 && state.invokeBackHandlerForTab(5)) {
-            return;
-          }
-          _selectTab(5);
-        },
-      ),
+      for (final tabId in primaryTabIds)
+        (
+          icon: _navMetaForTab(tabId, state).icon,
+          activeIcon: _navMetaForTab(tabId, state).activeIcon,
+          label: state.navTitleForTab(tabId, short: true),
+          badgeCount: _navMetaForTab(tabId, state).badgeCount,
+          badgeColor: accentColor,
+          onTap: () {
+            if (tabId == 5 &&
+                _selectedIndex == 5 &&
+                state.invokeBackHandlerForTab(5)) {
+              return;
+            }
+            _selectTab(tabId);
+          },
+        ),
       (
         icon: Icons.settings_rounded,
         activeIcon: Icons.settings_rounded,
@@ -4256,7 +4185,31 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Text(
+                      '导航项目',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: VideoPlatformTheme.textSecondary,
+                      ),
+                    ),
+                    const Spacer(),
+                    TextButton.icon(
+                      onPressed: () {
+                        Navigator.of(ctx).pop();
+                        unawaited(_openNavBarCustomizeDialog(state));
+                      },
+                      icon: const Icon(Icons.tune_rounded, size: 15),
+                      label: const Text(
+                        '自定义导航栏',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ],
+                ),
                 GridView.count(
                   crossAxisCount: 2,
                   shrinkWrap: true,
@@ -4265,61 +4218,13 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   crossAxisSpacing: 10,
                   childAspectRatio: 2.55,
                   children: [
-                    buildGridTile(
-                      tabIndex: 2,
-                      icon: Icons.downloading_rounded,
-                      title: '离线下载中心',
-                      subtitle:
-                          state.activeTasksCount > 0
-                              ? '${state.activeTasksCount} 个任务下载中'
-                              : '管理 M3U8 缓存与嗅探',
-                    ),
-                    buildGridTile(
-                      tabIndex: 3,
-                      icon: Icons.folder_copy_outlined,
-                      title: '本地视频资料库',
-                      subtitle: '已下载与云端归档视频',
-                    ),
-                    buildGridTile(
-                      tabIndex: 9,
-                      icon: Icons.album_rounded,
-                      title: '流光 Hi-Fi 音乐厅',
-                      subtitle: '开源无损音源 · 115/AList/压缩包',
-                    ),
-                    buildGridTile(
-                      tabIndex: 6,
-                      icon: Icons.bolt_rounded,
-                      title: '代理加速节点',
-                      subtitle:
-                          proxyEnabled
-                              ? (activeProxy?.displayTitle ?? '代理已开启')
-                              : '点击管理节点与分流',
-                    ),
-                    buildGridTile(
-                      tabIndex: 8,
-                      icon: Icons.settings_outlined,
-                      title: '偏好与服务端',
-                      subtitle: '片源 · 播放器 · 去广告设置',
-                    ),
-                    buildGridTile(
-                      tabIndex: 4,
-                      icon: Icons.bookmarks_rounded,
-                      title: '我的片单与历史',
-                      subtitle:
-                          '${state.history.length} 条记录 · ${state.favorites.length} 收藏',
-                    ),
-                    buildGridTile(
-                      tabIndex: 10,
-                      icon: Icons.hub_rounded,
-                      title: '设备互联与远控',
-                      subtitle: '远程桌面 · 传文件 · 跨端消息',
-                    ),
-                    buildGridTile(
-                      tabIndex: 7,
-                      icon: Icons.terminal_rounded,
-                      title: '系统终端',
-                      subtitle: '远程 SSH / Shell 控制台',
-                    ),
+                    for (final nav in state.visibleNavItems)
+                      buildGridTile(
+                        tabIndex: nav.tabIndex,
+                        icon: _navMetaForTab(nav.tabIndex, state).activeIcon,
+                        title: state.navTitleForTab(nav.tabIndex),
+                        subtitle: _navMetaForTab(nav.tabIndex, state).subtitle,
+                      ),
                   ],
                 ),
                 const SizedBox(height: 14),
@@ -4549,8 +4454,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     }
 
     // Tab-specific bottom or pane control zones
-    if (_selectedIndex == 5) {
-      // Telegram left chat list + bottom message composer/send bar
+    if (_selectedIndex == 5 || _selectedIndex == 11) {
+      // Telegram / WeChat left chat list + bottom message composer/send bar
       if (w - contentLeft >= 700) {
         occupied.add(Rect.fromLTWH(contentLeft, headerH, 320, h - headerH));
       }
@@ -4985,6 +4890,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         return CloudMusicStandaloneScreen(appState: state);
       case 10:
         return PeerMeshScreen(appState: state);
+      case 11:
+        return WeChatScreen(appState: state);
+      case 12:
+        return MyDouyinScreen(appState: state);
       default:
         return VodHomeScreen(appState: state);
     }
@@ -6572,27 +6481,43 @@ class _GlobalCommandPaletteDialogState
     }
 
     // 1. Navigation commands
-    const navItems = [
-      (0, Icons.home_filled, '跳转：影视片库', '浏览点播电影、剧集、综艺、动漫'),
-      (1, Icons.live_tv_rounded, '跳转：电视直播', '观看央视、卫视及全球 IPTV 直播'),
+    final navItems = [
+      (0, Icons.home_filled, '跳转：${state.navTitleForTab(0)}', '浏览点播电影、剧集、综艺、动漫'),
+      (1, Icons.live_tv_rounded, '跳转：${state.navTitleForTab(1)}', '观看央视、卫视及全球 IPTV 直播'),
       (
         2,
         Icons.download_for_offline_outlined,
-        '跳转：下载工作台',
+        '跳转：${state.navTitleForTab(2)}',
         '管理 M3U8 下载任务与网页视频嗅探',
       ),
-      (3, Icons.folder_copy_outlined, '跳转：视频资料库', '浏览服务端已下载的媒体文件'),
-      (4, Icons.bookmarks_outlined, '跳转：观看历史与收藏', '查看收藏夹与历史播放进度'),
-      (5, Icons.send_rounded, '跳转：Telegram 会话', '收发 Telegram 消息、截图、相册与视频'),
+      (3, Icons.folder_copy_outlined, '跳转：${state.navTitleForTab(3)}', '浏览服务端已下载的媒体文件'),
+      (4, Icons.bookmarks_outlined, '跳转：${state.navTitleForTab(4)}', '查看收藏夹与历史播放进度'),
+      (5, Icons.send_rounded, '跳转：${state.navTitleForTab(5)}', '收发 Telegram 消息、截图、相册与视频'),
       (
         6,
         Icons.swap_horiz_rounded,
-        '跳转：代理服务器',
+        '跳转：${state.navTitleForTab(6)}',
         '管理 HTTP / SOCKS5 / SS / Trojan 代理',
       ),
-      (7, Icons.terminal_rounded, '跳转：终端命令行', '打开交互式系统终端与快捷运维指令'),
-      (8, Icons.settings_outlined, '跳转：偏好与服务端设置', '配置 115 网盘、TVBox 源与去广告参数'),
+      (7, Icons.terminal_rounded, '跳转：${state.navTitleForTab(7)}', '打开交互式系统终端与快捷运维指令'),
+      (8, Icons.settings_outlined, '跳转：${state.navTitleForTab(8)}', '配置 115 网盘、TVBox 源与去广告参数'),
+      (9, Icons.album_rounded, '跳转：${state.navTitleForTab(9)}', '开源无损音乐播放器'),
+      (10, Icons.hub_rounded, '跳转：${state.navTitleForTab(10)}', '远程桌面、传文件与跨端消息'),
+      (11, Icons.wechat_rounded, '跳转：${state.navTitleForTab(11)}', '微信客户端'),
+      (12, Icons.video_library_rounded, '跳转：${state.navTitleForTab(12)}', 'MyDouyin 聚合视频/短剧/直播'),
     ];
+    addIfMatch(
+      icon: Icons.tune_rounded,
+      title: '自定义导航栏',
+      subtitle: '修改导航项标题、排序、增加或隐藏导航项目',
+      onRun: () {
+        Navigator.of(context).pop();
+        showDialog<void>(
+          context: context,
+          builder: (_) => AppNavBarCustomizeDialog(appState: state),
+        );
+      },
+    );
     addIfMatch(
       icon: Icons.file_open_outlined,
       title: '打开本地文件',
@@ -6851,6 +6776,334 @@ class _GlobalCommandPaletteDialogState
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Dialog for renaming, reordering, hiding, and restoring MainShell navigation items.
+class AppNavBarCustomizeDialog extends StatefulWidget {
+  final AppState appState;
+
+  const AppNavBarCustomizeDialog({super.key, required this.appState});
+
+  @override
+  State<AppNavBarCustomizeDialog> createState() =>
+      _AppNavBarCustomizeDialogState();
+}
+
+class _AppNavBarCustomizeDialogState extends State<AppNavBarCustomizeDialog> {
+  late List<AppNavItemConfig> _draft;
+
+  @override
+  void initState() {
+    super.initState();
+    _draft = List<AppNavItemConfig>.from(widget.appState.navItems);
+  }
+
+  IconData _iconForTab(int tabIndex) {
+    return switch (tabIndex) {
+      0 => Icons.home_filled,
+      1 => Icons.live_tv_rounded,
+      2 => Icons.download_for_offline_outlined,
+      3 => Icons.folder_copy_outlined,
+      4 => Icons.bookmarks_outlined,
+      5 => Icons.send_rounded,
+      6 => Icons.swap_horiz_rounded,
+      7 => Icons.terminal_rounded,
+      8 => Icons.settings_outlined,
+      9 => Icons.album_rounded,
+      10 => Icons.hub_rounded,
+      11 => Icons.wechat_rounded,
+      12 => Icons.video_library_rounded,
+      _ => Icons.apps_rounded,
+    };
+  }
+
+  String _displayTitle(AppNavItemConfig item) {
+    final custom = item.customTitle.trim();
+    return custom.isNotEmpty
+        ? custom
+        : AppNavItemConfig.defaultTitle(item.tabIndex);
+  }
+
+  Future<void> _editTitle(AppNavItemConfig item) async {
+    final defTitle = AppNavItemConfig.defaultTitle(item.tabIndex);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (_) => _NavTitleEditDialog(
+        initialTitle: item.customTitle.trim().isNotEmpty
+            ? item.customTitle.trim()
+            : defTitle,
+        defaultTitle: defTitle,
+      ),
+    );
+    if (result == null || !mounted) return;
+    final trimmed = result.trim();
+    setState(() {
+      _draft = _draft.map((e) {
+        if (e.tabIndex != item.tabIndex) return e;
+        return e.copyWith(customTitle: trimmed == defTitle ? '' : trimmed);
+      }).toList();
+    });
+  }
+
+  void _toggleVisibility(AppNavItemConfig item, bool visible) {
+    if (item.tabIndex == 8 && !visible) return;
+    final visibleCount = _draft.where((e) => e.visible).length;
+    if (!visible && visibleCount <= 1) return;
+    setState(() {
+      if (visible) {
+        // Move restored item to the end of visible items for clarity.
+        final without =
+            _draft.where((e) => e.tabIndex != item.tabIndex).toList();
+        final lastVisIdx = without.lastIndexWhere((e) => e.visible);
+        without.insert(lastVisIdx + 1, item.copyWith(visible: true));
+        _draft = without;
+      } else {
+        _draft = _draft
+            .map((e) =>
+                e.tabIndex == item.tabIndex ? e.copyWith(visible: false) : e)
+            .toList();
+      }
+    });
+  }
+
+  void _moveVisible(int visibleIndex, int delta) {
+    final visible = _draft.where((e) => e.visible).toList();
+    final hidden = _draft.where((e) => !e.visible).toList();
+    final target = visibleIndex + delta;
+    if (target < 0 || target >= visible.length) return;
+    final moved = visible.removeAt(visibleIndex);
+    visible.insert(target, moved);
+    setState(() {
+      _draft = [...visible, ...hidden];
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visible = _draft.where((e) => e.visible).toList();
+    final hidden = _draft.where((e) => !e.visible).toList();
+    return AlertDialog(
+      backgroundColor: VideoPlatformTheme.bgElevated,
+      title: const Text('自定义导航栏'),
+      content: SizedBox(
+        width: 480,
+        height: 460,
+        child: ListView(
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(
+                '已显示项目（${visible.length}）',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: VideoPlatformTheme.textSecondary,
+                ),
+              ),
+            ),
+            for (var i = 0; i < visible.length; i++)
+              ListTile(
+                key: ValueKey('nav_edit_visible_${visible[i].tabIndex}'),
+                dense: true,
+                leading: Icon(_iconForTab(visible[i].tabIndex), size: 19),
+                title: Text(
+                  _displayTitle(visible[i]),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: visible[i].customTitle.isNotEmpty
+                    ? Text(
+                        '默认：${AppNavItemConfig.defaultTitle(visible[i].tabIndex)}',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: VideoPlatformTheme.textMuted,
+                        ),
+                      )
+                    : null,
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      tooltip: '修改标题',
+                      icon: const Icon(Icons.edit_outlined, size: 17),
+                      onPressed: () => unawaited(_editTitle(visible[i])),
+                    ),
+                    IconButton(
+                      tooltip: '上移',
+                      icon: const Icon(Icons.arrow_upward_rounded, size: 17),
+                      onPressed: i == 0 ? null : () => _moveVisible(i, -1),
+                    ),
+                    IconButton(
+                      tooltip: '下移',
+                      icon: const Icon(Icons.arrow_downward_rounded, size: 17),
+                      onPressed: i == visible.length - 1
+                          ? null
+                          : () => _moveVisible(i, 1),
+                    ),
+                    if (visible[i].tabIndex == 8)
+                      const Tooltip(
+                        message: '设置项固定保留',
+                        child: Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 10),
+                          child: Icon(Icons.lock_outline_rounded, size: 16),
+                        ),
+                      )
+                    else
+                      IconButton(
+                        tooltip: '移除项目',
+                        icon: Icon(
+                          Icons.remove_circle_outline_rounded,
+                          size: 18,
+                          color: VideoPlatformTheme.danger,
+                        ),
+                        onPressed: visible.length <= 1
+                            ? null
+                            : () => _toggleVisibility(visible[i], false),
+                      ),
+                  ],
+                ),
+              ),
+            const Divider(height: 20),
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(
+                '已隐藏项目（${hidden.length}）',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: VideoPlatformTheme.textSecondary,
+                ),
+              ),
+            ),
+            if (hidden.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                child: Text(
+                  '所有导航项目均已显示',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: VideoPlatformTheme.textMuted,
+                  ),
+                ),
+              )
+            else
+              for (final item in hidden)
+                ListTile(
+                  key: ValueKey('nav_edit_hidden_${item.tabIndex}'),
+                  dense: true,
+                  leading: Icon(
+                    _iconForTab(item.tabIndex),
+                    size: 19,
+                    color: VideoPlatformTheme.textMuted,
+                  ),
+                  title: Text(
+                    _displayTitle(item),
+                    style: TextStyle(color: VideoPlatformTheme.textSecondary),
+                  ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip: '修改标题',
+                        icon: const Icon(Icons.edit_outlined, size: 17),
+                        onPressed: () => unawaited(_editTitle(item)),
+                      ),
+                      TextButton.icon(
+                        onPressed: () => _toggleVisibility(item, true),
+                        icon: const Icon(Icons.add_circle_outline_rounded,
+                            size: 17),
+                        label: const Text('添加'),
+                      ),
+                    ],
+                  ),
+                ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () {
+            setState(() {
+              _draft = List<AppNavItemConfig>.from(AppNavItemConfig.defaults);
+            });
+          },
+          child: const Text('恢复默认'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () async {
+            await widget.appState.saveNavItems(_draft);
+            if (context.mounted) Navigator.of(context).pop();
+          },
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}
+
+class _NavTitleEditDialog extends StatefulWidget {
+  final String initialTitle;
+  final String defaultTitle;
+
+  const _NavTitleEditDialog({
+    required this.initialTitle,
+    required this.defaultTitle,
+  });
+
+  @override
+  State<_NavTitleEditDialog> createState() => _NavTitleEditDialogState();
+}
+
+class _NavTitleEditDialogState extends State<_NavTitleEditDialog> {
+  late final TextEditingController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialTitle);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: VideoPlatformTheme.bgElevated,
+      title: const Text('修改导航标题'),
+      content: TextField(
+        controller: _ctrl,
+        autofocus: true,
+        maxLength: 16,
+        decoration: InputDecoration(
+          labelText: '自定义标题',
+          hintText: '留空恢复默认「${widget.defaultTitle}」',
+        ),
+        onSubmitted: (v) => Navigator.of(context).pop(v),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(''),
+          child: const Text('恢复默认'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(null),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_ctrl.text),
+          child: const Text('确定'),
+        ),
+      ],
     );
   }
 }
