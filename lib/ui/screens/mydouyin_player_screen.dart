@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' show ImageFilter;
+import 'dart:ui' show FontFeature, ImageFilter;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -30,6 +30,8 @@ class MyDouyinPlayerScreen extends StatefulWidget {
   final bool? initialImmersive;
   final Future<List<MyDouyinMediaCard>> Function()? onLoadMore;
   final bool testSkipPlayerInit;
+  @visibleForTesting
+  final Stream<bool>? testCompletedStream;
 
   const MyDouyinPlayerScreen({
     super.key,
@@ -43,6 +45,7 @@ class MyDouyinPlayerScreen extends StatefulWidget {
     this.initialImmersive,
     this.onLoadMore,
     this.testSkipPlayerInit = false,
+    this.testCompletedStream,
   });
 
   @override
@@ -77,6 +80,16 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
   double _wheelDeltaAccum = 0;
   bool _controlsVisible = true;
   Timer? _controlsHideTimer;
+  bool _autoNextEpisode = true;
+  bool _autoAdvancingEpisode = false;
+  Timer? _autoNextTimer;
+  bool _showSystemStatus = true;
+  Timer? _statusClockTimer;
+  String _currentTimeText = '';
+  int _batteryLevel = -1;
+  bool _batteryCharging = false;
+  static const MethodChannel _tvPlatformChannel =
+      MethodChannel('com.linsion.m3u8_client/tv_platform');
 
   MyDouyinMediaCard? _activeCard;
   MyDouyinDetail? _detail;
@@ -162,6 +175,10 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
         });
       }
       _initPlayer();
+    } else if (widget.testCompletedStream != null) {
+      _completedSub = widget.testCompletedStream!.listen((completed) {
+        if (completed) _handlePlaybackCompleted();
+      });
     }
     _progressTimer = Timer.periodic(
       const Duration(seconds: 15),
@@ -171,6 +188,15 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
       const Duration(milliseconds: 250),
       (_) => _tickDanmaku(),
     );
+    _updateClockText();
+    if (!Platform.environment.containsKey('FLUTTER_TEST')) {
+      unawaited(_refreshBatteryStatus());
+      _statusClockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+        if (!mounted) return;
+        _updateClockText();
+        unawaited(_refreshBatteryStatus());
+      });
+    }
     if (widget.directStreamUrl != null && widget.directStreamUrl!.isNotEmpty) {
       unawaited(_openDirectStream(widget.directStreamUrl!));
     } else {
@@ -230,14 +256,8 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
         setState(() {});
       });
       _completedSub = player.stream.completed.listen((completed) {
-        if (!mounted) return;
-        if (completed && !(_session?.isLive ?? false)) {
-          _controlsHideTimer?.cancel();
-          setState(() {
-            _isCompleted = true;
-            _controlsVisible = true;
-          });
-        }
+        if (!mounted || !completed) return;
+        _handlePlaybackCompleted();
       });
     } catch (e) {
       _errorMessage = '播放器初始化失败：$e';
@@ -249,6 +269,8 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
     _progressTimer?.cancel();
     _danmakuTickTimer?.cancel();
     _controlsHideTimer?.cancel();
+    _autoNextTimer?.cancel();
+    _statusClockTimer?.cancel();
     unawaited(_reportCurrentProgress(flush: true));
     unawaited(_closeLiveDanmaku());
     if (_session != null && _session!.sessionId.isNotEmpty) {
@@ -543,8 +565,8 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
         backgroundColor: VideoPlatformTheme.bgElevated,
         title: const Text('分享给抖音好友'),
         content: SizedBox(
-          width: 400,
-          height: 360,
+          width: (MediaQuery.sizeOf(ctx).width * 0.85).clamp(220.0, 400.0),
+          height: (MediaQuery.sizeOf(ctx).height * 0.56).clamp(160.0, 360.0),
           child: Column(
             children: [
               TextField(
@@ -668,6 +690,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
     final idxInPlaylist = _playlist.indexWhere(
       (item) => item.source == card.source && item.id == card.id,
     );
+    _cancelAutoNextEpisode();
     setState(() {
       _activeCard = card;
       if (idxInPlaylist >= 0) {
@@ -748,6 +771,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
     final previousSession = _session;
     final seekTarget = keepPosition ? _position : Duration.zero;
 
+    _cancelAutoNextEpisode();
     setState(() {
       _loadingStream = true;
       _errorMessage = '';
@@ -1187,6 +1211,138 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
     return null;
   }
 
+  void _updateClockText() {
+    final now = DateTime.now();
+    final hh = now.hour.toString().padLeft(2, '0');
+    final mm = now.minute.toString().padLeft(2, '0');
+    final text = '$hh:$mm';
+    if (text != _currentTimeText) {
+      if (mounted) {
+        setState(() => _currentTimeText = text);
+      } else {
+        _currentTimeText = text;
+      }
+    }
+  }
+
+  Future<void> _refreshBatteryStatus() async {
+    try {
+      if (Platform.isAndroid || Platform.isIOS) {
+        final res = await _tvPlatformChannel
+            .invokeMapMethod<String, dynamic>('getBatteryInfo');
+        final level = (res?['level'] as num?)?.toInt() ?? -1;
+        final charging = res?['charging'] == true;
+        if (mounted && (level != _batteryLevel || charging != _batteryCharging)) {
+          setState(() {
+            _batteryLevel = level;
+            _batteryCharging = charging;
+          });
+        }
+        return;
+      }
+      if (Platform.isMacOS) {
+        final proc = await Process.run('pmset', const ['-g', 'batt']);
+        if (proc.exitCode == 0) {
+          final out = proc.stdout.toString();
+          final pctMatch = RegExp(r'(\d{1,3})%').firstMatch(out);
+          if (pctMatch != null) {
+            final level = int.tryParse(pctMatch.group(1)!) ?? -1;
+            final charging =
+                out.contains('charging') && !out.contains('discharging');
+            if (mounted &&
+                (level != _batteryLevel || charging != _batteryCharging)) {
+              setState(() {
+                _batteryLevel = level;
+                _batteryCharging = charging;
+              });
+            }
+          }
+        }
+        return;
+      }
+      if (Platform.isLinux) {
+        for (final name in const ['BAT0', 'BAT1']) {
+          final capFile = File('/sys/class/power_supply/$name/capacity');
+          if (capFile.existsSync()) {
+            final level = int.tryParse(capFile.readAsStringSync().trim()) ?? -1;
+            final statusFile = File('/sys/class/power_supply/$name/status');
+            final status = statusFile.existsSync()
+                ? statusFile.readAsStringSync().trim().toLowerCase()
+                : '';
+            final charging = status == 'charging' || status == 'full';
+            if (mounted &&
+                (level != _batteryLevel || charging != _batteryCharging)) {
+              setState(() {
+                _batteryLevel = level;
+                _batteryCharging = charging;
+              });
+            }
+            return;
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  Widget _buildSystemStatusPill({bool subtle = false}) {
+    final level = _batteryLevel;
+    final iconData = _batteryCharging
+        ? Icons.battery_charging_full_rounded
+        : (level >= 85
+            ? Icons.battery_full_rounded
+            : (level >= 50
+                ? Icons.battery_5_bar_rounded
+                : (level >= 20
+                    ? Icons.battery_3_bar_rounded
+                    : Icons.battery_1_bar_rounded)));
+    final batteryColor = _batteryCharging
+        ? Colors.greenAccent
+        : (level >= 0 && level <= 15 ? Colors.redAccent : Colors.white);
+    return Container(
+      key: ValueKey(subtle ? 'immersive_status_subtle' : 'immersive_status_pill'),
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: subtle ? 0.35 : 0.45),
+        borderRadius: BorderRadius.circular(99),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: subtle ? 0.14 : 0.22),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            _currentTimeText,
+            style: TextStyle(
+              color: Colors.white.withValues(alpha: subtle ? 0.72 : 0.95),
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+          if (level >= 0 && level <= 100) ...[
+            const SizedBox(width: 6),
+            Icon(
+              iconData,
+              size: 14,
+              color: batteryColor.withValues(alpha: subtle ? 0.75 : 0.95),
+            ),
+            const SizedBox(width: 2),
+            Text(
+              '$level%',
+              style: TextStyle(
+                color: Colors.white.withValues(alpha: subtle ? 0.72 : 0.95),
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   void _scheduleControlsAutoHide() {
     _controlsHideTimer?.cancel();
     if (!_isPlaying || _isCompleted || _loadingStream) return;
@@ -1354,7 +1510,43 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
     }
   }
 
+  void _cancelAutoNextEpisode() {
+    _autoNextTimer?.cancel();
+    _autoNextTimer = null;
+    if (_autoAdvancingEpisode && mounted) {
+      setState(() => _autoAdvancingEpisode = false);
+    } else {
+      _autoAdvancingEpisode = false;
+    }
+  }
+
+  void _handlePlaybackCompleted() {
+    if (!mounted) return;
+    if (_session?.isLive == true || (_session?.photos.isNotEmpty ?? false)) {
+      return;
+    }
+    _controlsHideTimer?.cancel();
+    final next = _nextPlayableTarget();
+    final shouldAutoPlayNextEpisode =
+        _autoNextEpisode && next != null && next.episode != null;
+    setState(() {
+      _isCompleted = true;
+      _controlsVisible = true;
+      _autoAdvancingEpisode = shouldAutoPlayNextEpisode;
+    });
+    if (shouldAutoPlayNextEpisode) {
+      _autoNextTimer?.cancel();
+      _autoNextTimer = Timer(const Duration(milliseconds: 500), () {
+        _autoNextTimer = null;
+        if (!mounted || !_autoAdvancingEpisode) return;
+        _autoAdvancingEpisode = false;
+        unawaited(_playNextTarget());
+      });
+    }
+  }
+
   Future<void> _replayCurrent() async {
+    _cancelAutoNextEpisode();
     setState(() => _isCompleted = false);
     final player = _player;
     if (player != null) {
@@ -2693,7 +2885,9 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
-                  next != null ? '播放完毕，点击屏幕继续观看' : '播放完毕',
+                  _autoAdvancingEpisode && next?.episode != null
+                      ? '即将自动播放下一集：${next!.episode!.displayTitle}'
+                      : (next != null ? '播放完毕，点击屏幕继续观看' : '播放完毕'),
                   textAlign: TextAlign.center,
                   style: const TextStyle(
                     color: Colors.white70,
@@ -2731,6 +2925,24 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                   runSpacing: 8,
                   alignment: WrapAlignment.center,
                   children: [
+                    if (next != null && next.episode != null)
+                      FilterChip(
+                        label: Text(
+                          _autoNextEpisode ? '自动连播: 开' : '自动连播: 关',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 11.5,
+                          ),
+                        ),
+                        selected: _autoNextEpisode,
+                        backgroundColor: Colors.white12,
+                        selectedColor: const Color(0xFFFE2C55).withValues(alpha: 0.45),
+                        checkmarkColor: Colors.white,
+                        onSelected: (v) {
+                          setState(() => _autoNextEpisode = v);
+                          if (!v) _cancelAutoNextEpisode();
+                        },
+                      ),
                     OutlinedButton.icon(
                       style: OutlinedButton.styleFrom(
                         foregroundColor: Colors.white,
@@ -2740,6 +2952,16 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                       icon: const Icon(Icons.replay_rounded, size: 17),
                       label: const Text('重播'),
                     ),
+                    if (_autoAdvancingEpisode)
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.white,
+                          side: const BorderSide(color: Colors.white38),
+                        ),
+                        onPressed: _cancelAutoNextEpisode,
+                        icon: const Icon(Icons.close_rounded, size: 17),
+                        label: const Text('取消连播'),
+                      ),
                     if (prev != null)
                       OutlinedButton.icon(
                         style: OutlinedButton.styleFrom(
@@ -2787,7 +3009,9 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
     final curMs = _position.inMilliseconds
         .toDouble()
         .clamp(0.0, totalMs > 0 ? totalMs : 1.0);
-    final isWide = MediaQuery.sizeOf(context).width >= 720;
+    final screenSize = MediaQuery.sizeOf(context);
+    final isWide = screenSize.width >= 720;
+    final isShortHeight = screenSize.height < 520;
     final showHud = _controlsVisible ||
         !_isPlaying ||
         _isCompleted ||
@@ -3189,7 +3413,25 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                         ),
                       ),
                     ),
+                    if (_showSystemStatus) ...[
+                      const SizedBox(width: 6),
+                      _buildSystemStatusPill(),
+                    ],
                     const Spacer(),
+                    IconButton(
+                      key: const ValueKey('toggle_system_status_btn'),
+                      tooltip: _showSystemStatus ? '隐藏时间与电量' : '显示时间与电量',
+                      style: IconButton.styleFrom(
+                        backgroundColor: Colors.black38,
+                        foregroundColor: _showSystemStatus
+                            ? VideoPlatformTheme.accent
+                            : Colors.white70,
+                      ),
+                      onPressed: () => setState(
+                        () => _showSystemStatus = !_showSystemStatus,
+                      ),
+                      icon: const Icon(Icons.schedule_rounded, size: 19),
+                    ),
                     if (!isWide)
                       IconButton(
                         tooltip: _verticalFillCover ? '完整画面' : '铺满屏幕',
@@ -3320,13 +3562,17 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                 ),
               // Right-side official Douyin / Hongguo vertical action rail
               Positioned(
-                right: isWide ? 82 : 12,
-                bottom: 52,
+                top: isShortHeight ? 52 : 56,
+                right: isWide ? (isShortHeight ? 68 : 82) : 12,
+                bottom: isShortHeight ? 42 : 52,
                 child: _hudLayer(
                   visible: showHud,
-                  child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
+                  child: Align(
+                    alignment: Alignment.bottomCenter,
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
                     // Author avatar + follow badge
                     if (author.isNotEmpty || avatarUrl.isNotEmpty) ...[
                       SizedBox(
@@ -3415,6 +3661,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                         label: _formatCompactCount(_actions.likeCount).isNotEmpty
                             ? _formatCompactCount(_actions.likeCount)
                             : '赞',
+                        compact: isShortHeight,
                         onTap: () => unawaited(_toggleInteraction('like')),
                       ),
                     _buildVerticalActionButton(
@@ -3425,6 +3672,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                           : (_comments.isNotEmpty
                               ? '${_comments.length}'
                               : '评论'),
+                      compact: isShortHeight,
                       onTap: _openVerticalCommentsSheet,
                     ),
                     _buildVerticalActionButton(
@@ -3436,6 +3684,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                               .isNotEmpty
                           ? _formatCompactCount(_actions.favoriteCount)
                           : (_actions.collected ? '已藏' : '收藏'),
+                      compact: isShortHeight,
                       onTap: () => unawaited(_toggleInteraction('collect')),
                     ),
                     if (episodes.isNotEmpty ||
@@ -3446,6 +3695,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                         label: episodes.isNotEmpty
                             ? '选集(${episodes.length})'
                             : '选集',
+                        compact: isShortHeight,
                         onTap: _openVerticalEpisodesSheet,
                       ),
                     if (card.source == 'douyin' &&
@@ -3457,6 +3707,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                                 .isNotEmpty
                             ? _formatCompactCount(_actions.shareCount)
                             : '分享',
+                        compact: isShortHeight,
                         onTap: _openDouyinShareDialog,
                       ),
                     if (widget.directStreamUrl == null)
@@ -3464,17 +3715,20 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                         icon: Icons.download_rounded,
                         color: Colors.white,
                         label: '下载',
+                        compact: isShortHeight,
                         onTap: _queueOfflineDownload,
                       ),
-                  ],
-                ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               ),
               // Bottom-left metadata block (Douyin / Hongguo official layout)
               Positioned(
                 left: 16,
-                right: isWide ? 150 : 80,
-                bottom: 34,
+                right: isWide ? (isShortHeight ? 132 : 150) : 80,
+                bottom: isShortHeight ? 30 : 34,
                 child: _hudLayer(
                   visible: showHud,
                   child: Column(
@@ -3689,6 +3943,14 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                   !(session?.isLive ?? false) &&
                   (session?.photos.isEmpty ?? true))
                 _buildCompletionOverlay(),
+              if (!showHud && _showSystemStatus)
+                Positioned(
+                  right: 12,
+                  top: 10,
+                  child: IgnorePointer(
+                    child: _buildSystemStatusPill(subtle: true),
+                  ),
+                ),
             ],
           ),
           ),
@@ -3703,9 +3965,10 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
     required Color color,
     required String label,
     required VoidCallback onTap,
+    bool compact = false,
   }) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
+      padding: EdgeInsets.only(bottom: compact ? 4 : 12),
       child: TvInkWell(
         borderRadius: BorderRadius.circular(12),
         onFocusChange: (focused) {
@@ -3719,7 +3982,10 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
           builder: (ctx) {
             final isFocused = Focus.of(ctx).hasPrimaryFocus;
             return Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 5 : 6,
+                vertical: compact ? 2 : 4,
+              ),
               decoration: BoxDecoration(
                 color: isFocused
                     ? Colors.black.withValues(alpha: 0.65)
@@ -3734,20 +4000,20 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                 children: [
                   Icon(
                     icon,
-                    size: 30,
+                    size: compact ? 22 : 30,
                     color: color,
                     shadows: const [
                       Shadow(blurRadius: 6, color: Colors.black54),
                     ],
                   ),
-                  const SizedBox(height: 2),
+                  SizedBox(height: compact ? 1 : 2),
                   Text(
                     label,
-                    style: const TextStyle(
+                    style: TextStyle(
                       color: Colors.white,
-                      fontSize: 11.5,
+                      fontSize: compact ? 10 : 11.5,
                       fontWeight: FontWeight.w600,
-                      shadows: [
+                      shadows: const [
                         Shadow(blurRadius: 4, color: Colors.black87),
                       ],
                     ),
@@ -3773,7 +4039,8 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
       builder: (ctx) => SizedBox(
-        height: MediaQuery.sizeOf(ctx).height * 0.62,
+        height: MediaQuery.sizeOf(ctx).height *
+            (MediaQuery.sizeOf(ctx).height < 520 ? 0.86 : 0.62),
         child: Column(
           children: [
             Padding(
@@ -3821,7 +4088,8 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
       builder: (ctx) => SizedBox(
-        height: MediaQuery.sizeOf(ctx).height * 0.56,
+        height: MediaQuery.sizeOf(ctx).height *
+            (MediaQuery.sizeOf(ctx).height < 520 ? 0.86 : 0.56),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [

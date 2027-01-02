@@ -468,12 +468,12 @@ class _MyDouyinScreenState extends State<MyDouyinScreen> {
   }
 
   Future<void> _switchToLocalEngine() async {
-    final bin = _service.usesAndroidLocalChannel
+    final bin = _service.usesNativeLocalChannel
         ? _service.localBinaryPath
         : (_localBinController.text.trim().isNotEmpty
             ? _localBinController.text.trim()
             : _service.detectLocalBinaryPath());
-    if (!_service.usesAndroidLocalChannel && bin.isEmpty) {
+    if (!_service.usesNativeLocalChannel && bin.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('未找到本机 mydouyin-web，请在连接设置中指定路径')),
       );
@@ -743,8 +743,8 @@ class _MyDouyinScreenState extends State<MyDouyinScreen> {
                   const Divider(height: 1),
                   const SizedBox(height: 12),
                   Text(
-                    _service.usesAndroidLocalChannel
-                        ? '本机解析服务（Android / TV 内置 127.0.0.1:18081）'
+                    _service.usesNativeLocalChannel
+                        ? '本机解析服务（Android / iOS / TV 内置 127.0.0.1:18081）'
                         : '桌面端可选：本地拉起 mydouyin-web 进程',
                     style: TextStyle(
                       fontSize: 12,
@@ -755,7 +755,7 @@ class _MyDouyinScreenState extends State<MyDouyinScreen> {
                   const SizedBox(height: 6),
                   Row(
                     children: [
-                      if (!_service.usesAndroidLocalChannel) ...[
+                      if (!_service.usesNativeLocalChannel) ...[
                         Expanded(
                           child: TextField(
                             controller: _localBinController,
@@ -776,7 +776,7 @@ class _MyDouyinScreenState extends State<MyDouyinScreen> {
                       ] else
                         Expanded(
                           child: Text(
-                            '使用 App 内置 libmydouyinweb.so 在本机 127.0.0.1:18081 解析（arm64-v8a）',
+                            '使用 App 内置 MyDouyin 核心在 127.0.0.1:18081 解析（仅 arm64）',
                             style: TextStyle(
                               fontSize: 11.5,
                               color: VideoPlatformTheme.textSecondary,
@@ -1023,7 +1023,8 @@ class _MyDouyinScreenState extends State<MyDouyinScreen> {
   }
 
   Widget _buildHeaderBar() {
-    final isCompact = MediaQuery.sizeOf(context).width < 720;
+    final size = MediaQuery.sizeOf(context);
+    final isCompact = size.width < 900 || size.height < 500;
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
       decoration: BoxDecoration(
@@ -2122,8 +2123,10 @@ class _MyDouyinAuthDialogState extends State<_MyDouyinAuthDialog> {
       backgroundColor: VideoPlatformTheme.bgElevated,
       title: const Text('平台账号登录'),
       content: SizedBox(
-        width: 480,
-        height: 420,
+        width: MediaQuery.sizeOf(context).width < 560
+            ? MediaQuery.sizeOf(context).width * 0.88
+            : 480,
+        height: (MediaQuery.sizeOf(context).height * 0.62).clamp(180.0, 420.0),
         child: _qrMode != null
             ? _buildQrPanel()
             : (_loading
@@ -2349,8 +2352,10 @@ class _MyDouyinLibraryDialogState extends State<_MyDouyinLibraryDialog>
         ],
       ),
       content: SizedBox(
-        width: 500,
-        height: 420,
+        width: MediaQuery.sizeOf(context).width < 580
+            ? MediaQuery.sizeOf(context).width * 0.88
+            : 500,
+        height: (MediaQuery.sizeOf(context).height * 0.62).clamp(180.0, 420.0),
         child: _loading
             ? const Center(child: CircularProgressIndicator())
             : TabBarView(
@@ -2473,8 +2478,10 @@ class _MyDouyinPluginMarketDialogState extends State<_MyDouyinPluginMarketDialog
         ],
       ),
       content: SizedBox(
-        width: 520,
-        height: 420,
+        width: MediaQuery.sizeOf(context).width < 600
+            ? MediaQuery.sizeOf(context).width * 0.88
+            : 520,
+        height: (MediaQuery.sizeOf(context).height * 0.62).clamp(180.0, 420.0),
         child: _loading
             ? const Center(child: CircularProgressIndicator())
             : (_error.isNotEmpty

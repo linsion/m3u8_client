@@ -4014,63 +4014,93 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         final proxyEnabled = state.proxyService.proxyEnabled;
         final activeProxy = state.proxyService.activeNode;
         final visibleSources = state.visibleSources;
+        final sheetSize = MediaQuery.sizeOf(ctx);
+        final isLandscapeSheet =
+            sheetSize.width > sheetSize.height && sheetSize.height < 520;
 
         return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: sheetSize.height * (isLandscapeSheet ? 0.90 : 0.86),
+            ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: VideoPlatformTheme.borderStrong,
-                      borderRadius: BorderRadius.circular(2),
-                    ),
+                Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    16,
+                    isLandscapeSheet ? 8 : 10,
+                    16,
+                    0,
                   ),
-                ),
-                const SizedBox(height: 14),
-                Row(
-                  children: [
-                    const AppBrandLogo(size: 28),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 36,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: VideoPlatformTheme.borderStrong,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ),
+                      SizedBox(height: isLandscapeSheet ? 8 : 14),
+                      Row(
                         children: [
-                          Text(
-                            '媒体库与个人中心',
-                            style: TextStyle(
-                              fontSize: 15.5,
-                              fontWeight: FontWeight.w800,
-                              color: VideoPlatformTheme.textPrimary,
+                          const AppBrandLogo(size: 28),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '媒体库与个人中心',
+                                  style: TextStyle(
+                                    fontSize: 15.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: VideoPlatformTheme.textPrimary,
+                                  ),
+                                ),
+                                Text(
+                                  '当前挂载：${state.selectedSource?.name ?? "未选择"} (${visibleSources.length}个源) · 代理：${proxyEnabled ? (activeProxy?.displayTitle ?? "已开启") : "直连"}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: VideoPlatformTheme.textMuted,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                          Text(
-                            '当前挂载：${state.selectedSource?.name ?? "未选择"} (${visibleSources.length}个源) · 代理：${proxyEnabled ? (activeProxy?.displayTitle ?? "已开启") : "直连"}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: VideoPlatformTheme.textMuted,
-                            ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () => Navigator.of(ctx).pop(),
+                            icon: const Icon(Icons.close_rounded, size: 20),
                           ),
                         ],
                       ),
-                    ),
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      onPressed: () => Navigator.of(ctx).pop(),
-                      icon: const Icon(Icons.close_rounded, size: 20),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
+                Flexible(
+                  child: SingleChildScrollView(
+                    padding: EdgeInsets.fromLTRB(
+                      16,
+                      isLandscapeSheet ? 6 : 12,
+                      16,
+                      isLandscapeSheet ? 10 : 16,
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                 // NetEase Filmly Quick Media Library Switcher Strip
                 if (visibleSources.isNotEmpty) ...[
-                  const SizedBox(height: 12),
                   Row(
                     children: [
                       Icon(
@@ -4211,12 +4241,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   ],
                 ),
                 GridView.count(
-                  crossAxisCount: 2,
+                  crossAxisCount: isLandscapeSheet ? 3 : 2,
                   shrinkWrap: true,
                   physics: const NeverScrollableScrollPhysics(),
-                  mainAxisSpacing: 10,
-                  crossAxisSpacing: 10,
-                  childAspectRatio: 2.55,
+                  mainAxisSpacing: isLandscapeSheet ? 8 : 10,
+                  crossAxisSpacing: isLandscapeSheet ? 8 : 10,
+                  childAspectRatio: isLandscapeSheet ? 2.85 : 2.55,
                   children: [
                     for (final nav in state.visibleNavItems)
                       buildGridTile(
@@ -4335,6 +4365,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                         label: const Text('退出', style: TextStyle(fontSize: 12)),
                       ),
                     ],
+                  ),
+                ),
+                      ],
+                    ),
                   ),
                 ),
               ],
@@ -6884,12 +6918,15 @@ class _AppNavBarCustomizeDialogState extends State<AppNavBarCustomizeDialog> {
   Widget build(BuildContext context) {
     final visible = _draft.where((e) => e.visible).toList();
     final hidden = _draft.where((e) => !e.visible).toList();
+    final screenSize = MediaQuery.sizeOf(context);
+    final dialogW = min(480.0, screenSize.width * 0.88);
+    final dialogH = min(460.0, screenSize.height * 0.62);
     return AlertDialog(
       backgroundColor: VideoPlatformTheme.bgElevated,
       title: const Text('自定义导航栏'),
       content: SizedBox(
-        width: 480,
-        height: 460,
+        width: dialogW,
+        height: dialogH,
         child: ListView(
           children: [
             Padding(

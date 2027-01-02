@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -1232,6 +1233,201 @@ void main() {
       expect(find.text('@主播'), findsOneWidget);
       expect(find.text('12'), findsOneWidget);
       expect(find.text('3'), findsOneWidget);
+    });
+
+    testWidgets('short drama auto-plays next episode without manual click on completion',
+        (tester) async {
+      final completedCtrl = StreamController<bool>.broadcast();
+      addTearDown(completedCtrl.close);
+      final playedEpisodes = <int>[];
+
+      final client = MockClient((req) async {
+        if (req.url.path == '/api/v1/modes/hongguo/detail') {
+          return jsonResp({
+            'card': {'source': 'hongguo', 'id': 'hg1', 'title': '霸总短剧', 'isVertical': true},
+            'routes': [
+              {
+                'id': 'r1',
+                'name': '默认线路',
+                'episodes': [
+                  {'index': 0, 'id': 'ep1', 'title': '第1集'},
+                  {'index': 1, 'id': 'ep2', 'title': '第2集'},
+                ],
+              },
+            ],
+          });
+        }
+        if (req.url.path == '/api/v1/play') {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          final epIdx = (body['episodeIndex'] as num?)?.toInt() ?? 0;
+          playedEpisodes.add(epIdx);
+          return jsonResp({
+            'sessionId': 'sess-ep-$epIdx',
+            'source': 'hongguo',
+            'id': 'hg1',
+            'title': '霸总短剧 第${epIdx + 1}集',
+            'isVertical': true,
+            'currentEpisodeIndex': epIdx,
+            'streamUrl': '/media/s/ep$epIdx/stream.mp4',
+          });
+        }
+        return jsonResp({'ok': true});
+      });
+
+      final service = MyDouyinService(httpClient: client);
+      service.configureForTest(
+        const MyDouyinServerConfig(
+          baseUrl: 'http://127.0.0.1:9999',
+          authMode: MyDouyinAuthMode.bearer,
+          secret: 'tok',
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MyDouyinPlayerScreen(
+            appState: AppState(),
+            service: service,
+            testSkipPlayerInit: true,
+            testCompletedStream: completedCtrl.stream,
+            card: const MyDouyinMediaCard(
+              source: 'hongguo',
+              id: 'hg1',
+              title: '霸总短剧',
+              isVertical: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(playedEpisodes, [0]);
+      expect(find.text('霸总短剧 第1集'), findsOneWidget);
+
+      // Fire completion event -> should show auto-play notice then automatically load episode 2.
+      completedCtrl.add(true);
+      await tester.pump(const Duration(milliseconds: 20));
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(find.text('即将自动播放下一集：第2集'), findsOneWidget);
+
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(playedEpisodes, [0, 1]);
+      expect(find.text('霸总短剧 第2集'), findsOneWidget);
+    });
+
+    testWidgets('phone landscape (844x390) renders immersive player and compact header without overflow',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(844, 390));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final client = MockClient((req) async {
+        if (req.url.path == '/api/v1/modes') {
+          return jsonResp({
+            'modes': [
+              {'id': 'douyin', 'label': '抖音'},
+            ],
+          });
+        }
+        if (req.url.path.contains('/channels')) {
+          return jsonResp({
+            'channels': [
+              {'id': 'recommend', 'label': '推荐'},
+            ],
+          });
+        }
+        if (req.url.path.contains('/feed')) {
+          return jsonResp({'items': [], 'hasMore': false});
+        }
+        if (req.url.path.contains('/detail')) {
+          return jsonResp({
+            'card': {'source': 'douyin', 'id': 'd1', 'title': '横屏适配测试', 'isVertical': true},
+            'routes': [
+              {
+                'id': 'r1',
+                'name': '默认',
+                'episodes': [
+                  {'index': 0, 'id': 'e1', 'title': '第1集'},
+                ],
+              },
+            ],
+          });
+        }
+        if (req.url.path == '/api/v1/play') {
+          return jsonResp({
+            'sessionId': 'sess-land',
+            'source': 'douyin',
+            'id': 'd1',
+            'title': '横屏适配测试',
+            'author': '创作者',
+            'isVertical': true,
+            'durationSec': 60,
+            'streamUrl': '/media/s/land/stream.mp4',
+            'actions': {
+              'canLike': true,
+              'canFollow': true,
+              'likeCount': 123,
+              'commentCount': 45,
+              'favoriteCount': 67,
+              'shareCount': 8,
+            },
+          });
+        }
+        return jsonResp({'ok': true});
+      });
+
+      final service = MyDouyinService(httpClient: client);
+      service.configureForTest(
+        const MyDouyinServerConfig(
+          baseUrl: 'http://127.0.0.1:9999',
+          authMode: MyDouyinAuthMode.bearer,
+          secret: 'tok',
+        ),
+      );
+
+      // 1. Immersive player fits cleanly in 844x390 without overflow.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MyDouyinPlayerScreen(
+            appState: AppState(),
+            service: service,
+            testSkipPlayerInit: true,
+            card: const MyDouyinMediaCard(
+              source: 'douyin',
+              id: 'd1',
+              title: '横屏适配测试',
+              isVertical: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.takeException(), isNull);
+      expect(find.text('123'), findsOneWidget);
+      expect(find.byKey(const ValueKey('immersive_status_pill')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('toggle_system_status_btn')));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('immersive_status_pill')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('toggle_system_status_btn')));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('immersive_status_pill')), findsOneWidget);
+
+      // 2. MyDouyinScreen uses compact overflow menu on short landscape screen.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MyDouyinScreen(
+              appState: AppState(),
+              service: service,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.takeException(), isNull);
+      expect(find.byIcon(Icons.more_vert_rounded), findsOneWidget);
     });
   });
 }

@@ -269,6 +269,24 @@ class MainActivity : FlutterActivity() {
                             )
                         )
                     }
+                    "getBatteryInfo" -> {
+                        try {
+                            val bm = getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
+                            val level = bm?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+                            val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                            val status = intent?.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1) ?: -1
+                            val charging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING ||
+                                status == android.os.BatteryManager.BATTERY_STATUS_FULL
+                            val pct = if (level in 0..100) level else {
+                                val raw = intent?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                                val scale = intent?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100) ?: 100
+                                if (raw >= 0 && scale > 0) (raw * 100) / scale else -1
+                            }
+                            result.success(mapOf("level" to pct, "charging" to charging))
+                        } catch (_: Throwable) {
+                            result.success(mapOf("level" to -1, "charging" to false))
+                        }
+                    }
                     "openNativeExoPlayer" -> {
                         val url = call.argument<String>("url") ?: ""
                         val fallbackUrl = call.argument<String>("fallbackUrl") ?: ""

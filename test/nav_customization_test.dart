@@ -128,4 +128,22 @@ void main() {
     expect(state.navTitleForTab(0), '电影首页');
     expect(state.isNavTabVisible(1), isTrue);
   });
+
+  testWidgets('AppNavBarCustomizeDialog fits cleanly in phone landscape (844x390)',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(844, 390));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final state = AppState();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AppNavBarCustomizeDialog(appState: state),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('自定义导航栏'), findsOneWidget);
+  });
 }

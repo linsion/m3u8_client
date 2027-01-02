@@ -4,6 +4,7 @@ import AVKit
 import CallKit
 #endif
 import CoreImage
+import Darwin
 import Flutter
 import GameController
 import MediaPlayer
@@ -21,6 +22,8 @@ import UserNotifications
   private let channelName = "com.linsion.m3u8_client/tv_platform"
   private let qrChannelName = "com.linsion.m3u8_client/qr_scanner"
   private let mediaSessionChannelName = "com.linsion.m3u8_client/media_session"
+  private let myDouyinLocalChannelName = "com.linsion.m3u8_client/mydouyin_local"
+  private var myDouyinLocalPort: Int = 18081
   private var notificationsChannel: FlutterMethodChannel?
   private var mediaSessionChannel: FlutterMethodChannel?
   private var utilsChannel: FlutterMethodChannel?
@@ -71,6 +74,17 @@ import UserNotifications
         case "showAirPlayPicker":
           self?.presentAirPlayRoutePicker(from: controller)
           result(true)
+        case "getBatteryInfo":
+          #if os(iOS)
+          UIDevice.current.isBatteryMonitoringEnabled = true
+          let rawLevel = UIDevice.current.batteryLevel
+          let level = rawLevel >= 0 ? Int((rawLevel * 100).rounded()) : -1
+          let state = UIDevice.current.batteryState
+          let charging = state == .charging || state == .full
+          result(["level": level, "charging": charging])
+          #else
+          result(["level": -1, "charging": false])
+          #endif
         default:
           result(FlutterMethodNotImplemented)
         }
@@ -119,6 +133,14 @@ import UserNotifications
         self?.handleMediaSessionMethodCall(call: call, result: result)
       }
       configureLockScreenRemoteCommands()
+
+      let myDouyinChannel = FlutterMethodChannel(
+        name: myDouyinLocalChannelName,
+        binaryMessenger: controller.binaryMessenger
+      )
+      myDouyinChannel.setMethodCallHandler { [weak self] call, result in
+        self?.handleMyDouyinLocalMethodCall(call: call, result: result)
+      }
 
       let utilsChannel = FlutterMethodChannel(
         name: "com.linsion.m3u8_client/native_utils",
@@ -1078,3 +1100,130 @@ extension AppDelegate: CXProviderDelegate {
   }
 }
 #endif
+
+// MARK: - In-process MyDouyin local HTTP engine (optional libmydouyinweb.a c-archive via dlsym)
+extension AppDelegate {
+  private typealias MyDouyinStartFn = @convention(c) (
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?
+  ) -> UnsafeMutablePointer<CChar>?
+  private typealias MyDouyinStopFn = @convention(c) () -> Void
+  private typealias MyDouyinIsRunningFn = @convention(c) () -> Int32
+  private typealias MyDouyinFreeFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
+
+  private func myDouyinStartSymbol() -> MyDouyinStartFn? {
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "MyDouyinStartLocal") else {
+      return nil
+    }
+    return unsafeBitCast(sym, to: MyDouyinStartFn.self)
+  }
+
+  private func myDouyinStopSymbol() -> MyDouyinStopFn? {
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "MyDouyinStopLocal") else {
+      return nil
+    }
+    return unsafeBitCast(sym, to: MyDouyinStopFn.self)
+  }
+
+  private func myDouyinIsRunningSymbol() -> MyDouyinIsRunningFn? {
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "MyDouyinIsRunning") else {
+      return nil
+    }
+    return unsafeBitCast(sym, to: MyDouyinIsRunningFn.self)
+  }
+
+  private func myDouyinFreeSymbol() -> MyDouyinFreeFn? {
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "MyDouyinFreeString") else {
+      return nil
+    }
+    return unsafeBitCast(sym, to: MyDouyinFreeFn.self)
+  }
+
+  private func handleMyDouyinLocalMethodCall(call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "isAvailable":
+      let available = myDouyinStartSymbol() != nil
+      result([
+        "available": available,
+        "path": available ? "embedded://libmydouyinweb.a" : ""
+      ])
+    case "status":
+      let running = (myDouyinIsRunningSymbol()?() ?? 0) == 1
+      let available = myDouyinStartSymbol() != nil
+      result([
+        "running": running,
+        "port": myDouyinLocalPort,
+        "binaryFound": available,
+        "path": available ? "embedded://libmydouyinweb.a" : ""
+      ])
+    case "stop":
+      DispatchQueue.global(qos: .utility).async { [weak self] in
+        self?.myDouyinStopSymbol()?()
+        DispatchQueue.main.async {
+          result(true)
+        }
+      }
+    case "start":
+      guard let startFn = myDouyinStartSymbol() else {
+        result(
+          FlutterError(
+            code: "not_bundled",
+            message: "当前 iOS 安装包未内置 libmydouyinweb.a 本地核心",
+            details: nil
+          )
+        )
+        return
+      }
+      let freeFn = myDouyinFreeSymbol()
+      let args = (call.arguments as? [String: Any]) ?? [:]
+      let port = min(max((args["port"] as? Int) ?? 18081, 1024), 65535)
+      let password = (args["password"] as? String) ?? ""
+      let dataDirArg = ((args["dataDir"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let defaultDir = FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+        .first?
+        .appendingPathComponent("mydouyin_data", isDirectory: true)
+        .path ?? NSTemporaryDirectory()
+      let dataDir = dataDirArg.isEmpty ? defaultDir : dataDirArg
+      try? FileManager.default.createDirectory(
+        atPath: dataDir,
+        withIntermediateDirectories: true,
+        attributes: nil
+      )
+      myDouyinLocalPort = port
+      let addr = "127.0.0.1:\(port)"
+      DispatchQueue.global(qos: .userInitiated).async {
+        let errPtr = addr.withCString { addrC in
+          dataDir.withCString { dataC in
+            password.withCString { passC in
+              "".withCString { proxyC in
+                startFn(addrC, dataC, passC, proxyC)
+              }
+            }
+          }
+        }
+        var errText = ""
+        if let ptr = errPtr {
+          errText = String(cString: ptr)
+          freeFn?(ptr)
+        }
+        DispatchQueue.main.async {
+          if errText.isEmpty {
+            result([
+              "started": true,
+              "port": port,
+              "path": "embedded://libmydouyinweb.a",
+              "dataDir": dataDir
+            ])
+          } else {
+            result(FlutterError(code: "start_failed", message: errText, details: nil))
+          }
+        }
+      }
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+}

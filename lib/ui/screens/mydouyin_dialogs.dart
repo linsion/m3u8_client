@@ -15,8 +15,8 @@ Future<T?> showMyDouyinPanel<T>(
   BuildContext context, {
   required WidgetBuilder builder,
 }) {
-  final width = MediaQuery.sizeOf(context).width;
-  if (width < 640) {
+  final size = MediaQuery.sizeOf(context);
+  if (size.width < 640 || size.height < 500) {
     return showModalBottomSheet<T>(
       context: context,
       isScrollControlled: true,
@@ -26,7 +26,7 @@ Future<T?> showMyDouyinPanel<T>(
       ),
       builder: (ctx) => SafeArea(
         child: SizedBox(
-          height: MediaQuery.sizeOf(ctx).height * 0.85,
+          height: MediaQuery.sizeOf(ctx).height * (size.height < 500 ? 0.90 : 0.85),
           child: builder(ctx),
         ),
       ),
@@ -270,7 +270,11 @@ class _MyDouyinDownloadsPanelState extends State<MyDouyinDownloadsPanel> {
           ),
         ],
       ),
-      content: SizedBox(width: 560, height: 420, child: body),
+      content: SizedBox(
+        width: (MediaQuery.sizeOf(context).width * 0.88).clamp(240.0, 560.0),
+        height: (MediaQuery.sizeOf(context).height * 0.62).clamp(180.0, 420.0),
+        child: body,
+      ),
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
@@ -462,7 +466,11 @@ class _MyDouyinDmPanelState extends State<MyDouyinDmPanel> {
           ),
         ],
       ),
-      content: SizedBox(width: 520, height: 440, child: content),
+      content: SizedBox(
+        width: (MediaQuery.sizeOf(context).width * 0.88).clamp(240.0, 520.0),
+        height: (MediaQuery.sizeOf(context).height * 0.62).clamp(180.0, 440.0),
+        child: content,
+      ),
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
@@ -933,7 +941,11 @@ class _MyDouyinTvSourcesPanelState extends State<MyDouyinTvSourcesPanel>
           if (header != null) header,
         ],
       ),
-      content: SizedBox(width: 560, height: 420, child: body),
+      content: SizedBox(
+        width: (MediaQuery.sizeOf(context).width * 0.88).clamp(240.0, 560.0),
+        height: (MediaQuery.sizeOf(context).height * 0.62).clamp(180.0, 420.0),
+        child: body,
+      ),
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
@@ -1540,7 +1552,11 @@ class _MyDouyinCoreSettingsPanelState extends State<MyDouyinCoreSettingsPanel>
           tabBar,
         ],
       ),
-      content: SizedBox(width: 540, height: 440, child: body),
+      content: SizedBox(
+        width: (MediaQuery.sizeOf(context).width * 0.88).clamp(240.0, 540.0),
+        height: (MediaQuery.sizeOf(context).height * 0.62).clamp(180.0, 440.0),
+        child: body,
+      ),
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
@@ -1655,8 +1671,8 @@ class _MyDouyinPluginSettingsPanelState
             : '${widget.modeLabel} 插件设置',
       ),
       content: SizedBox(
-        width: 500,
-        height: 400,
+        width: (MediaQuery.sizeOf(context).width * 0.88).clamp(240.0, 500.0),
+        height: (MediaQuery.sizeOf(context).height * 0.60).clamp(180.0, 400.0),
         child: _loading
             ? const Center(child: CircularProgressIndicator())
             : (_error.isNotEmpty

@@ -52,19 +52,24 @@ class MyDouyinService extends ChangeNotifier {
       MethodChannel('com.linsion.m3u8_client/mydouyin_local');
 
   bool get usesAndroidLocalChannel => !kIsWeb && Platform.isAndroid;
+  bool get usesNativeLocalChannel =>
+      !kIsWeb && (Platform.isAndroid || Platform.isIOS);
   bool get canManageLocalProcess =>
       !kIsWeb &&
       (Platform.isMacOS ||
           Platform.isWindows ||
           Platform.isLinux ||
-          Platform.isAndroid);
+          Platform.isAndroid ||
+          Platform.isIOS);
   String get localBinaryPath => _localBinaryPath;
   String get localProcessStatus => _localProcessStatus;
   bool get localProcessRunning => _localProcessRunning;
   List<String> get localLogTail => List.unmodifiable(_localLogTail);
 
-  Future<bool> checkAndroidLocalAvailable() async {
-    if (!usesAndroidLocalChannel) return false;
+  Future<bool> checkAndroidLocalAvailable() => checkNativeLocalAvailable();
+
+  Future<bool> checkNativeLocalAvailable() async {
+    if (!usesNativeLocalChannel) return false;
     try {
       final res = await _androidLocalChannel.invokeMapMethod<String, dynamic>(
         'isAvailable',
@@ -128,8 +133,8 @@ class MyDouyinService extends ChangeNotifier {
     if (!_isLoopbackUrl(base)) return false;
     final uri = Uri.tryParse(base);
     if (uri == null) return false;
-    final bin = usesAndroidLocalChannel ? _localBinaryPath : detectLocalBinaryPath();
-    if (!usesAndroidLocalChannel && bin.isEmpty) return false;
+    final bin = usesNativeLocalChannel ? _localBinaryPath : detectLocalBinaryPath();
+    if (!usesNativeLocalChannel && bin.isEmpty) return false;
 
     final future = () async {
       if (await _probeHealthz(base)) {
@@ -334,8 +339,8 @@ class MyDouyinService extends ChangeNotifier {
       final secret = prefs.getString(_prefSecret) ?? '';
       _selectedModeId = prefs.getString(_prefLastMode) ?? '';
       _localBinaryPath = prefs.getString(_prefLocalBin) ?? '';
-      if (usesAndroidLocalChannel) {
-        await checkAndroidLocalAvailable();
+      if (usesNativeLocalChannel) {
+        await checkNativeLocalAvailable();
       }
       _config = MyDouyinServerConfig(
         baseUrl: baseUrl,
@@ -461,10 +466,10 @@ class MyDouyinService extends ChangeNotifier {
           _isLoopbackUrl(normalized.normalizedBaseUrl) &&
           _isConnectionRefusedError(e) &&
           uri != null) {
-        final bin = usesAndroidLocalChannel
+        final bin = usesNativeLocalChannel
             ? _localBinaryPath
             : detectLocalBinaryPath();
-        if (usesAndroidLocalChannel || bin.isNotEmpty) {
+        if (usesNativeLocalChannel || bin.isNotEmpty) {
           _autoStartingLocal = true;
           try {
             final ok = await startLocalWebProcess(
@@ -1533,7 +1538,7 @@ class MyDouyinService extends ChangeNotifier {
         ),
       );
     }
-    if (usesAndroidLocalChannel) {
+    if (usesNativeLocalChannel) {
       try {
         String effectiveDataDir = dataDir.trim();
         if (effectiveDataDir.isEmpty) {
@@ -1682,7 +1687,7 @@ class MyDouyinService extends ChangeNotifier {
   }
 
   Future<void> stopLocalWebProcess() async {
-    if (usesAndroidLocalChannel) {
+    if (usesNativeLocalChannel) {
       try {
         await _androidLocalChannel.invokeMethod('stop');
       } catch (_) {}

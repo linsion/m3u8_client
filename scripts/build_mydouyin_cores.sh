@@ -59,6 +59,28 @@ build_target() {
 for target in $TARGETS; do
   goos="${target%/*}"
   goarch="${target#*/}"
+  if [[ "$goos" == "ios" && "$goarch" == "arm64" ]]; then
+    echo "Building iOS embedded c-archive (libmydouyinweb.a) ..."
+    IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+    IOS_CC="$(xcrun --sdk iphoneos --find clang)"
+    WEB_VER="$(awk -F '"' '/"version"/ {print $4; exit}' "$SRC_DIR/mygo.json" 2>/dev/null || echo "dev")"
+    mkdir -p "$SRC_DIR/cmd/mydouyin-ios-bridge"
+    cp "./scripts/mydouyin_ios_bridge.go" "$SRC_DIR/cmd/mydouyin-ios-bridge/main.go"
+    (
+      cd "$SRC_DIR"
+      CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
+        CC="$IOS_CC" \
+        CGO_CFLAGS="-isysroot $IOS_SDK -arch arm64 -miphoneos-version-min=15.0 -fembed-bitcode=off" \
+        CGO_LDFLAGS="-isysroot $IOS_SDK -arch arm64 -miphoneos-version-min=15.0" \
+        go build -buildmode=c-archive -tags mydouyin_web -trimpath \
+        -ldflags="-s -w -X douyin/internal/webclient.Version=${WEB_VER}" \
+        -o "$(cd "$OLDPWD" && pwd)/ios/Runner/libmydouyinweb.a" ./cmd/mydouyin-ios-bridge
+    )
+    cat > "./ios/Flutter/MyDouyinLocal.xcconfig" << 'EOF'
+OTHER_LDFLAGS = $(inherited) -force_load $(SRCROOT)/Runner/libmydouyinweb.a -lresolv -framework Security -framework CoreFoundation -Wl,-exported_symbol,_MyDouyinStartLocal -Wl,-exported_symbol,_MyDouyinStopLocal -Wl,-exported_symbol,_MyDouyinIsRunning -Wl,-exported_symbol,_MyDouyinFreeString
+EOF
+    continue
+  fi
   build_target "./cmd/mydouyin-web" "mydouyin-web" "$goos" "$goarch"
 done
 

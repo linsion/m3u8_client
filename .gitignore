@@ -45,3 +45,6 @@ app.*.map.json
 /android/app/release
 /dist/
 android/app/src/main/jniLibs/*/libmydouyinweb.so
+ios/Runner/libmydouyinweb.a
+ios/Runner/libmydouyinweb.h
+ios/Flutter/MyDouyinLocal.xcconfig
