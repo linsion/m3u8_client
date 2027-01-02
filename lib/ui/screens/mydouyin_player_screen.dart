@@ -75,7 +75,36 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
   late bool _isImmersiveMode;
   bool _verticalFillCover = false;
   bool _verticalDescExpanded = false;
-  final FocusNode _verticalFocusNode = FocusNode();
+  final FocusNode _verticalFocusNode = FocusNode(debugLabel: 'ImmersiveRoot');
+  final FocusScopeNode _hudFocusScopeNode =
+      FocusScopeNode(debugLabel: 'ImmersiveHudScope');
+  final FocusNode _followActionFocusNode =
+      FocusNode(debugLabel: 'ImmersiveFollowAction');
+  final FocusNode _likeActionFocusNode =
+      FocusNode(debugLabel: 'ImmersiveLikeAction');
+  final FocusNode _commentActionFocusNode =
+      FocusNode(debugLabel: 'ImmersiveCommentAction');
+  final FocusNode _collectActionFocusNode =
+      FocusNode(debugLabel: 'ImmersiveCollectAction');
+  final FocusNode _episodesActionFocusNode =
+      FocusNode(debugLabel: 'ImmersiveEpisodesAction');
+  final FocusNode _shareActionFocusNode =
+      FocusNode(debugLabel: 'ImmersiveShareAction');
+  final FocusNode _downloadActionFocusNode =
+      FocusNode(debugLabel: 'ImmersiveDownloadAction');
+  final FocusNode _topBackFocusNode = FocusNode(debugLabel: 'ImmersiveTopBack');
+  bool _buttonSelectMode = false;
+  bool _pendingFocusInitialHudButton = false;
+  Timer? _confirmLongPressTimer;
+  bool _confirmKeyHeld = false;
+  bool _confirmLongPressFired = false;
+  bool _activatingViaShortConfirm = false;
+  Timer? _seekOsdTimer;
+  int _seekAccumSeconds = 0;
+  Duration? _seekPreviewTarget;
+  String _remoteNoticeText = '';
+  Timer? _remoteNoticeTimer;
+  static const Duration _confirmLongPressDuration = Duration(milliseconds: 500);
   DateTime _lastWheelSwitchAt = DateTime.fromMillisecondsSinceEpoch(0);
   double _wheelDeltaAccum = 0;
   bool _controlsVisible = true;
@@ -110,6 +139,8 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
   bool _isPlaying = false;
   bool _isFullscreen = false;
   double _playbackRate = 1.0;
+  double _videoVolume = GlobalVideoVolumeController.instance.effectiveVolume;
+  bool _videoMuted = GlobalVideoVolumeController.instance.isMuted;
 
   // Danmaku state
   bool _danmakuEnabled = true;
@@ -189,6 +220,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
       (_) => _tickDanmaku(),
     );
     _updateClockText();
+    GlobalVideoVolumeController.instance.addListener(_onGlobalVolumeChanged);
     if (!Platform.environment.containsKey('FLUTTER_TEST')) {
       unawaited(_refreshBatteryStatus());
       _statusClockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
@@ -203,6 +235,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
       unawaited(_loadDetailAndAutoPlay(widget.card));
       _prefetchMoreIfNearEnd();
     }
+    HardwareKeyboard.instance.addHandler(_handleHardwareKey);
   }
 
   void _initPlayer() {
@@ -266,11 +299,16 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
 
   @override
   void dispose() {
+    GlobalVideoVolumeController.instance.removeListener(_onGlobalVolumeChanged);
+    HardwareKeyboard.instance.removeHandler(_handleHardwareKey);
     _progressTimer?.cancel();
     _danmakuTickTimer?.cancel();
     _controlsHideTimer?.cancel();
     _autoNextTimer?.cancel();
     _statusClockTimer?.cancel();
+    _confirmLongPressTimer?.cancel();
+    _seekOsdTimer?.cancel();
+    _remoteNoticeTimer?.cancel();
     unawaited(_reportCurrentProgress(flush: true));
     unawaited(_closeLiveDanmaku());
     if (_session != null && _session!.sessionId.isNotEmpty) {
@@ -281,6 +319,15 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
     _playingSub?.cancel();
     _completedSub?.cancel();
     _verticalFocusNode.dispose();
+    _hudFocusScopeNode.dispose();
+    _followActionFocusNode.dispose();
+    _likeActionFocusNode.dispose();
+    _commentActionFocusNode.dispose();
+    _collectActionFocusNode.dispose();
+    _episodesActionFocusNode.dispose();
+    _shareActionFocusNode.dispose();
+    _downloadActionFocusNode.dispose();
+    _topBackFocusNode.dispose();
     _commentsVersion.dispose();
     _photoPageController.dispose();
     _commentInputCtrl.dispose();
@@ -545,6 +592,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
   }
 
   Future<void> _openDouyinShareDialog() async {
+    _resetConfirmKeyState();
     final card = _detail?.card ?? _activeCard ?? widget.card;
     List<MyDouyinShareFriend> friends = const [];
     try {
@@ -1345,11 +1393,18 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
 
   void _scheduleControlsAutoHide() {
     _controlsHideTimer?.cancel();
+    if (_buttonSelectMode) return;
     if (!_isPlaying || _isCompleted || _loadingStream) return;
     if (!_isImmersiveMode && !_isFullscreen) return;
     final delay = Duration(seconds: widget.appState.tvMode ? 5 : 4);
     _controlsHideTimer = Timer(delay, () {
-      if (!mounted || !_isPlaying || _isCompleted || _loadingStream) return;
+      if (!mounted ||
+          _buttonSelectMode ||
+          !_isPlaying ||
+          _isCompleted ||
+          _loadingStream) {
+        return;
+      }
       if (_isImmersiveMode || _isFullscreen) {
         setState(() => _controlsVisible = false);
       }
@@ -1361,20 +1416,1112 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
     if (!_controlsVisible) {
       setState(() => _controlsVisible = true);
     }
-    if (scheduleHide) {
+    if (scheduleHide && !_buttonSelectMode) {
       _scheduleControlsAutoHide();
     } else {
       _controlsHideTimer?.cancel();
     }
   }
 
-  Widget _hudLayer({required bool visible, required Widget child}) {
+  Widget _hudLayer({
+    required bool visible,
+    required Widget child,
+    bool allowFocus = false,
+  }) {
+    return ExcludeFocus(
+      excluding: !visible || !allowFocus,
+      child: IgnorePointer(
+        ignoring: !visible,
+        child: AnimatedOpacity(
+          opacity: visible ? 1.0 : 0.0,
+          duration: const Duration(milliseconds: 240),
+          child: child,
+        ),
+      ),
+    );
+  }
+
+  bool _isConfirmKey(LogicalKeyboardKey key) =>
+      key == LogicalKeyboardKey.select ||
+      key == LogicalKeyboardKey.enter ||
+      key == LogicalKeyboardKey.numpadEnter ||
+      key == LogicalKeyboardKey.gameButtonA;
+
+  bool _isDirectionalKey(LogicalKeyboardKey key) =>
+      key == LogicalKeyboardKey.arrowUp ||
+      key == LogicalKeyboardKey.arrowDown ||
+      key == LogicalKeyboardKey.arrowLeft ||
+      key == LogicalKeyboardKey.arrowRight;
+
+  void _resetConfirmKeyState() {
+    _confirmLongPressTimer?.cancel();
+    _confirmLongPressTimer = null;
+    _confirmKeyHeld = false;
+    _confirmLongPressFired = false;
+  }
+
+  void _showRemoteNotice(
+    String message, {
+    Duration duration = const Duration(milliseconds: 1200),
+  }) {
+    if (!mounted) return;
+    _remoteNoticeTimer?.cancel();
+    setState(() => _remoteNoticeText = message);
+    _remoteNoticeTimer = Timer(duration, () {
+      if (!mounted) return;
+      setState(() => _remoteNoticeText = '');
+    });
+  }
+
+  void _focusInitialHudButton({int retriesLeft = 2}) {
+    if (!mounted || !_buttonSelectMode) return;
+    final candidates = <FocusNode>[
+      _likeActionFocusNode,
+      _commentActionFocusNode,
+      _collectActionFocusNode,
+      _episodesActionFocusNode,
+      _shareActionFocusNode,
+      _downloadActionFocusNode,
+      _followActionFocusNode,
+      _topBackFocusNode,
+    ];
+    for (final node in candidates) {
+      if (node.context != null && node.canRequestFocus) {
+        node.requestFocus();
+        return;
+      }
+    }
+    if (retriesLeft > 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _focusInitialHudButton(retriesLeft: retriesLeft - 1);
+      });
+      return;
+    }
+    _hudFocusScopeNode.requestFocus();
+    _hudFocusScopeNode.nextFocus();
+  }
+
+  void _enterButtonSelectMode() {
+    if (!mounted || _buttonSelectMode) return;
+    _controlsHideTimer?.cancel();
+    _remoteNoticeTimer?.cancel();
+    setState(() {
+      _buttonSelectMode = true;
+      _pendingFocusInitialHudButton = true;
+      _controlsVisible = true;
+      _remoteNoticeText = '';
+    });
+  }
+
+  void _exitButtonSelectMode({bool showHint = false}) {
+    _resetConfirmKeyState();
+    _pendingFocusInitialHudButton = false;
+    if (!_buttonSelectMode) return;
+    setState(() => _buttonSelectMode = false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _isImmersiveMode && !_buttonSelectMode) {
+        _verticalFocusNode.requestFocus();
+      }
+    });
+    _scheduleControlsAutoHide();
+    if (showHint) {
+      _showRemoteNotice('已返回播放控制模式');
+    }
+  }
+
+  void _ensureRootFocusInPlaybackMode() {
+    if (!_buttonSelectMode &&
+        _isImmersiveMode &&
+        ModalRoute.of(context)?.isCurrent == true &&
+        !_verticalFocusNode.hasPrimaryFocus) {
+      _verticalFocusNode.requestFocus();
+    }
+  }
+
+  void _runHudAction(VoidCallback action) {
+    if (_buttonSelectMode && _confirmKeyHeld && !_activatingViaShortConfirm) {
+      return;
+    }
+    _wakeControls();
+    action();
+  }
+
+  void _activateFocusedHudControl() {
+    final current = FocusManager.instance.primaryFocus;
+    if (current == null ||
+        current == _verticalFocusNode ||
+        current == _hudFocusScopeNode) {
+      _focusInitialHudButton();
+      return;
+    }
+    final ctx = current.context;
+    if (ctx != null) {
+      _activatingViaShortConfirm = true;
+      try {
+        Actions.maybeInvoke<ActivateIntent>(ctx, const ActivateIntent());
+      } finally {
+        _activatingViaShortConfirm = false;
+      }
+    }
+  }
+
+  void _togglePlayPauseByRemote() {
+    _wakeControls();
+    if (_isCompleted) {
+      final next = _nextPlayableTarget();
+      if (next != null) {
+        _showRemoteNotice(
+          next.episode != null
+              ? '下一集：${next.episode!.displayTitle}'
+              : '下一条：${next.card?.title ?? ''}',
+        );
+        unawaited(_playNextTarget());
+      } else {
+        _showRemoteNotice('重新播放');
+        unawaited(_replayCurrent());
+      }
+      return;
+    }
+    if (_player == null) {
+      _showRemoteNotice(_isPlaying ? '已暂停' : '继续播放');
+      return;
+    }
+    if (_isPlaying) {
+      _player!.pause();
+      _showRemoteNotice('已暂停');
+    } else {
+      _player!.play();
+      _showRemoteNotice('继续播放');
+    }
+  }
+
+  void _seekByRemote(int deltaSeconds) {
+    final session = _session;
+    if (session?.isLive == true) {
+      _wakeControls();
+      _showRemoteNotice('直播不支持快进/快退');
+      return;
+    }
+    if (session != null && session.photos.isNotEmpty) {
+      final nextIdx = (_photoIndex + (deltaSeconds > 0 ? 1 : -1))
+          .clamp(0, session.photos.length - 1);
+      if (nextIdx != _photoIndex && _photoPageController.hasClients) {
+        unawaited(
+          _photoPageController.animateToPage(
+            nextIdx,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+          ),
+        );
+      }
+      _wakeControls();
+      _showRemoteNotice('第 ${nextIdx + 1} / ${session.photos.length} 张');
+      return;
+    }
+    _cancelAutoNextEpisode();
+    final maxDur = _duration > Duration.zero
+        ? _duration
+        : Duration(seconds: session?.durationSec ?? 0);
+    final basePos = (_seekOsdTimer != null && _seekPreviewTarget != null)
+        ? _seekPreviewTarget!
+        : _position;
+    var target = basePos + Duration(seconds: deltaSeconds);
+    if (target < Duration.zero) {
+      target = Duration.zero;
+    }
+    if (maxDur > Duration.zero && target > maxDur) {
+      target = maxDur;
+    }
+    final isContinuing = _seekOsdTimer != null && _seekOsdTimer!.isActive;
+    final nextAccum = isContinuing
+        ? (((_seekAccumSeconds > 0) == (deltaSeconds > 0))
+            ? _seekAccumSeconds + deltaSeconds
+            : deltaSeconds)
+        : deltaSeconds;
+    _seekOsdTimer?.cancel();
+    _remoteNoticeTimer?.cancel();
+    setState(() {
+      _isCompleted = false;
+      _position = target;
+      _seekPreviewTarget = target;
+      _seekAccumSeconds = nextAccum;
+      _remoteNoticeText = '';
+    });
+    _player?.seek(target);
+    _wakeControls();
+    _seekOsdTimer = Timer(const Duration(milliseconds: 1200), () {
+      if (!mounted) return;
+      setState(() {
+        _seekAccumSeconds = 0;
+        _seekPreviewTarget = null;
+      });
+    });
+  }
+
+  void _handleRemoteSwitchTarget({required bool next}) {
+    _wakeControls();
+    final hasEpisodes = _currentEpisodes.isNotEmpty;
+    if (next) {
+      final target = _nextPlayableTarget();
+      if (target == null && _canAttemptLoadMore) {
+        _showRemoteNotice('正在加载更多视频...');
+      } else if (target == null && (_detail?.related.isEmpty ?? true)) {
+        _showRemoteNotice(hasEpisodes ? '已经是最后一集' : '已经是最后一条');
+      } else if (target != null) {
+        _showRemoteNotice(
+          target.episode != null
+              ? '下一集：${target.episode!.displayTitle}'
+              : '下一条：${target.card?.title ?? ''}',
+        );
+      }
+      unawaited(_playNextTarget());
+    } else {
+      final target = _prevPlayableTarget();
+      if (target == null) {
+        _showRemoteNotice(hasEpisodes ? '已经是第一集' : '已经是第一条');
+        return;
+      }
+      _showRemoteNotice(
+        target.episode != null
+            ? '上一集：${target.episode!.displayTitle}'
+            : '上一条：${target.card?.title ?? ''}',
+      );
+      unawaited(_playPreviousTarget());
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _ensureRootFocusInPlaybackMode();
+    });
+  }
+
+  bool _handleHardwareKey(KeyEvent event) {
+    if (!mounted || !_isImmersiveMode) return false;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isCurrent) return false;
+
+    final key = event.logicalKey;
+    // Always intercept confirm KeyUp/KeyRepeat when we are tracking a long-press
+    // (critical so releasing OK after entering button-select mode never clicks the
+    // newly focused action button).
+    if (_isConfirmKey(key) && (_confirmKeyHeld || _confirmLongPressFired)) {
+      if (event is KeyRepeatEvent) return true;
+      if (event is KeyUpEvent) {
+        _confirmLongPressTimer?.cancel();
+        _confirmLongPressTimer = null;
+        _confirmKeyHeld = false;
+        if (_confirmLongPressFired) {
+          _confirmLongPressFired = false;
+          return true;
+        }
+        if (_buttonSelectMode) {
+          _activateFocusedHudControl();
+        } else {
+          _togglePlayPauseByRemote();
+        }
+        return true;
+      }
+      return true;
+    }
+
+    // Intercept button-select mode keys BEFORE child IconButton/TvInkWell widgets
+    // can fire ActivateIntent on KeyDownEvent (so long-press OK exits mode cleanly).
+    if (_buttonSelectMode) {
+      final handled = _handleVerticalKeyEvent(
+        _verticalFocusNode,
+        event,
+        fromHardwareHandler: true,
+      );
+      return handled == KeyEventResult.handled;
+    }
+
+    // In playback control mode, if focus somehow drifted off _verticalFocusNode
+    // (e.g., after a route transition or Android TV window refocus), reclaim focus
+    // and handle remote playback keys directly so the remote never feels "dead".
+    if (!_verticalFocusNode.hasPrimaryFocus &&
+        (_isDirectionalKey(key) ||
+            _isConfirmKey(key) ||
+            key == LogicalKeyboardKey.space ||
+            key == LogicalKeyboardKey.pageUp ||
+            key == LogicalKeyboardKey.pageDown ||
+            key == LogicalKeyboardKey.mediaPlayPause ||
+            key == LogicalKeyboardKey.mediaPlay ||
+            key == LogicalKeyboardKey.mediaPause ||
+            key == LogicalKeyboardKey.mediaFastForward ||
+            key == LogicalKeyboardKey.mediaRewind ||
+            key == LogicalKeyboardKey.mediaTrackNext ||
+            key == LogicalKeyboardKey.mediaTrackPrevious ||
+            key == LogicalKeyboardKey.channelUp ||
+            key == LogicalKeyboardKey.channelDown)) {
+      _verticalFocusNode.requestFocus();
+      final handled = _handleVerticalKeyEvent(
+        _verticalFocusNode,
+        event,
+        fromHardwareHandler: true,
+      );
+      return handled == KeyEventResult.handled;
+    }
+    return false;
+  }
+
+  KeyEventResult _handleVerticalKeyEvent(
+    FocusNode node,
+    KeyEvent event, {
+    bool fromHardwareHandler = false,
+  }) {
+    if (ModalRoute.of(context)?.isCurrent != true) {
+      return KeyEventResult.ignored;
+    }
+    // Button-select mode keys are dispatched exclusively by _handleHardwareKey
+    // so they are never processed twice (and never intercepted by child InkWells).
+    if (_buttonSelectMode && !fromHardwareHandler) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+
+    if (event is KeyUpEvent) {
+      if (_isConfirmKey(key) && _confirmKeyHeld) {
+        _confirmLongPressTimer?.cancel();
+        _confirmLongPressTimer = null;
+        _confirmKeyHeld = false;
+        if (_confirmLongPressFired) {
+          _confirmLongPressFired = false;
+          return KeyEventResult.handled;
+        }
+        if (_buttonSelectMode) {
+          _activateFocusedHudControl();
+        } else {
+          _togglePlayPauseByRemote();
+        }
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    if (event is KeyRepeatEvent) {
+      if (_isConfirmKey(key)) {
+        return KeyEventResult.handled;
+      }
+      if (!_buttonSelectMode) {
+        if (key == LogicalKeyboardKey.arrowRight) {
+          _seekByRemote(15);
+          return KeyEventResult.handled;
+        }
+        if (key == LogicalKeyboardKey.arrowLeft) {
+          _seekByRemote(-15);
+          return KeyEventResult.handled;
+        }
+      } else if (_isDirectionalKey(key)) {
+        final primary = FocusManager.instance.primaryFocus;
+        if (primary == null ||
+            primary == _verticalFocusNode ||
+            primary == _hudFocusScopeNode) {
+          _focusInitialHudButton();
+          return KeyEventResult.handled;
+        }
+        // Let Flutter's built-in DirectionalFocusAction handle repeats once so
+        // focus never double-advances.
+        return KeyEventResult.ignored;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    if (event is! KeyDownEvent) {
+      return KeyEventResult.ignored;
+    }
+
+    // Confirm key (OK / Enter / Select / GameButtonA):
+    // Short press -> Play/Pause (or activate focused button in button-select mode).
+    // Long press (500ms) -> Toggle between playback control mode & button-select mode.
+    if (_isConfirmKey(key)) {
+      if (!_confirmKeyHeld) {
+        _confirmKeyHeld = true;
+        _confirmLongPressFired = false;
+        _confirmLongPressTimer?.cancel();
+        _confirmLongPressTimer = Timer(_confirmLongPressDuration, () {
+          if (!mounted || !_confirmKeyHeld) return;
+          _confirmLongPressFired = true;
+          if (_buttonSelectMode) {
+            _exitButtonSelectMode(showHint: true);
+          } else {
+            _enterButtonSelectMode();
+          }
+        });
+      }
+      return KeyEventResult.handled;
+    }
+
+    // Dedicated TV media keys work in both modes.
+    if (key == LogicalKeyboardKey.mediaPlayPause) {
+      _togglePlayPauseByRemote();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaPlay) {
+      _wakeControls();
+      _player?.play();
+      _showRemoteNotice('继续播放');
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaPause) {
+      _wakeControls(scheduleHide: false);
+      _player?.pause();
+      _showRemoteNotice('已暂停');
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaFastForward) {
+      _seekByRemote(10);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaRewind) {
+      _seekByRemote(-10);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaTrackNext ||
+        key == LogicalKeyboardKey.channelDown) {
+      _handleRemoteSwitchTarget(next: true);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaTrackPrevious ||
+        key == LogicalKeyboardKey.channelUp) {
+      _handleRemoteSwitchTarget(next: false);
+      return KeyEventResult.handled;
+    }
+
+    // Button-select mode: arrows navigate HUD buttons, Back/Escape exits back to playback mode.
+    if (_buttonSelectMode) {
+      if (key == LogicalKeyboardKey.escape ||
+          key == LogicalKeyboardKey.goBack) {
+        _exitButtonSelectMode(showHint: true);
+        return KeyEventResult.handled;
+      }
+      if (_isDirectionalKey(key)) {
+        final primary = FocusManager.instance.primaryFocus;
+        if (primary == null ||
+            primary == _verticalFocusNode ||
+            primary == _hudFocusScopeNode) {
+          _focusInitialHudButton();
+          return KeyEventResult.handled;
+        }
+        // Let Flutter's built-in DirectionalFocusAction handle arrow navigation
+        // natively so each D-Pad press moves exactly one button (no double step).
+        return KeyEventResult.ignored;
+      }
+      if (key == LogicalKeyboardKey.space) {
+        _activateFocusedHudControl();
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.pageDown) {
+        _handleRemoteSwitchTarget(next: true);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.pageUp) {
+        _handleRemoteSwitchTarget(next: false);
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    // Playback control mode (default):
+    // Up/Down switch episodes or videos, Left/Right seek, Space toggles play/pause.
+    if (key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.pageDown) {
+      _handleRemoteSwitchTarget(next: true);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowUp ||
+        key == LogicalKeyboardKey.pageUp) {
+      _handleRemoteSwitchTarget(next: false);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowRight) {
+      _seekByRemote(10);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowLeft) {
+      _seekByRemote(-10);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.space) {
+      _togglePlayPauseByRemote();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  ButtonStyle _hudIconButtonStyle({
+    Color backgroundColor = Colors.black38,
+    Color foregroundColor = Colors.white,
+  }) {
+    return ButtonStyle(
+      backgroundColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.focused)) {
+          return Colors.black.withValues(alpha: 0.78);
+        }
+        return backgroundColor;
+      }),
+      foregroundColor: WidgetStatePropertyAll(foregroundColor),
+      side: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.focused)) {
+          return const BorderSide(
+            color: VideoPlatformTheme.tvFocusBorderColor,
+            width: 2.2,
+          );
+        }
+        return BorderSide.none;
+      }),
+    );
+  }
+
+  void _onGlobalVolumeChanged() {
+    if (!mounted) return;
+    final ctrl = GlobalVideoVolumeController.instance;
+    final nextVol = ctrl.effectiveVolume;
+    final nextMuted = ctrl.isMuted;
+    if (nextVol != _videoVolume || nextMuted != _videoMuted) {
+      setState(() {
+        _videoVolume = nextVol;
+        _videoMuted = nextMuted;
+      });
+    }
+  }
+
+  void _setPlaybackRate(double rate) {
+    final clamped = rate.clamp(0.25, 4.0);
+    setState(() => _playbackRate = clamped);
+    _player?.setRate(clamped);
+    _showRemoteNotice('播放速率：${_formatRateLabel(clamped)}');
+    _wakeControls();
+  }
+
+  static String _formatRateLabel(double rate) {
+    if (rate == rate.roundToDouble()) {
+      return '${rate.toStringAsFixed(1)}x';
+    }
+    return '${rate}x';
+  }
+
+  IconData _volumeIcon() {
+    if (_videoMuted || _videoVolume <= 0.5) {
+      return Icons.volume_off_rounded;
+    }
+    if (_videoVolume < 50) {
+      return Icons.volume_down_rounded;
+    }
+    return Icons.volume_up_rounded;
+  }
+
+  Future<void> _openSeekOptionsSheet() async {
+    _resetConfirmKeyState();
+    _wakeControls(scheduleHide: false);
+    final isShortHeight = MediaQuery.sizeOf(context).height < 520;
+    final maxSec = _duration.inSeconds > 0
+        ? _duration.inSeconds
+        : (_session?.durationSec ?? 0);
+    const presets = <int>[-60, -30, -15, -10, 10, 15, 30, 60, 120];
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: VideoPlatformTheme.bgElevated,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            16,
+            isShortHeight ? 10 : 14,
+            16,
+            isShortHeight ? 10 : 16,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.fast_forward_rounded, size: 18),
+                    const SizedBox(width: 8),
+                    Text(
+                      maxSec > 0
+                          ? '快进 / 快退 (${myDouyinFormatDuration(_position.inSeconds)} / ${myDouyinFormatDuration(maxSec)})'
+                          : '快进 / 快退',
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: VideoPlatformTheme.textPrimary,
+                      ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      icon: const Icon(Icons.close_rounded, size: 19),
+                      onPressed: () => Navigator.of(ctx).pop(),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: presets.map((sec) {
+                    final label = sec > 0 ? '快进 +${sec}s' : '快退 ${sec}s';
+                    return ActionChip(
+                      key: ValueKey('seek_preset_$sec'),
+                      avatar: Icon(
+                        sec > 0
+                            ? Icons.fast_forward_rounded
+                            : Icons.fast_rewind_rounded,
+                        size: 16,
+                      ),
+                      label: Text(label, style: const TextStyle(fontSize: 12)),
+                      onPressed: () {
+                        Navigator.of(ctx).pop();
+                        _seekByRemote(sec);
+                      },
+                    );
+                  }).toList(),
+                ),
+                if (maxSec > 0) ...[
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [0, 25, 50, 75, 90].map((pct) {
+                      final targetSec = (maxSec * pct / 100).round();
+                      return OutlinedButton(
+                        onPressed: () {
+                          Navigator.of(ctx).pop();
+                          final delta = targetSec - _position.inSeconds;
+                          _seekByRemote(delta);
+                        },
+                        child: Text(
+                          pct == 0 ? '回到开头' : '跳至 $pct%',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    _wakeControls();
+  }
+
+  Future<void> _openVolumeSheet() async {
+    _resetConfirmKeyState();
+    _wakeControls(scheduleHide: false);
+    final isShortHeight = MediaQuery.sizeOf(context).height < 520;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: VideoPlatformTheme.bgElevated,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final ctrl = GlobalVideoVolumeController.instance;
+          final eff = ctrl.effectiveVolume;
+          final muted = ctrl.isMuted;
+          void updateVol(double v) {
+            ctrl.setVolume(v);
+            setSheetState(() {});
+          }
+
+          return SafeArea(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                16,
+                isShortHeight ? 10 : 14,
+                16,
+                isShortHeight ? 10 : 16,
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          muted || eff <= 0.5
+                              ? Icons.volume_off_rounded
+                              : (eff < 50
+                                  ? Icons.volume_down_rounded
+                                  : Icons.volume_up_rounded),
+                          size: 19,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          muted ? '音量：已静音' : '音量：${eff.round()}%',
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                            color: VideoPlatformTheme.textPrimary,
+                          ),
+                        ),
+                        const Spacer(),
+                        TextButton.icon(
+                          key: const ValueKey('volume_mute_toggle_btn'),
+                          onPressed: () {
+                            ctrl.toggleMute();
+                            setSheetState(() {});
+                          },
+                          icon: Icon(
+                            muted
+                                ? Icons.volume_up_rounded
+                                : Icons.volume_off_rounded,
+                            size: 16,
+                          ),
+                          label: Text(muted ? '取消静音' : '静音'),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close_rounded, size: 19),
+                          onPressed: () => Navigator.of(ctx).pop(),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        IconButton.filledTonal(
+                          key: const ValueKey('volume_minus_btn'),
+                          tooltip: '音量 -10%',
+                          onPressed: () => updateVol(eff - 10),
+                          icon: const Icon(Icons.remove_rounded, size: 18),
+                        ),
+                        Expanded(
+                          child: Slider(
+                            key: const ValueKey('volume_slider'),
+                            value: eff.clamp(0.0, 100.0),
+                            max: 100.0,
+                            divisions: 20,
+                            label: '${eff.round()}%',
+                            onChanged: updateVol,
+                          ),
+                        ),
+                        IconButton.filledTonal(
+                          key: const ValueKey('volume_plus_btn'),
+                          tooltip: '音量 +10%',
+                          onPressed: () => updateVol(eff + 10),
+                          icon: const Icon(Icons.add_rounded, size: 18),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [0, 25, 50, 75, 100].map((pct) {
+                        final selected = (muted && pct == 0) ||
+                            (!muted && (eff - pct).abs() < 2.5);
+                        return ChoiceChip(
+                          key: ValueKey('volume_preset_$pct'),
+                          label: Text(pct == 0 ? '静音' : '$pct%'),
+                          selected: selected,
+                          onSelected: (_) => updateVol(pct.toDouble()),
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    _wakeControls();
+  }
+
+  Future<void> _openSpeedSheet() async {
+    _resetConfirmKeyState();
+    _wakeControls(scheduleHide: false);
+    final isShortHeight = MediaQuery.sizeOf(context).height < 520;
+    const speeds = <double>[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: VideoPlatformTheme.bgElevated,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            16,
+            isShortHeight ? 10 : 14,
+            16,
+            isShortHeight ? 10 : 16,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.speed_rounded, size: 18),
+                    const SizedBox(width: 8),
+                    Text(
+                      '播放速率（当前 ${_formatRateLabel(_playbackRate)}）',
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: VideoPlatformTheme.textPrimary,
+                      ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      icon: const Icon(Icons.close_rounded, size: 19),
+                      onPressed: () => Navigator.of(ctx).pop(),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: speeds.map((rate) {
+                    final selected = (_playbackRate - rate).abs() < 0.01;
+                    return ChoiceChip(
+                      key: ValueKey('speed_preset_${rate.toString().replaceAll('.', '_')}'),
+                      label: Text(_formatRateLabel(rate)),
+                      selected: selected,
+                      onSelected: (_) {
+                        Navigator.of(ctx).pop();
+                        _setPlaybackRate(rate);
+                      },
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    _wakeControls();
+  }
+
+  Widget _buildImmersiveQuickChip({
+    Key? key,
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    bool active = false,
+  }) {
+    return TvInkWell(
+      key: key,
+      borderRadius: BorderRadius.circular(99),
+      onFocusChange: (focused) {
+        if (focused) _wakeControls();
+      },
+      onTap: () => _runHudAction(onTap),
+      child: Builder(
+        builder: (ctx) {
+          final focused = Focus.of(ctx).hasPrimaryFocus;
+          return Container(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
+            decoration: BoxDecoration(
+              color: focused
+                  ? Colors.black.withValues(alpha: 0.82)
+                  : (active
+                      ? const Color(0xFFFE2C55).withValues(alpha: 0.36)
+                      : Colors.black.withValues(alpha: 0.52)),
+              borderRadius: BorderRadius.circular(99),
+              border: Border.all(
+                color: focused
+                    ? VideoPlatformTheme.tvFocusBorderColor
+                    : (active
+                        ? const Color(0xFFFE2C55).withValues(alpha: 0.8)
+                        : Colors.white24),
+                width: focused ? 2.0 : 1.0,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  icon,
+                  size: 14,
+                  color: active ? const Color(0xFFFFE066) : Colors.white,
+                ),
+                if (label.isNotEmpty) ...[
+                  const SizedBox(width: 4),
+                  Text(
+                    label,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildImmersiveQuickControlsBar({
+    required MyDouyinPlaySession? session,
+    required bool hasEpisodes,
+  }) {
+    final isLive = session?.isLive ?? false;
+    final hasPhotos = session?.photos.isNotEmpty ?? false;
+    final canSeekOrSpeed = !isLive && !hasPhotos;
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!hasPhotos) ...[
+            _buildImmersiveQuickChip(
+              key: const ValueKey('immersive_play_pause_btn'),
+              icon: _isPlaying
+                  ? Icons.pause_rounded
+                  : Icons.play_arrow_rounded,
+              label: _isPlaying ? '暂停' : '播放',
+              onTap: _togglePlayPauseByRemote,
+            ),
+            const SizedBox(width: 6),
+          ],
+          if (canSeekOrSpeed) ...[
+            _buildImmersiveQuickChip(
+              key: const ValueKey('immersive_rewind_btn'),
+              icon: Icons.replay_10_rounded,
+              label: '-10s',
+              onTap: () => _seekByRemote(-10),
+            ),
+            const SizedBox(width: 6),
+            _buildImmersiveQuickChip(
+              key: const ValueKey('immersive_forward_btn'),
+              icon: Icons.forward_10_rounded,
+              label: '+10s',
+              onTap: () => _seekByRemote(10),
+            ),
+            const SizedBox(width: 6),
+            _buildImmersiveQuickChip(
+              key: const ValueKey('immersive_seek_menu_btn'),
+              icon: Icons.fast_forward_rounded,
+              label: '快进',
+              onTap: _openSeekOptionsSheet,
+            ),
+            const SizedBox(width: 6),
+          ],
+          _buildImmersiveQuickChip(
+            key: const ValueKey('immersive_volume_btn'),
+            icon: _volumeIcon(),
+            label: _videoMuted ? '静音' : '${_videoVolume.round()}%',
+            active: _videoMuted,
+            onTap: _openVolumeSheet,
+          ),
+          if (canSeekOrSpeed) ...[
+            const SizedBox(width: 6),
+            _buildImmersiveQuickChip(
+              key: const ValueKey('immersive_speed_btn'),
+              icon: Icons.speed_rounded,
+              label: _formatRateLabel(_playbackRate),
+              active: (_playbackRate - 1.0).abs() > 0.01,
+              onTap: _openSpeedSheet,
+            ),
+          ],
+          if (hasEpisodes && canSeekOrSpeed) ...[
+            const SizedBox(width: 6),
+            _buildImmersiveQuickChip(
+              key: const ValueKey('immersive_autonext_btn'),
+              icon: Icons.autorenew_rounded,
+              label: _autoNextEpisode ? '连播:开' : '连播:关',
+              active: _autoNextEpisode,
+              onTap: () {
+                final next = !_autoNextEpisode;
+                setState(() => _autoNextEpisode = next);
+                if (!next) _cancelAutoNextEpisode();
+                _showRemoteNotice(next ? '已开启自动连播' : '已关闭自动连播');
+              },
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSeekOsdOverlay(double totalMs) {
+    final isForward = _seekAccumSeconds >= 0;
+    final absSec = _seekAccumSeconds.abs();
+    final progress = totalMs > 0
+        ? (_position.inMilliseconds / totalMs).clamp(0.0, 1.0)
+        : 0.0;
     return IgnorePointer(
-      ignoring: !visible,
-      child: AnimatedOpacity(
-        opacity: visible ? 1.0 : 0.0,
-        duration: const Duration(milliseconds: 240),
-        child: child,
+      child: Center(
+        child: Container(
+          key: const ValueKey('immersive_seek_osd'),
+          constraints: const BoxConstraints(minWidth: 168, maxWidth: 260),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.76),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Colors.white24),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    isForward
+                        ? Icons.fast_forward_rounded
+                        : Icons.fast_rewind_rounded,
+                    color: const Color(0xFFFFE066),
+                    size: 24,
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '${isForward ? '+' : '-'}${absSec}s',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                totalMs > 0
+                    ? '${myDouyinFormatDuration(_position.inSeconds)} / ${myDouyinFormatDuration((totalMs / 1000).round())}'
+                    : myDouyinFormatDuration(_position.inSeconds),
+                style: const TextStyle(
+                  color: Colors.white70,
+                  fontSize: 12,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+              if (totalMs > 0) ...[
+                const SizedBox(height: 8),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(99),
+                  child: LinearProgressIndicator(
+                    value: progress,
+                    minHeight: 3.5,
+                    backgroundColor: Colors.white24,
+                    valueColor: const AlwaysStoppedAnimation<Color>(
+                      Color(0xFFFE2C55),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1608,7 +2755,18 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
               actions: [
                 TextButton.icon(
                   key: const ValueKey('enter_immersive_mode_btn'),
-                  onPressed: () => setState(() => _isImmersiveMode = true),
+                  onPressed: () {
+                    _resetConfirmKeyState();
+                    setState(() {
+                      _buttonSelectMode = false;
+                      _isImmersiveMode = true;
+                    });
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (mounted && _isImmersiveMode) {
+                        _verticalFocusNode.requestFocus();
+                      }
+                    });
+                  },
                   icon: const Icon(Icons.smartphone_rounded, size: 16),
                   label: const Text('沉浸模式', style: TextStyle(fontSize: 12)),
                 ),
@@ -3012,117 +4170,57 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
     final screenSize = MediaQuery.sizeOf(context);
     final isWide = screenSize.width >= 720;
     final isShortHeight = screenSize.height < 520;
-    final showHud = _controlsVisible ||
+    final showHud = _buttonSelectMode ||
+        _controlsVisible ||
         !_isPlaying ||
         _isCompleted ||
         _loadingStream ||
         (_errorMessage.isNotEmpty && session == null);
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Focus(
-        focusNode: _verticalFocusNode,
-        autofocus: true,
-        onKeyEvent: (node, event) {
-          if (event is! KeyDownEvent) return KeyEventResult.ignored;
-          final key = event.logicalKey;
-          final isDirectional = key == LogicalKeyboardKey.arrowUp ||
-              key == LogicalKeyboardKey.arrowDown ||
-              key == LogicalKeyboardKey.arrowLeft ||
-              key == LogicalKeyboardKey.arrowRight;
-          final isConfirm = key == LogicalKeyboardKey.select ||
-              key == LogicalKeyboardKey.enter ||
-              key == LogicalKeyboardKey.numpadEnter ||
-              key == LogicalKeyboardKey.gameButtonA;
+    if (_pendingFocusInitialHudButton && _buttonSelectMode && showHud) {
+      _pendingFocusInitialHudButton = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _focusInitialHudButton();
+      });
+    }
 
-          // If controls are hidden: Up/Down switch videos, any other key wakes controls first.
-          if (!showHud) {
-            if (key == LogicalKeyboardKey.arrowDown ||
-                key == LogicalKeyboardKey.pageDown) {
-              _wakeControls();
-              unawaited(_playNextTarget());
-              return KeyEventResult.handled;
-            }
-            if (key == LogicalKeyboardKey.arrowUp ||
-                key == LogicalKeyboardKey.pageUp) {
-              _wakeControls();
-              unawaited(_playPreviousTarget());
-              return KeyEventResult.handled;
-            }
-            if (isDirectional || isConfirm || key == LogicalKeyboardKey.space) {
-              _wakeControls();
-              if (key == LogicalKeyboardKey.space) {
-                if (_isCompleted) {
-                  unawaited(_replayCurrent());
-                } else if (_isPlaying) {
-                  _player?.pause();
-                } else {
-                  _player?.play();
-                }
-              }
-              return KeyEventResult.handled;
-            }
-            return KeyEventResult.ignored;
-          }
+    final showSeekBar = totalMs > 0 &&
+        !(session?.isLive ?? false) &&
+        (session?.photos.isEmpty ?? true);
+    final quickBarBottom = showSeekBar ? 34.0 : 10.0;
+    final metaBottom = showSeekBar
+        ? (isShortHeight ? 66.0 : 72.0)
+        : (isShortHeight ? 44.0 : 48.0);
+    final railBottom = showSeekBar
+        ? (isShortHeight ? 68.0 : 78.0)
+        : (isShortHeight ? 46.0 : 54.0);
 
-          // Controls are visible: keep timer alive and let TV D-Pad move focus freely across buttons!
-          _scheduleControlsAutoHide();
-          if (key == LogicalKeyboardKey.pageDown) {
-            unawaited(_playNextTarget());
-            return KeyEventResult.handled;
-          }
-          if (key == LogicalKeyboardKey.pageUp) {
-            unawaited(_playPreviousTarget());
-            return KeyEventResult.handled;
-          }
-          if (key == LogicalKeyboardKey.space) {
-            if (!_verticalFocusNode.hasPrimaryFocus) {
-              return KeyEventResult.ignored;
-            }
-            if (_isCompleted) {
-              unawaited(_replayCurrent());
-            } else if (_isPlaying) {
-              _player?.pause();
-            } else {
-              _player?.play();
-            }
-            return KeyEventResult.handled;
-          }
-          // When TV mode is active, allow D-Pad arrows to traverse between HUD buttons.
-          if (widget.appState.tvMode && isDirectional) {
-            if (_verticalFocusNode.hasPrimaryFocus) {
-              FocusScope.of(context).focusInDirection(
-                switch (key) {
-                  LogicalKeyboardKey.arrowUp => TraversalDirection.up,
-                  LogicalKeyboardKey.arrowDown => TraversalDirection.down,
-                  LogicalKeyboardKey.arrowLeft => TraversalDirection.left,
-                  _ => TraversalDirection.right,
-                },
-              );
-              return KeyEventResult.handled;
-            }
-            return KeyEventResult.ignored;
-          }
-          // Non-TV desktop: Up/Down switch videos when no specific child button holds focus.
-          if (!_verticalFocusNode.hasPrimaryFocus && isDirectional) {
-            return KeyEventResult.ignored;
-          }
-          if (key == LogicalKeyboardKey.arrowDown) {
-            unawaited(_playNextTarget());
-            return KeyEventResult.handled;
-          }
-          if (key == LogicalKeyboardKey.arrowUp) {
-            unawaited(_playPreviousTarget());
-            return KeyEventResult.handled;
-          }
-          return KeyEventResult.ignored;
-        },
-        child: MouseRegion(
-          onHover: (_) => _wakeControls(),
-          onEnter: (_) => _wakeControls(),
-          child: SafeArea(
-            child: FocusTraversalGroup(
-              child: Stack(
+    return PopScope(
+      canPop: !_buttonSelectMode,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _buttonSelectMode) {
+          _exitButtonSelectMode(showHint: true);
+        }
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: Focus(
+          focusNode: _verticalFocusNode,
+          autofocus: true,
+          onKeyEvent: _handleVerticalKeyEvent,
+          child: MouseRegion(
+            onHover: (_) {
+              if (!_buttonSelectMode) _wakeControls();
+            },
+            onEnter: (_) {
+              if (!_buttonSelectMode) _wakeControls();
+            },
+            child: SafeArea(
+              child: FocusScope(
+                node: _hudFocusScopeNode,
+                descendantsAreFocusable: _buttonSelectMode,
+                canRequestFocus: _buttonSelectMode,
+                child: Stack(
             fit: StackFit.expand,
             children: [
               // Ambient blurred cover backdrop on wide desktop screens (Douyin/Hongguo web look)
@@ -3149,6 +4247,10 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
                   onTap: () {
+                    if (_buttonSelectMode) {
+                      _exitButtonSelectMode();
+                      return;
+                    }
                     if (_isCompleted) {
                       if (nextTarget != null) {
                         unawaited(_playNextTarget());
@@ -3379,14 +4481,19 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                 top: 8,
                 child: _hudLayer(
                   visible: showHud,
+                  allowFocus: _buttonSelectMode,
                   child: Row(
                   children: [
                     IconButton(
-                      onPressed: () => Navigator.of(context).maybePop(),
-                      style: IconButton.styleFrom(
-                        backgroundColor: Colors.black38,
-                        foregroundColor: Colors.white,
-                      ),
+                      focusNode: _topBackFocusNode,
+                      onPressed: () => _runHudAction(() {
+                        if (_buttonSelectMode) {
+                          _exitButtonSelectMode();
+                        } else {
+                          Navigator.of(context).maybePop();
+                        }
+                      }),
+                      style: _hudIconButtonStyle(),
                       icon: const Icon(Icons.arrow_back_rounded, size: 22),
                     ),
                     const SizedBox(width: 8),
@@ -3421,26 +4528,26 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                     IconButton(
                       key: const ValueKey('toggle_system_status_btn'),
                       tooltip: _showSystemStatus ? '隐藏时间与电量' : '显示时间与电量',
-                      style: IconButton.styleFrom(
-                        backgroundColor: Colors.black38,
+                      style: _hudIconButtonStyle(
                         foregroundColor: _showSystemStatus
                             ? VideoPlatformTheme.accent
                             : Colors.white70,
                       ),
-                      onPressed: () => setState(
-                        () => _showSystemStatus = !_showSystemStatus,
+                      onPressed: () => _runHudAction(
+                        () => setState(
+                          () => _showSystemStatus = !_showSystemStatus,
+                        ),
                       ),
                       icon: const Icon(Icons.schedule_rounded, size: 19),
                     ),
                     if (!isWide)
                       IconButton(
                         tooltip: _verticalFillCover ? '完整画面' : '铺满屏幕',
-                        style: IconButton.styleFrom(
-                          backgroundColor: Colors.black38,
-                          foregroundColor: Colors.white,
-                        ),
-                        onPressed: () => setState(
-                          () => _verticalFillCover = !_verticalFillCover,
+                        style: _hudIconButtonStyle(),
+                        onPressed: () => _runHudAction(
+                          () => setState(
+                            () => _verticalFillCover = !_verticalFillCover,
+                          ),
                         ),
                         icon: Icon(
                           _verticalFillCover
@@ -3451,18 +4558,17 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                       ),
                     IconButton(
                       tooltip: _danmakuEnabled ? '关闭弹幕' : '开启弹幕',
-                      style: IconButton.styleFrom(
-                        backgroundColor: Colors.black38,
+                      style: _hudIconButtonStyle(
                         foregroundColor: _danmakuEnabled
                             ? const Color(0xFFFE2C55)
                             : Colors.white70,
                       ),
-                      onPressed: () {
+                      onPressed: () => _runHudAction(() {
                         setState(() {
                           _danmakuEnabled = !_danmakuEnabled;
                           if (!_danmakuEnabled) _activeDanmaku.clear();
                         });
-                      },
+                      }),
                       icon: Icon(
                         _danmakuEnabled
                             ? Icons.comment_rounded
@@ -3472,13 +4578,13 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                     ),
                     if (_player != null)
                       TextButton(
-                        style: TextButton.styleFrom(
-                          backgroundColor: Colors.black38,
-                          foregroundColor: Colors.white,
-                          minimumSize: const Size(44, 34),
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                        style: _hudIconButtonStyle().copyWith(
+                          minimumSize: const WidgetStatePropertyAll(Size(44, 34)),
+                          padding: const WidgetStatePropertyAll(
+                            EdgeInsets.symmetric(horizontal: 10),
+                          ),
                         ),
-                        onPressed: _toggleSoftwareDecode,
+                        onPressed: () => _runHudAction(_toggleSoftwareDecode),
                         child: Text(
                           _useSoftwareDecode ? '软解' : '硬解',
                           style: const TextStyle(
@@ -3491,12 +4597,14 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                     IconButton(
                       key: const ValueKey('exit_immersive_mode_btn'),
                       tooltip: '切换普通详情布局',
-                      style: IconButton.styleFrom(
-                        backgroundColor: Colors.black38,
-                        foregroundColor: Colors.white,
-                      ),
-                      onPressed: () =>
-                          setState(() => _isImmersiveMode = false),
+                      style: _hudIconButtonStyle(),
+                      onPressed: () => _runHudAction(() {
+                        _resetConfirmKeyState();
+                        setState(() {
+                          _buttonSelectMode = false;
+                          _isImmersiveMode = false;
+                        });
+                      }),
                       icon: const Icon(Icons.view_sidebar_outlined, size: 19),
                     ),
                   ],
@@ -3511,13 +4619,14 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                   bottom: 0,
                   child: _hudLayer(
                     visible: showHud,
+                    allowFocus: _buttonSelectMode,
                     child: Center(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         IconButton.filledTonal(
                           tooltip: '上一条 (↑)',
-                          style: IconButton.styleFrom(
+                          style: _hudIconButtonStyle(
                             backgroundColor: Colors.white12,
                             foregroundColor:
                                 prevTarget != null ? Colors.white : Colors.white24,
@@ -3533,7 +4642,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                           tooltip: nextTarget != null
                               ? '下一条 (↓)'
                               : '加载更多并播放 (↓)',
-                          style: IconButton.styleFrom(
+                          style: _hudIconButtonStyle(
                             backgroundColor: Colors.white12,
                             foregroundColor:
                                 (nextTarget != null || _canAttemptLoadMore)
@@ -3564,9 +4673,10 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
               Positioned(
                 top: isShortHeight ? 52 : 56,
                 right: isWide ? (isShortHeight ? 68 : 82) : 12,
-                bottom: isShortHeight ? 42 : 52,
+                bottom: railBottom,
                 child: _hudLayer(
                   visible: showHud,
+                  allowFocus: _buttonSelectMode,
                   child: Align(
                     alignment: Alignment.bottomCenter,
                     child: SingleChildScrollView(
@@ -3610,12 +4720,14 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                               Positioned(
                                 bottom: 0,
                                 child: TvInkWell(
+                                  focusNode: _followActionFocusNode,
                                   borderRadius: BorderRadius.circular(99),
                                   onFocusChange: (focused) {
                                     if (focused) _wakeControls();
                                   },
-                                  onTap: () =>
-                                      unawaited(_toggleInteraction('follow')),
+                                  onTap: () => _runHudAction(
+                                    () => unawaited(_toggleInteraction('follow')),
+                                  ),
                                   child: Builder(
                                     builder: (ctx) {
                                       final focused =
@@ -3654,6 +4766,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                     ],
                     if (_actions.canLike)
                       _buildVerticalActionButton(
+                        focusNode: _likeActionFocusNode,
                         icon: Icons.favorite_rounded,
                         color: _actions.liked
                             ? const Color(0xFFFE2C55)
@@ -3665,6 +4778,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                         onTap: () => unawaited(_toggleInteraction('like')),
                       ),
                     _buildVerticalActionButton(
+                      focusNode: _commentActionFocusNode,
                       icon: Icons.chat_bubble_rounded,
                       color: Colors.white,
                       label: _formatCompactCount(_actions.commentCount).isNotEmpty
@@ -3676,6 +4790,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                       onTap: _openVerticalCommentsSheet,
                     ),
                     _buildVerticalActionButton(
+                      focusNode: _collectActionFocusNode,
                       icon: Icons.star_rounded,
                       color: _actions.collected
                           ? const Color(0xFFFFC107)
@@ -3690,6 +4805,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                     if (episodes.isNotEmpty ||
                         (detail != null && detail.routes.length > 1))
                       _buildVerticalActionButton(
+                        focusNode: _episodesActionFocusNode,
                         icon: Icons.playlist_play_rounded,
                         color: Colors.white,
                         label: episodes.isNotEmpty
@@ -3701,6 +4817,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                     if (card.source == 'douyin' &&
                         widget.directStreamUrl == null)
                       _buildVerticalActionButton(
+                        focusNode: _shareActionFocusNode,
                         icon: Icons.reply_rounded,
                         color: Colors.white,
                         label: _formatCompactCount(_actions.shareCount)
@@ -3712,6 +4829,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                       ),
                     if (widget.directStreamUrl == null)
                       _buildVerticalActionButton(
+                        focusNode: _downloadActionFocusNode,
                         icon: Icons.download_rounded,
                         color: Colors.white,
                         label: '下载',
@@ -3728,9 +4846,10 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
               Positioned(
                 left: 16,
                 right: isWide ? (isShortHeight ? 132 : 150) : 80,
-                bottom: isShortHeight ? 30 : 34,
+                bottom: metaBottom,
                 child: _hudLayer(
                   visible: showHud,
+                  allowFocus: _buttonSelectMode,
                   child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
@@ -3843,7 +4962,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                       )
                     else if (nextTarget != null) ...[
                       const SizedBox(height: 8),
-                      InkWell(
+                      TvInkWell(
                         borderRadius: BorderRadius.circular(99),
                         onTap: () => unawaited(_playNextTarget()),
                         child: Container(
@@ -3881,20 +5000,48 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
                         ),
                       ),
                     ],
+                    if (!_buttonSelectMode && widget.appState.tvMode) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        '↑↓ 切集 · ←→ 快进/退 · 确定 暂停 · 长按确定 选按钮',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.65),
+                          fontSize: 10.5,
+                          shadows: const [
+                            Shadow(blurRadius: 3, color: Colors.black87),
+                          ],
+                        ),
+                      ),
+                    ],
                   ],
                 ),
                 ),
               ),
-              // Slim progress bar pinned to bottom edge
-              if (totalMs > 0 &&
-                  !(session?.isLive ?? false) &&
-                  (session?.photos.isEmpty ?? true))
+              // Compact immersive playback quick-controls bar (play/pause, seek, volume, speed, auto-next)
+              Positioned(
+                left: 10,
+                right: 10,
+                bottom: quickBarBottom,
+                child: _hudLayer(
+                  visible: showHud,
+                  allowFocus: _buttonSelectMode,
+                  child: _buildImmersiveQuickControlsBar(
+                    session: session,
+                    hasEpisodes: episodes.isNotEmpty,
+                  ),
+                ),
+              ),
+              // Slim progress bar pinned to bottom edge (excluded from D-Pad focus so Left/Right seek directly)
+              if (showSeekBar)
                 Positioned(
                   left: 10,
                   right: 10,
                   bottom: 6,
                   child: _hudLayer(
                     visible: showHud,
+                    allowFocus: false,
                     child: Row(
                     children: [
                       Text(
@@ -3942,7 +5089,94 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
               if (_isCompleted &&
                   !(session?.isLive ?? false) &&
                   (session?.photos.isEmpty ?? true))
-                _buildCompletionOverlay(),
+                ExcludeFocus(
+                  excluding: !_buttonSelectMode,
+                  child: _buildCompletionOverlay(),
+                ),
+              if (_buttonSelectMode)
+                Positioned(
+                  top: isShortHeight ? 50 : 58,
+                  left: 12,
+                  right: 12,
+                  child: IgnorePointer(
+                    child: Center(
+                      child: Container(
+                        key: const ValueKey('immersive_button_select_banner'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.78),
+                          borderRadius: BorderRadius.circular(99),
+                          border: Border.all(
+                            color: const Color(0xFFFFE066).withValues(alpha: 0.85),
+                            width: 1.2,
+                          ),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.gamepad_rounded,
+                              size: 14,
+                              color: Color(0xFFFFE066),
+                            ),
+                            SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                '按钮选择模式 · 方向键选按钮 · 短按确定执行 · 长按确定/返回退出',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              if (_seekAccumSeconds != 0 && _seekOsdTimer?.isActive == true)
+                _buildSeekOsdOverlay(totalMs)
+              else if (_remoteNoticeText.isNotEmpty)
+                Positioned(
+                  top: _buttonSelectMode
+                      ? (isShortHeight ? 84 : 94)
+                      : (isShortHeight ? 50 : 58),
+                  left: 16,
+                  right: 16,
+                  child: IgnorePointer(
+                    child: Center(
+                      child: Container(
+                        key: const ValueKey('immersive_remote_notice'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.72),
+                          borderRadius: BorderRadius.circular(99),
+                          border: Border.all(color: Colors.white24),
+                        ),
+                        child: Text(
+                          _remoteNoticeText,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               if (!showHud && _showSystemStatus)
                 Positioned(
                   right: 12,
@@ -3957,10 +5191,12 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
           ),
         ),
       ),
+      ),
     );
   }
 
   Widget _buildVerticalActionButton({
+    FocusNode? focusNode,
     required IconData icon,
     required Color color,
     required String label,
@@ -3970,14 +5206,12 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
     return Padding(
       padding: EdgeInsets.only(bottom: compact ? 4 : 12),
       child: TvInkWell(
+        focusNode: focusNode,
         borderRadius: BorderRadius.circular(12),
         onFocusChange: (focused) {
           if (focused) _wakeControls();
         },
-        onTap: () {
-          _wakeControls();
-          onTap();
-        },
+        onTap: () => _runHudAction(onTap),
         child: Builder(
           builder: (ctx) {
             final isFocused = Focus.of(ctx).hasPrimaryFocus;
@@ -4028,6 +5262,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
   }
 
   void _openVerticalCommentsSheet() {
+    _resetConfirmKeyState();
     if (_comments.isEmpty && widget.directStreamUrl == null) {
       unawaited(_loadComments());
     }
@@ -4077,6 +5312,7 @@ class _MyDouyinPlayerScreenState extends State<MyDouyinPlayerScreen> {
   }
 
   void _openVerticalEpisodesSheet() {
+    _resetConfirmKeyState();
     final detail = _detail;
     final routes = detail?.routes ?? const <MyDouyinRoute>[];
     final episodes = _currentEpisodes;

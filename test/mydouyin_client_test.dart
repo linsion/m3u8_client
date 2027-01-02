@@ -16,6 +16,7 @@ import 'package:m3u8_client/state/app_state.dart';
 import 'package:m3u8_client/ui/screens/mydouyin_dialogs.dart';
 import 'package:m3u8_client/ui/screens/mydouyin_player_screen.dart';
 import 'package:m3u8_client/ui/screens/mydouyin_screen.dart';
+import 'package:m3u8_client/ui/widgets/video_download_speed_badge.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -1171,26 +1172,62 @@ void main() {
       expect(callsAfterEmpty, 2);
     });
 
-    testWidgets('TV mode allows D-Pad focus traversal across immersive action buttons',
+    testWidgets(
+        'TV immersive remote supports Up/Down episode switch, Left/Right seek, and long-press OK button-select mode',
         (tester) async {
+      final playedEpisodes = <int>[];
+      var likeRequests = 0;
+
       final client = MockClient((req) async {
         if (req.url.path.contains('/detail')) {
           return jsonResp({
-            'card': {'source': 'douyin', 'id': 'd1', 'title': 'TV测试', 'isVertical': true},
-            'routes': [],
+            'card': {
+              'source': 'hongguo',
+              'id': 'hg-tv',
+              'title': 'TV遥控测试',
+              'isVertical': true,
+            },
+            'routes': [
+              {
+                'id': 'r1',
+                'name': '默认线路',
+                'episodes': [
+                  {'index': 0, 'id': 'ep1', 'title': '第1集'},
+                  {'index': 1, 'id': 'ep2', 'title': '第2集'},
+                  {'index': 2, 'id': 'ep3', 'title': '第3集'},
+                ],
+              },
+            ],
           });
         }
         if (req.url.path == '/api/v1/play') {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          final epIdx = (body['episodeIndex'] as num?)?.toInt() ?? 0;
+          playedEpisodes.add(epIdx);
           return jsonResp({
-            'sessionId': 'sess-tv',
-            'source': 'douyin',
-            'id': 'd1',
-            'title': 'TV测试',
+            'sessionId': 'sess-tv-$epIdx',
+            'source': 'hongguo',
+            'id': 'hg-tv',
+            'title': 'TV遥控测试 第${epIdx + 1}集',
             'author': '主播',
             'isVertical': true,
-            'streamUrl': '/media/s/tv/stream.mp4',
-            'actions': {'canLike': true, 'likeCount': 12, 'commentCount': 3},
+            'durationSec': 120,
+            'currentEpisodeIndex': epIdx,
+            'streamUrl': '/media/s/tv-$epIdx/stream.mp4',
+            'actions': {
+              'canLike': true,
+              'liked': false,
+              'likeCount': 12,
+              'commentCount': 3,
+            },
           });
+        }
+        if (req.url.path == '/api/v1/play/interact') {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          if (body['action'] == 'like') {
+            likeRequests++;
+          }
+          return jsonResp({'ok': true});
         }
         return jsonResp({'ok': true});
       });
@@ -1212,27 +1249,130 @@ void main() {
             appState: appState,
             service: service,
             testSkipPlayerInit: true,
-            card: const MyDouyinMediaCard(source: 'douyin', id: 'd1', title: 'TV测试', isVertical: true),
-            playlist: const [
-              MyDouyinMediaCard(source: 'douyin', id: 'd1', title: 'TV测试', isVertical: true),
-              MyDouyinMediaCard(source: 'douyin', id: 'd2', title: '第二条', isVertical: true),
-            ],
-            initialPlaylistIndex: 0,
+            card: const MyDouyinMediaCard(
+              source: 'hongguo',
+              id: 'hg-tv',
+              title: 'TV遥控测试',
+              isVertical: true,
+            ),
           ),
         ),
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
+      expect(playedEpisodes, [0]);
+      expect(find.text('TV遥控测试 第1集'), findsOneWidget);
+      expect(find.byKey(const ValueKey('immersive_button_select_banner')),
+          findsNothing);
 
-      // Pressing ArrowRight / ArrowDown in TV mode while HUD is visible must NOT switch video;
-      // it keeps d1 playing and allows focus traversal to buttons.
+      // 1. ArrowDown switches to next episode even when HUD is visible in TV mode.
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
       await tester.pump();
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(playedEpisodes, [0, 1]);
+      expect(find.text('TV遥控测试 第2集'), findsOneWidget);
+
+      // 2. ArrowUp switches back to previous episode.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
       await tester.pump();
-      expect(find.text('@主播'), findsOneWidget);
-      expect(find.text('12'), findsOneWidget);
-      expect(find.text('3'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(playedEpisodes, [0, 1, 0]);
+      expect(find.text('TV遥控测试 第1集'), findsOneWidget);
+
+      // 3. ArrowRight seeks +10s, repeat adds +15s.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(find.byKey(const ValueKey('immersive_seek_osd')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('immersive_seek_osd')),
+          matching: find.text('+10s'),
+        ),
+        findsOneWidget,
+      );
+      await tester.sendKeyRepeatEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('immersive_seek_osd')),
+          matching: find.text('+25s'),
+        ),
+        findsOneWidget,
+      );
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+
+      // 4. ArrowLeft rewinds -10s (fresh direction resets delta).
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pump();
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('immersive_seek_osd')),
+          matching: find.text('-10s'),
+        ),
+        findsOneWidget,
+      );
+      await tester.pump(const Duration(milliseconds: 1300));
+      expect(find.byKey(const ValueKey('immersive_seek_osd')), findsNothing);
+
+      // 5. Long-press OK (select >= 500ms) enters button-select mode without clicking Like.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
+      await tester.pump(const Duration(milliseconds: 550));
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
+      await tester.pump();
+      expect(find.byKey(const ValueKey('immersive_button_select_banner')),
+          findsOneWidget);
+      expect(find.text('12'), findsOneWidget); // Not accidentally liked on release!
+
+      // 6. While in button-select mode, ArrowDown/ArrowUp navigate buttons and do NOT switch episode or seek.
+      final initialFocus = FocusManager.instance.primaryFocus;
+      expect(initialFocus?.debugLabel, 'ImmersiveLikeAction');
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'ImmersiveCommentAction');
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'ImmersiveLikeAction');
+      expect(playedEpisodes, [0, 1, 0]);
+      expect(find.byKey(const ValueKey('immersive_seek_osd')), findsNothing);
+
+      // 7. Short-press OK activates focused button (Like -> 13).
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(likeRequests, 1);
+      expect(find.text('13'), findsOneWidget);
+
+      // 8. Long-press OK exits button-select mode back to playback control mode.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
+      await tester.pump(const Duration(milliseconds: 550));
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
+      await tester.pump();
+      expect(find.byKey(const ValueKey('immersive_button_select_banner')),
+          findsNothing);
+
+      // 9. ArrowDown again switches episode immediately!
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(playedEpisodes, [0, 1, 0, 1]);
+
+      // 10. Escape also exits button-select mode.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+      await tester.pump(const Duration(milliseconds: 550));
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(find.byKey(const ValueKey('immersive_button_select_banner')),
+          findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(find.byKey(const ValueKey('immersive_button_select_banner')),
+          findsNothing);
+
+      // Drain remaining remote notice timer cleanly.
+      await tester.pump(const Duration(milliseconds: 1400));
     });
 
     testWidgets('short drama auto-plays next episode without manual click on completion',
@@ -1428,6 +1568,132 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
       expect(tester.takeException(), isNull);
       expect(find.byIcon(Icons.more_vert_rounded), findsOneWidget);
+    });
+
+    testWidgets(
+        'immersive player provides seek, volume, speed, and auto-next controls without overflow',
+        (tester) async {
+      GlobalVideoVolumeController.instance.resetForTest(volume: 100.0);
+      addTearDown(
+        () => GlobalVideoVolumeController.instance.resetForTest(volume: 100.0),
+      );
+
+      final client = MockClient((req) async {
+        if (req.url.path.contains('/detail')) {
+          return jsonResp({
+            'card': {
+              'source': 'hongguo',
+              'id': 'hg-ctrl',
+              'title': '控制条测试',
+              'isVertical': true,
+            },
+            'routes': [
+              {
+                'id': 'r1',
+                'name': '默认',
+                'episodes': [
+                  {'index': 0, 'id': 'e1', 'title': '第1集'},
+                  {'index': 1, 'id': 'e2', 'title': '第2集'},
+                ],
+              },
+            ],
+          });
+        }
+        if (req.url.path == '/api/v1/play') {
+          return jsonResp({
+            'sessionId': 'sess-ctrl',
+            'source': 'hongguo',
+            'id': 'hg-ctrl',
+            'title': '控制条测试 第1集',
+            'author': '主播',
+            'isVertical': true,
+            'durationSec': 180,
+            'streamUrl': '/media/s/ctrl/stream.mp4',
+          });
+        }
+        return jsonResp({'ok': true});
+      });
+
+      final service = MyDouyinService(httpClient: client);
+      service.configureForTest(
+        const MyDouyinServerConfig(
+          baseUrl: 'http://127.0.0.1:9999',
+          authMode: MyDouyinAuthMode.bearer,
+          secret: 'tok',
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MyDouyinPlayerScreen(
+            appState: AppState(),
+            service: service,
+            testSkipPlayerInit: true,
+            card: const MyDouyinMediaCard(
+              source: 'hongguo',
+              id: 'hg-ctrl',
+              title: '控制条测试',
+              isVertical: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.takeException(), isNull);
+
+      expect(find.byKey(const ValueKey('immersive_play_pause_btn')), findsOneWidget);
+      expect(find.byKey(const ValueKey('immersive_rewind_btn')), findsOneWidget);
+      expect(find.byKey(const ValueKey('immersive_forward_btn')), findsOneWidget);
+      expect(find.byKey(const ValueKey('immersive_seek_menu_btn')), findsOneWidget);
+      expect(find.byKey(const ValueKey('immersive_volume_btn')), findsOneWidget);
+      expect(find.byKey(const ValueKey('immersive_speed_btn')), findsOneWidget);
+      expect(find.byKey(const ValueKey('immersive_autonext_btn')), findsOneWidget);
+
+      // Quick +10s seek.
+      await tester.tap(find.byKey(const ValueKey('immersive_forward_btn')));
+      await tester.pump();
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('immersive_seek_osd')),
+          matching: find.text('+10s'),
+        ),
+        findsOneWidget,
+      );
+
+      // Open seek preset sheet and pick +30s.
+      await tester.tap(find.byKey(const ValueKey('immersive_seek_menu_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('seek_preset_30')));
+      await tester.pumpAndSettle();
+      expect(find.text('+40s'), findsOneWidget);
+
+      // Open volume sheet, set 50%, then mute.
+      await tester.tap(find.byKey(const ValueKey('immersive_volume_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('volume_preset_50')));
+      await tester.pump();
+      expect(GlobalVideoVolumeController.instance.effectiveVolume, 50.0);
+      await tester.tap(find.byKey(const ValueKey('volume_mute_toggle_btn')));
+      await tester.pump();
+      expect(GlobalVideoVolumeController.instance.isMuted, isTrue);
+      await tester.tap(find.byIcon(Icons.close_rounded));
+      await tester.pumpAndSettle();
+      expect(find.text('静音'), findsOneWidget);
+
+      // Open speed sheet and pick 2.0x.
+      await tester.tap(find.byKey(const ValueKey('immersive_speed_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('speed_preset_2_0')));
+      await tester.pumpAndSettle();
+      expect(find.text('2.0x'), findsOneWidget);
+
+      // Toggle auto-next pill.
+      await tester.tap(find.byKey(const ValueKey('immersive_autonext_btn')));
+      await tester.pump();
+      expect(find.text('连播:关'), findsOneWidget);
+
+      await tester.pump(const Duration(milliseconds: 1400));
     });
   });
 }

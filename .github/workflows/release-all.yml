@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag version (e.g. v1.5.16)'
+        description: 'Release tag version (e.g. v1.5.17)'
         required: false
-        default: 'v1.5.16'
+        default: 'v1.5.17'
 
 permissions:
   contents: write
 
 env:
-  VERSION_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v1.5.16' }}
+  VERSION_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v1.5.17' }}
 
 jobs:
   build-android:
@@ -27,9 +27,22 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '17'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+      - name: Build Embedded MyDouyin Local Engine for Android (libmydouyinweb.so)
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          rm -rf /tmp/MyDouyin
+          git clone --depth 1 https://github.com/linsion/MyDouyin.git /tmp/MyDouyin
+          MYDOUYIN_TARGETS="android/arm64 android/arm android/amd64" \
+            ./scripts/build_mydouyin_cores.sh /tmp/MyDouyin ./dist/mydouyin
+          test -f android/app/src/main/jniLibs/arm64-v8a/libmydouyinweb.so
+          ls -lh android/app/src/main/jniLibs/*/libmydouyinweb.so
       - name: Configure Gradle Maven Central Mirror & Build Android Artifacts
         env:
           GRADLE_OPTS: "-Dorg.gradle.internal.http.connectionTimeout=120000 -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.repository.max.tentatives=6 -Dorg.gradle.internal.repository.initial.backoff=2000"
@@ -131,6 +144,7 @@ jobs:
           run_with_gradle_retry flutter build apk --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
           cp build/app/outputs/flutter-apk/app-release.apk "dist/LiuguangVideo-Android-Universal-${VERSION_TAG}.apk"
           resign_and_verify_apk "dist/LiuguangVideo-Android-Universal-${VERSION_TAG}.apk"
+          unzip -l "dist/LiuguangVideo-Android-Universal-${VERSION_TAG}.apk" | grep "lib/arm64-v8a/libmydouyinweb.so"
           cp "dist/LiuguangVideo-Android-Universal-${VERSION_TAG}.apk" "dist/LiuguangVideo-AndroidTV-Universal-${VERSION_TAG}.apk"
           (cd android && ./gradlew --stop || true)
           run_with_gradle_retry flutter build apk --split-per-abi --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
@@ -138,6 +152,7 @@ jobs:
             cp "build/app/outputs/flutter-apk/app-${abi}-release.apk" "dist/LiuguangVideo-Android-${abi}-${VERSION_TAG}.apk"
             resign_and_verify_apk "dist/LiuguangVideo-Android-${abi}-${VERSION_TAG}.apk"
           done
+          unzip -l "dist/LiuguangVideo-Android-arm64-v8a-${VERSION_TAG}.apk" | grep "lib/arm64-v8a/libmydouyinweb.so"
           (cd android && ./gradlew --stop || true)
           run_with_gradle_retry flutter build appbundle --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
           cp build/app/outputs/bundle/release/app-release.aab "dist/LiuguangVideo-Android-Release-${VERSION_TAG}.aab"
@@ -153,6 +168,9 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
@@ -170,12 +188,24 @@ jobs:
           cp -R "$APP_PATH" "$DMG_STAGE/流光视频.app"
           ln -s /Applications "$DMG_STAGE/Applications"
           hdiutil create -volname "流光视频 ${VERSION_TAG}" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/LiuguangVideo-macOS-universal-${VERSION_TAG}.dmg"
+      - name: Build Embedded MyDouyin Local Engine for iOS (libmydouyinweb.a)
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          rm -rf /tmp/MyDouyin
+          git clone --depth 1 https://github.com/linsion/MyDouyin.git /tmp/MyDouyin
+          MYDOUYIN_TARGETS="ios/arm64" \
+            ./scripts/build_mydouyin_cores.sh /tmp/MyDouyin ./dist/mydouyin
+          test -f ios/Runner/libmydouyinweb.a
+          test -f ios/Flutter/MyDouyinLocal.xcconfig
+          ls -lh ios/Runner/libmydouyinweb.a ios/Flutter/MyDouyinLocal.xcconfig
       - name: Build iOS Unsigned IPA
         run: |
           BUILD_NAME="${VERSION_TAG#v}"
           PUBSPEC_BUILD="$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f2)"
           BUILD_NUM=$(( ${PUBSPEC_BUILD:-2000} + GITHUB_RUN_NUMBER ))
           flutter build ios --release --no-codesign --build-name="$BUILD_NAME" --build-number="$BUILD_NUM"
+          nm -gU build/ios/iphoneos/Runner.app/Runner | grep "_MyDouyinStartLocal"
           IPA_STAGE="$(mktemp -d)"
           mkdir -p "$IPA_STAGE/Payload"
           cp -R build/ios/iphoneos/Runner.app "$IPA_STAGE/Payload/Runner.app"
